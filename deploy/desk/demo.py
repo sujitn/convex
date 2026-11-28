@@ -121,6 +121,20 @@ def build(debug: bool) -> None:
     run(['npm', 'run', 'build', '-w', 'desk'])
 
 
+def binaries(debug: bool) -> Path:
+    """Where Cargo puts the build's binaries, `CARGO_TARGET_DIR` and Cargo's configuration included."""
+    metadata = json.loads(run(['cargo', 'metadata', '--format-version', '1', '--no-deps']))
+    return Path(metadata['target_directory']) / ('debug' if debug else 'release')
+
+
+def clear_work(work: Path, bin_dir: Path) -> None:
+    """Empty `work` for a fresh run, refusing a directory that holds the repository or the binaries."""
+    for kept in (ROOT, bin_dir):
+        if kept.resolve().is_relative_to(work):
+            raise SystemExit(f'desk demo: --work {work} holds {kept}; choose a directory of its own')
+    shutil.rmtree(work, ignore_errors=True)
+
+
 def now_stamp() -> str:
     return seed.stamp(datetime.now(timezone.utc))
 
@@ -223,9 +237,9 @@ def main() -> None:
     refuse_a_taken_port(options.port)
     if not options.no_build:
         build(options.debug)
-    bin_dir = ROOT / 'target' / ('debug' if options.debug else 'release')
+    bin_dir = binaries(options.debug)
     work = options.work.resolve()
-    shutil.rmtree(work, ignore_errors=True)
+    clear_work(work, bin_dir)
     logs = work / 'logs'
     logs.mkdir(parents=True)
     database = work / 'convex.redb'

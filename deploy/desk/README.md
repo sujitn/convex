@@ -11,7 +11,8 @@ From the repository root, with the repository's Rust toolchain, Node and Python 
 python3 deploy/desk/demo.py            # then open http://127.0.0.1:8080/desk/
 ```
 
-Options: `--port`, `--work DIR` (default `target/desk-demo`, emptied at each launch),
+Options: `--port`, `--work DIR` (default `target/desk-demo`, emptied at each launch; one
+holding the repository or the binaries is refused),
 `--debug` (a debug build, quicker to build and slower to run), `--no-build` (the binaries
 and desk app already built) and `--rfq-rate` (client requests a second, default 0.2).
 Ctrl-C stops everything, and so does any of its processes stopping. A run stops after 23
