@@ -147,6 +147,41 @@ mod tests {
     }
 
     #[test]
+    fn a_sinker_coupon_is_timed_by_its_base_bonds_fraction() {
+        use convex_bonds::instruments::{SinkingFundBond, SinkingFundPayment, SinkingFundSchedule};
+        let base = FixedRateBond::builder()
+            .cusip_unchecked("S360")
+            .coupon_percent(4.0)
+            .maturity(day(2031, 5, 15))
+            .issue_date(day(2021, 5, 15))
+            .us_corporate()
+            .day_count(convex_core::daycounts::DayCountConvention::Act360)
+            .build()
+            .unwrap();
+        let schedule = SinkingFundSchedule::new()
+            .with_payment(SinkingFundPayment::new(day(2028, 5, 15), 25.0));
+        let sinker = SinkingFundBond::new(base, schedule);
+        let fractions: Vec<f64> = sinker
+            .try_cash_flows(day(2025, 8, 1))
+            .unwrap()
+            .iter()
+            .filter(|cf| cf.is_coupon())
+            .map(|cf| coupon_year_fraction(cf, sinker.frequency()))
+            .collect();
+        // May 15 to Nov 15, then Nov 15 to May 15, as the swap times them.
+        assert!(
+            (fractions[0] - 184.0 / 360.0).abs() < 1e-15,
+            "{}",
+            fractions[0]
+        );
+        assert!(
+            (fractions[1] - 181.0 / 360.0).abs() < 1e-15,
+            "{}",
+            fractions[1]
+        );
+    }
+
+    #[test]
     fn an_act_360_coupon_is_its_actual_days_over_360() {
         let bond = FixedRateBond::builder()
             .cusip_unchecked("A360")

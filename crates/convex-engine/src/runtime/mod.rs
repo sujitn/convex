@@ -285,6 +285,10 @@ pub struct RuntimeHealth {
     /// Current results that are not `Complete` with an accepted quality. Readiness needs
     /// one accepted result, not every one.
     pub failed_instruments: usize,
+    /// Instruments the running plan values.
+    pub configured_instruments: usize,
+    /// Current results that are `Complete` with an accepted quality.
+    pub valued_instruments: usize,
     /// Published input identity, when available.
     pub snapshot_id: Option<SnapshotId>,
     /// Restored/accepted target generation.
@@ -314,6 +318,8 @@ impl Default for RuntimeHealth {
             mode: None,
             quality: DataQuality::Invalid,
             failed_instruments: 0,
+            configured_instruments: 0,
+            valued_instruments: 0,
             snapshot_id: None,
             generation: 0,
             revision: 0,

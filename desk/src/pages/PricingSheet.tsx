@@ -288,9 +288,10 @@ const Row = memo(function Row({
   onMark: (index: number, level: string | null, returnsFocus: boolean) => void
 }) {
   const thirtySeconds = isQuotedInThirtySeconds(row.bond)
-  const cell = (name: string) => {
+  // Only the price is in 32nds; a DV01, though per 100 too, is a decimal amount.
+  const cell = (name: string, isThirtySeconds = false) => {
     const value = measure(row.valuation, name)
-    return value ? formatMeasure(value.value.value, value.value.unit, thirtySeconds) : ''
+    return value ? formatMeasure(value.value.value, value.value.unit, isThirtySeconds) : ''
   }
   const level = shownLevel(row)
   const firstError = row.valuation?.result.errors[0] as { message?: string } | undefined
@@ -319,7 +320,7 @@ const Row = memo(function Row({
         key={row.tick?.at ?? 'still'}
         className={`px-2 py-0.5 text-right font-mono tabular-nums ${row.tick ? `tick-${row.tick.move}` : ''}`}
       >
-        {cell('clean_price_mid')}
+        {cell('clean_price_mid', thirtySeconds)}
       </td>
       <td className="px-2 py-0.5 text-right font-mono tabular-nums">{cell('ytm_mid') || cell('ytw_mid')}</td>
       <td className="px-2 py-0.5 text-right font-mono tabular-nums">{cell('z_spread_mid')}</td>

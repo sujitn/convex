@@ -30,6 +30,9 @@ export function RuntimePage() {
               <Badge tone={runtime.ready ? 'good' : 'bad'}>{runtime.phase}</Badge>
               <Badge tone="neutral">mode {runtime.mode ?? 'none'}</Badge>
               <Badge tone={runtime.quality === 'Valid' ? 'good' : 'warn'}>quality {runtime.quality}</Badge>
+              <Badge tone={runtime.valued_instruments === runtime.configured_instruments ? 'good' : 'warn'}>
+                {runtime.valued_instruments} of {runtime.configured_instruments} valued
+              </Badge>
               {runtime.failed_instruments > 0 && (
                 <Badge tone="warn">{runtime.failed_instruments} failed instruments</Badge>
               )}

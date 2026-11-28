@@ -68,7 +68,12 @@ fn existing_sinking_cashflow_route_retains_actual_principal_and_reduced_coupons(
     assert!(flows
         .iter()
         .any(|f| f["date"] == "2026-07-15" && f["kind"] == "coupon" && f["amount"] == 1.0));
+    // Maturity, Jan 15 2028, is a Saturday and the Monday is a holiday: the last coupon on
+    // the half left, and the half, are paid on the Tuesday.
     assert!(flows
         .iter()
-        .any(|f| f["date"] == "2028-01-15" && f["kind"] == "redemption" && f["amount"] == 50.0));
+        .any(|f| f["date"] == "2028-01-18" && f["kind"] == "coupon" && f["amount"] == 1.0));
+    assert!(flows
+        .iter()
+        .any(|f| f["date"] == "2028-01-18" && f["kind"] == "redemption" && f["amount"] == 50.0));
 }

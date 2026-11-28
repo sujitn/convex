@@ -13,7 +13,7 @@ use convex_core::types::{Currency, Date, Frequency};
 
 use crate::error::{BondError, BondResult};
 use crate::instruments::FixedRateBond;
-use crate::traits::{AmortizingBond, Bond, BondCashFlow, CashFlowType, FixedCouponBond};
+use crate::traits::{AmortizingBond, Bond, BondCashFlow, FixedCouponBond};
 use crate::types::{AmortizationSchedule, AmortizationType, BondIdentifiers, BondType, CalendarId};
 
 /// A single sinking fund payment.
@@ -248,12 +248,6 @@ impl SinkingFundSchedule {
             .filter(|p| p.date > settlement)
             .map(|p| p.date)
             .collect()
-    }
-
-    /// Returns the payment on a specific date, if any.
-    #[must_use]
-    pub fn payment_on(&self, date: Date) -> Option<&SinkingFundPayment> {
-        self.payments.iter().find(|p| p.date == date)
     }
 
     /// Returns total percentage to be sunk.
@@ -517,7 +511,8 @@ impl Bond for SinkingFundBond {
     }
 
     fn try_cash_flows(&self, from: Date) -> BondResult<Vec<BondCashFlow>> {
-        self.try_contract()
+        let mut flows = self
+            .try_contract()
             .and_then(|bond| {
                 bond.fixed_projection(
                     from,
@@ -525,7 +520,20 @@ impl Bond for SinkingFundBond {
                 )
             })
             .and_then(|cash| cash.cashflows())
-            .map_err(|e| BondError::invalid_spec(e.to_string()))
+            .map_err(|e| BondError::invalid_spec(e.to_string()))?;
+        // Each coupon period's year fraction, as the base bond's schedule counts it.
+        let fractions: std::collections::BTreeMap<_, _> = self
+            .base
+            .try_cash_flows(from)?
+            .into_iter()
+            .filter_map(|cf| Some(((cf.accrual_start?, cf.accrual_end?), cf.year_fraction?)))
+            .collect();
+        for flow in flows.iter_mut().filter(|flow| flow.is_coupon()) {
+            if let (Some(start), Some(end)) = (flow.accrual_start, flow.accrual_end) {
+                flow.year_fraction = fractions.get(&(start, end)).copied();
+            }
+        }
+        Ok(flows)
     }
 
     fn try_accrued_interest(&self, settlement: Date) -> BondResult<Decimal> {
@@ -575,73 +583,9 @@ impl Bond for SinkingFundBond {
         self.base.frequency()
     }
 
-    /// Factor-adjusted cash flows. Coupon at sink date D accrues on the
-    /// pre-paydown factor; see test_coupon_at_sink_date_uses_pre_paydown_factor.
     fn cash_flows(&self, settlement: Date) -> Vec<BondCashFlow> {
-        let mut flows = Vec::new();
-        let maturity = self.base.maturity().unwrap();
-        let coupon_rate = self.base.coupon_rate();
-        let freq = self.base.coupon_frequency();
-
-        let base_flows = self.base.cash_flows(settlement);
-        let mut remaining_factor = self.current_factor(settlement);
-
-        for cf in base_flows {
-            if cf.date > maturity {
-                break;
-            }
-
-            let pre_paydown_factor = remaining_factor;
-
-            if let Some(sf_payment) = self.sinking_schedule.payment_on(cf.date) {
-                let sf_amount = self.original_face
-                    * Decimal::try_from(sf_payment.amount_pct / 100.0).unwrap_or(Decimal::ZERO)
-                    * Decimal::try_from(sf_payment.price / 100.0).unwrap_or(Decimal::ONE);
-
-                flows.push(BondCashFlow {
-                    date: cf.date,
-                    amount: sf_amount,
-                    flow_type: CashFlowType::Principal,
-                    accrual_start: cf.accrual_start,
-                    accrual_end: cf.accrual_end,
-                    factor: Decimal::try_from(pre_paydown_factor).unwrap_or(Decimal::ONE),
-                    reference_rate: None,
-                    year_fraction: None,
-                });
-
-                remaining_factor -= sf_payment.amount_pct / 100.0;
-                remaining_factor = remaining_factor.max(0.0);
-            }
-
-            if cf.is_coupon() || cf.is_principal() {
-                let coupon_factor = Decimal::try_from(pre_paydown_factor).unwrap_or(Decimal::ONE);
-                let coupon_amount = if freq > 0 {
-                    self.original_face * coupon_rate * coupon_factor / Decimal::from(freq)
-                } else {
-                    Decimal::ZERO
-                };
-
-                if coupon_amount > Decimal::ZERO {
-                    let mut flow = BondCashFlow::coupon(cf.date, coupon_amount)
-                        .with_accrual(
-                            cf.accrual_start.unwrap_or(settlement),
-                            cf.accrual_end.unwrap_or(cf.date),
-                        )
-                        .with_factor(coupon_factor);
-                    flow.year_fraction = cf.year_fraction;
-                    flows.push(flow);
-                }
-            }
-        }
-
-        // Principal not sunk by maturity is repaid on it.
-        if remaining_factor > 0.0 {
-            let final_amount =
-                self.original_face * Decimal::try_from(remaining_factor).unwrap_or(Decimal::ZERO);
-            flows.push(BondCashFlow::principal(maturity, final_amount));
-        }
-
-        flows
+        self.try_cash_flows(settlement)
+            .expect("checked sinking fund bond cashflows")
     }
 
     fn next_coupon_date(&self, after: Date) -> Option<Date> {
@@ -653,9 +597,8 @@ impl Bond for SinkingFundBond {
     }
 
     fn accrued_interest(&self, settlement: Date) -> Decimal {
-        // Accrued is based on remaining principal
-        let factor = Decimal::try_from(self.current_factor(settlement)).unwrap_or(Decimal::ONE);
-        self.base.accrued_interest(settlement) * factor
+        self.try_accrued_interest(settlement)
+            .expect("checked sinking fund bond accrued")
     }
 
     fn day_count_convention(&self) -> &str {
@@ -903,7 +846,7 @@ mod tests {
         // Should have sinking fund principal payments
         let principal_flows: Vec<_> = flows
             .iter()
-            .filter(|cf| cf.flow_type == CashFlowType::Principal)
+            .filter(|cf| cf.flow_type == crate::traits::CashFlowType::Principal)
             .collect();
         assert!(!principal_flows.is_empty());
     }
@@ -959,6 +902,84 @@ mod tests {
             .with_payment(SinkingFundPayment::new(date(2025, 6, 15), 50.0))
             .with_payment(SinkingFundPayment::new(date(2026, 6, 15), 50.0));
         assert!((full.total_sinking_pct() - 100.0).abs() < 0.001);
+    }
+
+    #[test]
+    fn a_sinker_coupon_is_its_base_coupon_on_the_face_outstanding() {
+        // ACT/360 with a short first coupon, Feb 12 to Jun 15 2025: 123 days, not a half
+        // year. Jun 15 2025 is a Sunday, so it is paid on the Monday.
+        let base = FixedRateBond::builder()
+            .cusip_unchecked("SINK_STUB")
+            .coupon_percent(6.0)
+            .maturity(date(2030, 6, 15))
+            .issue_date(date(2025, 2, 12))
+            .dated_date(date(2025, 2, 12))
+            .first_coupon_date(date(2025, 6, 15))
+            .us_corporate()
+            .day_count(convex_core::daycounts::DayCountConvention::Act360)
+            .build()
+            .unwrap();
+        let base_flows = base.cash_flows(date(2025, 3, 1));
+        let schedule = SinkingFundSchedule::new()
+            .with_payment(SinkingFundPayment::new(date(2027, 6, 15), 20.0))
+            .with_payment(SinkingFundPayment::new(date(2029, 12, 15), 20.0));
+        let flows = SinkingFundBond::new(base, schedule).cash_flows(date(2025, 3, 1));
+        let paid_on = |day: Date, is_coupon: bool| {
+            flows
+                .iter()
+                .find(|flow| flow.date == day && flow.is_coupon() == is_coupon)
+                .map(|flow| flow.amount)
+                .unwrap()
+        };
+        let base_coupon = |day: Date| {
+            base_flows
+                .iter()
+                .find(|flow| flow.date == day)
+                .unwrap()
+                .amount
+        };
+        let is_close = |left: Decimal, right: Decimal| (left - right).abs() < dec!(1e-20);
+        let first = date(2025, 6, 16);
+        assert!(is_close(
+            paid_on(first, true),
+            dec!(6) * dec!(123) / dec!(360)
+        ));
+        // After the first 20% sink, each coupon is the base coupon on the 80% outstanding.
+        let later = date(2027, 12, 15);
+        assert!(is_close(
+            paid_on(later, true),
+            base_coupon(later) * dec!(0.8)
+        ));
+        // Dec 15 2029 is a Saturday: its sink is paid with that coupon, on the Monday.
+        assert_eq!(paid_on(date(2029, 12, 17), false), dec!(20));
+        // Jun 15 2030, maturity, is a Saturday: its coupon on the 60% left, and the 60%, are
+        // paid on the Monday.
+        let redemption = date(2030, 6, 17);
+        let last_coupon = base_coupon(redemption) - dec!(100);
+        assert!(is_close(paid_on(redemption, true), last_coupon * dec!(0.6)));
+        assert_eq!(paid_on(redemption, false), dec!(60));
+    }
+
+    #[test]
+    fn an_ex_coupon_sinker_coupon_is_not_paid() {
+        let base = FixedRateBond::builder()
+            .cusip_unchecked("SINK_GILT")
+            .coupon_percent(4.0)
+            .maturity(date(2030, 1, 15))
+            .issue_date(date(2020, 1, 15))
+            .uk_gilt()
+            .build()
+            .unwrap();
+        let schedule = SinkingFundSchedule::new()
+            .with_payment(SinkingFundPayment::new(date(2027, 1, 15), 20.0));
+        // Three business days before the January coupon, inside the gilt's ex-coupon period.
+        let flows = SinkingFundBond::new(base, schedule).cash_flows(date(2025, 1, 10));
+        assert!(!flows
+            .iter()
+            .any(|flow| flow.date == date(2025, 1, 15) && flow.is_coupon()));
+        assert!(flows
+            .iter()
+            .any(|flow| flow.date == date(2025, 7, 15) && flow.is_coupon()));
     }
 
     /// Regression: sink-date coupon uses pre-paydown factor.

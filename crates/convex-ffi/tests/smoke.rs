@@ -477,6 +477,28 @@ fn sinking_fund_builds_and_prices() {
 }
 
 #[test]
+fn a_sinking_fund_its_contract_cannot_build_is_refused() {
+    // Sinks out of date order, and one of nothing: the checked contract refuses both.
+    for schedule in [
+        json!([{"date": "2032-01-15", "amount": 20.0, "price": 100.0},
+               {"date": "2031-01-15", "amount": 20.0, "price": 100.0}]),
+        json!([{"date": "2031-01-15", "amount": 0.0, "price": 100.0}]),
+    ] {
+        let mut spec = sinking_fund_10y();
+        spec["schedule"] = schedule;
+        let s = CString::new(spec.to_string()).unwrap();
+        unsafe {
+            assert_eq!(
+                convex_ffi::convex_bond_from_json(s.as_ptr()),
+                convex_ffi::INVALID_HANDLE
+            );
+            let error = CStr::from_ptr(convex_ffi::convex_last_error()).to_string_lossy();
+            assert!(error.contains("SinkingFundBond schedule error"), "{error}");
+        }
+    }
+}
+
+#[test]
 fn krd_returns_one_entry_per_tenor() {
     unsafe {
         let bond = build_handle(fixed_rate_5pct());

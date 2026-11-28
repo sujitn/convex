@@ -383,6 +383,10 @@ fn build_sinking_fund(spec: SinkingFundSpec, hash: u64) -> Handle {
     }
 
     let bond = SinkingFundBond::new(base, schedule);
+    if let Err(e) = bond.try_contract() {
+        set_last_error(format!("SinkingFundBond schedule error: {e}"));
+        return INVALID_HANDLE;
+    }
     registry::register(
         bond,
         ObjectKind::Bond(BondKind::SinkingFund),

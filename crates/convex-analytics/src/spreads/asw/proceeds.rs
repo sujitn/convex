@@ -46,7 +46,7 @@ impl<'a> ProceedsAssetSwap<'a> {
             });
         }
 
-        let accrued = bond.accrued_interest(settlement);
+        let accrued = bond.try_accrued_interest(settlement)?;
         let dirty_price = clean_price.as_percentage() + accrued;
 
         if dirty_price.is_zero() {
@@ -90,7 +90,7 @@ impl<'a> ProceedsAssetSwap<'a> {
             });
         }
 
-        let accrued = bond.accrued_interest(settlement);
+        let accrued = bond.try_accrued_interest(settlement)?;
         let dirty_price = clean_price.as_percentage() + accrued;
 
         if dirty_price.is_zero() {
@@ -135,7 +135,7 @@ impl<'a> ProceedsAssetSwap<'a> {
             ));
         }
 
-        let cash_flows = bond.cash_flows(settlement);
+        let cash_flows = bond.try_cash_flows(settlement)?;
         if cash_flows.is_empty() {
             return Err(AnalyticsError::InvalidInput(
                 "No payment dates after settlement".to_string(),
@@ -173,7 +173,7 @@ impl<'a> ProceedsAssetSwap<'a> {
     ) -> AnalyticsResult<Spread> {
         let proceeds_asw = self.calculate(bond, clean_price, settlement)?;
 
-        let accrued = bond.accrued_interest(settlement);
+        let accrued = bond.try_accrued_interest(settlement)?;
         let dirty_price = clean_price.as_percentage() + accrued;
 
         let z_spread_bps = proceeds_asw.as_bps() * dirty_price / Decimal::ONE_HUNDRED;

@@ -200,18 +200,17 @@ def wait_until_listening(server: Server, process: subprocess.Popen, log: Path) -
 
 
 def wait_until_valued(server: Server, instrument_count: int) -> None:
-    """Until every bond has a complete Live result, or report those without one."""
+    """Until runtime health counts every bond valued, or report those without a complete result."""
     deadline = time.monotonic() + VALUED_WITHIN_S
-    incomplete: list[str] = []
     while time.monotonic() < deadline:
-        status, page = server.call('GET', '/api/v1/runtime/results?limit=500')
-        if status == 200:
-            results = page['results']
-            incomplete = [r['result']['provenance']['subject']['instrument_id'] for r in results
-                          if r['result']['status'] != 'Complete']
-            if len(results) == instrument_count and not incomplete:
-                return
+        status, health = server.call('GET', '/api/v1/runtime')
+        if (status == 200 and health['configured_instruments'] == instrument_count
+                and health['valued_instruments'] == instrument_count):
+            return
         time.sleep(1)
+    status, page = server.call('GET', '/api/v1/runtime/results?limit=500')
+    incomplete = [r['result']['provenance']['subject']['instrument_id'] for r in page['results']
+                  if r['result']['status'] != 'Complete'] if status == 200 else []
     raise SystemExit(f'desk demo: bonds not valued within {VALUED_WITHIN_S} s: {incomplete or "no results"}')
 
 
