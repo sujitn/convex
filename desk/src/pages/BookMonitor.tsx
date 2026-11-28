@@ -54,7 +54,9 @@ const NOT_READ = Symbol('not read')
  * least `minIntervalMs` after the last began: a change that arrives during a read is read
  * after it, the last of a burst included, and reads never overlap. A read the query begins
  * itself, on mount or for a new key, reads what is wanted then; one the hook begins reads
- * what it was begun for, even if a later change shows in the render it starts in.
+ * what it was begun for, even if a later change shows in the render it starts in. The query
+ * passes its abort signal to the read, so a table mounted again never takes over one begun
+ * for an earlier `wanted`.
  */
 function useReadOnChange(
   query: Pick<UseQueryResult, 'refetch' | 'isFetching'>,
@@ -349,7 +351,7 @@ function LimitTable({ bookId, summary }: { bookId: string; summary: BookSummary 
   const setVersion = summary?.limit_set_version
   const evaluations = useQuery({
     queryKey: ['limit-status', bookId, setVersion],
-    queryFn: () => readLimitStatus(call, bookId),
+    queryFn: ({ signal }) => readLimitStatus(call, bookId, signal),
     enabled: setVersion !== undefined,
     staleTime: Infinity,
     placeholderData: keepPreviousData,
@@ -425,7 +427,7 @@ function PnlSection({ bookId, summary }: { bookId: string; summary: BookSummary 
   const closeVersion = summary?.pnl.status === 'measured' ? summary.pnl.close_version : undefined
   const pnl = useQuery({
     queryKey: ['book-pnl', bookId, closeVersion],
-    queryFn: () => readBookPnl(call, bookId),
+    queryFn: ({ signal }) => readBookPnl(call, bookId, signal),
     enabled: closeVersion !== undefined,
     staleTime: Infinity,
     placeholderData: keepPreviousData,

@@ -1,4 +1,4 @@
-import type { BondPage, MasterPage, Reply } from '@convex/api-client'
+import type { BondPage, CallOptions, MasterPage, Reply } from '@convex/api-client'
 import { failureStatus } from './failure'
 import type { BookPnlDetail } from './books'
 import type { LimitEvaluation } from './limits'
@@ -15,7 +15,7 @@ import type { Bond, DeskLevels, PricingRule } from './sheet'
  */
 const PAGE = 200
 
-type Call = <T>(path: string) => Promise<Reply<T>>
+type Call = <T>(path: string, options?: CallOptions) => Promise<Reply<T>>
 
 /** Every stored pricing rule, in instrument id order. */
 export async function readPricingRules(call: Call): Promise<PricingRule[]> {
@@ -95,11 +95,12 @@ export async function readRfqRecords(call: Call, rfqKey: string): Promise<RfqRec
 }
 
 /** Each limit of a book's current set, evaluated now. */
-export async function readLimitStatus(call: Call, bookId: string): Promise<LimitEvaluation[]> {
-  return (await call<{ limits: LimitEvaluation[] }>(`/api/v1/books/${encodeURIComponent(bookId)}/limits/status`)).data.limits
+export async function readLimitStatus(call: Call, bookId: string, signal?: AbortSignal): Promise<LimitEvaluation[]> {
+  const path = `/api/v1/books/${encodeURIComponent(bookId)}/limits/status`
+  return (await call<{ limits: LimitEvaluation[] }>(path, { signal })).data.limits
 }
 
 /** A book's P&L since its latest close, by position. */
-export async function readBookPnl(call: Call, bookId: string): Promise<BookPnlDetail> {
-  return (await call<BookPnlDetail>(`/api/v1/books/${encodeURIComponent(bookId)}/pnl`)).data
+export async function readBookPnl(call: Call, bookId: string, signal?: AbortSignal): Promise<BookPnlDetail> {
+  return (await call<BookPnlDetail>(`/api/v1/books/${encodeURIComponent(bookId)}/pnl`, { signal })).data
 }

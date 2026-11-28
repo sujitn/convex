@@ -1,5 +1,5 @@
-import { describe, expect, it } from 'vitest'
-import { ApiFailure, callQueue, decodeFailure, rawObject, readAllPages } from './index'
+import { afterEach, describe, expect, it, vi } from 'vitest'
+import { ApiFailure, call, callQueue, decodeFailure, rawObject, readAllPages } from './index'
 
 describe('readAllPages', () => {
   const record = (id: string, revision: number) =>
@@ -121,5 +121,22 @@ describe('a closed callQueue', () => {
       await waiting.catch(() => {})
       expect(isSentAfterClose).toBe(false)
     }
+  })
+})
+
+describe('call', () => {
+  afterEach(() => {
+    vi.unstubAllGlobals()
+  })
+  it('ends when its signal aborts, before any answer', async () => {
+    vi.stubGlobal(
+      'fetch',
+      (_path: string, init: RequestInit) =>
+        new Promise((_resolve, refuse) => init.signal?.addEventListener('abort', () => refuse(init.signal?.reason))),
+    )
+    const leaving = new AbortController()
+    const reading = call(null, '/api/v1/books/B/pnl', { signal: leaving.signal })
+    leaving.abort()
+    await expect(reading).rejects.toThrow(/abort/i)
   })
 })
