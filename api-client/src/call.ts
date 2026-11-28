@@ -9,6 +9,8 @@ export interface CallOptions {
   /** JSON text or a file sent exactly as given. */
   raw?: string | Blob
   headers?: Record<string, string>
+  /** Ends the call when aborted, as a query does a read no screen wants any more. */
+  signal?: AbortSignal
 }
 
 export interface Reply<T> {
@@ -35,6 +37,7 @@ export async function call<T>(token: string | null, path: string, options: CallO
     body,
     cache: 'no-store',
     credentials: 'omit',
+    signal: options.signal,
   })
   const text = await response.text()
   let parsed: unknown = null
