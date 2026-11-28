@@ -40,6 +40,9 @@ pub struct BondCashFlow {
     pub factor: Decimal,
     /// Reference rate for floating rate instruments (projected or actual)
     pub reference_rate: Option<Decimal>,
+    /// The coupon period's year fraction under the bond's day count; `None` where the
+    /// bond records none.
+    pub year_fraction: Option<Decimal>,
 }
 
 impl BondCashFlow {
@@ -54,6 +57,7 @@ impl BondCashFlow {
             accrual_end: None,
             factor: Decimal::ONE,
             reference_rate: None,
+            year_fraction: None,
         }
     }
 
@@ -68,6 +72,7 @@ impl BondCashFlow {
             accrual_end: None,
             factor: Decimal::ONE,
             reference_rate: None,
+            year_fraction: None,
         }
     }
 
@@ -82,6 +87,7 @@ impl BondCashFlow {
             accrual_end: None,
             factor: Decimal::ONE,
             reference_rate: None,
+            year_fraction: None,
         }
     }
 
@@ -90,6 +96,13 @@ impl BondCashFlow {
     pub fn with_accrual(mut self, start: Date, end: Date) -> Self {
         self.accrual_start = Some(start);
         self.accrual_end = Some(end);
+        self
+    }
+
+    /// Sets the coupon period's year fraction under the bond's day count.
+    #[must_use]
+    pub fn with_year_fraction(mut self, fraction: Decimal) -> Self {
+        self.year_fraction = Some(fraction);
         self
     }
 

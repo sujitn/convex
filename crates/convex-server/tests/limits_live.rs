@@ -9,6 +9,7 @@ mod live_server;
 #[path = "../../convex-engine/tests/support/runtime_setup.rs"]
 mod support;
 
+use chrono::SubsecRound;
 use convex_core::contracts::{MeasureId, ModelId, RequestId, UtcTimestamp};
 use convex_engine::ports::quote_event::QuoteEvent;
 use convex_engine::ports::reference_repository::{
@@ -540,8 +541,7 @@ async fn status_route_time_with_acknowledgements_at_the_bounds() {
         )
         .await;
     }
-    let expires_at = (chrono::Utc::now() + chrono::Duration::hours(1))
-        .to_rfc3339_opts(chrono::SecondsFormat::Micros, true);
+    let expires_at = from_now(chrono::Duration::hours(1));
     for i in 0..64 {
         let body = json!({"limit_id": format!("limit-{i:02}"), "expires_at": expires_at,
                           "note": format!("{i:02}{}", "n".repeat(1022))});
@@ -1733,8 +1733,7 @@ async fn a_check_equals_the_status_of_the_book_with_its_changes_committed() {
         limit
     };
     // Some limits hold an excess not yet expired, so both read its bounds and report it.
-    let expires_at = (chrono::Utc::now() + chrono::Duration::days(1))
-        .to_rfc3339_opts(chrono::SecondsFormat::Micros, true);
+    let expires_at = from_now(chrono::Duration::days(1));
     let widened = |mut limit: Value, lower: Option<&str>, upper: &str| {
         limit["excess"] = json!({"upper": upper, "expires_at": expires_at, "reason": "mandate"});
         if let Some(lower) = lower {
@@ -2451,8 +2450,7 @@ async fn a_breach_a_tick_causes_carries_the_acknowledgement_made_since() {
         "{breach}"
     );
     assert!(breach.get("acknowledgement").is_none(), "{breach}");
-    let expires_at = (chrono::Utc::now() + chrono::Duration::hours(1))
-        .to_rfc3339_opts(chrono::SecondsFormat::Micros, true);
+    let expires_at = from_now(chrono::Duration::hours(1));
     let body = json!({"limit_id": "net", "expires_at": expires_at, "note": "hovering at the bound",
                       "record_id": breach["record_id"]});
     let (code, made) = send(
@@ -2545,8 +2543,7 @@ async fn an_excess_is_recorded_when_approved_and_its_expiry_wakes_the_monitor() 
         "{breach}"
     );
 
-    let expires_at = (chrono::Utc::now() + chrono::Duration::seconds(4))
-        .to_rfc3339_opts(chrono::SecondsFormat::Micros, true);
+    let expires_at = from_now(chrono::Duration::seconds(4));
     let excess = json!({"upper": wider, "expires_at": expires_at, "reason": "mandate change"});
     put_over(
         &server,
@@ -2783,8 +2780,7 @@ async fn an_excess_approval_waits_out_the_hold_and_its_expiry_does_not() {
         "{breach}"
     );
 
-    let expires_at = (chrono::Utc::now() + chrono::Duration::seconds(6))
-        .to_rfc3339_opts(chrono::SecondsFormat::Micros, true);
+    let expires_at = from_now(chrono::Duration::seconds(6));
     let excess = json!({"limits": [{
         "limit_id": "net", "measure": {"kind": "market_value"},
         "upper": format!("{:.2}", net * 0.5),
@@ -2885,4 +2881,11 @@ async fn records_while_a_value_hovers_at_a_bound() {
             &changes[..changes.len().min(4)]
         );
     }
+}
+
+/// A time `duration` from now, to the microsecond, as the routes write one back.
+fn from_now(duration: chrono::Duration) -> String {
+    (chrono::Utc::now() + duration)
+        .trunc_subsecs(6)
+        .to_rfc3339_opts(chrono::SecondsFormat::AutoSi, true)
 }

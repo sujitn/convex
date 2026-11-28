@@ -12,6 +12,7 @@ mod support;
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use axum::Router;
+use chrono::SubsecRound;
 use convex_engine::PricingEngineBuilder;
 use convex_server::access::*;
 use fixture::*;
@@ -1327,12 +1328,12 @@ async fn a_retired_book_without_limits_is_retired_and_a_later_snapshot_cannot_re
     }
 
     // A snapshot written straight to the store, starting an hour from now.
-    let start = chrono::Utc::now() + chrono::Duration::hours(1);
+    let start = in_seconds(3600);
     let definition: convex_ports::reference_master::BookDefinition =
         serde_json::from_value(json!({
             "book_id": "LATER",
             "owning_system": "bms",
-            "effective": {"from": start.to_rfc3339_opts(chrono::SecondsFormat::Micros, true), "until": null},
+            "effective": {"from": start, "until": null},
             "positions": [],
             "provenance": {"source": "bms", "evidence_reference": "later"},
         }))
@@ -3038,10 +3039,11 @@ async fn the_records_route_needs_a_monitor_and_the_book() {
 
 const ACKNOWLEDGEMENTS: &str = "/api/v1/books/BOOK-A/limits/acknowledgements";
 
-/// A time `seconds` from now, as the routes write one.
+/// A time `seconds` from now, to the microsecond, as the routes write one back.
 fn in_seconds(seconds: i64) -> String {
     (chrono::Utc::now() + chrono::Duration::seconds(seconds))
-        .to_rfc3339_opts(chrono::SecondsFormat::Micros, true)
+        .trunc_subsecs(6)
+        .to_rfc3339_opts(chrono::SecondsFormat::AutoSi, true)
 }
 
 fn acknowledgement(limit_id: &str, seconds: i64, note: &str) -> Value {

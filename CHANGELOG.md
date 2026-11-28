@@ -172,6 +172,11 @@ the changes that matter when you upgrade.
 
 ### convex-bonds
 
+- `BondCashFlow` carries each coupon period's `year_fraction` under the bond's day count,
+  set by `FixedRateBond` (and so callables) for every period, an ex-coupon one included,
+  and carried onto a sinking-fund bond's coupons; `with_year_fraction` sets it. It is the
+  fraction the bond's schedule counts its coupon with: under ACT/ACT ICMA a long stub is
+  split at its regular notional periods and a month-end roll is kept.
 - `CalendarId::try_to_calendar` copies the memoised SIFMA, TARGET2, UK and Japan holiday
   tables instead of rebuilding them from 1970 to 2100 on every call, about 32 µs each.
   Building a stored bond's contract looks its calendar up several times. Valuing a
@@ -217,6 +222,14 @@ the changes that matter when you upgrade.
 
 ### convex-analytics
 
+- **The asset swap spread times each coupon by the fraction its bond carries.** Under
+  ACT/ACT ICMA it used the bare day count, which fell back to ACT/ACT ISDA and logged a
+  warning per coupon, so a regular semiannual period counted 181/365 or 184/365 rather
+  than a half year. The par-par and proceeds swaps now take each coupon's
+  `BondCashFlow::year_fraction`, as the bond's schedule counts it, or 1/f where a bond
+  records none. A regular ICMA coupon is exactly 1/f, a month-end coupon (Aug 31 to
+  Feb 28) a half year rather than 181/368, and a long first coupon split at its regular
+  periods; other day counts are unchanged.
 - **Perpetual quotes.** `workflow::quote_perpetual_worst` solves each call date
   after settlement up to a horizon, and the perpetuity, from one price; the
   worst is the lowest yield. `quote_perpetual_price_to_worst` prices each at one
@@ -297,6 +310,16 @@ the changes that matter when you upgrade.
 
 ### convex-server
 
+- **The desk demo** (`deploy/desk/demo.py`): one command builds and runs the server live
+  on a synthetic seed of every product the desk quotes, with the desk app, a market feed
+  and the RFQ and BMS simulators, after activating the configuration under a fixture that
+  asserts every bond's opening quote. See `deploy/desk/README.md`.
+- **`convex-feed-sim`**: a synthetic market that moves rates and credit together, posts
+  priced bonds' mids, moves the desk's marks with the market and publishes SOFR fixings as
+  they fall due.
+- **`convex-config` validates against the database's fixings.** It validated with none,
+  so a document holding a floating rate note with a fixing due by a fixture's cutoff
+  could not be validated, staged or activated offline (`INVALID_FIXTURE_INPUTS`).
 - **Perpetuals.** A fixed-coupon callable perpetual is stored with its perpetual
   terms and no maturity date, and valued in Live, at request time, in the
   calculator and in RFQs, by price or by yield to worst.

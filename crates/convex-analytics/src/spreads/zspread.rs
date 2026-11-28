@@ -529,6 +529,7 @@ mod tests {
                     accrual_end: None,
                     factor: Decimal::ONE,
                     reference_rate: None,
+                    year_fraction: None,
                 });
 
                 // Move to next coupon date

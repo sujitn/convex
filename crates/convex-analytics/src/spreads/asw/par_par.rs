@@ -10,7 +10,7 @@ use convex_curves::curves::ZeroCurve;
 use convex_curves::RateCurveDyn;
 
 use crate::error::{AnalyticsError, AnalyticsResult};
-use crate::spreads::asw::{coupon_year_fraction, day_counter};
+use crate::spreads::asw::coupon_year_fraction;
 
 /// Par-par asset swap spread calculator.
 #[derive(Clone)]
@@ -113,7 +113,8 @@ impl<'a> ParParAssetSwap<'a> {
             ));
         }
 
-        let payments_per_year = bond.coupon_frequency();
+        let frequency = bond.frequency();
+        let payments_per_year = frequency.periods_per_year();
         if payments_per_year == 0 {
             return Err(AnalyticsError::InvalidInput(
                 "Invalid payment frequency".to_string(),
@@ -124,7 +125,6 @@ impl<'a> ParParAssetSwap<'a> {
             .coupon_rate()
             .to_f64()
             .ok_or_else(|| AnalyticsError::InvalidInput("coupon conversion".into()))?;
-        let day_count = day_counter(bond.day_count_convention());
 
         let mut annuity = 0.0;
         let mut mismatch = 0.0;
@@ -162,7 +162,7 @@ impl<'a> ParParAssetSwap<'a> {
                 )
                 .map_err(|e| AnalyticsError::CurveError(e.to_string()))?;
 
-            let tau = coupon_year_fraction(day_count.as_deref(), cf, payments_per_year);
+            let tau = coupon_year_fraction(cf, frequency);
 
             let fwd = (prev_df / df - 1.0) / tau;
             if !df.is_finite() || df <= 0.0 || !tau.is_finite() || tau <= 0.0 || !fwd.is_finite() {
@@ -188,8 +188,8 @@ impl<'a> ParParAssetSwap<'a> {
         bond: &B,
         settlement: Date,
     ) -> AnalyticsResult<Decimal> {
-        let payments_per_year = bond.coupon_frequency();
-        if payments_per_year == 0 {
+        let frequency = bond.frequency();
+        if frequency.periods_per_year() == 0 {
             return Err(AnalyticsError::InvalidInput(
                 "Invalid payment frequency".to_string(),
             ));
@@ -202,7 +202,6 @@ impl<'a> ParParAssetSwap<'a> {
             ));
         }
 
-        let year_fraction = Decimal::ONE / Decimal::from(payments_per_year);
         let mut annuity = Decimal::ZERO;
 
         for cf in &cash_flows {
@@ -219,6 +218,8 @@ impl<'a> ParParAssetSwap<'a> {
                 )
                 .map_err(|e| AnalyticsError::CurveError(e.to_string()))?;
             let df = Decimal::from_f64_retain(df_f64).unwrap_or(Decimal::ZERO);
+            let year_fraction =
+                Decimal::from_f64_retain(coupon_year_fraction(cf, frequency)).unwrap_or_default();
             annuity += df * year_fraction;
         }
 
@@ -370,6 +371,7 @@ mod tests {
                     accrual_end: None,
                     factor: Decimal::ONE,
                     reference_rate: None,
+                    year_fraction: None,
                 })
                 .collect()
         }

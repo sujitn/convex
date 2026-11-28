@@ -606,6 +606,7 @@ impl Bond for SinkingFundBond {
                     accrual_end: cf.accrual_end,
                     factor: Decimal::try_from(pre_paydown_factor).unwrap_or(Decimal::ONE),
                     reference_rate: None,
+                    year_fraction: None,
                 });
 
                 remaining_factor -= sf_payment.amount_pct / 100.0;
@@ -621,14 +622,14 @@ impl Bond for SinkingFundBond {
                 };
 
                 if coupon_amount > Decimal::ZERO {
-                    flows.push(
-                        BondCashFlow::coupon(cf.date, coupon_amount)
-                            .with_accrual(
-                                cf.accrual_start.unwrap_or(settlement),
-                                cf.accrual_end.unwrap_or(cf.date),
-                            )
-                            .with_factor(coupon_factor),
-                    );
+                    let mut flow = BondCashFlow::coupon(cf.date, coupon_amount)
+                        .with_accrual(
+                            cf.accrual_start.unwrap_or(settlement),
+                            cf.accrual_end.unwrap_or(cf.date),
+                        )
+                        .with_factor(coupon_factor);
+                    flow.year_fraction = cf.year_fraction;
+                    flows.push(flow);
                 }
             }
         }

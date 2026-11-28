@@ -13,43 +13,17 @@ pub use par_par::ParParAssetSwap;
 pub use proceeds::ProceedsAssetSwap;
 
 use convex_bonds::traits::BondCashFlow;
-use convex_core::daycounts::{DayCount, DayCountConvention};
+use convex_core::types::Frequency;
 use rust_decimal::prelude::ToPrimitive;
 use serde::{Deserialize, Serialize};
 
-/// Parses a bond's day-count convention string into a reusable day counter.
-///
-/// Returns `None` for unrecognised conventions, in which case callers fall back
-/// to the nominal coupon fraction. Parse once per bond and reuse across the
-/// coupon loop rather than re-parsing the string on every cash flow.
-pub(crate) fn day_counter(day_count: &str) -> Option<Box<dyn DayCount>> {
-    day_count
-        .parse::<DayCountConvention>()
-        .ok()
-        .map(|conv| conv.to_day_count())
-}
-
-/// Year fraction for a single coupon period.
-///
-/// When the cash flow carries accrual boundaries and a `day_count` is available,
-/// the year fraction is computed with the bond's own day-count convention;
-/// otherwise it falls back to the nominal `1 / payments_per_year`. This prices
-/// regular periods at the nominal fraction and stubs on their actual accrual
-/// length, instead of guessing "regular vs stub" from a day-count threshold.
-pub(crate) fn coupon_year_fraction(
-    day_count: Option<&dyn DayCount>,
-    cf: &BondCashFlow,
-    payments_per_year: u32,
-) -> f64 {
-    let nominal = 1.0 / payments_per_year as f64;
-    match (day_count, cf.accrual_start, cf.accrual_end) {
-        (Some(dc), Some(start), Some(end)) => dc
-            .year_fraction(start, end)
-            .to_f64()
-            .filter(|yf| *yf > 0.0)
-            .unwrap_or(nominal),
-        _ => nominal,
-    }
+/// A coupon period's year fraction: the one its bond's schedule counts it with, or else
+/// the nominal `1 / frequency`.
+pub(crate) fn coupon_year_fraction(cf: &BondCashFlow, frequency: Frequency) -> f64 {
+    cf.year_fraction
+        .and_then(|fraction| fraction.to_f64())
+        .filter(|fraction| *fraction > 0.0)
+        .unwrap_or_else(|| 1.0 / f64::from(frequency.periods_per_year()))
 }
 
 /// Asset swap spread types.
@@ -99,39 +73,101 @@ impl std::fmt::Display for ASWType {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use convex_bonds::instruments::FixedRateBond;
+    use convex_bonds::traits::Bond;
+    use convex_core::types::Date;
+    use rust_decimal::Decimal;
+    use rust_decimal_macros::dec;
+
+    fn day(year: i32, month: u32, day: u32) -> Date {
+        Date::from_ymd(year, month, day).unwrap()
+    }
+
+    /// Each coupon's year fraction as the asset swap times it, from `settlement` on.
+    fn coupon_fractions(bond: &FixedRateBond, settlement: Date) -> Vec<f64> {
+        bond.cash_flows(settlement)
+            .iter()
+            .filter(|cf| cf.is_coupon())
+            .map(|cf| coupon_year_fraction(cf, bond.frequency()))
+            .collect()
+    }
 
     #[test]
-    fn coupon_year_fraction_uses_day_count_for_accrual_period() {
-        use convex_bonds::traits::CashFlowType;
-        use convex_core::types::Date;
-        use rust_decimal::Decimal;
+    fn a_coupon_is_timed_by_the_fraction_its_bond_carries_or_else_the_nominal_one() {
+        let flow = BondCashFlow::coupon(day(2026, 5, 15), Decimal::ONE)
+            .with_accrual(day(2026, 2, 12), day(2026, 5, 15));
+        let carried = flow.clone().with_year_fraction(dec!(0.25));
+        assert_eq!(coupon_year_fraction(&carried, Frequency::SemiAnnual), 0.25);
+        assert_eq!(coupon_year_fraction(&flow, Frequency::SemiAnnual), 0.5);
+    }
 
-        // A coupon carrying explicit accrual boundaries must use the day-count
-        // convention, not the nominal 1/frequency fallback the test fixtures hit.
-        let start = Date::from_ymd(2024, 1, 15).unwrap();
-        let end = Date::from_ymd(2024, 7, 17).unwrap();
-        let cf = BondCashFlow {
-            date: end,
-            amount: Decimal::ONE,
-            flow_type: CashFlowType::Coupon,
-            accrual_start: Some(start),
-            accrual_end: Some(end),
-            factor: Decimal::ONE,
-            reference_rate: None,
-        };
+    #[test]
+    fn a_month_end_coupon_under_act_act_icma_is_a_half_year() {
+        // Aug 31 to Feb 28 is 181 days; counted against Aug 28 to Feb 28 it was 181/368.
+        let bond = FixedRateBond::builder()
+            .cusip_unchecked("EOM")
+            .coupon_percent(4.0)
+            .maturity(day(2030, 8, 31))
+            .issue_date(day(2020, 8, 31))
+            .us_treasury()
+            .end_of_month(true)
+            .build()
+            .unwrap();
+        let fractions = coupon_fractions(&bond, day(2025, 8, 1));
+        assert_eq!(fractions.len(), 11);
+        for fraction in fractions {
+            assert!((fraction - 0.5).abs() < 1e-15, "{fraction}");
+        }
+    }
 
-        let dc = day_counter("ACT/360");
-        let yf = coupon_year_fraction(dc.as_deref(), &cf, 2);
-
-        // ACT/360 == actual days / 360, and crucially not the nominal 0.5.
-        let expected = start.days_between(&end) as f64 / 360.0;
+    #[test]
+    fn a_long_first_coupon_under_act_act_icma_is_split_at_its_regular_periods() {
+        // Jul 15 2025 to May 15 2026 on a May/November grid: 123 days of the 184-day
+        // November period, then the whole May period.
+        let bond = FixedRateBond::builder()
+            .cusip_unchecked("LONG")
+            .coupon_percent(4.0)
+            .maturity(day(2030, 5, 15))
+            .issue_date(day(2025, 7, 15))
+            .dated_date(day(2025, 7, 15))
+            .first_coupon_date(day(2026, 5, 15))
+            .us_treasury()
+            .build()
+            .unwrap();
+        let fractions = coupon_fractions(&bond, day(2025, 8, 1));
+        let expected = 123.0 / (2.0 * 184.0) + 0.5;
         assert!(
-            (yf - expected).abs() < 1e-9,
-            "ACT/360 year fraction, got {yf}"
+            (fractions[0] - expected).abs() < 1e-15,
+            "{} against {expected}",
+            fractions[0]
+        );
+        assert!(fractions[1..]
+            .iter()
+            .all(|fraction| (fraction - 0.5).abs() < 1e-15));
+    }
+
+    #[test]
+    fn an_act_360_coupon_is_its_actual_days_over_360() {
+        let bond = FixedRateBond::builder()
+            .cusip_unchecked("A360")
+            .coupon_percent(4.0)
+            .maturity(day(2031, 5, 15))
+            .issue_date(day(2021, 5, 15))
+            .us_corporate()
+            .day_count(convex_core::daycounts::DayCountConvention::Act360)
+            .build()
+            .unwrap();
+        let fractions = coupon_fractions(&bond, day(2025, 8, 1));
+        // May 15 to Nov 15, then Nov 15 to May 15.
+        assert!(
+            (fractions[0] - 184.0 / 360.0).abs() < 1e-15,
+            "{}",
+            fractions[0]
         );
         assert!(
-            (yf - 0.5).abs() > 1e-6,
-            "must not fall back to nominal 1/freq"
+            (fractions[1] - 181.0 / 360.0).abs() < 1e-15,
+            "{}",
+            fractions[1]
         );
     }
 

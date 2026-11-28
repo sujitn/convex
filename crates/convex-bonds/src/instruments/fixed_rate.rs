@@ -379,16 +379,23 @@ impl FixedRateBond {
                 continue;
             }
             let (start, end) = period.accrual_dates();
-            let coupon = if self.frequency.is_zero() || period.is_ex_coupon(from) {
-                Decimal::ZERO
+            // Every period's fraction, an ex-coupon one's included, times the swap leg too.
+            let fraction = if self.frequency.is_zero() {
+                None
             } else {
-                let fraction = period
-                    .year_fraction(start, end, self.day_count)
-                    .map_err(|e| BondError::invalid_spec(e.to_string()))?;
-                self.face_value
+                Some(
+                    period
+                        .year_fraction(start, end, self.day_count)
+                        .map_err(|e| BondError::invalid_spec(e.to_string()))?,
+                )
+            };
+            let coupon = match fraction {
+                Some(fraction) if !period.is_ex_coupon(from) => self
+                    .face_value
                     .checked_mul(self.coupon_rate)
                     .and_then(|v| v.checked_mul(fraction))
-                    .ok_or_else(|| BondError::invalid_spec("coupon overflow"))?
+                    .ok_or_else(|| BondError::invalid_spec("coupon overflow"))?,
+                _ => Decimal::ZERO,
             };
             let principal = if i + 1 == periods.len() {
                 self.redemption_value
@@ -401,6 +408,9 @@ impl FixedRateBond {
             // Retain a zero ex-coupon entry for the yield time grid.
             let mut flow =
                 BondCashFlow::coupon(period.payment_date(), amount).with_accrual(start, end);
+            if let Some(fraction) = fraction {
+                flow = flow.with_year_fraction(fraction);
+            }
             if !principal.is_zero() {
                 flow.flow_type = crate::traits::CashFlowType::CouponAndPrincipal;
             }
@@ -1251,6 +1261,27 @@ mod tests {
         assert_eq!(bond.day_count(), DayCountConvention::ActActIcma);
         assert_eq!(bond.settlement_days(), 1);
         assert_eq!(bond.bond_type(), BondType::TreasuryNote);
+    }
+
+    #[test]
+    fn every_coupon_flow_carries_its_period_fraction_an_ex_coupon_one_included() {
+        let bond = FixedRateBond::builder()
+            .cusip_unchecked("GILT00002")
+            .coupon_percent(4.0)
+            .maturity(date(2030, 1, 15))
+            .issue_date(date(2020, 1, 15))
+            .uk_gilt()
+            .build()
+            .unwrap();
+        // Three business days before the January coupon: inside the gilt's ex-coupon period.
+        let flows = bond.cash_flows(date(2025, 1, 10));
+        assert_eq!(
+            (flows[0].date, flows[0].amount),
+            (date(2025, 1, 15), Decimal::ZERO)
+        );
+        assert!(flows
+            .iter()
+            .all(|flow| flow.year_fraction == Some(dec!(0.5))));
     }
 
     #[test]
