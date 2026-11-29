@@ -243,3 +243,50 @@ fn a_real_bonds_residual_is_of_the_third_order() {
         );
     }
 }
+
+/// Z-spreads read from binary64, as a close records them, at scales whose difference no
+/// `Decimal` holds exactly: the spread part is still the move by CS01, on the face.
+#[test]
+fn a_spread_read_from_binary64_splits_whatever_its_scale() {
+    let exact = |value: f64| Decimal::from_f64_retain(value).expect("finite");
+    let (close, now) = (exact(12.3), exact(0.43));
+    assert!(close.scale() < now.scale());
+    let cs01 = exact(0.0812345678901234);
+    let book = explain_pnl_since_close(&[ExplainHolding {
+        since_close: HoldingSinceClose {
+            instrument_id: "TIGHTER",
+            close_face: dec!(1_000_000),
+            close_dirty_price: Some(dec!(101.25)),
+            face: dec!(1_000_000),
+            dirty_price: Some(dec!(102.25)),
+            entitled_cash: Some(Decimal::ZERO),
+        },
+        close_risk: Some(CloseRisk {
+            ytm: dec!(0.045),
+            spread: Some(Spread::new(close, SpreadType::ZSpread)),
+            dv01: exact(0.0823456789012345),
+            cs01: Some(cs01),
+            convexity: dec!(70),
+        }),
+        current: Some(CurrentLevels {
+            ytm: dec!(0.0438),
+            spread: Some(Spread::new(now, SpreadType::ZSpread)),
+            rolled_dirty_price: Some(dec!(101.25)),
+        }),
+    }])
+    .expect("an explain");
+    let spread = -cs01 * (now - close) * dec!(10_000);
+    assert!(
+        (book.parts.spread - spread).abs() < dec!(1e-9),
+        "{}",
+        book.parts.spread
+    );
+    assert_eq!(
+        book.parts.carry
+            + book.parts.rates
+            + book.parts.spread
+            + book.parts.convexity
+            + book.parts.residual,
+        book.pnl
+    );
+}

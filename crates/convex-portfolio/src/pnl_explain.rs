@@ -222,8 +222,7 @@ impl PnlExplain {
 /// # Errors
 ///
 /// As [`pnl_since_close`]; and [`PortfolioError::InvalidHolding`] for a part or a value a
-/// `Decimal` cannot hold, or a spread that cannot be differenced,
-/// [`PortfolioError::InvalidPortfolio`] for a total it cannot hold.
+/// `Decimal` cannot hold, [`PortfolioError::InvalidPortfolio`] for a total it cannot hold.
 pub fn explain_pnl_since_close(holdings: &[ExplainHolding<'_>]) -> PortfolioResult<PnlExplain> {
     let pnl = pnl_since_close(&holdings.iter().map(|h| h.since_close).collect::<Vec<_>>())?;
     let mut sums: [BoundedDecimal; 4] = std::array::from_fn(|_| BoundedDecimal::zero());
@@ -290,8 +289,7 @@ fn explain_held(
         };
         return Ok(held(parts, ExplainBasis::Unexplained(reason)));
     };
-    let spread_move = spread_move(&at_close, now.spread)
-        .map_err(|_| PortfolioError::invalid_holding(id, "a spread cannot be differenced"))?;
+    let spread_move = spread_move(&at_close, now.spread);
     let parts = explained_parts(through, &at_close, &now, spread_move.as_ref())
         .and_then(|explained| PnlParts::explaining(pnl, explained))
         .map_err(|_| amount_overflow(id))?;
@@ -325,11 +323,15 @@ fn explained_parts(
     let mut rates = BoundedDecimal::decimal(-at_close.dv01)
         .multiply(yield_move)?
         .multiply(Decimal::from(10_000))?;
-    // −S × Δs, and rates the first-order move less it.
+    // −S × Δs, as S × the close's level less S × now's, exact whatever their scales; and
+    // rates the first-order move less it.
     let spread = match spread_move {
         Some(spread) => {
-            rates.add(&BoundedDecimal::decimal(spread.sensitivity).multiply(spread.bps)?)?;
-            BoundedDecimal::decimal(-spread.sensitivity).multiply(spread.bps)?
+            let mut part =
+                BoundedDecimal::decimal(spread.sensitivity).multiply(spread.close_bps)?;
+            part.add(&BoundedDecimal::decimal(-spread.sensitivity).multiply(spread.now_bps)?)?;
+            rates.add(&part.multiply(Decimal::NEGATIVE_ONE)?)?;
+            part
         }
         None => BoundedDecimal::zero(),
     };
@@ -345,39 +347,35 @@ fn explained_parts(
     Ok(parts)
 }
 
-/// A spread's move since the close, by its own sensitivity at the close.
+/// A spread's levels at the close and now, and its own sensitivity at the close.
 struct SpreadMove {
     spread_type: SpreadType,
     /// Loss per 100 face for a basis point up in the spread.
     sensitivity: Decimal,
-    /// The move, in basis points.
-    bps: Decimal,
+    /// Basis points at the close.
+    close_bps: Decimal,
+    /// Basis points now.
+    now_bps: Decimal,
 }
 
 /// The spread's move when the close and now quote the same Z- or G-spread and the close
 /// has its sensitivity; `None` otherwise.
-fn spread_move(at_close: &CloseRisk, now: Option<Spread>) -> MathResult<Option<SpreadMove>> {
-    let (Some(close), Some(now)) = (at_close.spread, now) else {
-        return Ok(None);
-    };
+fn spread_move(at_close: &CloseRisk, now: Option<Spread>) -> Option<SpreadMove> {
+    let (close, now) = (at_close.spread?, now?);
     if !close.same_type(&now) {
-        return Ok(None);
+        return None;
     }
     let sensitivity = match close.spread_type() {
-        SpreadType::ZSpread => at_close.cs01,
-        SpreadType::GSpread => Some(at_close.dv01),
-        _ => None,
+        SpreadType::ZSpread => at_close.cs01?,
+        SpreadType::GSpread => at_close.dv01,
+        _ => return None,
     };
-    let Some(sensitivity) = sensitivity else {
-        return Ok(None);
-    };
-    let moved = (now - close)
-        .map_err(|_| convex_math::MathError::invalid_input("the spread's move overflows"))?;
-    Ok(Some(SpreadMove {
+    Some(SpreadMove {
         spread_type: close.spread_type(),
         sensitivity,
-        bps: moved.as_bps(),
-    }))
+        close_bps: close.as_bps(),
+        now_bps: now.as_bps(),
+    })
 }
 
 /// A position change since the close, valued at the dirty price now.
