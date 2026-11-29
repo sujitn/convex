@@ -12,7 +12,7 @@ use convex_portfolio::pnl_explain::{
     explain_pnl_since_close, CloseRisk, CurrentLevels, ExplainBasis, ExplainHolding, HeldExplain,
     PnlExplain, PnlParts, PositionChange, UnexplainedReason,
 };
-use convex_portfolio::pnl_since_close::{HoldingSinceClose, NoPnlReason};
+use convex_portfolio::pnl_since_close::{HeldPnl, HoldingSinceClose, NoPnlReason};
 use convex_portfolio::PortfolioError;
 use rust_decimal::Decimal;
 use rust_decimal_macros::dec;
@@ -95,7 +95,7 @@ fn basis(value: &Value) -> ExplainBasis {
         );
     }
     ExplainBasis::Risk {
-        spread_type: spread_type(&value["spread_type"]),
+        spread_type: serde_json::from_value(value["spread_type"].clone()).expect("a spread type"),
         is_carry_cash_only: value["is_carry_cash_only"].as_bool().expect("a flag"),
     }
 }
@@ -105,8 +105,11 @@ fn expected_held(value: &Value, reason: &Value) -> Result<HeldExplain, NoPnlReas
         return Err(serde_json::from_value(reason.clone()).expect("a reason"));
     }
     Ok(HeldExplain {
-        held_face: decimal(&value["held_face"]).expect("a face"),
-        pnl: decimal(&value["pnl"]).expect("a P&L"),
+        since_close: HeldPnl {
+            held_face: decimal(&value["held_face"]).expect("a face"),
+            pnl: decimal(&value["pnl"]).expect("a P&L"),
+            entitled_cash: decimal(&value["entitled_cash"]).expect("a cash amount"),
+        },
         parts: parts(value),
         basis: basis(&value["basis"]),
     })
@@ -143,6 +146,11 @@ fn each_book_explains_as_the_reference_does() {
             decimal(&expected["pnl"]).expect("a P&L"),
             "{name}"
         );
+        assert_eq!(
+            book.entitled_cash,
+            decimal(&expected["entitled_cash"]).expect("a cash amount"),
+            "{name}"
+        );
         assert_eq!(book.parts, parts(expected), "{name}");
         assert_eq!(sum(&book.parts), book.pnl, "{name}");
         let count = |field: &str| expected[field].as_u64().expect(field) as usize;
@@ -163,7 +171,7 @@ fn each_book_explains_as_the_reference_does() {
                 "{name} {id}"
             );
             if let Ok(held) = &position.held {
-                assert_eq!(sum(&held.parts), held.pnl, "{name} {id}");
+                assert_eq!(sum(&held.parts), held.since_close.pnl, "{name} {id}");
             }
             assert_eq!(
                 position.position_change,
@@ -382,10 +390,10 @@ fn a_residual_too_fine_for_a_decimal_is_rounded_once_not_refused() {
     let last_digit = |parts: &PnlParts| Decimal::new(1, parts.residual.scale());
     for position in &book.positions {
         let held = position.held.as_ref().expect("held through");
-        assert!((sum(&held.parts) - held.pnl).abs() <= last_digit(&held.parts));
+        assert!((sum(&held.parts) - held.since_close.pnl).abs() <= last_digit(&held.parts));
     }
     let floater = book.positions[1].held.as_ref().expect("held through");
-    assert_eq!(floater.parts.residual, floater.pnl);
+    assert_eq!(floater.parts.residual, floater.since_close.pnl);
     let risked = book.positions[0].held.as_ref().expect("held through");
     assert_eq!(book.parts.rates, risked.parts.rates);
     assert!((sum(&book.parts) - book.pnl).abs() <= last_digit(&book.parts));

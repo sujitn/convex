@@ -41,8 +41,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::PortfolioResult;
 use crate::pnl_since_close::{
-    amount_overflow, finish, held_through, on_face, pnl_since_close, total_overflow, HeldThrough,
-    HoldingSinceClose, NoPnlReason,
+    amount_overflow, finish, held_through, on_face, pnl_since_close, total_overflow, HeldPnl,
+    HeldThrough, HoldingSinceClose, NoPnlReason,
 };
 
 /// The decimal places of the currency each part is rounded to.
@@ -134,13 +134,23 @@ pub enum UnexplainedReason {
     NoLevelsNow,
 }
 
+/// The spread a spread part reads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExplainedSpread {
+    /// A Z-spread, by the close's CS01.
+    ZSpread,
+    /// A G-spread, by the close's DV01.
+    GSpread,
+}
+
 /// How a position's P&L was split.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ExplainBasis {
     /// By the close's risk.
     Risk {
         /// The spread the spread part reads; `None` when there is no spread part.
-        spread_type: Option<SpreadType>,
+        spread_type: Option<ExplainedSpread>,
         /// Whether carry is the entitled cash alone, with no rolled price.
         is_carry_cash_only: bool,
     },
@@ -151,10 +161,8 @@ pub enum ExplainBasis {
 /// The explain of a position held through the close.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct HeldExplain {
-    /// Signed face held through.
-    pub held_face: Decimal,
     /// Its P&L since the close, as [`pnl_since_close`] gives it.
-    pub pnl: Decimal,
+    pub since_close: HeldPnl,
     /// The P&L's parts.
     pub parts: PnlParts,
     /// How it was split.
@@ -188,6 +196,8 @@ pub struct PnlExplain {
     pub positions: Vec<PositionExplain>,
     /// The book's P&L since the close, as [`pnl_since_close`] totals it.
     pub pnl: Decimal,
+    /// The cash part of the book's P&L, as [`pnl_since_close`] totals it.
+    pub entitled_cash: Decimal,
     /// The book's parts: each the sum of the positions', the residual the P&L less them.
     pub parts: PnlParts,
 }
@@ -235,10 +245,10 @@ pub fn explain_pnl_since_close(holdings: &[ExplainHolding<'_>]) -> PortfolioResu
         let id = holding.since_close.instrument_id;
         let held = position
             .held
-            .and_then(|held| held_through(&holding.since_close).map(|through| (held.pnl, through)));
+            .and_then(|held| held_through(&holding.since_close).map(|through| (held, through)));
         let held = match held {
-            Ok((pnl, through)) => {
-                let explained = explain_held(holding, &through, pnl)?;
+            Ok((since_close, through)) => {
+                let explained = explain_held(holding, &through, since_close)?;
                 for (sum, part) in sums.iter_mut().zip(explained.parts.explained()) {
                     sum.add(&BoundedDecimal::decimal(part))
                         .map_err(|_| amount_overflow(id))?;
@@ -261,20 +271,21 @@ pub fn explain_pnl_since_close(holdings: &[ExplainHolding<'_>]) -> PortfolioResu
     Ok(PnlExplain {
         positions,
         pnl: pnl.pnl,
+        entitled_cash: pnl.entitled_cash,
         parts: PnlParts::explaining(pnl.pnl, totals).map_err(total_overflow)?,
     })
 }
 
-/// The parts of a position held through, `pnl` its P&L on the face held through.
+/// The parts of a position held through, `since_close` its P&L on the face held through.
 fn explain_held(
     holding: &ExplainHolding<'_>,
     through: &HeldThrough,
-    pnl: Decimal,
+    since_close: HeldPnl,
 ) -> PortfolioResult<HeldExplain> {
     let id = holding.since_close.instrument_id;
-    let held = |parts, basis| HeldExplain {
-        held_face: through.held_face,
-        pnl,
+    let pnl = since_close.pnl;
+    let held_explain = |parts, basis| HeldExplain {
+        since_close,
         parts,
         basis,
     };
@@ -288,13 +299,13 @@ fn explain_held(
             residual: pnl,
             ..PnlParts::default()
         };
-        return Ok(held(parts, ExplainBasis::Unexplained(reason)));
+        return Ok(held_explain(parts, ExplainBasis::Unexplained(reason)));
     };
     let spread_move = spread_move(&at_close, now.spread);
     let parts = explained_parts(through, &at_close, &now, spread_move.as_ref())
         .and_then(|explained| PnlParts::explaining(pnl, explained))
         .map_err(|_| amount_overflow(id))?;
-    Ok(held(
+    Ok(held_explain(
         parts,
         ExplainBasis::Risk {
             spread_type: spread_move.map(|spread| spread.spread_type),
@@ -349,7 +360,7 @@ fn explained_parts(
 
 /// A spread's levels at the close and now, and its own sensitivity at the close.
 struct SpreadMove {
-    spread_type: SpreadType,
+    spread_type: ExplainedSpread,
     /// Loss per 100 face for a basis point up in the spread.
     sensitivity: Decimal,
     /// Basis points at the close.
@@ -365,13 +376,13 @@ fn spread_move(at_close: &CloseRisk, now: Option<Spread>) -> Option<SpreadMove> 
     if !close.same_type(&now) {
         return None;
     }
-    let sensitivity = match close.spread_type() {
-        SpreadType::ZSpread => at_close.cs01?,
-        SpreadType::GSpread => at_close.dv01,
+    let (spread_type, sensitivity) = match close.spread_type() {
+        SpreadType::ZSpread => (ExplainedSpread::ZSpread, at_close.cs01?),
+        SpreadType::GSpread => (ExplainedSpread::GSpread, at_close.dv01),
         _ => return None,
     };
     Some(SpreadMove {
-        spread_type: close.spread_type(),
+        spread_type,
         sensitivity,
         close_bps: close.as_bps(),
         now_bps: now.as_bps(),

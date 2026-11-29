@@ -176,7 +176,10 @@ def explain(h):
             }
             basis = {"spread_type": spread_type, "is_carry_cash_only": rolled is None}
         residual = pnl - sum(parts.values())
-        held = {"held_face": f, "pnl": pnl, **parts, "residual": residual, "basis": basis}
+        held = {
+            "held_face": f, "pnl": pnl, "entitled_cash": f * c / 100,
+            **parts, "residual": residual, "basis": basis,
+        }
     return {
         "instrument_id": h["instrument_id"],
         "held": held,
@@ -190,11 +193,13 @@ def book(name, holdings):
     held = [p["held"] for p in positions if p["held"] is not None]
     totals = {part: sum((h[part] for h in held), D(0)) for part in ("carry", "rates", "spread", "convexity")}
     pnl = sum((h["pnl"] for h in held), D(0))
+    cash = sum((h["entitled_cash"] for h in held), D(0))
     return {
         "name": name,
         "holdings": holdings,
         "expected": {
             "pnl": pnl,
+            "entitled_cash": cash,
             **totals,
             "residual": pnl - sum(totals.values()),
             "excluded_count": len(positions) - len(held),

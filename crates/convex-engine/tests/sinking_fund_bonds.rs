@@ -354,3 +354,58 @@ fn admission_refuses_a_schedule_that_does_not_fit_the_bond() {
     flagged.is_sinkable = true;
     assert!(validate_bond_reference(&flagged).is_err());
 }
+
+/// A sinking-fund bond's DV01, CS01 and dirty price are each per 100 original face: its
+/// yield prices it back to its dirty price, and a basis point either side of its yield, or
+/// of its Z-spread, moves that price by its DV01, or its CS01, after sinks have retired a
+/// third of its face.
+#[test]
+fn a_sinkers_risk_is_per_100_original_face_as_its_price_is() {
+    let bond = sinker();
+    let router = PricingRouter::new();
+    let z_spread = rule_in_force(json!({"kind": "z_spread"}), &[]);
+    let one_bp = Decimal::new(1, 4);
+    let near = |actual: Decimal, expected: Decimal, relative: f64, what: &str| {
+        let (actual, expected) = (actual.to_f64().unwrap(), expected.to_f64().unwrap());
+        assert!(
+            (actual - expected).abs() <= relative * expected.abs(),
+            "{what}: {actual} against {expected}"
+        );
+    };
+    let cases = reference()["quotes"].as_array().unwrap().clone();
+    let sunk: Vec<_> = cases
+        .iter()
+        .filter(|case| decimal(&case["factor"]) < Decimal::new(7, 1))
+        .collect();
+    assert!(!sunk.is_empty());
+    for case in sunk {
+        let settlement = date(&case["settlement"]);
+        let quote = router_quote(&bond, settlement, decimal(&case["clean_price_mid"]));
+        let dirty = quote.clean_price_mid.unwrap() + quote.accrued_interest.unwrap();
+        let ytm = quote.ytm_mid.unwrap();
+        let at_yield = |ytm| {
+            router
+                .dirty_price_from_yield(&bond, settlement, ytm)
+                .unwrap()
+        };
+        near(at_yield(ytm), dirty, 1e-10, "its yield's price");
+        let dv01 = (at_yield(ytm - one_bp) - at_yield(ytm + one_bp)) / Decimal::TWO;
+        near(quote.dv01.unwrap(), dv01, 1e-6, "DV01");
+        let discount = curve(settlement);
+        let at_z_spread = |bps| {
+            price_under_rule(
+                &bond,
+                Some(&z_spread),
+                QuotedInput::Level(bps),
+                settlement,
+                Some(&discount),
+                &BenchmarkYieldCache::default(),
+            )
+            .unwrap()
+            .clean_price_mid
+        };
+        let z = quote.z_spread_mid.unwrap();
+        let cs01 = (at_z_spread(z - Decimal::ONE) - at_z_spread(z + Decimal::ONE)) / Decimal::TWO;
+        near(quote.cs01.unwrap(), cs01, 1e-3, "CS01");
+    }
+}

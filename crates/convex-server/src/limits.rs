@@ -41,6 +41,7 @@ use convex_core::contracts::{
     Version,
 };
 use convex_engine::limits::{evaluate_limits, LimitBook, LimitPosition, LimitTerms};
+use convex_engine::ports::book_close::CurveVersion;
 use convex_engine::ports::limits::{
     excess_expiry, validate_limits, LimitAcknowledgement, LimitDefinition, LimitEvaluation,
     LimitExcess, LimitId, LimitMeasure, LimitMember, LimitProposalClosure, LimitProposalDefinition,
@@ -1968,6 +1969,25 @@ pub(crate) fn read_positions<'t>(
         reads,
         snapshot_ids,
     }
+}
+
+/// Each version of a curve the results of `reads` read, as their provenance names them.
+/// A snapshot's results read its curves, so each snapshot's are read once.
+pub(crate) fn curve_versions(
+    book: &BookDefinition,
+    accepted: &Accepted,
+    reads: &PositionReads<'_>,
+) -> BTreeSet<CurveVersion> {
+    let mut snapshots = BTreeSet::new();
+    book.positions
+        .iter()
+        .zip(&reads.reads)
+        .filter(|(_, read)| read.is_some())
+        .filter_map(|(position, _)| position_result(accepted, position))
+        .map(|valuation| valuation.result.provenance())
+        .filter(|provenance| snapshots.insert(&provenance.snapshot_id))
+        .flat_map(convex_engine::snapshot::curve_versions)
+        .collect()
 }
 
 /// One evaluation of a book's limits, in set order, and the snapshots whose results it

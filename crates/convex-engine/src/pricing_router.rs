@@ -450,6 +450,50 @@ impl PricingRouter {
         }
     }
 
+    /// The dirty price per 100 face of `bond` settling at `settlement` on the yield `ytm`,
+    /// compounded at the bond's frequency as the router's `ytm_mid` is: a sinking-fund bond's
+    /// per 100 original face, on its sinking cash, as its prices are.
+    ///
+    /// # Errors
+    ///
+    /// A bond the router does not value, terms it refuses to build, or a settlement date
+    /// the bond does not price at.
+    pub fn dirty_price_from_yield(
+        &self,
+        bond: &BondReferenceData,
+        settlement: Date,
+        ytm: Decimal,
+    ) -> Result<Decimal, EngineError> {
+        if !is_router_valued(bond) {
+            return Err(EngineError::PricingError(
+                "a price from a yield needs a bond the router values".into(),
+            ));
+        }
+        let frequency = self.get_frequency(bond)?;
+        let dirty = if bond.bond_type == BondType::ZeroCoupon {
+            let mark = Mark::Yield {
+                value: ytm,
+                frequency,
+            };
+            quote_zero(&self.to_zero_coupon_bond(bond)?, settlement, &mark)
+                .map_err(pricing_error)?
+                .0
+                .dirty_price_per_100
+        } else {
+            let ytm = ytm
+                .to_f64()
+                .ok_or_else(|| EngineError::PricingError("an unrepresentable yield".into()))?;
+            with_fixed_cash!(&self.to_fixed_cash_bond(bond)?, fixed => {
+                convex_analytics::functions::dirty_price_from_yield(
+                    fixed, settlement, ytm, frequency,
+                )
+            })
+            .map_err(pricing_error)?
+        };
+        Decimal::from_f64_retain(dirty)
+            .ok_or_else(|| EngineError::PricingError("an unrepresentable dirty price".into()))
+    }
+
     /// Ad-hoc completion clock; snapshot callers use price_at.
     pub fn price(&self, input: &PricingInput) -> Result<BondQuoteOutput, EngineError> {
         self.price_at(input, chrono::Utc::now().timestamp_millis())
