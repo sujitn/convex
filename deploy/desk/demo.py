@@ -51,7 +51,9 @@ def step(message: str) -> None:
 
 def run(command: list[str]) -> str:
     """Run `command` from the repository root, its output; on failure print it and stop."""
-    done = subprocess.run(command, cwd=ROOT, capture_output=True, text=True)
+    # Windows finds npm only as npm.cmd, which a bare name does not reach without a shell.
+    done = subprocess.run([shutil.which(command[0]) or command[0], *command[1:]], cwd=ROOT,
+                          capture_output=True, text=True)
     if done.returncode != 0:
         sys.stderr.write(done.stdout + done.stderr)
         raise SystemExit(f'desk demo: failed: {" ".join(command)}')
@@ -166,8 +168,8 @@ configuration_id = "{seed.CONFIG_ID}"
 host = "127.0.0.1"
 port = {port}
 websocket_enabled = true
-storage_path = "{database}"
-desk_ui_dir = "{ROOT / 'desk' / 'dist'}"
+storage_path = "{database.as_posix()}"
+desk_ui_dir = "{(ROOT / 'desk' / 'dist').as_posix()}"
 desk_level_source = "{seed.LEVEL_SOURCE}"
 
 [access]
