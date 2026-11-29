@@ -300,13 +300,14 @@ the changes that matter when you upgrade.
   - residual: the P&L less the four.
 
   Each part is rounded nearest/even to 10 decimal places of the currency, and the
-  residual is the P&L less the parts as reported, so they add to the P&L, position by
-  position and for the book. A position with no risk at the close, or no yield now, is all
-  residual with its reason. A face added or removed is a position change, valued at the
-  dirty price now and in no total. An independent reference
-  (`tests/scripts/pnl_explain_reference.py`) writes the fixture the tests read, and a
-  real bond's residual, from the library's own yield, DV01 and convexity, is of the third
-  order in the yield's move.
+  residual is the P&L less the parts as reported, so they add to the P&L to the last
+  digit a `Decimal` carries, position by position and for the book. Each of the book's
+  parts is its positions' summed, refused rather than rounded. A position with no risk at
+  the close, or no yield now, is all residual with its reason. A face added or removed is
+  a position change, valued at the dirty price now and in no total. An independent
+  reference (`tests/scripts/pnl_explain_reference.py`) writes the fixture the tests read,
+  and a real bond's residual, from the library's own yield, DV01 and convexity, is of the
+  third order in the yield's move.
 - **Breaking:** `KeyRateProfile::to_key_rate_durations` is removed.
 - **P&L since a desk close** (`pnl_since_close`). For each position, it is the
   value now less the value at the close, plus the cash owed in between:

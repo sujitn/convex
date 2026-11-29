@@ -25,9 +25,12 @@
 //!
 //! Each of the four parts, and each position change's value, is rounded nearest/even to
 //! [`PART_DECIMAL_PLACES`] of the currency, so a move too small to show rounds to zero.
-//! The residual is the reported P&L less the four as reported, so the parts and the
-//! residual add to the P&L [`pnl_since_close`] reports, position by position and for the
-//! book.
+//! The residual is the reported P&L less the four as reported, rounded once only where a
+//! `Decimal` cannot hold it exactly, so the parts and the residual add to the P&L
+//! [`pnl_since_close`] reports to the last digit a `Decimal` carries, position by position
+//! and for the book. Each of the book's four parts is its positions' summed, refused rather
+//! than rounded; the book's residual is the book's P&L less them, not its positions'
+//! residuals summed.
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use convex_core::types::{Spread, SpreadType};
@@ -36,9 +39,9 @@ use convex_math::MathResult;
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 
-use crate::error::{PortfolioError, PortfolioResult};
+use crate::error::PortfolioResult;
 use crate::pnl_since_close::{
-    amount_overflow, finish, held_through, on_face, pnl_since_close, HeldThrough,
+    amount_overflow, finish, held_through, on_face, pnl_since_close, total_overflow, HeldThrough,
     HoldingSinceClose, NoPnlReason,
 };
 
@@ -221,8 +224,9 @@ impl PnlExplain {
 ///
 /// # Errors
 ///
-/// As [`pnl_since_close`]; and [`PortfolioError::InvalidHolding`] for a part or a value a
-/// `Decimal` cannot hold, [`PortfolioError::InvalidPortfolio`] for a total it cannot hold.
+/// As [`pnl_since_close`]; and [`crate::PortfolioError::InvalidHolding`] for a part or a
+/// value a `Decimal` cannot hold; [`crate::PortfolioError::InvalidPortfolio`] for a book
+/// part it cannot hold exactly, or a book residual it cannot hold.
 pub fn explain_pnl_since_close(holdings: &[ExplainHolding<'_>]) -> PortfolioResult<PnlExplain> {
     let pnl = pnl_since_close(&holdings.iter().map(|h| h.since_close).collect::<Vec<_>>())?;
     let mut sums: [BoundedDecimal; 4] = std::array::from_fn(|_| BoundedDecimal::zero());
@@ -250,19 +254,16 @@ pub fn explain_pnl_since_close(holdings: &[ExplainHolding<'_>]) -> PortfolioResu
                 .map_err(|_| amount_overflow(id))?,
         });
     }
-    let book_overflow = |_| PortfolioError::invalid_portfolio(OVERFLOW);
     let mut totals = [Decimal::ZERO; 4];
     for (total, sum) in totals.iter_mut().zip(&sums) {
-        *total = finish(sum).map_err(book_overflow)?;
+        *total = sum.finish_exact().map_err(total_overflow)?;
     }
     Ok(PnlExplain {
         positions,
         pnl: pnl.pnl,
-        parts: PnlParts::explaining(pnl.pnl, totals).map_err(book_overflow)?,
+        parts: PnlParts::explaining(pnl.pnl, totals).map_err(total_overflow)?,
     })
 }
-
-const OVERFLOW: &str = "an amount is too large for a Decimal";
 
 /// The parts of a position held through, `pnl` its P&L on the face held through.
 fn explain_held(
@@ -323,15 +324,14 @@ fn explained_parts(
     let mut rates = BoundedDecimal::decimal(-at_close.dv01)
         .multiply(yield_move)?
         .multiply(Decimal::from(10_000))?;
-    // −S × Δs, as S × the close's level less S × now's, exact whatever their scales; and
-    // rates the first-order move less it.
+    // −S × Δs, the move Δs exact whatever the two levels' scales; and rates the
+    // first-order move less it.
     let spread = match spread_move {
         Some(spread) => {
-            let mut part =
-                BoundedDecimal::decimal(spread.sensitivity).multiply(spread.close_bps)?;
-            part.add(&BoundedDecimal::decimal(-spread.sensitivity).multiply(spread.now_bps)?)?;
-            rates.add(&part.multiply(Decimal::NEGATIVE_ONE)?)?;
-            part
+            let mut moved = BoundedDecimal::decimal(spread.now_bps);
+            moved.add(&BoundedDecimal::decimal(-spread.close_bps))?;
+            rates.add(&moved.multiply(spread.sensitivity)?)?;
+            moved.multiply(-spread.sensitivity)?
         }
         None => BoundedDecimal::zero(),
     };

@@ -13,11 +13,17 @@ use convex_portfolio::pnl_explain::{
     PnlExplain, PnlParts, PositionChange, UnexplainedReason,
 };
 use convex_portfolio::pnl_since_close::{HoldingSinceClose, NoPnlReason};
+use convex_portfolio::PortfolioError;
 use rust_decimal::Decimal;
 use rust_decimal_macros::dec;
 use serde_json::Value;
 
 const FIXTURE: &str = include_str!("fixtures/pnl-explain.json");
+
+/// A binary64 value exactly, as a close records it.
+fn exact(value: f64) -> Decimal {
+    Decimal::from_f64_retain(value).expect("finite")
+}
 
 fn decimal(value: &Value) -> Option<Decimal> {
     value
@@ -197,7 +203,6 @@ fn a_real_bonds_residual_is_of_the_third_order() {
         )
         .expect("a price")
     };
-    let exact = |value: f64| Decimal::from_f64_retain(value).expect("finite");
     let ytm = dec!(0.045);
     let at_close = priced(ytm);
     let risk = yield_risk(&bond, settlement, &at_close, Frequency::SemiAnnual).expect("risk");
@@ -248,7 +253,6 @@ fn a_real_bonds_residual_is_of_the_third_order() {
 /// `Decimal` holds exactly: the spread part is still the move by CS01, on the face.
 #[test]
 fn a_spread_read_from_binary64_splits_whatever_its_scale() {
-    let exact = |value: f64| Decimal::from_f64_retain(value).expect("finite");
     let (close, now) = (exact(12.3), exact(0.43));
     assert!(close.scale() < now.scale());
     let cs01 = exact(0.0812345678901234);
@@ -281,12 +285,108 @@ fn a_spread_read_from_binary64_splits_whatever_its_scale() {
         "{}",
         book.parts.spread
     );
-    assert_eq!(
-        book.parts.carry
-            + book.parts.rates
-            + book.parts.spread
-            + book.parts.convexity
-            + book.parts.residual,
-        book.pnl
-    );
+    assert_eq!(sum(&book.parts), book.pnl);
+}
+
+/// A holding with no risk moving: its P&L and carry are the prices' alone.
+fn unmoved(
+    instrument_id: &str,
+    face: Decimal,
+    close_dirty_price: Decimal,
+    dirty_price: Decimal,
+    rolled_dirty_price: Decimal,
+) -> ExplainHolding<'_> {
+    ExplainHolding {
+        since_close: HoldingSinceClose {
+            instrument_id,
+            close_face: face,
+            close_dirty_price: Some(close_dirty_price),
+            face,
+            dirty_price: Some(dirty_price),
+            entitled_cash: Some(Decimal::ZERO),
+        },
+        close_risk: Some(CloseRisk {
+            ytm: Decimal::ZERO,
+            spread: None,
+            dv01: Decimal::ZERO,
+            cs01: None,
+            convexity: Decimal::ZERO,
+        }),
+        current: Some(CurrentLevels {
+            ytm: Decimal::ZERO,
+            spread: None,
+            rolled_dirty_price: Some(rolled_dirty_price),
+        }),
+    }
+}
+
+/// Two carries of 5e18 and a ten-billionth each: each fits a `Decimal`, their sum does
+/// not, so the book is refused rather than its carry rounded away from its positions'.
+#[test]
+fn a_book_total_no_decimal_holds_exactly_is_refused() {
+    let face = dec!(1_000_000_000_000_000_000);
+    let rolled = dec!(500.00000000000000000000000001);
+    let book = [
+        unmoved("A", face, Decimal::ZERO, rolled, rolled),
+        unmoved("B", face, Decimal::ZERO, rolled, rolled),
+    ];
+    let one = explain_pnl_since_close(&book[..1]).expect("one position");
+    assert_eq!(one.parts.carry, dec!(5000000000000000000.0000000001));
+    assert!(matches!(
+        explain_pnl_since_close(&book),
+        Err(PortfolioError::InvalidPortfolio { .. })
+    ));
+}
+
+/// A book of prices read from binary64 on faces that are not round, one position with no
+/// risk at the close: the book's residual, near that position's P&L, has more digits than
+/// a `Decimal` holds at the book P&L's scale. It is rounded once, not refused, and the
+/// parts add to the P&L to the residual's last digit.
+#[test]
+fn a_residual_too_fine_for_a_decimal_is_rounded_once_not_refused() {
+    let risked = ExplainHolding {
+        since_close: HoldingSinceClose {
+            instrument_id: "RISKED",
+            close_face: dec!(1_234_567),
+            close_dirty_price: Some(exact(101.234_567_89)),
+            face: dec!(1_234_567),
+            dirty_price: Some(exact(97.123_456_7)),
+            entitled_cash: Some(Decimal::ZERO),
+        },
+        close_risk: Some(CloseRisk {
+            ytm: exact(0.045_123),
+            spread: None,
+            dv01: exact(0.081_234_567_89),
+            cs01: None,
+            convexity: exact(70.123),
+        }),
+        current: Some(CurrentLevels {
+            ytm: exact(0.050_456),
+            spread: None,
+            rolled_dirty_price: Some(exact(101.245_678_9)),
+        }),
+    };
+    let unexplained = ExplainHolding {
+        since_close: HoldingSinceClose {
+            instrument_id: "FLOATER",
+            close_face: dec!(987_654),
+            close_dirty_price: Some(exact(99.876_543_21)),
+            face: dec!(987_654),
+            dirty_price: Some(exact(104.876_543_2)),
+            entitled_cash: Some(Decimal::ZERO),
+        },
+        close_risk: None,
+        current: None,
+    };
+    let book = explain_pnl_since_close(&[risked, unexplained]).expect("an explain");
+    let last_digit = |parts: &PnlParts| Decimal::new(1, parts.residual.scale());
+    for position in &book.positions {
+        let held = position.held.as_ref().expect("held through");
+        assert!((sum(&held.parts) - held.pnl).abs() <= last_digit(&held.parts));
+    }
+    let floater = book.positions[1].held.as_ref().expect("held through");
+    assert_eq!(floater.parts.residual, floater.pnl);
+    let risked = book.positions[0].held.as_ref().expect("held through");
+    assert_eq!(book.parts.rates, risked.parts.rates);
+    assert!((sum(&book.parts) - book.pnl).abs() <= last_digit(&book.parts));
 }

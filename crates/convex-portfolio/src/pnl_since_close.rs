@@ -30,7 +30,7 @@ use std::cmp;
 use std::collections::HashSet;
 
 use convex_math::decimal::BoundedDecimal;
-use convex_math::MathResult;
+use convex_math::{MathError, MathResult};
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 
@@ -222,7 +222,6 @@ fn sum_held(
         excluded_count += usize::from(held.is_err());
         each(id, held)?;
     }
-    let total_overflow = |_| PortfolioError::invalid_portfolio(OVERFLOW);
     Ok(PnlTotalSinceClose {
         pnl: finish(&total).map_err(total_overflow)?,
         entitled_cash: finish(&total_cash).map_err(total_overflow)?,
@@ -230,7 +229,7 @@ fn sum_held(
     })
 }
 
-const OVERFLOW: &str = "an amount is too large, or too small, for a Decimal";
+const OVERFLOW: &str = "an amount a Decimal cannot hold";
 
 /// A position held through the close, with the prices and cash its P&L reads.
 pub(crate) struct HeldThrough {
@@ -312,4 +311,9 @@ pub(crate) fn finish(amount: &BoundedDecimal) -> MathResult<Decimal> {
 /// An amount of `id`'s that a `Decimal` cannot hold.
 pub(crate) fn amount_overflow(id: &str) -> PortfolioError {
     PortfolioError::invalid_holding(id, OVERFLOW)
+}
+
+/// A book total that a `Decimal` cannot hold.
+pub(crate) fn total_overflow(_: MathError) -> PortfolioError {
+    PortfolioError::invalid_portfolio(OVERFLOW)
 }
