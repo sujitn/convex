@@ -30,6 +30,7 @@ use std::cmp;
 use std::collections::HashSet;
 
 use convex_math::decimal::BoundedDecimal;
+use convex_math::MathResult;
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 
@@ -232,11 +233,11 @@ fn sum_held(
 const OVERFLOW: &str = "an amount is too large, or too small, for a Decimal";
 
 /// A position held through the close, with the prices and cash its P&L reads.
-struct HeldThrough {
-    held_face: Decimal,
-    close_dirty_price: Decimal,
-    dirty_price: Decimal,
-    entitled_cash: Decimal,
+pub(crate) struct HeldThrough {
+    pub(crate) held_face: Decimal,
+    pub(crate) close_dirty_price: Decimal,
+    pub(crate) dirty_price: Decimal,
+    pub(crate) entitled_cash: Decimal,
 }
 
 /// Refuses a holding no book can have: held at neither date, or with a negative price
@@ -262,7 +263,7 @@ fn check_holding(holding: &HoldingSinceClose<'_>) -> PortfolioResult<()> {
 }
 
 /// The face held through and what its P&L reads, or why it has no P&L.
-fn held_through(holding: &HoldingSinceClose<'_>) -> Result<HeldThrough, NoPnlReason> {
+pub(crate) fn held_through(holding: &HoldingSinceClose<'_>) -> Result<HeldThrough, NoPnlReason> {
     let (close_face, face) = (holding.close_face, holding.face);
     if close_face.is_zero() {
         return Err(NoPnlReason::AddedSinceClose);
@@ -286,10 +287,7 @@ fn held_through(holding: &HoldingSinceClose<'_>) -> Result<HeldThrough, NoPnlRea
 /// `face × (dirty price − dirty price at the close + cash) / 100`, and the cash's part.
 fn held_pnl(id: &str, held: &HeldThrough) -> PortfolioResult<(BoundedDecimal, BoundedDecimal)> {
     let on_face = |per_100: &BoundedDecimal| {
-        per_100
-            .multiply(held.held_face)
-            .and_then(|amount| amount.divide_power_of_ten(2))
-            .map_err(|_| amount_overflow(id))
+        on_face(per_100, held.held_face).map_err(|_| amount_overflow(id))
     };
     let cash = BoundedDecimal::decimal(held.entitled_cash);
     let mut gain = BoundedDecimal::decimal(held.dirty_price);
@@ -299,10 +297,19 @@ fn held_pnl(id: &str, held: &HeldThrough) -> PortfolioResult<(BoundedDecimal, Bo
     Ok((on_face(&gain)?, on_face(&cash)?))
 }
 
-fn finish(amount: &BoundedDecimal) -> convex_math::MathResult<Decimal> {
+/// An amount per 100 face on `face`.
+pub(crate) fn on_face(per_100: &BoundedDecimal, face: Decimal) -> MathResult<BoundedDecimal> {
+    per_100
+        .multiply(face)
+        .and_then(|amount| amount.divide_power_of_ten(2))
+}
+
+/// An exact amount rounded once, as a `Decimal` holds it.
+pub(crate) fn finish(amount: &BoundedDecimal) -> MathResult<Decimal> {
     amount.finish().map(|amount| amount.normalize())
 }
 
-fn amount_overflow(id: &str) -> PortfolioError {
+/// An amount of `id`'s that a `Decimal` cannot hold.
+pub(crate) fn amount_overflow(id: &str) -> PortfolioError {
     PortfolioError::invalid_holding(id, OVERFLOW)
 }

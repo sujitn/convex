@@ -277,6 +277,9 @@ the changes that matter when you upgrade.
 
 ### convex-math
 
+- `BoundedDecimal::round_to_places(places)` rounds the exact state nearest/even to a
+  fixed number of decimal places, at most 28. Unlike `finish`, an amount that rounds to
+  nothing is zero rather than refused.
 - `BoundedDecimal::rounded_sum(a, b)` rounds a sum of two `Decimal`s as
   `finish` does, digit for digit and scale for scale, in 128-bit integers when
   they hold it, and through `finish` otherwise. A dirty price from a 28-place
@@ -284,6 +287,26 @@ the changes that matter when you upgrade.
 
 ### convex-portfolio
 
+- **The explain of P&L since a desk close** (`pnl_explain::explain_pnl_since_close`).
+  It takes `pnl_since_close`'s P&L for each position held through, with the risk its
+  close recorded and its levels now, and splits it on the face held at both ends, per
+  100 face:
+  - carry: the rolled price (now's settlement date at the close's yield) less the close's
+    dirty price, plus the entitled cash; without a rolled price, the cash alone, flagged;
+  - spread: the spread's move by its own sensitivity at the close, CS01 for a Z-spread
+    and DV01 for a G-spread, when both ends quote the same one (a convex-core `Spread`);
+  - rates: −DV01 × the yield's move, less the spread part;
+  - convexity: ½ × convexity × the close's dirty price × the yield's move squared;
+  - residual: the P&L less the four.
+
+  Each part is rounded nearest/even to 10 decimal places of the currency, and the
+  residual is the P&L less the parts as reported, so they add to the P&L, position by
+  position and for the book. A position with no risk at the close, or no yield now, is all
+  residual with its reason. A face added or removed is a position change, valued at the
+  dirty price now and in no total. An independent reference
+  (`tests/scripts/pnl_explain_reference.py`) writes the fixture the tests read, and a
+  real bond's residual, from the library's own yield, DV01 and convexity, is of the third
+  order in the yield's move.
 - **Breaking:** `KeyRateProfile::to_key_rate_durations` is removed.
 - **P&L since a desk close** (`pnl_since_close`). For each position, it is the
   value now less the value at the close, plus the cash owed in between:
