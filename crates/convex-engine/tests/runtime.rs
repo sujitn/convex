@@ -892,6 +892,10 @@ async fn live_judges_each_bond_only_on_its_own_inputs() {
     }
     let health = engine.runtime_health();
     assert!(health.ready && health.failed_instruments == 0, "{health:?}");
+    assert_eq!(
+        (health.valued_instruments, health.configured_instruments),
+        (2, 2)
+    );
 
     // The second bond's quote ages out three seconds after it was observed. Only that
     // bond is valued and published; the first keeps its record as valued.
@@ -914,6 +918,10 @@ async fn live_judges_each_bond_only_on_its_own_inputs() {
     assert_eq!(health.generation, aged.generation.get());
     assert!(health.ready, "{health:?}");
     assert_eq!(health.failed_instruments, 1);
+    assert_eq!(
+        (health.valued_instruments, health.configured_instruments),
+        (1, 2)
+    );
     assert_eq!(health.quality, DataQuality::Stale);
 
     // Only the valid bond's expiry is armed, ten minutes away: no further tick.

@@ -85,8 +85,8 @@ pub mod prelude {
 
     // Cash flows
     pub use crate::cashflows::{
-        AccruedInterestCalculator, IrregularPeriodHandler, Schedule, ScheduleConfig,
-        SettlementCalculator, SettlementRules, SettlementStatus, StubType,
+        AccruedInterestCalculator, Schedule, ScheduleConfig, SettlementCalculator, SettlementRules,
+        SettlementStatus, StubType,
     };
 
     // Yields

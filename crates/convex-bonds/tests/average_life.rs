@@ -67,7 +67,7 @@ fn sinker(case: &Case) -> SinkingFundBond {
                 sink.price.parse().unwrap(),
             ))
         });
-    SinkingFundBond::new(bullet(case), schedule)
+    SinkingFundBond::new(bullet(case), schedule).unwrap()
 }
 
 fn average_life(case: &Case) -> Result<Decimal, BondContractError> {

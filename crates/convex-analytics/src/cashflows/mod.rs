@@ -4,7 +4,6 @@ mod accrued;
 pub mod settlement;
 
 pub use accrued::AccruedInterestCalculator;
-pub use convex_bonds::cashflows::irregular::IrregularPeriodHandler;
 pub use convex_bonds::cashflows::{Schedule, ScheduleConfig, StubType};
 pub use convex_bonds::types::ReferenceMethod;
 pub use convex_core::cashflows::{

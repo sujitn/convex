@@ -11,10 +11,7 @@ pub use callable::{CallableBond, CallableBondBuilder};
 pub use callable_frn::CallableFloatingRateNote;
 pub use fixed_rate::{FixedRateBond, FixedRateBondBuilder};
 pub use floating_rate::{FloatingRateNote, FloatingRateNoteBuilder};
-pub use sinking_fund::{
-    AccelerationOption, SinkingFundBond, SinkingFundBondBuilder, SinkingFundPayment,
-    SinkingFundSchedule,
-};
+pub use sinking_fund::{SinkingFundBond, SinkingFundPayment, SinkingFundSchedule};
 pub use zero_coupon::{convert_yield, Compounding, ZeroCouponBond, ZeroCouponBondBuilder};
 
 pub use crate::traits::Bond;

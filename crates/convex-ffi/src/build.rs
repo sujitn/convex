@@ -382,7 +382,13 @@ fn build_sinking_fund(spec: SinkingFundSpec, hash: u64) -> Handle {
         ));
     }
 
-    let bond = SinkingFundBond::new(base, schedule);
+    let bond = match SinkingFundBond::new(base, schedule) {
+        Ok(bond) => bond,
+        Err(e) => {
+            set_last_error(format!("SinkingFundBond schedule error: {e}"));
+            return INVALID_HANDLE;
+        }
+    };
     registry::register(
         bond,
         ObjectKind::Bond(BondKind::SinkingFund),

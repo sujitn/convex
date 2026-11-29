@@ -710,7 +710,7 @@ mod benchmark_tenor {
             .fold(SinkingFundSchedule::new(), |schedule, sink| {
                 schedule.with_payment(SinkingFundPayment::new(date(sink), 25.0))
             });
-        SinkingFundBond::new(regular(), schedule)
+        SinkingFundBond::new(regular(), schedule).unwrap()
     }
 
     fn treasuries() -> GovernmentCurve {
@@ -784,7 +784,8 @@ mod benchmark_tenor {
             regular(),
             SinkingFundSchedule::new()
                 .with_payment(SinkingFundPayment::new(date("2025-07-15"), 90.0)),
-        );
+        )
+        .unwrap();
         let life = average_life(&bond);
         assert!(life.years() < Decimal::ONE);
         close(

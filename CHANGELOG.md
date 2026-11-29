@@ -101,6 +101,9 @@ the changes that matter when you upgrade.
 
 ### Web apps
 
+- **The pricing sheet shows a Treasury's DV01 as a decimal.** Its unit is per 100 like a
+  price, so a row quoted in 32nds showed it in 32nds too; only the price is now.
+- **The admin runtime panel** shows how many configured instruments are valued.
 - **The book screen** (`/desk/books`): each followed book's market value, DV01, CS01,
   duration, P&L since its close and limit statuses from the `book` topic. The selected book
   shows each limit with its measure, bounds, value, use and, when unknown, why; its
@@ -172,9 +175,40 @@ the changes that matter when you upgrade.
 
 ### convex-bonds
 
+- **`SinkingFundBond::cash_flows` and `accrued_interest` are its checked contract's,** as
+  `try_cash_flows` and `try_accrued_interest` already were. The infallible pair kept a
+  second calculation that paid each coupon as the rate over the frequency (a stub or an
+  ACT/360 period paid a nominal half year, and an ex-coupon period still paid), matched
+  each sink to the adjusted payment date (a sink on a weekend coupon date was missed
+  until maturity), and stopped at the contractual maturity (a final coupon paid on the
+  next business day was dropped). `SinkingFundSchedule::payment_on`, which only that
+  calculation read, is removed.
+- **Breaking: `SinkingFundBond::new` returns `Result<SinkingFundBond, BondContractError>`,**
+  refusing a schedule its checked contract cannot build (sinks out of date order, outside
+  the bond's life, of nothing or over the face), and keeps the contract it built:
+  - `contract()` returns it, in place of `try_contract()`, which built it again on each
+    call, and `contract_terms()`;
+  - `try_cash_flows`, `try_accrued_interest` and `average_life` read it rather than
+    rebuilding it;
+  - `cash_flows` and `accrued_interest` never meet a schedule their contract refuses.
+    They still panic where `try_cash_flows` and `try_accrued_interest` refuse, as for a
+    settlement before the issue date.
+- **Breaking: `SinkingFundBondBuilder` is removed.** It had no options and repeated
+  `SinkingFundBond::new`.
+- **Breaking: the delivery option, acceleration (double-up) and optional sinks are
+  removed** (`AccelerationOption`, `SinkingFundSchedule::with_delivery_option`,
+  `with_double_up`, `with_acceleration`, `as_optional`, `has_delivery_option`,
+  `is_mandatory` and `acceleration`). No model valued them and the contract refused them;
+  every sink is mandatory.
+- **A sinking-fund bond's coupon flows carry the base bond's `year_fraction`,** so the
+  asset swap times an ACT/360 or stub coupon by its days rather than 1/f.
+- **`IrregularPeriodHandler` is removed**, from `convex-bonds` and its re-exports in
+  `convex-analytics`. Nothing called it, and its ICMA reference period lost a month-end
+  roll and never split a long stub; `CouponPeriod::year_fraction` is the checked
+  calculation.
 - `BondCashFlow` carries each coupon period's `year_fraction` under the bond's day count,
-  set by `FixedRateBond` (and so callables) for every period, an ex-coupon one included,
-  and carried onto a sinking-fund bond's coupons; `with_year_fraction` sets it. It is the
+  set by `FixedRateBond` (and so callables) for every period, an ex-coupon one included;
+  `with_year_fraction` sets it. It is the
   fraction the bond's schedule counts its coupon with: under ACT/ACT ICMA a long stub is
   split at its regular notional periods and a month-end roll is kept.
 - `CalendarId::try_to_calendar` copies the memoised SIFMA, TARGET2, UK and Japan holiday
@@ -222,6 +256,8 @@ the changes that matter when you upgrade.
 
 ### convex-analytics
 
+- **The proceeds asset swap reads a bond's checked cash flows and accrued,** so a bond
+  whose terms cannot be built is refused rather than panicking.
 - **The asset swap spread times each coupon by the fraction its bond carries.** Under
   ACT/ACT ICMA it used the bare day count, which fell back to ACT/ACT ISDA and logged a
   warning per coupon, so a regular semiannual period counted 181/365 or 184/365 rather
@@ -305,11 +341,17 @@ the changes that matter when you upgrade.
 
 ### convex-ffi
 
+- **A sinking-fund bond its contract cannot build is refused at `convex_bond_from_json`,**
+  such as sinks out of date order or a sink of nothing, with the contract's reason.
+- **The cash flow route refuses where the bond's checked cash flows do,** such as a
+  sinking-fund bond settled before its issue date, rather than panicking.
 - New C export `convex_changes_since(cursor)`: the names and handles whose
   resolution changed after a registry generation, from a 4,096-entry log.
 
 ### convex-server
 
+- **The desk demo waits on runtime health** until every bond is valued, and only then
+  reads the results to name any that are not.
 - **The desk demo** (`deploy/desk/demo.py`): one command builds and runs the server live
   on a synthetic seed of every product the desk quotes, with the desk app, a market feed
   and the RFQ and BMS simulators, after activating the configuration under a fixture that
@@ -693,6 +735,9 @@ the changes that matter when you upgrade.
 
 ### convex-engine
 
+- **Runtime health counts instruments:** `configured_instruments`, those the running plan
+  values, and `valued_instruments`, those with a current `Complete` result of an accepted
+  quality, beside `failed_instruments`. `GET /api/v1/runtime` returns both.
 - **Perpetuals** are valued on their workouts under the new model
   `convex-perpetual-workout-v1` (`perpetual_valuation`), from a price or a yield to
   worst, with no option model and no curve.

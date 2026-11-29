@@ -2,8 +2,6 @@
 //!
 //! Provides sinking fund bonds with:
 //! - Scheduled mandatory principal redemptions
-//! - Delivery option (issuer can deliver bonds instead of cash)
-//! - Acceleration/double-up provisions
 //! - Average life
 //! - Factor-adjusted cash flows
 
@@ -11,9 +9,10 @@ use rust_decimal::Decimal;
 
 use convex_core::types::{Currency, Date, Frequency};
 
+use crate::contracts::{AverageLife, BondContract, BondContractError, BondTerms};
 use crate::error::{BondError, BondResult};
 use crate::instruments::FixedRateBond;
-use crate::traits::{AmortizingBond, Bond, BondCashFlow, CashFlowType, FixedCouponBond};
+use crate::traits::{AmortizingBond, Bond, BondCashFlow, FixedCouponBond};
 use crate::types::{AmortizationSchedule, AmortizationType, BondIdentifiers, BondType, CalendarId};
 
 /// A single sinking fund payment.
@@ -58,58 +57,11 @@ impl SinkingFundPayment {
     }
 }
 
-/// Acceleration option for sinking funds (double-up provision).
-///
-/// Allows the issuer to redeem additional bonds beyond the
-/// mandatory sinking fund amount.
-#[derive(Debug, Clone, PartialEq)]
-pub struct AccelerationOption {
-    /// Multiple of regular sinking fund (e.g., 2.0 = double-up)
-    pub multiple: f64,
-    /// Maximum total that can be accelerated (as pct of original)
-    pub max_amount_pct: Option<f64>,
-}
-
-impl AccelerationOption {
-    /// Creates a double-up provision (2x the regular amount).
-    #[must_use]
-    pub fn double_up() -> Self {
-        Self {
-            multiple: 2.0,
-            max_amount_pct: None,
-        }
-    }
-
-    /// Creates a triple-up provision.
-    #[must_use]
-    pub fn triple_up() -> Self {
-        Self {
-            multiple: 3.0,
-            max_amount_pct: None,
-        }
-    }
-
-    /// Creates a custom acceleration with maximum.
-    #[must_use]
-    pub fn custom(multiple: f64, max_pct: Option<f64>) -> Self {
-        Self {
-            multiple,
-            max_amount_pct: max_pct,
-        }
-    }
-}
-
 /// Sinking fund schedule defining mandatory redemptions.
 ///
 /// A sinking fund requires the issuer to periodically retire
 /// a portion of the outstanding bonds, reducing credit risk
 /// over time.
-///
-/// # Features
-///
-/// - **Mandatory Payments**: Required principal repayments
-/// - **Delivery Option**: Issuer can deliver bonds purchased in market
-/// - **Acceleration**: Double-up or higher provisions
 ///
 /// # Example
 ///
@@ -121,43 +73,25 @@ impl AccelerationOption {
 ///     .with_payment(SinkingFundPayment::new(date!(2025-06-15), 20.0))
 ///     .with_payment(SinkingFundPayment::new(date!(2026-06-15), 20.0))
 ///     .with_payment(SinkingFundPayment::new(date!(2027-06-15), 20.0))
-///     .with_payment(SinkingFundPayment::new(date!(2028-06-15), 20.0))
-///     .with_delivery_option()
-///     .with_double_up();
+///     .with_payment(SinkingFundPayment::new(date!(2028-06-15), 20.0));
 /// ```
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct SinkingFundSchedule {
     /// Individual sinking fund payments
     payments: Vec<SinkingFundPayment>,
-    /// Whether sinking fund is mandatory (true) or optional (false)
-    is_mandatory: bool,
-    /// Whether issuer can deliver bonds instead of cash
-    delivery_option: bool,
-    /// Acceleration provision (double-up, etc.)
-    acceleration: Option<AccelerationOption>,
 }
 
 impl SinkingFundSchedule {
     /// Creates a new empty sinking fund schedule.
     #[must_use]
     pub fn new() -> Self {
-        Self {
-            payments: Vec::new(),
-            is_mandatory: true,
-            delivery_option: false,
-            acceleration: None,
-        }
+        Self::default()
     }
 
     /// Creates a schedule from a vector of payments.
     #[must_use]
     pub fn from_payments(payments: Vec<SinkingFundPayment>) -> Self {
-        Self {
-            payments,
-            is_mandatory: true,
-            delivery_option: false,
-            acceleration: None,
-        }
+        Self { payments }
     }
 
     /// Adds a payment to the schedule.
@@ -165,52 +99,6 @@ impl SinkingFundSchedule {
     pub fn with_payment(mut self, payment: SinkingFundPayment) -> Self {
         self.payments.push(payment);
         self
-    }
-
-    /// Sets the schedule as optional (not mandatory).
-    #[must_use]
-    pub fn as_optional(mut self) -> Self {
-        self.is_mandatory = false;
-        self
-    }
-
-    /// Enables delivery option.
-    #[must_use]
-    pub fn with_delivery_option(mut self) -> Self {
-        self.delivery_option = true;
-        self
-    }
-
-    /// Enables double-up provision.
-    #[must_use]
-    pub fn with_double_up(mut self) -> Self {
-        self.acceleration = Some(AccelerationOption::double_up());
-        self
-    }
-
-    /// Enables custom acceleration.
-    #[must_use]
-    pub fn with_acceleration(mut self, acceleration: AccelerationOption) -> Self {
-        self.acceleration = Some(acceleration);
-        self
-    }
-
-    /// Returns true if this schedule has delivery option.
-    #[must_use]
-    pub fn has_delivery_option(&self) -> bool {
-        self.delivery_option
-    }
-
-    /// Returns true if this schedule is mandatory.
-    #[must_use]
-    pub fn is_mandatory(&self) -> bool {
-        self.is_mandatory
-    }
-
-    /// Returns the acceleration option if any.
-    #[must_use]
-    pub fn acceleration(&self) -> Option<&AccelerationOption> {
-        self.acceleration.as_ref()
     }
 
     /// Returns remaining principal after sinking fund payments.
@@ -250,12 +138,6 @@ impl SinkingFundSchedule {
             .collect()
     }
 
-    /// Returns the payment on a specific date, if any.
-    #[must_use]
-    pub fn payment_on(&self, date: Date) -> Option<&SinkingFundPayment> {
-        self.payments.iter().find(|p| p.date == date)
-    }
-
     /// Returns total percentage to be sunk.
     #[must_use]
     pub fn total_sinking_pct(&self) -> f64 {
@@ -282,12 +164,6 @@ impl SinkingFundSchedule {
     }
 }
 
-impl Default for SinkingFundSchedule {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
 /// A sinking fund bond wrapping a fixed rate bond with mandatory redemptions.
 ///
 /// Sinking fund bonds have scheduled principal repayments that reduce
@@ -298,7 +174,6 @@ impl Default for SinkingFundSchedule {
 /// - Factor-adjusted cash flows based on remaining principal
 /// - Average life calculation
 /// - Yield-to-average-life calculation
-/// - Delivery option and acceleration support
 ///
 /// # Performance
 ///
@@ -315,10 +190,9 @@ impl Default for SinkingFundSchedule {
 ///     .with_payment(SinkingFundPayment::new(date!(2025-06-15), 25.0))
 ///     .with_payment(SinkingFundPayment::new(date!(2026-06-15), 25.0))
 ///     .with_payment(SinkingFundPayment::new(date!(2027-06-15), 25.0))
-///     .with_payment(SinkingFundPayment::new(date!(2028-06-15), 25.0))
-///     .with_double_up();
+///     .with_payment(SinkingFundPayment::new(date!(2028-06-15), 25.0));
 ///
-/// let sf_bond = SinkingFundBond::new(base_bond, schedule);
+/// let sf_bond = SinkingFundBond::new(base_bond, schedule)?;
 ///
 /// // Get current factor
 /// let factor = sf_bond.factor(settlement);
@@ -336,27 +210,30 @@ pub struct SinkingFundBond {
     original_face: Decimal,
     /// Cached amortization schedule
     amortization: AmortizationSchedule,
+    /// The checked contract its schedule composes into
+    contract: Box<BondContract>,
 }
 
 impl SinkingFundBond {
-    /// Creates a new sinking fund bond.
-    #[must_use]
-    pub fn new(base: FixedRateBond, sinking_schedule: SinkingFundSchedule) -> Self {
-        let original_face = base.face_value();
-        let amortization = sinking_schedule.to_amortization_schedule();
-
-        Self {
+    /// A sinking fund bond whose schedule composes into a checked contract, so its
+    /// cash flows and accrued interest can always be projected.
+    ///
+    /// # Errors
+    ///
+    /// Sinks unsorted or repeated, outside the bond's life, of no amount or over 100% of
+    /// the face, or retiring more than the face; or the base bond's own contract errors.
+    pub fn new(
+        base: FixedRateBond,
+        sinking_schedule: SinkingFundSchedule,
+    ) -> Result<Self, BondContractError> {
+        let contract = Box::new(sinking_terms(&base, &sinking_schedule)?.build()?);
+        Ok(Self {
+            original_face: base.face_value(),
+            amortization: sinking_schedule.to_amortization_schedule(),
             base,
             sinking_schedule,
-            original_face,
-            amortization,
-        }
-    }
-
-    /// Creates a builder for sinking fund bonds.
-    #[must_use]
-    pub fn builder() -> SinkingFundBondBuilder {
-        SinkingFundBondBuilder::default()
+            contract,
+        })
     }
 
     /// Returns a reference to the underlying bond.
@@ -377,104 +254,10 @@ impl SinkingFundBond {
         self.original_face
     }
 
-    /// Complete checked deterministic sinking cash, including repayments between
-    /// coupon dates. Delivery/acceleration/optional sinks require their own model.
-    pub fn contract_terms(
-        &self,
-    ) -> Result<crate::contracts::BondTerms, crate::contracts::BondContractError> {
-        use crate::contracts::PrincipalPrice;
-        use convex_core::cashflows::{CashflowError, DatedValue, MAX_SCHEDULE_PERIODS};
-        if !self.sinking_schedule.is_mandatory
-            || self.sinking_schedule.delivery_option
-            || self.sinking_schedule.acceleration.is_some()
-        {
-            return Err(crate::contracts::unsupported(
-                "sinking option",
-                "delivery, acceleration or optional sink cannot become mandatory cash",
-            ));
-        }
-        let mut terms = self.base.contract_terms()?;
-        let payments = &self.sinking_schedule.payments;
-        if payments.len() > MAX_SCHEDULE_PERIODS
-            || payments.windows(2).any(|p| p[0].date >= p[1].date)
-        {
-            return Err(crate::contracts::invalid(
-                "sinking_schedule",
-                "requires bounded sorted unique dates",
-            ));
-        }
-        let mut start = terms.schedule.start_date;
-        let mut remaining = terms.face_value;
-        let mut profile = Vec::new();
-        for payment in payments {
-            if payment.date <= start
-                || payment.date > terms.schedule.end_date
-                || !payment.amount_pct.is_finite()
-                || payment.amount_pct <= 0.0
-                || payment.amount_pct > 100.0
-                || !payment.price.is_finite()
-                || payment.price < 0.0
-                || payment.price > 1000.0
-            {
-                return Err(crate::contracts::invalid(
-                    "sinking_schedule",
-                    "invalid dates/amount/price",
-                ));
-            }
-            let pct = Decimal::try_from(payment.amount_pct)
-                .map_err(|_| crate::contracts::invalid("sink.amount", "not Decimal"))?;
-            let multiplier = Decimal::try_from(payment.price)
-                .map_err(|_| crate::contracts::invalid("sink.price", "not Decimal"))?
-                .checked_div(Decimal::ONE_HUNDRED)
-                .ok_or(CashflowError::Arithmetic("sink price"))?;
-            let retired = terms
-                .face_value
-                .checked_mul(pct)
-                .and_then(|x| x.checked_div(Decimal::ONE_HUNDRED))
-                .ok_or(CashflowError::Arithmetic("sink amount"))?;
-            if retired > remaining {
-                return Err(crate::contracts::invalid(
-                    "sinking_schedule",
-                    "repayments exceed original principal",
-                ));
-            }
-            profile.push(DatedValue {
-                start,
-                end: payment.date,
-                value: remaining,
-            });
-            terms.principal_prices.push(PrincipalPrice {
-                effective_date: payment.date,
-                multiplier,
-                amount: if payment.date == terms.schedule.end_date {
-                    Some(retired)
-                } else {
-                    None
-                },
-            });
-            remaining = remaining
-                .checked_sub(retired)
-                .ok_or(CashflowError::Arithmetic("sink remaining"))?;
-            start = payment.date;
-        }
-        if start < terms.schedule.end_date {
-            profile.push(DatedValue {
-                start,
-                end: terms.schedule.end_date,
-                value: remaining,
-            });
-        }
-        if !profile.is_empty() {
-            terms.profiles.notional = profile;
-        }
-        Ok(terms)
-    }
-
-    /// Validate and compose actual dated sinking cash over the shared core.
-    pub fn try_contract(
-        &self,
-    ) -> Result<crate::contracts::BondContract, crate::contracts::BondContractError> {
-        self.contract_terms()?.build()
+    /// The checked contract: its dated sinking cash over the shared core.
+    #[must_use]
+    pub fn contract(&self) -> &BondContract {
+        &self.contract
     }
 
     /// Returns the current factor (remaining principal / original).
@@ -484,17 +267,13 @@ impl SinkingFundBond {
     }
 
     /// The average life from `settlement` of its mandatory sinking cash, as
-    /// [`BondContract::average_life`](crate::contracts::BondContract::average_life) reads
-    /// it.
+    /// [`BondContract::average_life`] reads it.
     ///
     /// # Errors
     ///
-    /// As [`Self::try_contract`] and that average life.
-    pub fn average_life(
-        &self,
-        settlement: Date,
-    ) -> Result<crate::contracts::AverageLife, crate::contracts::BondContractError> {
-        self.try_contract()?.average_life(settlement)
+    /// As that average life.
+    pub fn average_life(&self, settlement: Date) -> Result<AverageLife, BondContractError> {
+        self.contract.average_life(settlement)
     }
 
     /// Returns the remaining principal at settlement.
@@ -503,6 +282,90 @@ impl SinkingFundBond {
         let factor = Decimal::try_from(self.current_factor(settlement)).unwrap_or(Decimal::ONE);
         self.original_face * factor
     }
+}
+
+/// The base bond's terms with its mandatory sinks: the complete dated sinking cash,
+/// repayments between coupon dates included.
+fn sinking_terms(
+    base: &FixedRateBond,
+    schedule: &SinkingFundSchedule,
+) -> Result<BondTerms, BondContractError> {
+    use crate::contracts::PrincipalPrice;
+    use convex_core::cashflows::{CashflowError, DatedValue, MAX_SCHEDULE_PERIODS};
+    let mut terms = base.contract_terms()?;
+    let payments = &schedule.payments;
+    if payments.len() > MAX_SCHEDULE_PERIODS || payments.windows(2).any(|p| p[0].date >= p[1].date)
+    {
+        return Err(crate::contracts::invalid(
+            "sinking_schedule",
+            "requires bounded sorted unique dates",
+        ));
+    }
+    let mut start = terms.schedule.start_date;
+    let mut remaining = terms.face_value;
+    let mut profile = Vec::new();
+    for payment in payments {
+        if payment.date <= start
+            || payment.date > terms.schedule.end_date
+            || !payment.amount_pct.is_finite()
+            || payment.amount_pct <= 0.0
+            || payment.amount_pct > 100.0
+            || !payment.price.is_finite()
+            || payment.price < 0.0
+            || payment.price > 1000.0
+        {
+            return Err(crate::contracts::invalid(
+                "sinking_schedule",
+                "invalid dates/amount/price",
+            ));
+        }
+        let pct = Decimal::try_from(payment.amount_pct)
+            .map_err(|_| crate::contracts::invalid("sink.amount", "not Decimal"))?;
+        let multiplier = Decimal::try_from(payment.price)
+            .map_err(|_| crate::contracts::invalid("sink.price", "not Decimal"))?
+            .checked_div(Decimal::ONE_HUNDRED)
+            .ok_or(CashflowError::Arithmetic("sink price"))?;
+        let retired = terms
+            .face_value
+            .checked_mul(pct)
+            .and_then(|x| x.checked_div(Decimal::ONE_HUNDRED))
+            .ok_or(CashflowError::Arithmetic("sink amount"))?;
+        if retired > remaining {
+            return Err(crate::contracts::invalid(
+                "sinking_schedule",
+                "repayments exceed original principal",
+            ));
+        }
+        profile.push(DatedValue {
+            start,
+            end: payment.date,
+            value: remaining,
+        });
+        terms.principal_prices.push(PrincipalPrice {
+            effective_date: payment.date,
+            multiplier,
+            amount: if payment.date == terms.schedule.end_date {
+                Some(retired)
+            } else {
+                None
+            },
+        });
+        remaining = remaining
+            .checked_sub(retired)
+            .ok_or(CashflowError::Arithmetic("sink remaining"))?;
+        start = payment.date;
+    }
+    if start < terms.schedule.end_date {
+        profile.push(DatedValue {
+            start,
+            end: terms.schedule.end_date,
+            value: remaining,
+        });
+    }
+    if !profile.is_empty() {
+        terms.profiles.notional = profile;
+    }
+    Ok(terms)
 }
 
 // Implement Bond trait
@@ -517,26 +380,36 @@ impl Bond for SinkingFundBond {
     }
 
     fn try_cash_flows(&self, from: Date) -> BondResult<Vec<BondCashFlow>> {
-        self.try_contract()
-            .and_then(|bond| {
-                bond.fixed_projection(
-                    from,
-                    convex_core::cashflows::PaymentDateEntitlement::Exclude,
-                )
-            })
+        let mut flows = self
+            .contract
+            .fixed_projection(
+                from,
+                convex_core::cashflows::PaymentDateEntitlement::Exclude,
+            )
             .and_then(|cash| cash.cashflows())
-            .map_err(|e| BondError::invalid_spec(e.to_string()))
+            .map_err(|e| BondError::invalid_spec(e.to_string()))?;
+        // Each coupon period's year fraction, as the base bond's schedule counts it.
+        let fractions: std::collections::BTreeMap<_, _> = self
+            .base
+            .try_cash_flows(from)?
+            .into_iter()
+            .filter_map(|cf| Some(((cf.accrual_start?, cf.accrual_end?), cf.year_fraction?)))
+            .collect();
+        for flow in flows.iter_mut().filter(|flow| flow.is_coupon()) {
+            if let (Some(start), Some(end)) = (flow.accrual_start, flow.accrual_end) {
+                flow.year_fraction = fractions.get(&(start, end)).copied();
+            }
+        }
+        Ok(flows)
     }
 
     fn try_accrued_interest(&self, settlement: Date) -> BondResult<Decimal> {
         let cash = self
-            .try_contract()
-            .and_then(|bond| {
-                bond.fixed_projection(
-                    settlement,
-                    convex_core::cashflows::PaymentDateEntitlement::Exclude,
-                )
-            })
+            .contract
+            .fixed_projection(
+                settlement,
+                convex_core::cashflows::PaymentDateEntitlement::Exclude,
+            )
             .map_err(|e| BondError::invalid_spec(e.to_string()))?;
         cash.accrued
             .checked_div(self.original_face)
@@ -575,73 +448,14 @@ impl Bond for SinkingFundBond {
         self.base.frequency()
     }
 
-    /// Factor-adjusted cash flows. Coupon at sink date D accrues on the
-    /// pre-paydown factor; see test_coupon_at_sink_date_uses_pre_paydown_factor.
+    /// [`Self::try_cash_flows`], for a schedule [`SinkingFundBond::new`] has checked.
+    ///
+    /// # Panics
+    ///
+    /// When `try_cash_flows` refuses, as for a settlement before the issue date.
     fn cash_flows(&self, settlement: Date) -> Vec<BondCashFlow> {
-        let mut flows = Vec::new();
-        let maturity = self.base.maturity().unwrap();
-        let coupon_rate = self.base.coupon_rate();
-        let freq = self.base.coupon_frequency();
-
-        let base_flows = self.base.cash_flows(settlement);
-        let mut remaining_factor = self.current_factor(settlement);
-
-        for cf in base_flows {
-            if cf.date > maturity {
-                break;
-            }
-
-            let pre_paydown_factor = remaining_factor;
-
-            if let Some(sf_payment) = self.sinking_schedule.payment_on(cf.date) {
-                let sf_amount = self.original_face
-                    * Decimal::try_from(sf_payment.amount_pct / 100.0).unwrap_or(Decimal::ZERO)
-                    * Decimal::try_from(sf_payment.price / 100.0).unwrap_or(Decimal::ONE);
-
-                flows.push(BondCashFlow {
-                    date: cf.date,
-                    amount: sf_amount,
-                    flow_type: CashFlowType::Principal,
-                    accrual_start: cf.accrual_start,
-                    accrual_end: cf.accrual_end,
-                    factor: Decimal::try_from(pre_paydown_factor).unwrap_or(Decimal::ONE),
-                    reference_rate: None,
-                    year_fraction: None,
-                });
-
-                remaining_factor -= sf_payment.amount_pct / 100.0;
-                remaining_factor = remaining_factor.max(0.0);
-            }
-
-            if cf.is_coupon() || cf.is_principal() {
-                let coupon_factor = Decimal::try_from(pre_paydown_factor).unwrap_or(Decimal::ONE);
-                let coupon_amount = if freq > 0 {
-                    self.original_face * coupon_rate * coupon_factor / Decimal::from(freq)
-                } else {
-                    Decimal::ZERO
-                };
-
-                if coupon_amount > Decimal::ZERO {
-                    let mut flow = BondCashFlow::coupon(cf.date, coupon_amount)
-                        .with_accrual(
-                            cf.accrual_start.unwrap_or(settlement),
-                            cf.accrual_end.unwrap_or(cf.date),
-                        )
-                        .with_factor(coupon_factor);
-                    flow.year_fraction = cf.year_fraction;
-                    flows.push(flow);
-                }
-            }
-        }
-
-        // Principal not sunk by maturity is repaid on it.
-        if remaining_factor > 0.0 {
-            let final_amount =
-                self.original_face * Decimal::try_from(remaining_factor).unwrap_or(Decimal::ZERO);
-            flows.push(BondCashFlow::principal(maturity, final_amount));
-        }
-
-        flows
+        self.try_cash_flows(settlement)
+            .expect("checked sinking fund bond cashflows")
     }
 
     fn next_coupon_date(&self, after: Date) -> Option<Date> {
@@ -652,10 +466,14 @@ impl Bond for SinkingFundBond {
         self.base.previous_coupon_date(before)
     }
 
+    /// [`Self::try_accrued_interest`], for a schedule [`SinkingFundBond::new`] has checked.
+    ///
+    /// # Panics
+    ///
+    /// When `try_accrued_interest` refuses, as for a settlement before the issue date.
     fn accrued_interest(&self, settlement: Date) -> Decimal {
-        // Accrued is based on remaining principal
-        let factor = Decimal::try_from(self.current_factor(settlement)).unwrap_or(Decimal::ONE);
-        self.base.accrued_interest(settlement) * factor
+        self.try_accrued_interest(settlement)
+            .expect("checked sinking fund bond accrued")
     }
 
     fn day_count_convention(&self) -> &str {
@@ -711,45 +529,6 @@ impl AmortizingBond for SinkingFundBond {
     }
 }
 
-/// Builder for `SinkingFundBond`.
-#[derive(Debug, Clone, Default)]
-pub struct SinkingFundBondBuilder {
-    base: Option<FixedRateBond>,
-    schedule: Option<SinkingFundSchedule>,
-}
-
-impl SinkingFundBondBuilder {
-    /// Sets the base fixed rate bond.
-    #[must_use]
-    pub fn base_bond(mut self, bond: FixedRateBond) -> Self {
-        self.base = Some(bond);
-        self
-    }
-
-    /// Sets the sinking fund schedule.
-    #[must_use]
-    pub fn sinking_schedule(mut self, schedule: SinkingFundSchedule) -> Self {
-        self.schedule = Some(schedule);
-        self
-    }
-
-    /// Builds the `SinkingFundBond`.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if base bond or schedule is missing.
-    pub fn build(self) -> BondResult<SinkingFundBond> {
-        let base = self
-            .base
-            .ok_or_else(|| BondError::missing_field("base_bond"))?;
-        let schedule = self
-            .schedule
-            .ok_or_else(|| BondError::missing_field("sinking_schedule"))?;
-
-        Ok(SinkingFundBond::new(base, schedule))
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -790,17 +569,6 @@ mod tests {
     }
 
     #[test]
-    fn test_acceleration_option() {
-        let double_up = AccelerationOption::double_up();
-        assert!((double_up.multiple - 2.0).abs() < 1e-10);
-        assert!(double_up.max_amount_pct.is_none());
-
-        let custom = AccelerationOption::custom(3.0, Some(50.0));
-        assert!((custom.multiple - 3.0).abs() < 1e-10);
-        assert_eq!(custom.max_amount_pct, Some(50.0));
-    }
-
-    #[test]
     fn test_sinking_fund_schedule_factor() {
         let schedule = create_sinking_schedule();
 
@@ -822,18 +590,6 @@ mod tests {
     }
 
     #[test]
-    fn test_sinking_fund_schedule_options() {
-        let schedule = SinkingFundSchedule::new()
-            .with_payment(SinkingFundPayment::new(date(2025, 6, 15), 50.0))
-            .with_delivery_option()
-            .with_double_up();
-
-        assert!(schedule.has_delivery_option());
-        assert!(schedule.acceleration().is_some());
-        assert!((schedule.acceleration().unwrap().multiple - 2.0).abs() < 1e-10);
-    }
-
-    #[test]
     fn test_sinking_fund_to_amortization() {
         let schedule = create_sinking_schedule();
         let amort = schedule.to_amortization_schedule();
@@ -847,7 +603,7 @@ mod tests {
     fn test_sinking_fund_bond_creation() {
         let base = create_base_bond();
         let schedule = create_sinking_schedule();
-        let sf_bond = SinkingFundBond::new(base, schedule);
+        let sf_bond = SinkingFundBond::new(base, schedule).unwrap();
 
         assert_eq!(sf_bond.bond_type(), BondType::SinkingFund);
         assert_eq!(sf_bond.original_face(), dec!(100));
@@ -857,7 +613,7 @@ mod tests {
     fn test_sinking_fund_bond_factor() {
         let base = create_base_bond();
         let schedule = create_sinking_schedule();
-        let sf_bond = SinkingFundBond::new(base, schedule);
+        let sf_bond = SinkingFundBond::new(base, schedule).unwrap();
 
         let settlement = date(2025, 7, 1);
         let factor = sf_bond.current_factor(settlement);
@@ -873,7 +629,7 @@ mod tests {
     fn test_sinking_fund_accrued_interest() {
         let base = create_base_bond();
         let schedule = create_sinking_schedule();
-        let sf_bond = SinkingFundBond::new(base, schedule);
+        let sf_bond = SinkingFundBond::new(base, schedule).unwrap();
 
         // Before any sinking fund payments
         let settlement1 = date(2024, 9, 15);
@@ -892,7 +648,7 @@ mod tests {
     fn test_sinking_fund_cash_flows() {
         let base = create_base_bond();
         let schedule = create_sinking_schedule();
-        let sf_bond = SinkingFundBond::new(base, schedule);
+        let sf_bond = SinkingFundBond::new(base, schedule).unwrap();
 
         let settlement = date(2024, 7, 1);
         let flows = sf_bond.cash_flows(settlement);
@@ -903,7 +659,7 @@ mod tests {
         // Should have sinking fund principal payments
         let principal_flows: Vec<_> = flows
             .iter()
-            .filter(|cf| cf.flow_type == CashFlowType::Principal)
+            .filter(|cf| cf.flow_type == crate::traits::CashFlowType::Principal)
             .collect();
         assert!(!principal_flows.is_empty());
     }
@@ -912,7 +668,7 @@ mod tests {
     fn test_amortizing_bond_trait() {
         let base = create_base_bond();
         let schedule = create_sinking_schedule();
-        let sf_bond = SinkingFundBond::new(base, schedule);
+        let sf_bond = SinkingFundBond::new(base, schedule).unwrap();
 
         let settlement = date(2025, 7, 1);
 
@@ -928,25 +684,26 @@ mod tests {
     }
 
     #[test]
-    fn test_builder_validation() {
-        // Missing base bond
-        let result = SinkingFundBond::builder()
-            .sinking_schedule(create_sinking_schedule())
-            .build();
-        assert!(result.is_err());
-
-        // Missing schedule
-        let result = SinkingFundBond::builder()
-            .base_bond(create_base_bond())
-            .build();
-        assert!(result.is_err());
-
-        // Valid build
-        let result = SinkingFundBond::builder()
-            .base_bond(create_base_bond())
-            .sinking_schedule(create_sinking_schedule())
-            .build();
-        assert!(result.is_ok());
+    fn a_checked_sinker_projects_from_issue_to_after_maturity_and_refuses_before_issue() {
+        let sinker = SinkingFundBond::new(create_base_bond(), create_sinking_schedule()).unwrap();
+        for settlement in [
+            date(2019, 6, 15),
+            date(2028, 7, 1),
+            date(2029, 6, 15),
+            date(2030, 1, 1),
+        ] {
+            assert!(sinker.try_cash_flows(settlement).is_ok(), "{settlement}");
+            assert!(
+                sinker.try_accrued_interest(settlement).is_ok(),
+                "{settlement}"
+            );
+        }
+        // 16 days of 6% on 30/360, on the 20% outstanding after the last sink.
+        let accrued = dec!(6) * dec!(16) / dec!(360) * dec!(0.2);
+        assert!((sinker.accrued_interest(date(2028, 7, 1)) - accrued).abs() < dec!(1e-20));
+        assert!(sinker.cash_flows(date(2029, 6, 15)).is_empty());
+        assert!(sinker.try_cash_flows(date(2019, 1, 1)).is_err());
+        assert!(sinker.try_accrued_interest(date(2019, 1, 1)).is_err());
     }
 
     #[test]
@@ -959,6 +716,88 @@ mod tests {
             .with_payment(SinkingFundPayment::new(date(2025, 6, 15), 50.0))
             .with_payment(SinkingFundPayment::new(date(2026, 6, 15), 50.0));
         assert!((full.total_sinking_pct() - 100.0).abs() < 0.001);
+    }
+
+    #[test]
+    fn a_sinker_coupon_is_its_base_coupon_on_the_face_outstanding() {
+        // ACT/360 with a short first coupon, Feb 12 to Jun 15 2025: 123 days, not a half
+        // year. Jun 15 2025 is a Sunday, so it is paid on the Monday.
+        let base = FixedRateBond::builder()
+            .cusip_unchecked("SINK_STUB")
+            .coupon_percent(6.0)
+            .maturity(date(2030, 6, 15))
+            .issue_date(date(2025, 2, 12))
+            .dated_date(date(2025, 2, 12))
+            .first_coupon_date(date(2025, 6, 15))
+            .us_corporate()
+            .day_count(convex_core::daycounts::DayCountConvention::Act360)
+            .build()
+            .unwrap();
+        let base_flows = base.cash_flows(date(2025, 3, 1));
+        let schedule = SinkingFundSchedule::new()
+            .with_payment(SinkingFundPayment::new(date(2027, 6, 15), 20.0))
+            .with_payment(SinkingFundPayment::new(date(2029, 12, 15), 20.0));
+        let flows = SinkingFundBond::new(base, schedule)
+            .unwrap()
+            .cash_flows(date(2025, 3, 1));
+        let paid_on = |day: Date, is_coupon: bool| {
+            flows
+                .iter()
+                .find(|flow| flow.date == day && flow.is_coupon() == is_coupon)
+                .map(|flow| flow.amount)
+                .unwrap()
+        };
+        let base_coupon = |day: Date| {
+            base_flows
+                .iter()
+                .find(|flow| flow.date == day)
+                .unwrap()
+                .amount
+        };
+        let is_close = |left: Decimal, right: Decimal| (left - right).abs() < dec!(1e-20);
+        let first = date(2025, 6, 16);
+        assert!(is_close(
+            paid_on(first, true),
+            dec!(6) * dec!(123) / dec!(360)
+        ));
+        // After the first 20% sink, each coupon is the base coupon on the 80% outstanding.
+        let later = date(2027, 12, 15);
+        assert!(is_close(
+            paid_on(later, true),
+            base_coupon(later) * dec!(0.8)
+        ));
+        // Dec 15 2029 is a Saturday: its sink is paid with that coupon, on the Monday.
+        assert_eq!(paid_on(date(2029, 12, 17), false), dec!(20));
+        // Jun 15 2030, maturity, is a Saturday: its coupon on the 60% left, and the 60%, are
+        // paid on the Monday.
+        let redemption = date(2030, 6, 17);
+        let last_coupon = base_coupon(redemption) - dec!(100);
+        assert!(is_close(paid_on(redemption, true), last_coupon * dec!(0.6)));
+        assert_eq!(paid_on(redemption, false), dec!(60));
+    }
+
+    #[test]
+    fn an_ex_coupon_sinker_coupon_is_not_paid() {
+        let base = FixedRateBond::builder()
+            .cusip_unchecked("SINK_GILT")
+            .coupon_percent(4.0)
+            .maturity(date(2030, 1, 15))
+            .issue_date(date(2020, 1, 15))
+            .uk_gilt()
+            .build()
+            .unwrap();
+        let schedule = SinkingFundSchedule::new()
+            .with_payment(SinkingFundPayment::new(date(2027, 1, 15), 20.0));
+        // Three business days before the January coupon, inside the gilt's ex-coupon period.
+        let flows = SinkingFundBond::new(base, schedule)
+            .unwrap()
+            .cash_flows(date(2025, 1, 10));
+        assert!(!flows
+            .iter()
+            .any(|flow| flow.date == date(2025, 1, 15) && flow.is_coupon()));
+        assert!(flows
+            .iter()
+            .any(|flow| flow.date == date(2025, 7, 15) && flow.is_coupon()));
     }
 
     /// Regression: sink-date coupon uses pre-paydown factor.
@@ -991,7 +830,7 @@ mod tests {
             .with_payment(SinkingFundPayment::new(date(2028, 12, 15), 20.0))
             .with_payment(SinkingFundPayment::new(date(2029, 12, 15), 20.0))
             .with_payment(SinkingFundPayment::new(date(2030, 12, 15), 20.0));
-        let bond = SinkingFundBond::new(base, schedule);
+        let bond = SinkingFundBond::new(base, schedule).unwrap();
 
         let flows = bond.cash_flows(date(2025, 12, 31));
 

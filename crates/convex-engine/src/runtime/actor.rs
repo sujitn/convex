@@ -894,6 +894,8 @@ impl Actor {
         health.configuration_id = Some(self.services.plan.assembly.configuration.id.clone());
         health.quality = quality;
         health.failed_instruments = self.checkpoint.results.len() - accepted;
+        health.configured_instruments = self.services.plan.assembly.instruments.len();
+        health.valued_instruments = accepted;
         health.snapshot_id = self.checkpoint.snapshot_id.clone();
         health.generation = self.checkpoint.generation.get();
         health.revision = self.checkpoint.result_revision;
