@@ -24,7 +24,7 @@ pub enum CashFlowType {
 /// A single bond cash flow.
 ///
 /// Represents a payment from the bond, including both the amount and timing.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BondCashFlow {
     /// Payment date
     pub date: Date,
@@ -36,8 +36,6 @@ pub struct BondCashFlow {
     pub accrual_start: Option<Date>,
     /// Accrual end date (for coupons)
     pub accrual_end: Option<Date>,
-    /// Remaining factor (for amortizing bonds)
-    pub factor: Decimal,
     /// Reference rate for floating rate instruments (projected or actual)
     pub reference_rate: Option<Decimal>,
     /// The coupon period's year fraction under the bond's day count; `None` where the
@@ -55,7 +53,6 @@ impl BondCashFlow {
             flow_type: CashFlowType::Coupon,
             accrual_start: None,
             accrual_end: None,
-            factor: Decimal::ONE,
             reference_rate: None,
             year_fraction: None,
         }
@@ -70,7 +67,6 @@ impl BondCashFlow {
             flow_type: CashFlowType::Principal,
             accrual_start: None,
             accrual_end: None,
-            factor: Decimal::ONE,
             reference_rate: None,
             year_fraction: None,
         }
@@ -85,7 +81,6 @@ impl BondCashFlow {
             flow_type: CashFlowType::CouponAndPrincipal,
             accrual_start: None,
             accrual_end: None,
-            factor: Decimal::ONE,
             reference_rate: None,
             year_fraction: None,
         }
@@ -106,24 +101,11 @@ impl BondCashFlow {
         self
     }
 
-    /// Sets the remaining factor.
-    #[must_use]
-    pub fn with_factor(mut self, factor: Decimal) -> Self {
-        self.factor = factor;
-        self
-    }
-
     /// Sets the reference rate (for floating rate instruments).
     #[must_use]
     pub fn with_reference_rate(mut self, rate: Decimal) -> Self {
         self.reference_rate = Some(rate);
         self
-    }
-
-    /// Returns the factored amount (amount * factor).
-    #[must_use]
-    pub fn factored_amount(&self) -> Decimal {
-        self.amount * self.factor
     }
 
     /// Returns true if this is a coupon payment.
@@ -332,13 +314,5 @@ mod tests {
         );
         assert!(combined.is_coupon());
         assert!(combined.is_principal());
-    }
-
-    #[test]
-    fn test_factored_amount() {
-        let cf = BondCashFlow::coupon(date(2025, 6, 15), Decimal::ONE_HUNDRED)
-            .with_factor(Decimal::new(5, 1)); // 0.5 factor
-
-        assert_eq!(cf.factored_amount(), Decimal::new(50, 0));
     }
 }

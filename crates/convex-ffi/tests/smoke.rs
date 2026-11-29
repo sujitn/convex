@@ -499,6 +499,25 @@ fn a_sinking_fund_its_contract_cannot_build_is_refused() {
 }
 
 #[test]
+fn a_sinkers_cash_flows_settled_before_issue_are_refused_not_a_panic() {
+    unsafe {
+        let bond = build_handle(sinking_fund_10y());
+        let flows = |settlement: &str| {
+            rpc(
+                convex_ffi::convex_cashflows,
+                &json!({"bond": bond, "settlement": settlement}).to_string(),
+            )
+        };
+        let issued = flows("2025-04-15");
+        assert_eq!(issued["ok"], "true", "{issued}");
+        let before = flows("2024-12-31");
+        assert_eq!(before["ok"], "false", "{before}");
+        // An analytics error, where a contained panic would have the code "panic".
+        assert_eq!(before["error"]["code"], "analytics", "{before}");
+    }
+}
+
+#[test]
 fn krd_returns_one_entry_per_tenor() {
     unsafe {
         let bond = build_handle(fixed_rate_5pct());

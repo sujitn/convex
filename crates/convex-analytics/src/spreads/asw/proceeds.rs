@@ -279,7 +279,6 @@ mod tests {
                     flow_type: convex_bonds::traits::CashFlowType::Coupon,
                     accrual_start: None,
                     accrual_end: None,
-                    factor: Decimal::ONE,
                     reference_rate: None,
                     year_fraction: None,
                 })

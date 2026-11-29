@@ -49,8 +49,8 @@ versions in its immutable information set. Calendar-name JSON alone does not
 carry a dynamic calendar's holiday data/version or establish historical replay.
 
 `FixedRateBond::contract_terms`, `with_profiles` and `with_amortization`,
-`FloatingRateNote::contract_terms`, `SinkingFundBond::contract_terms`/
-`try_contract`, `CallableBond::contract_terms` and
+`FloatingRateNote::contract_terms`, `SinkingFundBond::new` (its `contract()`),
+`CallableBond::contract_terms` and
 `CallableFloatingRateNote::contract_terms` reach this same composition. The
 floating adapter requires explicit index/reset or observation mechanics and
 checks for conflicts with its own fixing/overnight fields. An application maps

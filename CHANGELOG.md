@@ -195,6 +195,10 @@ the changes that matter when you upgrade.
     settlement before the issue date.
 - **Breaking: `SinkingFundBondBuilder` is removed.** It had no options and repeated
   `SinkingFundBond::new`.
+- **Breaking: `BondCashFlow::factor`, `with_factor` and `factored_amount` are removed.**
+  Only the sinking-fund calculation the checked contract replaced set a factor, and
+  nothing read it. A sinker's flow amounts are already on the face outstanding, so
+  `factored_amount` would have scaled them twice.
 - **Breaking: the delivery option, acceleration (double-up) and optional sinks are
   removed** (`AccelerationOption`, `SinkingFundSchedule::with_delivery_option`,
   `with_double_up`, `with_acceleration`, `as_optional`, `has_delivery_option`,

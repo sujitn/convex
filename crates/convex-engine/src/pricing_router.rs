@@ -946,23 +946,7 @@ mod tests {
             .to_fixed_rate_bond(&original)
             .unwrap()
             .cash_flows(settlement);
-        let values = |flows: &[convex_bonds::traits::BondCashFlow]| {
-            flows
-                .iter()
-                .map(|flow| {
-                    (
-                        flow.date,
-                        flow.amount,
-                        flow.flow_type,
-                        flow.accrual_start,
-                        flow.accrual_end,
-                        flow.factor,
-                        flow.reference_rate,
-                    )
-                })
-                .collect::<Vec<_>>()
-        };
-        assert_eq!(values(&replay), values(&before));
+        assert_eq!(replay, before);
     }
 
     fn create_test_curve(ref_date: Date) -> BuiltCurve {
