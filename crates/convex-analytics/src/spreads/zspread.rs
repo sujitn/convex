@@ -527,7 +527,6 @@ mod tests {
                     flow_type: cf_type,
                     accrual_start: None,
                     accrual_end: None,
-                    factor: Decimal::ONE,
                     reference_rate: None,
                     year_fraction: None,
                 });
