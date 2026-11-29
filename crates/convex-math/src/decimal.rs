@@ -108,6 +108,21 @@ impl BoundedDecimal {
         Self::finish_ratio(&self.0, &power(SCALE))
     }
 
+    /// Round nearest/even to `places` decimal places, at most 28. Unlike [`Self::finish`],
+    /// an amount that rounds to nothing is zero rather than refused.
+    ///
+    /// # Errors
+    ///
+    /// More than 28 places, or a result beyond the `Decimal` range.
+    pub fn round_to_places(&self, places: u32) -> MathResult<Decimal> {
+        if places > 28 {
+            return Err(error());
+        }
+        let magnitude = BigInt::from(self.0.magnitude().clone());
+        let coefficient = half_even_quotient(&magnitude, &power(SCALE - places));
+        signed_decimal(coefficient, self.is_negative(), places).map(|value| value.normalize())
+    }
+
     /// Finish an exact scalar without choosing a rounding policy.
     ///
     /// Rejects overflow or any digits that a native Decimal cannot retain.
@@ -234,30 +249,42 @@ impl BoundedDecimal {
             return Err(error());
         }
         for scale in (0..=28).rev() {
-            let scaled = &magnitude * &*power(scale);
-            let mut coefficient = &scaled / denominator;
-            let twice_remainder = (&scaled % denominator) * 2u8;
-            if twice_remainder > *denominator
-                || (twice_remainder == *denominator && &coefficient % 2u8 == BigInt::from(1))
-            {
-                coefficient += 1u8;
-            }
+            let coefficient = half_even_quotient(&(&magnitude * &*power(scale)), denominator);
             if coefficient > maximum {
                 continue;
             }
             if coefficient.sign() == Sign::NoSign {
                 return Err(error());
             }
-            let coefficient = i128::try_from(coefficient).map_err(|_| error())?;
-            let signed = if numerator.sign() == Sign::Minus {
-                -coefficient
-            } else {
-                coefficient
-            };
-            return Decimal::try_from_i128_with_scale(signed, scale).map_err(|_| error());
+            return signed_decimal(coefficient, numerator.sign() == Sign::Minus, scale);
         }
         Err(error())
     }
+}
+
+/// `magnitude / divisor` rounded nearest/even; `magnitude` is not negative and `divisor`
+/// is positive.
+fn half_even_quotient(magnitude: &BigInt, divisor: &BigInt) -> BigInt {
+    let mut quotient = magnitude / divisor;
+    let twice_remainder = (magnitude % divisor) * 2u8;
+    if twice_remainder > *divisor
+        || (twice_remainder == *divisor && &quotient % 2u8 == BigInt::from(1))
+    {
+        quotient += 1u8;
+    }
+    quotient
+}
+
+/// The `Decimal` of a non-negative `coefficient` at `scale`, negated when `is_negative`;
+/// a coefficient beyond 96 bits is out of range.
+fn signed_decimal(coefficient: BigInt, is_negative: bool, scale: u32) -> MathResult<Decimal> {
+    let coefficient = i128::try_from(coefficient).map_err(|_| error())?;
+    let signed = if is_negative {
+        -coefficient
+    } else {
+        coefficient
+    };
+    Decimal::try_from_i128_with_scale(signed, scale).map_err(|_| error())
 }
 
 /// [`BoundedDecimal::rounded_sum`] in 128-bit integers: the rounding of
@@ -320,6 +347,29 @@ mod tests {
     use super::{power, rounded_sum_in_i128, BigInt, BoundedDecimal, Cow, SCALE};
     use rust_decimal::Decimal;
     use rust_decimal_macros::dec;
+    use std::str::FromStr;
+
+    #[test]
+    fn rounding_to_places_is_nearest_even_and_keeps_a_tiny_amount_as_zero() {
+        let places = |text: &str, places| {
+            BoundedDecimal::decimal(Decimal::from_str(text).unwrap()).round_to_places(places)
+        };
+        assert_eq!(places("0.00000000005", 10).unwrap(), Decimal::ZERO);
+        assert_eq!(places("0.00000000015", 10).unwrap(), dec!(0.0000000002));
+        assert_eq!(places("-1.23456789015", 10).unwrap(), dec!(-1.2345678902));
+        assert_eq!(places("-1.23456789025", 10).unwrap(), dec!(-1.2345678902));
+        assert_eq!(places("2.5", 0).unwrap(), dec!(2));
+        assert_eq!(
+            places("0.0000000000000000000000000001", 10).unwrap(),
+            Decimal::ZERO
+        );
+        let mut tiny = BoundedDecimal::decimal(dec!(0.0000000000000000000000000001));
+        tiny = tiny.multiply(dec!(0.0000000000000000000000000001)).unwrap();
+        assert!(tiny.finish().is_err());
+        assert_eq!(tiny.round_to_places(10).unwrap(), Decimal::ZERO);
+        assert!(places("1", 29).is_err());
+        assert!(places("79228162514264337593543950335", 1).is_err());
+    }
 
     /// The sum in 128-bit integers is what `finish` gives, digit for digit and scale for
     /// scale, whenever it gives one.

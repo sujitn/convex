@@ -3552,6 +3552,18 @@
       "exceptions": []
     },
     {
+      "path": "crates/convex-portfolio/src/pnl_explain.rs",
+      "invariants": "A book's P&L since its desk close, as pnl_since_close gives it, is split for each position held through on the face held at both ends F, per 100 face: carry F x (rolled dirty price at now's settlement on the close's yield - dirty price at the close + entitled cash) / 100, or the cash alone without a rolled price, flagged; spread -F x S x spread move in bp / 100, S the close's CS01 for a Z-spread and DV01 for a G-spread, none unless both ends quote the same Z- or G-spread (convex-core Spread); rates -F x DV01 x yield move in bp / 100 less the spread; convexity F x 1/2 x convexity x close dirty price x (yield move)^2 / 100; residual the P&L less the four. The four and a position change's value are computed exactly in BoundedDecimal and rounded nearest/even to 10 decimal places; the residual is the reported P&L less the four as reported, so each position's and the book's parts add to the P&L. A position with no close risk or no yield now is all residual with its reason; one with no P&L keeps pnl_since_close's reason. A position change is face now less face at the close, valued at the dirty price now, in no total.",
+      "bounds": "As pnl_since_close; no bound of its own beyond BoundedDecimal's exact-state ceiling. Native Decimal coefficient 96 bits, scale 28; parts at 10 decimal places.",
+      "failure_contract": "As pnl_since_close; PortfolioError::InvalidHolding for a part or value a Decimal cannot hold; PortfolioError::InvalidPortfolio for a book part it cannot hold exactly (each is its positions' summed, never rounded) or a book residual it cannot hold. A residual is rounded once only where a Decimal cannot hold it exactly, so the parts add to the P&L to its last digit; the book's residual is the book's P&L less the book's parts. A missing risk, yield, spread sensitivity or rolled price is reported, never taken as zero.",
+      "tests": [
+        "crates/convex-portfolio/tests/pnl_explain.rs",
+        "crates/convex-portfolio/tests/fixtures/pnl-explain.json",
+        "tests/scripts/pnl_explain_reference.py"
+      ],
+      "exceptions": []
+    },
+    {
       "path": "crates/convex-bonds/src/cashflows/entitled.rs",
       "invariants": "Entitled cash per 100 face between two settlement dates is what a holder settling at the first is owed and one settling at the second is not. entitled_cash is a bond's try_cash_flows from the first date less those from the second, the schedule its accrued interest reads, so a coupon, sink or redemption paid in between or gone ex-coupon is counted and one already ex at the first date is not; it is zero, with nothing projected, when the dates are the same, and per 100 of Bond::face_value. BondContract::entitled_cash (contracts/projection.rs) sums the principal flows and computes only the coupons whose entitlement (PaymentDateEntitlement::Exclude) changes between the dates, per 100 of face at issue, and equals entitled_cash on a fixed bond's contract. Sums are exact through convex-math BoundedDecimal until the one nearest/even rounding.",
       "bounds": "The bond's own schedule bounds (BondCashFlow projection, at most 4096 contract schedule entries). Native Decimal coefficient 96 bits, scale 28.",
@@ -6489,9 +6501,9 @@
     },
     {
       "path": "crates/convex-math/src/decimal.rs",
-      "invariants": "Exact supplied units, retained quote metadata, explicit numeric representation and shared bounded arithmetic; existing rounded risk/currency finishing unchanged. BoundedDecimal::rounded_sum rounds a + b exactly as finish does, value and scale, in 128-bit integers when they hold the sum, and refuses a sum beyond the Decimal range as finish does.",
+      "invariants": "Exact supplied units, retained quote metadata, explicit numeric representation and shared bounded arithmetic; existing rounded risk/currency finishing unchanged. BoundedDecimal::rounded_sum rounds a + b exactly as finish does, value and scale, in 128-bit integers when they hold the sum, and refuses a sum beyond the Decimal range as finish does. BoundedDecimal::round_to_places rounds the exact state nearest/even to a fixed number of decimal places, at most 28; an amount that rounds to nothing is zero rather than refused.",
       "bounds": "Native Decimal coefficient96/scale28; existing bounded Math1536-bit/scale184 owner; signed64 integer bps; exact binary64 reference bits.",
-      "failure_contract": "Propagate typed errors without panic, silent zero, lost nonzero amount or incompatible spread arithmetic.",
+      "failure_contract": "Propagate typed errors without panic, silent zero, lost nonzero amount or incompatible spread arithmetic. round_to_places alone rounds an amount below half its last place to zero, by its contract.",
       "tests": [
         "crates/convex-portfolio/tests/holding_aggregates.rs",
         "crates/convex-portfolio/tests/fixtures/holding-aggregates.json",
@@ -6502,7 +6514,8 @@
         "crates/convex-core/tests/support/quote_scalar_consumer.rs",
         "tests/fixtures/native-quote-scalars.json",
         "tests/fixtures/native-price-display.json",
-        "tests/fixtures/native-spread-float.json"
+        "tests/fixtures/native-spread-float.json",
+        "crates/convex-portfolio/tests/pnl_explain.rs"
       ],
       "exceptions": []
     },

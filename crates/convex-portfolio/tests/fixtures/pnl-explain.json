@@ -1,0 +1,742 @@
+{
+ "description": "P&L since a desk close, explained; written by tests/scripts/pnl_explain_reference.py",
+ "cases": [
+  {
+   "name": "nothing_moves",
+   "holdings": [
+    {
+     "instrument_id": "STILL",
+     "close_face": "1000000",
+     "close_dirty_price": "103.990928092494",
+     "face": "1000000",
+     "dirty_price": "103.990928092494",
+     "entitled_cash": "0",
+     "close_risk": {
+      "ytm": "0.045",
+      "dv01": "0.08172378676962",
+      "cs01": "0.08172378676962",
+      "convexity": "74.55061498032138",
+      "spread": {
+       "type": "z_spread",
+       "bp": "80"
+      }
+     },
+     "current": {
+      "ytm": "0.045",
+      "spread": {
+       "type": "z_spread",
+       "bp": "80"
+      },
+      "rolled_dirty_price": "103.990928092494"
+     }
+    }
+   ],
+   "expected": {
+    "pnl": "0",
+    "carry": "0",
+    "rates": "0",
+    "spread": "0",
+    "convexity": "0",
+    "residual": "0",
+    "excluded_count": 0,
+    "unexplained_count": 0,
+    "positions": [
+     {
+      "instrument_id": "STILL",
+      "held": {
+       "held_face": "1000000",
+       "pnl": "0",
+       "carry": "0",
+       "rates": "0",
+       "spread": "0",
+       "convexity": "0",
+       "residual": "0",
+       "basis": {
+        "spread_type": "z_spread",
+        "is_carry_cash_only": false
+       }
+      },
+      "no_pnl_reason": null,
+      "position_change": null
+     }
+    ]
+   }
+  },
+  {
+   "name": "yield_moves",
+   "holdings": [
+    {
+     "instrument_id": "UP_LONG",
+     "close_face": "5000000",
+     "close_dirty_price": "103.990928092494",
+     "face": "5000000",
+     "dirty_price": "103.177553205301",
+     "entitled_cash": "0",
+     "close_risk": {
+      "ytm": "0.045",
+      "dv01": "0.08172378676962",
+      "cs01": null,
+      "convexity": "74.55061498032138",
+      "spread": null
+     },
+     "current": {
+      "ytm": "0.046",
+      "spread": null,
+      "rolled_dirty_price": "103.990928092494"
+     }
+    },
+    {
+     "instrument_id": "DOWN_SHORT",
+     "close_face": "-3000000",
+     "close_dirty_price": "103.990928092494",
+     "face": "-3000000",
+     "dirty_price": "104.812055640595",
+     "entitled_cash": "0",
+     "close_risk": {
+      "ytm": "0.045",
+      "dv01": "0.08172378676962",
+      "cs01": null,
+      "convexity": "74.55061498032138",
+      "spread": null
+     },
+     "current": {
+      "ytm": "0.044",
+      "spread": null,
+      "rolled_dirty_price": "103.990928092494"
+     }
+    }
+   ],
+   "expected": {
+    "pnl": "-65302.57080268",
+    "carry": "0",
+    "rates": "-65379.029415696",
+    "spread": "0",
+    "convexity": "77.5258764167",
+    "residual": "-1.0672634007",
+    "excluded_count": 0,
+    "unexplained_count": 0,
+    "positions": [
+     {
+      "instrument_id": "UP_LONG",
+      "held": {
+       "held_face": "5000000",
+       "pnl": "-40668.74435965",
+       "carry": "0",
+       "rates": "-40861.89338481",
+       "spread": "0",
+       "convexity": "193.8146910417",
+       "residual": "-0.6656658817",
+       "basis": {
+        "spread_type": null,
+        "is_carry_cash_only": false
+       }
+      },
+      "no_pnl_reason": null,
+      "position_change": null
+     },
+     {
+      "instrument_id": "DOWN_SHORT",
+      "held": {
+       "held_face": "-3000000",
+       "pnl": "-24633.82644303",
+       "carry": "0",
+       "rates": "-24517.136030886",
+       "spread": "0",
+       "convexity": "-116.288814625",
+       "residual": "-0.401597519",
+       "basis": {
+        "spread_type": null,
+        "is_carry_cash_only": false
+       }
+      },
+      "no_pnl_reason": null,
+      "position_change": null
+     }
+    ]
+   }
+  },
+  {
+   "name": "z_spread_and_curve_moves",
+   "holdings": [
+    {
+     "instrument_id": "WIDER",
+     "close_face": "2000000",
+     "close_dirty_price": "101.113787838642",
+     "face": "2000000",
+     "dirty_price": "100.710128377546",
+     "entitled_cash": "0",
+     "close_risk": {
+      "ytm": "0.0485806357812431",
+      "dv01": "0.07899854911039",
+      "cs01": "0.08091744898118",
+      "convexity": "73.89042494933312",
+      "spread": {
+       "type": "z_spread",
+       "bp": "80"
+      }
+     },
+     "current": {
+      "ytm": "0.0490928449636684",
+      "spread": {
+       "type": "z_spread",
+       "bp": "85"
+      },
+      "rolled_dirty_price": "101.113787838642"
+     }
+    },
+    {
+     "instrument_id": "CURVE_UP",
+     "close_face": "2000000",
+     "close_dirty_price": "101.113787838642",
+     "face": "2000000",
+     "dirty_price": "100.710128377546",
+     "entitled_cash": "0",
+     "close_risk": {
+      "ytm": "0.0485806357812431",
+      "dv01": "0.07899854911039",
+      "cs01": "0.08091744898118",
+      "convexity": "73.89042494933312",
+      "spread": {
+       "type": "z_spread",
+       "bp": "80"
+      }
+     },
+     "current": {
+      "ytm": "0.0490928449636684",
+      "spread": {
+       "type": "z_spread",
+       "bp": "80"
+      },
+      "rolled_dirty_price": "101.113787838642"
+     }
+    }
+   ],
+   "expected": {
+    "pnl": "-16146.37844384",
+    "carry": "0",
+    "rates": "-8093.7680029292",
+    "spread": "-8091.744898118",
+    "convexity": "39.2033571812",
+    "residual": "-0.068899974",
+    "excluded_count": 0,
+    "unexplained_count": 0,
+    "positions": [
+     {
+      "instrument_id": "WIDER",
+      "held": {
+       "held_face": "2000000",
+       "pnl": "-8073.18922192",
+       "carry": "0",
+       "rates": "-1.0115524056",
+       "spread": "-8091.744898118",
+       "convexity": "19.6016785906",
+       "residual": "-0.034449987",
+       "basis": {
+        "spread_type": "z_spread",
+        "is_carry_cash_only": false
+       }
+      },
+      "no_pnl_reason": null,
+      "position_change": null
+     },
+     {
+      "instrument_id": "CURVE_UP",
+      "held": {
+       "held_face": "2000000",
+       "pnl": "-8073.18922192",
+       "carry": "0",
+       "rates": "-8092.7564505236",
+       "spread": "0",
+       "convexity": "19.6016785906",
+       "residual": "-0.034449987",
+       "basis": {
+        "spread_type": "z_spread",
+        "is_carry_cash_only": false
+       }
+      },
+      "no_pnl_reason": null,
+      "position_change": null
+     }
+    ]
+   }
+  },
+  {
+   "name": "g_spread_moves",
+   "holdings": [
+    {
+     "instrument_id": "G_WIDER",
+     "close_face": "1000000",
+     "close_dirty_price": "103.990928092494",
+     "face": "1000000",
+     "dirty_price": "103.583276565655",
+     "entitled_cash": "0",
+     "close_risk": {
+      "ytm": "0.045",
+      "dv01": "0.08172378676962",
+      "cs01": null,
+      "convexity": "74.55061498032138",
+      "spread": {
+       "type": "g_spread",
+       "bp": "42.5"
+      }
+     },
+     "current": {
+      "ytm": "0.0455",
+      "spread": {
+       "type": "g_spread",
+       "bp": "47.5"
+      },
+      "rolled_dirty_price": "103.990928092494"
+     }
+    }
+   ],
+   "expected": {
+    "pnl": "-4076.51526839",
+    "carry": "0",
+    "rates": "0",
+    "spread": "-4086.189338481",
+    "convexity": "9.6907345521",
+    "residual": "-0.0166644611",
+    "excluded_count": 0,
+    "unexplained_count": 0,
+    "positions": [
+     {
+      "instrument_id": "G_WIDER",
+      "held": {
+       "held_face": "1000000",
+       "pnl": "-4076.51526839",
+       "carry": "0",
+       "rates": "0",
+       "spread": "-4086.189338481",
+       "convexity": "9.6907345521",
+       "residual": "-0.0166644611",
+       "basis": {
+        "spread_type": "g_spread",
+        "is_carry_cash_only": false
+       }
+      },
+      "no_pnl_reason": null,
+      "position_change": null
+     }
+    ]
+   }
+  },
+  {
+   "name": "coupon_between",
+   "holdings": [
+    {
+     "instrument_id": "COUPON",
+     "close_face": "1000000",
+     "close_dirty_price": "106.47776508388",
+     "face": "1000000",
+     "dirty_price": "103.990928092494",
+     "entitled_cash": "2.5",
+     "close_risk": {
+      "ytm": "0.045",
+      "dv01": "0.08172378676962",
+      "cs01": null,
+      "convexity": "74.55061498032138",
+      "spread": null
+     },
+     "current": {
+      "ytm": "0.045",
+      "spread": null,
+      "rolled_dirty_price": "103.990928092494"
+     }
+    }
+   ],
+   "expected": {
+    "pnl": "131.63008614",
+    "carry": "131.63008614",
+    "rates": "0",
+    "spread": "0",
+    "convexity": "0",
+    "residual": "0",
+    "excluded_count": 0,
+    "unexplained_count": 0,
+    "positions": [
+     {
+      "instrument_id": "COUPON",
+      "held": {
+       "held_face": "1000000",
+       "pnl": "131.63008614",
+       "carry": "131.63008614",
+       "rates": "0",
+       "spread": "0",
+       "convexity": "0",
+       "residual": "0",
+       "basis": {
+        "spread_type": null,
+        "is_carry_cash_only": false
+       }
+      },
+      "no_pnl_reason": null,
+      "position_change": null
+     }
+    ]
+   }
+  },
+  {
+   "name": "spread_type_changed",
+   "holdings": [
+    {
+     "instrument_id": "KIND",
+     "close_face": "1000000",
+     "close_dirty_price": "103.990928092494",
+     "face": "1000000",
+     "dirty_price": "103.583276565655",
+     "entitled_cash": "0",
+     "close_risk": {
+      "ytm": "0.045",
+      "dv01": "0.08172378676962",
+      "cs01": "0.08172378676962",
+      "convexity": "74.55061498032138",
+      "spread": {
+       "type": "z_spread",
+       "bp": "80"
+      }
+     },
+     "current": {
+      "ytm": "0.0455",
+      "spread": {
+       "type": "g_spread",
+       "bp": "47.5"
+      },
+      "rolled_dirty_price": "103.990928092494"
+     }
+    }
+   ],
+   "expected": {
+    "pnl": "-4076.51526839",
+    "carry": "0",
+    "rates": "-4086.189338481",
+    "spread": "0",
+    "convexity": "9.6907345521",
+    "residual": "-0.0166644611",
+    "excluded_count": 0,
+    "unexplained_count": 0,
+    "positions": [
+     {
+      "instrument_id": "KIND",
+      "held": {
+       "held_face": "1000000",
+       "pnl": "-4076.51526839",
+       "carry": "0",
+       "rates": "-4086.189338481",
+       "spread": "0",
+       "convexity": "9.6907345521",
+       "residual": "-0.0166644611",
+       "basis": {
+        "spread_type": null,
+        "is_carry_cash_only": false
+       }
+      },
+      "no_pnl_reason": null,
+      "position_change": null
+     }
+    ]
+   }
+  },
+  {
+   "name": "no_rolled_price",
+   "holdings": [
+    {
+     "instrument_id": "UNROLLED",
+     "close_face": "1000000",
+     "close_dirty_price": "106.47776508388",
+     "face": "1000000",
+     "dirty_price": "103.990928092494",
+     "entitled_cash": "2.5",
+     "close_risk": {
+      "ytm": "0.045",
+      "dv01": "0.08172378676962",
+      "cs01": null,
+      "convexity": "74.55061498032138",
+      "spread": null
+     },
+     "current": {
+      "ytm": "0.045",
+      "spread": null,
+      "rolled_dirty_price": null
+     }
+    }
+   ],
+   "expected": {
+    "pnl": "131.63008614",
+    "carry": "25000",
+    "rates": "0",
+    "spread": "0",
+    "convexity": "0",
+    "residual": "-24868.36991386",
+    "excluded_count": 0,
+    "unexplained_count": 0,
+    "positions": [
+     {
+      "instrument_id": "UNROLLED",
+      "held": {
+       "held_face": "1000000",
+       "pnl": "131.63008614",
+       "carry": "25000",
+       "rates": "0",
+       "spread": "0",
+       "convexity": "0",
+       "residual": "-24868.36991386",
+       "basis": {
+        "spread_type": null,
+        "is_carry_cash_only": true
+       }
+      },
+      "no_pnl_reason": null,
+      "position_change": null
+     }
+    ]
+   }
+  },
+  {
+   "name": "tiny_move",
+   "holdings": [
+    {
+     "instrument_id": "TINY",
+     "close_face": "1000000",
+     "close_dirty_price": "103.990928092494",
+     "face": "1000000",
+     "dirty_price": "103.990928092494",
+     "entitled_cash": "0",
+     "close_risk": {
+      "ytm": "0.045",
+      "dv01": "0.08172378676962",
+      "cs01": null,
+      "convexity": "74.55061498032138",
+      "spread": null
+     },
+     "current": {
+      "ytm": "0.045000000000001",
+      "spread": null,
+      "rolled_dirty_price": "103.990928092494"
+     }
+    }
+   ],
+   "expected": {
+    "pnl": "0",
+    "carry": "0",
+    "rates": "-0.0000000082",
+    "spread": "0",
+    "convexity": "0",
+    "residual": "0.0000000082",
+    "excluded_count": 0,
+    "unexplained_count": 0,
+    "positions": [
+     {
+      "instrument_id": "TINY",
+      "held": {
+       "held_face": "1000000",
+       "pnl": "0",
+       "carry": "0",
+       "rates": "-0.0000000082",
+       "spread": "0",
+       "convexity": "0",
+       "residual": "0.0000000082",
+       "basis": {
+        "spread_type": null,
+        "is_carry_cash_only": false
+       }
+      },
+      "no_pnl_reason": null,
+      "position_change": null
+     }
+    ]
+   }
+  },
+  {
+   "name": "mixed",
+   "holdings": [
+    {
+     "instrument_id": "FRN",
+     "close_face": "1000000",
+     "close_dirty_price": "100.25",
+     "face": "1000000",
+     "dirty_price": "100.5",
+     "entitled_cash": "0",
+     "close_risk": null,
+     "current": null
+    },
+    {
+     "instrument_id": "NO_LEVELS",
+     "close_face": "1000000",
+     "close_dirty_price": "103.990928092494",
+     "face": "1000000",
+     "dirty_price": "103.990928092494",
+     "entitled_cash": "0",
+     "close_risk": {
+      "ytm": "0.045",
+      "dv01": "0.08172378676962",
+      "cs01": null,
+      "convexity": "74.55061498032138",
+      "spread": null
+     },
+     "current": null
+    },
+    {
+     "instrument_id": "GROWN",
+     "close_face": "1000000",
+     "close_dirty_price": "103.990928092494",
+     "face": "1500000",
+     "dirty_price": "103.583276565655",
+     "entitled_cash": "0",
+     "close_risk": {
+      "ytm": "0.045",
+      "dv01": "0.08172378676962",
+      "cs01": null,
+      "convexity": "74.55061498032138",
+      "spread": null
+     },
+     "current": {
+      "ytm": "0.0455",
+      "spread": null,
+      "rolled_dirty_price": "103.990928092494"
+     }
+    },
+    {
+     "instrument_id": "ADDED",
+     "close_face": "0",
+     "close_dirty_price": null,
+     "face": "2000000",
+     "dirty_price": "99.5",
+     "entitled_cash": null,
+     "close_risk": null,
+     "current": null
+    },
+    {
+     "instrument_id": "SOLD",
+     "close_face": "1000000",
+     "close_dirty_price": "101",
+     "face": "0",
+     "dirty_price": "101.5",
+     "entitled_cash": null,
+     "close_risk": null,
+     "current": null
+    },
+    {
+     "instrument_id": "FLIPPED",
+     "close_face": "1000000",
+     "close_dirty_price": "101",
+     "face": "-500000",
+     "dirty_price": "101.5",
+     "entitled_cash": null,
+     "close_risk": null,
+     "current": null
+    },
+    {
+     "instrument_id": "UNVALUED",
+     "close_face": "1000000",
+     "close_dirty_price": "101",
+     "face": "1000000",
+     "dirty_price": null,
+     "entitled_cash": null,
+     "close_risk": null,
+     "current": null
+    }
+   ],
+   "expected": {
+    "pnl": "-1576.51526839",
+    "carry": "0",
+    "rates": "-4086.189338481",
+    "spread": "0",
+    "convexity": "9.6907345521",
+    "residual": "2499.9833355389",
+    "excluded_count": 4,
+    "unexplained_count": 2,
+    "positions": [
+     {
+      "instrument_id": "FRN",
+      "held": {
+       "held_face": "1000000",
+       "pnl": "2500",
+       "carry": "0",
+       "rates": "0",
+       "spread": "0",
+       "convexity": "0",
+       "residual": "2500",
+       "basis": {
+        "unexplained": "no_risk_at_close"
+       }
+      },
+      "no_pnl_reason": null,
+      "position_change": null
+     },
+     {
+      "instrument_id": "NO_LEVELS",
+      "held": {
+       "held_face": "1000000",
+       "pnl": "0",
+       "carry": "0",
+       "rates": "0",
+       "spread": "0",
+       "convexity": "0",
+       "residual": "0",
+       "basis": {
+        "unexplained": "no_levels_now"
+       }
+      },
+      "no_pnl_reason": null,
+      "position_change": null
+     },
+     {
+      "instrument_id": "GROWN",
+      "held": {
+       "held_face": "1000000",
+       "pnl": "-4076.51526839",
+       "carry": "0",
+       "rates": "-4086.189338481",
+       "spread": "0",
+       "convexity": "9.6907345521",
+       "residual": "-0.0166644611",
+       "basis": {
+        "spread_type": null,
+        "is_carry_cash_only": false
+       }
+      },
+      "no_pnl_reason": null,
+      "position_change": {
+       "face": "500000",
+       "value": "517916.382828275"
+      }
+     },
+     {
+      "instrument_id": "ADDED",
+      "held": null,
+      "no_pnl_reason": "added_since_close",
+      "position_change": {
+       "face": "2000000",
+       "value": "1990000"
+      }
+     },
+     {
+      "instrument_id": "SOLD",
+      "held": null,
+      "no_pnl_reason": "removed_since_close",
+      "position_change": {
+       "face": "-1000000",
+       "value": "-1015000"
+      }
+     },
+     {
+      "instrument_id": "FLIPPED",
+      "held": null,
+      "no_pnl_reason": "side_changed",
+      "position_change": {
+       "face": "-1500000",
+       "value": "-1522500"
+      }
+     },
+     {
+      "instrument_id": "UNVALUED",
+      "held": null,
+      "no_pnl_reason": "unvalued_now",
+      "position_change": null
+     }
+    ]
+   }
+  }
+ ]
+}
