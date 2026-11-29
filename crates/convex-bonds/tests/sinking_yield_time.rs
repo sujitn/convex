@@ -55,6 +55,7 @@ fn annual_sinker(face: Decimal) -> SinkingFundBond {
         ),
         sinks,
     )
+    .unwrap()
 }
 
 #[test]
@@ -127,7 +128,8 @@ fn intracoupon_principal_keeps_the_original_coupon_clock() {
             50.0,
             100.0,
         )),
-    );
+    )
+    .unwrap();
     let settlement = date(2025, 12, 31);
     let flows = bond.try_cash_flows(settlement).unwrap();
     let cash = bond
@@ -164,7 +166,8 @@ fn icma_sinker_retains_nominal_periods_and_same_date_components() {
             50.0,
             100.0,
         )),
-    );
+    )
+    .unwrap();
     let settlement = date(2025, 12, 31);
     let flows = bond.try_cash_flows(settlement).unwrap();
     let prepared = bond

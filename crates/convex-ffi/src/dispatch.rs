@@ -632,10 +632,10 @@ fn cashflows_inner(request: serde_json::Value) -> Result<CashflowResponse, Dispa
     let req: CashflowRequest = serde_json::from_value(request)
         .map_err(|e| DispatchError::input(format!("CashflowRequest: {e}")))?;
 
-    let to_entries = |bond: &dyn Bond| -> CashflowResponse {
-        CashflowResponse {
+    let to_entries = |bond: &dyn Bond| -> Result<CashflowResponse, DispatchError> {
+        Ok(CashflowResponse {
             flows: bond
-                .cash_flows(req.settlement)
+                .try_cash_flows(req.settlement)?
                 .into_iter()
                 .map(|cf| CashflowEntry {
                     date: cf.date,
@@ -643,13 +643,13 @@ fn cashflows_inner(request: serde_json::Value) -> Result<CashflowResponse, Dispa
                     kind: cashflow_kind_tag(cf.flow_type).to_string(),
                 })
                 .collect(),
-        }
+        })
     };
 
     match registry::kind_of(req.bond) {
         Some(ObjectKind::Bond(BondKind::FloatingRate)) => missing_frn_fixings(),
-        Some(ObjectKind::Bond(BondKind::ZeroCoupon)) => with_zero(req.bond, |z| to_entries(z)),
-        _ => with_fixed_bond!(req.bond, bond, Ok(to_entries(bond))),
+        Some(ObjectKind::Bond(BondKind::ZeroCoupon)) => with_zero(req.bond, |z| to_entries(z))?,
+        _ => with_fixed_bond!(req.bond, bond, to_entries(bond)),
     }
 }
 

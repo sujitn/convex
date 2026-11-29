@@ -183,6 +183,23 @@ the changes that matter when you upgrade.
   until maturity), and stopped at the contractual maturity (a final coupon paid on the
   next business day was dropped). `SinkingFundSchedule::payment_on`, which only that
   calculation read, is removed.
+- **Breaking: `SinkingFundBond::new` returns `Result<SinkingFundBond, BondContractError>`,**
+  refusing a schedule its checked contract cannot build (sinks out of date order, outside
+  the bond's life, of nothing or over the face), and keeps the contract it built:
+  - `contract()` returns it, in place of `try_contract()`, which built it again on each
+    call, and `contract_terms()`;
+  - `try_cash_flows`, `try_accrued_interest` and `average_life` read it rather than
+    rebuilding it;
+  - `cash_flows` and `accrued_interest` never meet a schedule their contract refuses.
+    They still panic where `try_cash_flows` and `try_accrued_interest` refuse, as for a
+    settlement before the issue date.
+- **Breaking: `SinkingFundBondBuilder` is removed.** It had no options and repeated
+  `SinkingFundBond::new`.
+- **Breaking: the delivery option, acceleration (double-up) and optional sinks are
+  removed** (`AccelerationOption`, `SinkingFundSchedule::with_delivery_option`,
+  `with_double_up`, `with_acceleration`, `as_optional`, `has_delivery_option`,
+  `is_mandatory` and `acceleration`). No model valued them and the contract refused them;
+  every sink is mandatory.
 - **A sinking-fund bond's coupon flows carry the base bond's `year_fraction`,** so the
   asset swap times an ACT/360 or stub coupon by its days rather than 1/f.
 - **`IrregularPeriodHandler` is removed**, from `convex-bonds` and its re-exports in
@@ -326,6 +343,8 @@ the changes that matter when you upgrade.
 
 - **A sinking-fund bond its contract cannot build is refused at `convex_bond_from_json`,**
   such as sinks out of date order or a sink of nothing, with the contract's reason.
+- **The cash flow route refuses where the bond's checked cash flows do,** such as a
+  sinking-fund bond settled before its issue date, rather than panicking.
 - New C export `convex_changes_since(cursor)`: the names and handles whose
   resolution changed after a registry generation, from a 4,096-entry log.
 

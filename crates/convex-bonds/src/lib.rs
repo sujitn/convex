@@ -57,9 +57,9 @@ pub mod prelude {
     pub use crate::conventions::{BondConventions, BondConventionsBuilder};
     pub use crate::error::{BondError, BondResult, IdentifierError};
     pub use crate::instruments::{
-        AccelerationOption, CallableBond, CallableBondBuilder, FixedRateBond, FixedRateBondBuilder,
-        FloatingRateNote, FloatingRateNoteBuilder, SinkingFundBond, SinkingFundBondBuilder,
-        SinkingFundPayment, SinkingFundSchedule, ZeroCouponBond,
+        CallableBond, CallableBondBuilder, FixedRateBond, FixedRateBondBuilder, FloatingRateNote,
+        FloatingRateNoteBuilder, SinkingFundBond, SinkingFundPayment, SinkingFundSchedule,
+        ZeroCouponBond,
     };
     pub use crate::options::{BinomialTree, HullWhite, ModelError, ShortRateModel};
     pub use crate::pricing::{current_yield, current_yield_from_bond, YieldResult, YieldSolver};
@@ -77,7 +77,6 @@ pub mod prelude {
 
 pub use error::{BondError, BondResult};
 pub use instruments::{
-    AccelerationOption, CallableBond, CallableBondBuilder, FixedRateBond, FixedRateBondBuilder,
-    FloatingRateNote, FloatingRateNoteBuilder, SinkingFundBond, SinkingFundBondBuilder,
-    SinkingFundPayment, SinkingFundSchedule,
+    CallableBond, CallableBondBuilder, FixedRateBond, FixedRateBondBuilder, FloatingRateNote,
+    FloatingRateNoteBuilder, SinkingFundBond, SinkingFundPayment, SinkingFundSchedule,
 };

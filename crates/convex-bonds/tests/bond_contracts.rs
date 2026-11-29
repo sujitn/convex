@@ -830,10 +830,10 @@ fn existing_instruments_compose_checked_profiles_sinks_amortization_and_exercise
                 30.0,
                 103.0,
             )),
-    );
+    )
+    .unwrap();
     let cash = sink
-        .try_contract()
-        .unwrap()
+        .contract()
         .fixed_projection(date("2024-07-01"), PaymentDateEntitlement::Exclude)
         .unwrap();
     assert_eq!(cash.principal.len(), 3);
@@ -861,13 +861,12 @@ fn existing_instruments_compose_checked_profiles_sinks_amortization_and_exercise
         .with_amortization(&AmortizationSchedule::new(AmortizationType::PassThrough))
         .is_err());
     for schedule in [
-        SinkingFundSchedule::new().with_delivery_option(),
-        SinkingFundSchedule::new().with_double_up(),
-        SinkingFundSchedule::new().as_optional(),
+        SinkingFundSchedule::new()
+            .with_payment(SinkingFundPayment::new(date("2025-01-01"), 30.0))
+            .with_payment(SinkingFundPayment::new(date("2024-08-10"), 20.0)),
+        SinkingFundSchedule::new().with_payment(SinkingFundPayment::new(date("2024-08-10"), 0.0)),
     ] {
-        assert!(SinkingFundBond::new(fixed.clone(), schedule)
-            .try_contract()
-            .is_err());
+        assert!(SinkingFundBond::new(fixed.clone(), schedule).is_err());
     }
     let callable = CallableBond::new(
         fixed.clone(),

@@ -160,7 +160,7 @@ mod tests {
             .unwrap();
         let schedule = SinkingFundSchedule::new()
             .with_payment(SinkingFundPayment::new(day(2028, 5, 15), 25.0));
-        let sinker = SinkingFundBond::new(base, schedule);
+        let sinker = SinkingFundBond::new(base, schedule).unwrap();
         let fractions: Vec<f64> = sinker
             .try_cash_flows(day(2025, 8, 1))
             .unwrap()

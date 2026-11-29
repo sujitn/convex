@@ -15,7 +15,7 @@ use convex_analytics::bond_quote::{
 };
 use convex_analytics::risk::STANDARD_KEY_RATE_TENORS;
 use convex_analytics::spreads::GovernmentCurve;
-use convex_bonds::contracts::{AverageLife, BondContract};
+use convex_bonds::contracts::AverageLife;
 use convex_bonds::instruments::{SinkingFundBond, SinkingFundPayment, SinkingFundSchedule};
 #[cfg(test)]
 use convex_bonds::prelude::Bond;
@@ -201,11 +201,8 @@ pub struct GSpreadSet {
 pub(crate) enum FixedCashBond {
     /// A fixed bullet.
     Bullet(FixedRateBond),
-    /// A sinking-fund bond, with its contract built once for its factor and average life.
-    Sinker {
-        bond: SinkingFundBond,
-        contract: Box<BondContract>,
-    },
+    /// A sinking-fund bond, its contract built once for its factor and average life.
+    Sinker(SinkingFundBond),
 }
 
 /// `$body` with `$bond` bound to whichever bond `$fixed` holds, for the pure crates'
@@ -214,7 +211,7 @@ macro_rules! with_fixed_cash {
     ($fixed:expr, $bond:ident => $body:expr) => {
         match $fixed {
             $crate::pricing_router::FixedCashBond::Bullet($bond) => $body,
-            $crate::pricing_router::FixedCashBond::Sinker { bond: $bond, .. } => $body,
+            $crate::pricing_router::FixedCashBond::Sinker($bond) => $body,
         }
     };
 }
@@ -225,9 +222,10 @@ impl FixedCashBond {
     /// outstanding after any sink on that date. None for a bullet. A settlement on or after
     /// the final redemption, with nothing outstanding, is refused.
     pub(crate) fn factor(&self, settlement: Date) -> Result<Option<Decimal>, EngineError> {
-        let Self::Sinker { contract, .. } = self else {
+        let Self::Sinker(bond) = self else {
             return Ok(None);
         };
+        let contract = bond.contract();
         let outstanding = contract
             .outstanding_principal(settlement, convex_core::cashflows::BoundarySide::After)
             .map_err(pricing_error)?;
@@ -249,7 +247,7 @@ impl FixedCashBond {
                 .contract_terms()
                 .and_then(|terms| terms.build())
                 .and_then(|contract| contract.average_life(settlement)),
-            Self::Sinker { contract, .. } => contract.average_life(settlement),
+            Self::Sinker(bond) => bond.average_life(settlement),
         }
         .map_err(pricing_error)
     }
@@ -344,9 +342,8 @@ impl PricingRouter {
         ref_data: &BondReferenceData,
     ) -> Result<FixedCashBond, EngineError> {
         if is_mandatory_sinker(ref_data) {
-            let bond = self.to_sinking_fund_bond(ref_data)?;
-            let contract = Box::new(bond.try_contract().map_err(pricing_error)?);
-            Ok(FixedCashBond::Sinker { bond, contract })
+            self.to_sinking_fund_bond(ref_data)
+                .map(FixedCashBond::Sinker)
         } else {
             self.to_fixed_rate_bond(ref_data).map(FixedCashBond::Bullet)
         }
@@ -378,10 +375,11 @@ impl PricingRouter {
                 ))
             })
             .collect::<Result<Vec<_>, EngineError>>()?;
-        Ok(SinkingFundBond::new(
+        SinkingFundBond::new(
             self.to_fixed_rate_bond(ref_data)?,
             SinkingFundSchedule::from_payments(payments),
-        ))
+        )
+        .map_err(pricing_error)
     }
 
     /// Convert a zero coupon bond's reference data, refusing coupon or adjusted-payment

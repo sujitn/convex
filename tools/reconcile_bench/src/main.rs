@@ -809,7 +809,7 @@ fn build_sinker(inst: &Instrument) -> Result<SinkingFundBond> {
         let d = parse_date(&e.date)?;
         schedule = schedule.with_payment(SinkingFundPayment::with_price(d, e.amount_pct, e.price));
     }
-    Ok(SinkingFundBond::new(base, schedule))
+    SinkingFundBond::new(base, schedule).with_context(|| format!("building sinker {}", inst.id))
 }
 
 fn build_bond(inst: &Instrument) -> Result<FixedRateBond> {
