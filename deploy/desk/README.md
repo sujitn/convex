@@ -11,6 +11,8 @@ From the repository root, with the repository's Rust toolchain, Node and Python 
 python3 deploy/desk/demo.py            # then open http://127.0.0.1:8080/desk/
 ```
 
+On Windows, run `python deploy\desk\demo.py`.
+
 Options: `--port`, `--work DIR` (default `target/desk-demo`, emptied at each launch; one
 holding the repository or the binaries is refused),
 `--debug` (a debug build, quicker to build and slower to run), `--no-build` (the binaries

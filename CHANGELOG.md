@@ -378,6 +378,9 @@ the changes that matter when you upgrade.
 
 ### convex-server
 
+- **The desk demo runs on Windows.** Its server settings name the database and the desk
+  app with forward slashes (a backslash path was a bad TOML escape, so the server refused
+  them), and its build finds `npm` as `npm.cmd`.
 - **The desk demo waits on runtime health** until every bond is valued, and only then
   reads the results to name any that are not.
 - **The desk demo** (`deploy/desk/demo.py`): one command builds and runs the server live
