@@ -1870,7 +1870,7 @@ fn floating_measures(
             "cs01_mid" => MeasureValue::ModelPrice(ModelPricePer100::new(finite(
                 valued.margin_cs01.clone()?,
             )?)),
-            // The CS01 per basis point over the dirty price: years.
+            // The CS01 times 10,000 over the dirty price: years.
             "spread_duration_mid" => MeasureValue::ModelYears(ModelYears::new(finite(
                 valued.margin_cs01.clone()? * 1e4 / valued.dirty,
             )?)),

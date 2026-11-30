@@ -320,7 +320,7 @@ observed clean mid, discounted on the configuration's collateral discount curve.
 | `dirty_price_mid`, `accrued_interest` | Finite model price per 100, from known and forecast fixings |
 | `discount_margin_mid` | Finite model basis points over the frozen projection |
 | `cs01_mid` | Finite model loss per 100 for a basis point up in the margin, holding the projection: the library's `QuoteRisk` at the margin, a central 1bp difference checked against the half step |
-| `spread_duration_mid` | Finite model years: the CS01 per basis point over the dirty price |
+| `spread_duration_mid` | Finite model years: the CS01 times 10,000 over the dirty price |
 
 The margin's risk is a second library call on the same inputs. It is the note's credit
 risk, as a Z-spread's CS01 is a fixed bond's; the note publishes no DV01, which would need

@@ -727,9 +727,9 @@ by its own model, `convex-floating-dm-v1`, in Live and at request time.
 - It publishes `clean_price_mid`, `dirty_price_mid`, `accrued_interest` and
   `discount_margin_mid`, which is the margin as quoted, and the margin's `cs01_mid` and
   `spread_duration_mid` (loss per 100 for a basis point up in the margin, holding the
-  projection, and that over the dirty price). It publishes no DV01, so a book's DV01 limit
-  on it reads `unknown` and its CS01 limit reads it. It reads the discount and projection
-  curves and the note's fixings, as from a price.
+  projection, and that times 10,000 over the dirty price, in years). It publishes no DV01,
+  so a book's DV01 limit on it reads `unknown` and its CS01 limit reads it. It reads the
+  discount and projection curves and the note's fixings, as from a price.
 - A margin is from -2,000 to 5,000 basis points, inside the margin solver's domain, so
   the price at any margin solves back to it.
 - `GET /api/v1/quotes/:id` takes `level` (basis points of margin) or `market_price`. Its

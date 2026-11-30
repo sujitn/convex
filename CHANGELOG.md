@@ -415,8 +415,8 @@ the changes that matter when you upgrade.
   A close records each position's risk in the level it is quoted on: `risk` is
   `{"kind": "yield", "yield_type": "to_maturity" | "to_worst", "yield_mid", …}`,
   `{"kind": "discount_margin", "discount_margin_mid", "cs01_mid"}` or
-  `{"kind": "unpublished"}`. A close stored in the earlier shape no longer reads, so its
-  book has no P&L until it closes again. A callable or perpetual splits on its yield to
+  `{"kind": "unpublished"}`. A database holding a close stored in the earlier shape is
+  replaced: such a close no longer reads. A callable or perpetual splits on its yield to
   worst; a note's spread part is its margin's move by its CS01 (`spread_type`
   `discount_margin`), with no rates part. Across a settlement roll only a yield to
   maturity has a rolled price. A book's DV01 and duration limits now read its workout
