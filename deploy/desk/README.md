@@ -18,7 +18,7 @@ holding the repository or the binaries is refused),
 `--debug` (a debug build, quicker to build and slower to run), `--no-build` (the binaries
 and desk app already built) and `--rfq-rate` (client requests a second, default 0.2).
 Ctrl-C stops everything, and so does any of its processes stopping. A run stops after 23
-hours, since the seed's curves are fresh for a day: launch again for a new one. It refuses
+hours, since the runtime settles on the launch's date: launch again for a new one. It refuses
 a port already in use. Each process logs to the work directory's `logs/`.
 
 ## What it runs
@@ -43,10 +43,11 @@ a port already in use. Each process logs to the work directory's `logs/`.
    street-convention price, so a wrong convention fails the launch.
 3. **The server** in the demo profile, serving the desk app, with the desk's levels on
    source `desk`.
-4. **The feed** (`convex-feed-sim`): once a second it moves Treasury yields and credit
-   spreads together, posts each priced bond's mid, shifts each desk mark by the same
-   moves (a trader's own mark is kept and moves with the market), and publishes each
-   SOFR fixing when it falls due.
+4. **The feed** (`convex-feed-sim`): once a second it moves credit spreads, and every
+   10 seconds Treasury yields with the discount and SOFR curves, each curve posted as a
+   new revision shifted by the same move. It posts each priced bond's mid, shifts each
+   desk mark by the same moves (a trader's own mark is kept and moves with the market),
+   and publishes each SOFR fixing when it falls due.
 5. **Once every bond is valued**, each book's limits (market value, DV01, CS01, a key
    rate, issuer and rating concentration, face) and a close of each book, so P&L starts
    at zero.
@@ -60,9 +61,14 @@ a port already in use. Each process logs to the work directory's `logs/`.
 - **RFQ blotter** (`/desk/rfqs`): requests arriving with a price off the desk's levels and
   a check against the book's limits. `S` sends, `A` adjusts, `P` passes. A done trade
   changes the book.
-- **Books** (`/desk/books`): each book's risk, P&L since the close and limits, live. The
-  high yield book has no DV01 or CS01: its callables and perpetuals are valued to their
-  workouts, and its floaters by margin, which publish no curve risk.
+- **Books** (`/desk/books`): each book's risk, P&L since the close and limits, live, and
+  the selected book's P&L split into carry, rates, spread, convexity and a residual. The
+  close and the server settle on the same date, so carry is zero until a roll. The curves
+  move with Treasury yields, so a Treasury's P&L is mostly rates and a credit bond's
+  splits between rates and spread. The high
+  yield book has no DV01 or CS01: its callables and perpetuals are valued to their
+  workouts, and its floaters by margin, which publish no curve risk, so their P&L is all
+  residual.
 
 ## Not covered
 

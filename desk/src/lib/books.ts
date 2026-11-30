@@ -1,4 +1,4 @@
-import { codeWords } from './format'
+import { codeWords, formatSignedAmount } from './format'
 import type { LimitStatus, UnknownReason } from './limits'
 import { bookTopicSubscription, followTopic, type TopicHandlers } from './stream'
 
@@ -69,6 +69,45 @@ export type NoPnlReason =
   | 'unvalued_now'
   | 'cash_not_projected'
 
+/** A P&L's parts, each an amount in the book's currency; they add to the P&L exactly. */
+export interface PnlParts {
+  carry: string
+  rates: string
+  spread: string
+  convexity: string
+  residual: string
+}
+
+export type PnlPart = keyof PnlParts
+
+/** The parts in the order they add up, as the screen heads them, and what each is. */
+export const PNL_PARTS: readonly { part: PnlPart; heading: string; description: string }[] = [
+  { part: 'carry', heading: 'Carry', description: "The cash entitled since the close, and the price's change from time alone on the close's yield" },
+  { part: 'rates', heading: 'Rates', description: "Minus the close's DV01 times the yield's move in bp, less the spread part" },
+  { part: 'spread', heading: 'Spread', description: "Minus the close's CS01 times a Z-spread's move in bp, or its DV01 times a G-spread's" },
+  { part: 'convexity', heading: 'Convexity', description: "Half the close's convexity times the dirty value times the yield's move squared" },
+  { part: 'residual', heading: 'Residual', description: 'The P&L less the four: cross and higher-order terms, and what the risk does not see' },
+]
+
+/** Why a position's P&L is all residual. */
+export type UnexplainedReason = 'no_risk_at_close' | 'no_levels_now'
+
+/** The spread a spread part reads. */
+export type ExplainedSpread = 'z_spread' | 'g_spread'
+
+/** How a position's P&L was split: by the close's risk, or not at all. */
+export type PositionExplain = PnlParts &
+  (
+    | { basis: 'risk'; spread_type?: ExplainedSpread; is_carry_cash_only: boolean }
+    | { basis: 'unexplained'; reason: UnexplainedReason }
+  )
+
+/** A face added or removed since the close, and its value at the dirty price now when there is one. */
+export interface PositionChange {
+  face: string
+  value?: string
+}
+
 /** A position held at the close or now, as `GET .../pnl` lists it. */
 export interface PositionPnl {
   instrument_id: string
@@ -80,6 +119,8 @@ export interface PositionPnl {
   pnl?: string
   entitled_cash?: string
   no_pnl?: NoPnlReason
+  explain?: PositionExplain
+  position_change?: PositionChange
 }
 
 /** P&L since the latest close, by position, as `GET .../pnl` answers. */
@@ -89,8 +130,12 @@ export interface BookPnlDetail {
   pnl: string
   entitled_cash: string
   excluded_count: number
+  explain: BookExplain
   positions: PositionPnl[]
 }
+
+/** A book's parts, each its positions' summed and its residual its P&L less them, and how many of its positions are all residual. */
+export type BookExplain = PnlParts & { unexplained_count: number }
 
 /** A close as `POST .../close` answers; only what the screen reports is read. */
 export interface BookClose {
@@ -153,6 +198,60 @@ export function followBooks(token: string | null, bookIds: readonly string[], ha
 /** Why a book has no P&L, in a line. */
 export function noBookPnlText(reason: NoBookPnlReason): string {
   return reason === 'no_close' ? 'no close yet' : codeWords(reason)
+}
+
+/** Why a position's P&L is all residual, in a line. */
+const UNEXPLAINED_TEXT: Record<UnexplainedReason, string> = {
+  no_risk_at_close: 'all residual: the close recorded no risk for it',
+  no_levels_now: 'all residual: it has no yield to maturity now',
+}
+
+/** What a spread part reads, by the spread that moved. */
+const SPREAD_NOTE: Record<ExplainedSpread, string> = {
+  z_spread: "the Z-spread's move times the close's CS01",
+  g_spread: "the G-spread's move times the close's DV01",
+}
+
+/** A part as a cell shows it: its amount, what it reads beyond its column, and what it lacks. */
+export interface ShownPart {
+  amount: string
+  /** The spread a spread part moved by. */
+  note?: string
+  /** Carry without a price on the close's yield, or a P&L, or positions, all residual. */
+  caveat?: string
+}
+
+/** A position's part as its cell shows it; null for a part of a P&L that was not split, which is all residual. */
+export function positionPart(explain: PositionExplain, part: PnlPart): ShownPart | null {
+  const amount = explain[part]
+  if (explain.basis === 'unexplained') return part === 'residual' ? { amount, caveat: UNEXPLAINED_TEXT[explain.reason] } : null
+  if (part === 'carry' && explain.is_carry_cash_only) {
+    return { amount, caveat: "the cash alone: no price at now's settlement on the close's yield" }
+  }
+  if (part !== 'spread') return { amount }
+  const note = explain.spread_type ? SPREAD_NOTE[explain.spread_type] : "no spread quoted at the close and now: the yield's move is all rates"
+  return { amount, note }
+}
+
+/** A book's part as its Total cell shows it: the residual says how many positions are all residual. */
+export function bookPart(explain: BookExplain, part: PnlPart): ShownPart {
+  const amount = explain[part]
+  const count = explain.unexplained_count
+  return part === 'residual' && count > 0 ? { amount, caveat: `with ${count} position${count === 1 ? '' : 's'} all residual` } : { amount }
+}
+
+/** A face added or removed since the close as its cell shows it: its value now signed, or its face when it has none, and its hover. */
+export interface ShownChange {
+  text: string
+  note: string
+}
+
+/** A position's change since the close as its cell shows it. */
+export function positionChangeCell(change: PositionChange): ShownChange {
+  const face = `face ${formatSignedAmount(change.face)}`
+  return change.value === undefined
+    ? { text: face, note: `${face}, with no dirty price now` }
+    : { text: formatSignedAmount(change.value), note: `${face} at the dirty price now; in no total` }
 }
 
 /** A close as the screen reports it once taken. */

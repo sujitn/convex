@@ -101,6 +101,12 @@ the changes that matter when you upgrade.
 
 ### Web apps
 
+- **The book screen explains the P&L since the close.** Each position's P&L is split into
+  carry, rates, spread, convexity and a residual, and the Total row shows the book's. Hover
+  a part for its exact amount and what it is: the spread that moved, carry that is the
+  cash alone, or why a P&L is all residual. A face added or removed since the close shows
+  its value at the dirty price now, in no total. An amount that rounds to zero shows as
+  `0`, not `-0`, and is coloured neither way.
 - **The pricing sheet shows a Treasury's DV01 as a decimal.** Its unit is per 100 like a
   price, so a row quoted in 32nds showed it in 32nds too; only the price is now.
 - **The admin runtime panel** shows how many configured instruments are valued.
@@ -380,6 +386,12 @@ the changes that matter when you upgrade.
 
 ### convex-server
 
+- **The desk demo's curves move with rates.** Every 10 seconds the feed moves Treasury
+  yields and posts a new revision of the discount and SOFR curves, shifted in parallel by
+  the same move; credit still moves each second. A bond's Z-spread now moves with credit
+  rather than taking the whole yield move, so the book screen's P&L splits into rates and
+  spread. A run still stops after 23 hours, now because the runtime settles on the
+  launch's date.
 - **The desk demo runs on Windows.** Its server settings name the database and the desk
   app with forward slashes (a backslash path was a bad TOML escape, so the server refused
   them), and its build finds `npm` as `npm.cmd`.

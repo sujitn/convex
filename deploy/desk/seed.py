@@ -10,7 +10,7 @@ curves and the fixings. `generate` writes, into a work directory:
                   and client tiers, settling on the launch's settlement date
   fixtures.json   one activation fixture: a quote for every bond and the value each must
   events.jsonl    give exactly; and its events as the replay file
-  feed.json       the feed's instruments, opening prices, sensitivities and fixings
+  feed.json       the feed's instruments, opening prices, sensitivities, curves and fixings
 
 and returns what the launcher sets up once the server runs: the desk's opening marks and
 the bonds the RFQ simulator trades.
@@ -617,14 +617,16 @@ def opening_events(universe: Universe, now: datetime) -> list:
             for q in universe.quotes]
 
 
-def feed_plan(universe: Universe, last_fixing: str) -> dict:
-    """The feed's priced bonds, the desk's marked ones, and the index whose fixings it publishes."""
+def feed_plan(universe: Universe, curves: list, last_fixing: str) -> dict:
+    """The feed's priced bonds, the desk's marked ones, the curves it moves with rates, and the
+    index whose fixings it publishes."""
     return {
         'source': FEED_SOURCE, 'level_source': LEVEL_SOURCE,
         'prices': [{'instrument_id': q.instrument_id, 'price': q.value, 'modified_duration': q.modified_duration,
                     'credit_beta': q.credit_beta} for q in universe.quotes if q.source == FEED_SOURCE],
         'levels': [{'instrument_id': q.instrument_id, 'field': q.field, 'credit_beta': q.credit_beta}
                    for q in universe.quotes if q.source == LEVEL_SOURCE],
+        'curves': curves,
         'fixings': {'index_id': INDEX_ID, 'source': FIXING_SOURCE, 'rate': str(SOFR), 'last_observation': last_fixing,
                     'publication_lag_business_days': FIXING_LAG_DAYS, 'publication_hour_utc': FIXING_HOUR_UTC},
     }
@@ -663,7 +665,7 @@ def generate(work: Path, now: datetime | None = None) -> Launch:
     fixtures = [{'id': 'demo-opening-quotes', 'as_of': cutoff, 'known_at': cutoff, 'events': events,
                  'expected': [{'instrument_id': q.instrument_id, 'measure': q.expected_measure, 'value': float(q.expected_value),
                                'tolerance': 1e-8} for q in universe.quotes]}]
-    feed = feed_plan(universe, max(f['key']['observation_date'] for f in fixings))
+    feed = feed_plan(universe, curves, max(f['key']['observation_date'] for f in fixings))
 
     work.mkdir(parents=True, exist_ok=True)
     for name, content in [('seed.json', seed), ('selection.json', selection), ('fixtures.json', fixtures), ('feed.json', feed)]:

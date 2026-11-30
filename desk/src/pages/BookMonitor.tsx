@@ -9,13 +9,19 @@ import {
   followBooks,
   holdLater,
   MAX_SUMMARY_BOOKS,
+  bookPart,
   noBookPnlText,
+  PNL_PARTS,
+  positionChangeCell,
+  positionPart,
   summariesOn,
   withSummaries,
   type BookClose,
   type BookPnlDetail,
   type BookSummary,
+  type PositionPnl,
   type RiskMeasure,
+  type ShownPart,
 } from '../lib/books'
 import { useServerNow } from '../lib/clock'
 import { failureNotice } from '../lib/failure'
@@ -190,6 +196,8 @@ const BOOK_COLUMNS: Column[] = [
   { heading: 'Evaluated', isNumeric: true },
 ]
 
+const NUMBER_CELL = 'px-2 py-0.5 text-right font-mono tabular-nums'
+
 /** A risk measure in a cell: its value, or `unknown` with why on hover. */
 function MeasureCell({ measure, format }: { measure: RiskMeasure; format: (value: string) => string }) {
   if (measure.status === 'unknown') {
@@ -199,18 +207,37 @@ function MeasureCell({ measure, format }: { measure: RiskMeasure; format: (value
       </td>
     )
   }
-  return <td className="px-2 py-0.5 text-right font-mono tabular-nums text-slate-200">{format(measure.value)}</td>
+  return <td className={`${NUMBER_CELL} text-slate-200`}>{format(measure.value)}</td>
 }
 
-/** A P&L amount's colour: green when made, red when lost. */
-function pnlTone(value: string): string {
-  const amount = Number(value)
-  return amount > 0 ? 'text-emerald-400' : amount < 0 ? 'text-red-400' : 'text-slate-300'
+/** A P&L amount's colour by its whole units as shown: green when made, red when lost. */
+function pnlTone(text: string): string {
+  return text === '0' ? 'text-slate-300' : text.startsWith('-') ? 'text-red-400' : 'text-emerald-400'
+}
+
+/**
+ * A P&L amount in whole units, coloured; on hover its exact amount, what its column holds,
+ * what it reads beyond that and what it lacks. A caveat marks it `*`.
+ */
+function PnlCell({ amount, description, note, caveat }: ShownPart & { description?: string }) {
+  const text = formatAmount(amount)
+  const title = [amount, description, note, caveat].filter((line) => line !== undefined).join('\n')
+  return (
+    <td className={`${NUMBER_CELL} ${pnlTone(text)}`} title={title}>
+      {text}
+      {caveat !== undefined && <span className="text-amber-300">*</span>}
+    </td>
+  )
+}
+
+/** A muted cell: why there is no value, or nothing to show. */
+function EmptyCell({ children = '—' }: { children?: string }) {
+  return <td className="px-2 py-0.5 text-right text-slate-500">{children}</td>
 }
 
 /** How long ago the summary was evaluated, on the server's clock. */
 function AgeCell({ at }: { at: string }) {
-  return <td className="px-2 py-0.5 text-right font-mono tabular-nums text-slate-400">{formatAge(at, useServerNow())}</td>
+  return <td className={`${NUMBER_CELL} text-slate-400`}>{formatAge(at, useServerNow())}</td>
 }
 
 const BookRow = memo(function BookRow({
@@ -255,15 +282,13 @@ const BookRow = memo(function BookRow({
         </>
       )}
       {pnl.status === 'measured' ? (
-        <td
-          className={`px-2 py-0.5 text-right font-mono tabular-nums ${pnlTone(pnl.pnl)}`}
-          title={`of which entitled cash ${formatAmount(pnl.entitled_cash)}${pnl.excluded_count > 0 ? `; ${pnl.excluded_count} positions without P&L` : ''}`}
-        >
-          {formatAmount(pnl.pnl)}
-          {pnl.excluded_count > 0 && <span className="text-amber-300">*</span>}
-        </td>
+        <PnlCell
+          amount={pnl.pnl}
+          note={`of which entitled cash ${formatAmount(pnl.entitled_cash)}`}
+          caveat={pnl.excluded_count > 0 ? `${pnl.excluded_count} positions without P&L` : undefined}
+        />
       ) : (
-        <td className="px-2 py-0.5 text-right text-slate-500">{noBookPnlText(pnl.reason)}</td>
+        <EmptyCell>{noBookPnlText(pnl.reason)}</EmptyCell>
       )}
       <td className="px-2 py-0.5 text-slate-400">{pnl.status === 'measured' ? pnl.close_date : '—'}</td>
       <td className={`px-2 py-0.5 ${worst ? LIMIT_TONE[worst] : 'text-slate-500'}`}>{countsSummary(counts)}</td>
@@ -381,10 +406,10 @@ function LimitTable({ bookId, summary }: { bookId: string; summary: BookSummary 
                   {evaluation ? measureLabel(evaluation.measure) : '…'}
                   {evaluation?.member && <span className="text-slate-500"> {evaluation.member}</span>}
                 </td>
-                <td className="px-2 py-0.5 text-right font-mono tabular-nums text-slate-400">
+                <td className={`${NUMBER_CELL} text-slate-400`}>
                   {evaluation ? boundsLabel(evaluation) : ''}
                 </td>
-                <td className="px-2 py-0.5 text-right font-mono tabular-nums text-slate-200">
+                <td className={`${NUMBER_CELL} text-slate-200`}>
                   {limit.value === undefined ? '—' : evaluation ? formatLimitValue(evaluation.measure, limit.value) : limit.value}
                 </td>
                 <td className="px-2 py-0.5">
@@ -455,40 +480,65 @@ const POSITION_COLUMNS: Column[] = [
   { heading: 'Face', isNumeric: true },
   { heading: 'Dirty', isNumeric: true },
   { heading: 'Held through', isNumeric: true },
-  { heading: 'Cash', isNumeric: true },
+  { heading: 'Cash', isNumeric: true, title: 'The cash entitled since the close: in the P&L, and in its carry' },
   { heading: 'P&L', isNumeric: true },
+  ...PNL_PARTS.map(({ heading, description }) => ({ heading, isNumeric: true, title: description })),
+  { heading: 'Change', isNumeric: true, title: 'A face added or removed since the close, at the dirty price now; in no total' },
 ]
 
-/** Each position held at the close or now, with its P&L or why it has none, and the total. */
+/** One position: its sizes and prices, its P&L split into its parts or why it has none, and a face changed since the close. */
+const PositionRow = memo(function PositionRow({ position }: { position: PositionPnl }) {
+  const { explain, position_change: change } = position
+  const changeCell = change && positionChangeCell(change)
+  return (
+    <tr className="border-t border-slate-800">
+      <td className="px-2 py-0.5 font-mono text-slate-200">{position.instrument_id}</td>
+      <td className={`${NUMBER_CELL} text-slate-400`}>{formatAmount(position.close_face)}</td>
+      <td className={`${NUMBER_CELL} text-slate-400`}>{position.close_dirty_price ? formatPrice(position.close_dirty_price) : '—'}</td>
+      <td className={`${NUMBER_CELL} text-slate-200`}>{formatAmount(position.face)}</td>
+      <td className={`${NUMBER_CELL} text-slate-200`}>{position.dirty_price ? formatPrice(position.dirty_price) : '—'}</td>
+      <td className={`${NUMBER_CELL} text-slate-400`}>{position.held_face ? formatAmount(position.held_face) : '—'}</td>
+      <td className={`${NUMBER_CELL} text-slate-400`}>{position.entitled_cash ? formatAmount(position.entitled_cash) : '—'}</td>
+      {position.pnl !== undefined ? (
+        <PnlCell amount={position.pnl} />
+      ) : (
+        <EmptyCell>{position.no_pnl && codeWords(position.no_pnl)}</EmptyCell>
+      )}
+      {PNL_PARTS.map(({ part, description }) => {
+        const shownPart = explain && positionPart(explain, part)
+        return shownPart ? <PnlCell key={part} description={description} {...shownPart} /> : <EmptyCell key={part} />
+      })}
+      {changeCell ? (
+        <td className={`${NUMBER_CELL} text-slate-300`} title={changeCell.note}>
+          {changeCell.text}
+        </td>
+      ) : (
+        <EmptyCell />
+      )}
+    </tr>
+  )
+})
+
+/** Each position held at the close or now, with its P&L split into its parts or why it has none, and the book's total and parts. */
 const PositionTable = memo(function PositionTable({ detail }: { detail: BookPnlDetail }) {
-  const cell = 'px-2 py-0.5 text-right font-mono tabular-nums'
   return (
     <table className="w-full border-collapse text-xs">
       <TableHead columns={POSITION_COLUMNS} />
       <tbody>
         {detail.positions.map((position) => (
-          <tr key={position.instrument_id} className="border-t border-slate-800">
-            <td className="px-2 py-0.5 font-mono text-slate-200">{position.instrument_id}</td>
-            <td className={`${cell} text-slate-400`}>{formatAmount(position.close_face)}</td>
-            <td className={`${cell} text-slate-400`}>{position.close_dirty_price ? formatPrice(position.close_dirty_price) : '—'}</td>
-            <td className={`${cell} text-slate-200`}>{formatAmount(position.face)}</td>
-            <td className={`${cell} text-slate-200`}>{position.dirty_price ? formatPrice(position.dirty_price) : '—'}</td>
-            <td className={`${cell} text-slate-400`}>{position.held_face ? formatAmount(position.held_face) : '—'}</td>
-            <td className={`${cell} text-slate-400`}>{position.entitled_cash ? formatAmount(position.entitled_cash) : '—'}</td>
-            {position.pnl !== undefined ? (
-              <td className={`${cell} ${pnlTone(position.pnl)}`}>{formatAmount(position.pnl)}</td>
-            ) : (
-              <td className="px-2 py-0.5 text-right text-slate-500">{position.no_pnl ? codeWords(position.no_pnl) : '—'}</td>
-            )}
-          </tr>
+          <PositionRow key={position.instrument_id} position={position} />
         ))}
         <tr className="border-t border-slate-700 font-medium">
           <td className="px-2 py-0.5 text-slate-300">Total</td>
           <td colSpan={5} className="px-2 py-0.5 text-right text-slate-500">
             {detail.excluded_count > 0 && `${detail.excluded_count} positions without P&L left out`}
           </td>
-          <td className={`${cell} text-slate-300`}>{formatAmount(detail.entitled_cash)}</td>
-          <td className={`${cell} ${pnlTone(detail.pnl)}`}>{formatAmount(detail.pnl)}</td>
+          <td className={`${NUMBER_CELL} text-slate-300`}>{formatAmount(detail.entitled_cash)}</td>
+          <PnlCell amount={detail.pnl} />
+          {PNL_PARTS.map(({ part, description }) => (
+            <PnlCell key={part} description={description} {...bookPart(detail.explain, part)} />
+          ))}
+          <td />
         </tr>
       </tbody>
     </table>
