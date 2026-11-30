@@ -126,18 +126,10 @@ pub(crate) struct FloatingValuation {
     pub accrued: f64,
     /// Unrounded basis points over the frozen projection, discounted on the collateral curve.
     pub discount_margin_bps: f64,
-    /// The margin's risk at the margin; `None` when the library refuses it.
-    pub margin_risk: Option<MarginRisk>,
-}
-
-/// A floating rate note's risk in its discount margin, per 100 face, holding the frozen
-/// projection: the margin is to a floater what a Z-spread is to a fixed bond.
-#[derive(Debug, Clone, Copy)]
-pub(crate) struct MarginRisk {
-    /// Loss per 100 face for a basis point up in the margin.
-    pub cs01: f64,
-    /// The CS01 per basis point over the dirty price: years.
-    pub spread_duration: f64,
+    /// Loss per 100 face for a basis point up in the margin, holding the frozen projection:
+    /// the margin is to a floater what a Z-spread is to a fixed bond. Why there is none:
+    /// the library refused it, or it was not asked for.
+    pub margin_cs01: Result<f64, Failure>,
 }
 
 impl FloatingNote {
@@ -434,8 +426,9 @@ fn calendars(
 
 /// Value one floating rate note at `quote`: from a clean price, the discount margin over
 /// `projection`, discounted on the collateral curve `discount`, that reprices it; from a
-/// discount margin, the price at that margin over the same curves. The margin's risk is the
-/// library's quote risk at the margin, one more call on the same inputs, in `snapshot_id`.
+/// discount margin, the price at that margin over the same curves. When
+/// `is_margin_risk_requested`, the margin's CS01 is the library's quote risk at the margin,
+/// one more call on the same inputs, in `snapshot_id`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn value_floating(
     snapshot_id: &SnapshotId,
@@ -448,6 +441,7 @@ pub(crate) fn value_floating(
     known_at: UtcTimestamp,
     fixings: &[SnapshotFixing],
     quote: FloatingQuote,
+    is_margin_risk_requested: bool,
 ) -> Result<FloatingValuation, Failure> {
     let invalid = |reason: &str| failure(ErrorCode::InvalidInput, reason);
     let at_margin = |decimal_spread| BondMethod::DiscountSpread {
@@ -466,7 +460,7 @@ pub(crate) fn value_floating(
             method: at_margin(to_f64(margin, "discount margin")? * 1e-4),
         },
     };
-    let observations: Vec<_> = fixings
+    let observations = fixings
         .iter()
         .filter_map(|selected| selected.fixing.as_ref())
         .filter(|f| f.key.index_id == note.index_id && f.key.source == note.fixing_source)
@@ -476,41 +470,37 @@ pub(crate) fn value_floating(
     if note.index.pin != note.payment.pin {
         calendars.push(note.index.clone());
     }
-    let publications = note.requirements(settlement)?;
-    let solve = |action| {
-        execute(&LibraryRequest {
-            schema_version: LIBRARY_SCHEMA_VERSION,
-            inputs: LibraryInputs {
-                calendars: calendars.clone(),
-                helper_calendars: vec![],
-                curves: recipes.to_vec(),
-                calibration: None,
-                fixings: observations.clone(),
-                publications: publications.clone(),
-            },
-            operation: LibraryOperation::Bond {
-                bond: Box::new(BondInput {
-                    terms: note.terms.clone(),
-                    calendars: note.pins.clone(),
-                }),
-                context: BondProjectionContext {
-                    settlement,
-                    on_payment: PaymentDateEntitlement::Exclude,
-                    fixing: FixingContext {
-                        valuation_date,
-                        known_at,
-                        unpublished: UnpublishedFixingPolicy::Forecast,
-                        final_only: true,
-                    },
-                    overnight_accrual_cutoffs: vec![],
+    let mut request = LibraryRequest {
+        schema_version: LIBRARY_SCHEMA_VERSION,
+        inputs: LibraryInputs {
+            calendars,
+            helper_calendars: vec![],
+            curves: recipes.to_vec(),
+            calibration: None,
+            fixings: observations,
+            publications: note.requirements(settlement)?,
+        },
+        operation: LibraryOperation::Bond {
+            bond: Box::new(BondInput {
+                terms: note.terms.clone(),
+                calendars: note.pins.clone(),
+            }),
+            context: BondProjectionContext {
+                settlement,
+                on_payment: PaymentDateEntitlement::Exclude,
+                fixing: FixingContext {
+                    valuation_date,
+                    known_at,
+                    unpublished: UnpublishedFixingPolicy::Forecast,
+                    final_only: true,
                 },
-                projection: Some(projection.clone()),
-                action,
+                overnight_accrual_cutoffs: vec![],
             },
-        })
-        .map_err(library_failure)
+            projection: Some(projection.clone()),
+            action,
+        },
     };
-    let solved = solve(action)?;
+    let solved = execute(&request).map_err(library_failure)?;
     let number = |value: &Value, path: &[&str]| {
         path.iter()
             .try_fold(value, |node, key| node.get(key))
@@ -533,24 +523,26 @@ pub(crate) fn value_floating(
             to_f64(margin, "discount margin")?,
         ),
     };
-    let margin_risk = margin_quote_risk(note, snapshot_id, at_margin(discount_margin_bps * 1e-4))
-        .and_then(solve)
-        .and_then(|risk| {
-            // The loss per 100 face for a basis point up: minus the reported change.
-            let cs01 = -number(&risk, &["data", "value"])?;
-            Ok(MarginRisk {
-                cs01,
-                spread_duration: cs01 * 1e4 / dirty,
-            })
-        })
-        .inspect_err(|error| tracing::debug!(error = %error.message, "margin risk refused"))
-        .ok();
+    let margin_cs01 = if is_margin_risk_requested {
+        margin_quote_risk(note, snapshot_id, at_margin(discount_margin_bps * 1e-4)).and_then(
+            |quote_risk| {
+                if let LibraryOperation::Bond { action, .. } = &mut request.operation {
+                    *action = quote_risk;
+                }
+                let risk = execute(&request).map_err(library_failure)?;
+                // The loss per 100 face for a basis point up: minus the reported change.
+                Ok(-number(&risk, &["data", "value"])?)
+            },
+        )
+    } else {
+        Err(invalid("no measure asks for the margin's risk"))
+    };
     Ok(FloatingValuation {
         clean,
         dirty,
         accrued,
         discount_margin_bps,
-        margin_risk,
+        margin_cs01,
     })
 }
 
@@ -564,6 +556,7 @@ fn margin_quote_risk(
 ) -> Result<BondOperation, Failure> {
     let invalid =
         |error: &dyn std::fmt::Display| failure(ErrorCode::InvalidInput, error.to_string());
+    let first = Version::new(1).map_err(|e| invalid(&e))?;
     let currency = note.terms.currency;
     let factor = RiskFactorKey::new(FactorDefinition {
         family: FactorFamily::CreditSpread,
@@ -574,7 +567,7 @@ fn margin_quote_risk(
         tenor: FactorTenor::new("spot").map_err(|e| invalid(&e))?,
         quote_type: QuoteType::ZSpread,
         basis: RiskBasis::RawQuote,
-        convention_version: Version::new(1).map_err(|e| invalid(&e))?,
+        convention_version: first,
         model_version: ModelId::new(FLOATING_SNAPSHOT_MODEL).map_err(|e| invalid(&e))?,
     })
     .map_err(|e| invalid(&e))?;
@@ -582,7 +575,7 @@ fn margin_quote_risk(
         factor,
         coordinate: RiskCoordinate::Raw {
             input_id: note.instrument_id.as_str().to_owned(),
-            version: Version::new(1).map_err(|e| invalid(&e))?,
+            version: first,
         },
         native_unit: QuoteUnit::DecimalRate,
         response: RiskResponse::FrozenCurves,
@@ -606,7 +599,7 @@ fn margin_quote_risk(
                 absolute: 1e-6,
                 relative: 1e-4,
             },
-            policy_version: Version::new(1).map_err(|e| invalid(&e))?,
+            policy_version: first,
         },
     })
 }
@@ -817,6 +810,7 @@ mod tests {
             UtcTimestamp::parse(KNOWN_AT).unwrap(),
             fixings,
             quote,
+            true,
         )
     }
     fn quote(
@@ -885,24 +879,18 @@ mod tests {
         assert!(wide.clean < tight.clean);
     }
 
-    /// The margin's CS01 is the price's change a basis point either side of the margin,
-    /// and its spread duration that over the dirty price.
+    /// The margin's CS01 is the price's change a basis point either side of the margin.
     #[test]
-    fn a_notes_margin_risk_is_its_price_a_basis_point_either_side() {
+    fn a_notes_margin_cs01_is_its_price_a_basis_point_either_side() {
         let note = FloatingNote::new(&reference(frn(), index(sofr()))).unwrap();
         let fixings = fixings(&note);
         let solved = quote(&note, &fixings, "99.40").unwrap();
-        let risk = solved.margin_risk.unwrap();
+        let cs01 = solved.margin_cs01.unwrap();
         let margin = Decimal::from_f64_retain(solved.discount_margin_bps).unwrap();
         let down = at_margin(&note, &fixings, margin - Decimal::ONE).dirty;
         let up = at_margin(&note, &fixings, margin + Decimal::ONE).dirty;
-        assert!(
-            (risk.cs01 - (down - up) / 2.0).abs() < 1e-9,
-            "{}",
-            risk.cs01
-        );
-        assert!(risk.cs01 > 0.0);
-        assert!((risk.spread_duration - risk.cs01 * 1e4 / solved.dirty).abs() < 1e-12);
+        assert!((cs01 - (down - up) / 2.0).abs() < 1e-9, "{cs01}");
+        assert!(cs01 > 0.0);
     }
 
     /// A note is quoted by a price or by a margin in range; the range lies inside the

@@ -82,7 +82,7 @@ export type PnlPart = keyof PnlParts
 
 /** The parts in the order they add up, as the screen heads them, and what each is. */
 export const PNL_PARTS: readonly { part: PnlPart; heading: string; description: string }[] = [
-  { part: 'carry', heading: 'Carry', description: "The cash entitled since the close, and the price's change from time alone on the close's yield" },
+  { part: 'carry', heading: 'Carry', description: "The cash entitled since the close, and the price's change from time alone on the close's level" },
   { part: 'rates', heading: 'Rates', description: "Minus the close's DV01 times the yield's move in bp, less the spread part; none for a floater" },
   { part: 'spread', heading: 'Spread', description: "Minus the close's CS01 times a Z-spread's or a floater's discount margin's move in bp, or its DV01 times a G-spread's" },
   { part: 'convexity', heading: 'Convexity', description: "Half the close's convexity times the dirty value times the yield's move squared" },
@@ -218,7 +218,7 @@ export interface ShownPart {
   amount: string
   /** The spread a spread part moved by. */
   note?: string
-  /** Carry without a price on the close's yield, or a P&L, or positions, all residual. */
+  /** Carry without a price on the close's level, or a P&L, or positions, all residual. */
   caveat?: string
 }
 

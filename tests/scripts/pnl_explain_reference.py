@@ -72,22 +72,23 @@ def on_yield(y):
     return price, dv01, convexity
 
 
-def off_curve(r, z_bp):
-    """Price and CS01 per 100 face off a flat continuous zero rate plus a Z-spread."""
-    rate = r + z_bp / 10000
-    price = sum(cf * (-rate * t).exp() for t, cf in cash_flows())
-    cs01 = sum(t * cf * (-rate * t).exp() for t, cf in cash_flows()) / 10000
-    return price, cs01
-
-
-def floater(r, m_bp):
-    """Price and CS01 per 100 face of the quarterly floater at rate r and margin m."""
-    coupon = (((r + D("0.0075")) / 4).exp() - 1) * 100
-    rate = r + m_bp / 10000
-    flows = [(D(k) / 4, coupon + (100 if k == 20 else 0)) for k in range(1, 21)]
+def discounted(flows, r, spread_bp):
+    """Price and CS01 per 100 face of `flows` off a flat continuous zero rate plus a spread."""
+    rate = r + spread_bp / 10000
     price = sum(cf * (-rate * t).exp() for t, cf in flows)
     cs01 = sum(t * cf * (-rate * t).exp() for t, cf in flows) / 10000
     return price, cs01
+
+
+def off_curve(r, z_bp):
+    """The bullet off a flat continuous zero rate plus a Z-spread."""
+    return discounted(cash_flows(), r, z_bp)
+
+
+def floater(r, m_bp):
+    """The quarterly floater, its coupons projected at r plus its 75bp quoted margin."""
+    coupon = (((r + D("0.0075")) / 4).exp() - 1) * 100
+    return discounted([(D(k) / 4, coupon + (100 if k == 20 else 0)) for k in range(1, 21)], r, m_bp)
 
 
 def solve_yield(price):
@@ -175,36 +176,18 @@ def explain(h):
         f = min(close_face, face, key=abs)
         p0, p1, c = h["close_dirty_price"], h["dirty_price"], h["entitled_cash"]
         pnl = f * (p1 - p0 + c) / 100
-        zero = {"carry": D(0), "rates": D(0), "spread": D(0), "convexity": D(0)}
         at_close, now = h["close_risk"], h["current"]
-        is_margin = lambda levels: levels is not None and "discount_margin_bp" in levels
-        if at_close is None or now is None or is_margin(at_close) != is_margin(now):
+        if at_close is None or now is None:
             basis = {"unexplained": "no_risk_at_close" if at_close is None else "no_levels_now"}
-            parts = zero
-        elif is_margin(at_close):
-            rolled = now["rolled_dirty_price"]
-            carry = f * ((p0 if rolled is None else rolled) - p0 + c) / 100
-            spread = -f * at_close["cs01"] * (now["discount_margin_bp"] - at_close["discount_margin_bp"]) / 100
-            parts = {
-                "carry": q(carry, PART_PLACES),
-                "rates": D(0),
-                "spread": q(spread, PART_PLACES),
-                "convexity": D(0),
-            }
-            basis = {"spread_type": "discount_margin", "is_carry_cash_only": rolled is None}
+            parts = {"carry": D(0), "rates": D(0), "spread": D(0), "convexity": D(0)}
         else:
             rolled = now["rolled_dirty_price"]
             carry = f * ((p0 if rolled is None else rolled) - p0 + c) / 100
-            dy_bp = (now["yield"] - at_close["yield"]) * 10000
-            spread_type, spread = None, D(0)
-            s0, s1 = at_close["spread"], now["spread"]
-            if s0 is not None and s1 is not None and s0["type"] == s1["type"]:
-                sensitivity = at_close["cs01"] if s0["type"] == "z_spread" else at_close["dv01"]
-                if sensitivity is not None:
-                    spread_type = s0["type"]
-                    spread = -f * sensitivity * (s1["bp"] - s0["bp"]) / 100
-            rates = -f * at_close["dv01"] * dy_bp / 100 - spread
-            convexity = f * at_close["convexity"] * p0 * (dy_bp / 10000) ** 2 / 200
+            if "discount_margin_bp" in at_close:
+                spread_type, rates, convexity = "discount_margin", D(0), D(0)
+                spread = -f * at_close["cs01"] * (now["discount_margin_bp"] - at_close["discount_margin_bp"]) / 100
+            else:
+                spread_type, rates, spread, convexity = yield_moves(f, p0, at_close, now)
             parts = {
                 "carry": q(carry, PART_PLACES),
                 "rates": q(rates, PART_PLACES),
@@ -223,6 +206,21 @@ def explain(h):
         "no_pnl_reason": reason,
         "position_change": position_change,
     }
+
+
+def yield_moves(f, p0, at_close, now):
+    """The spread type, and rates, spread and convexity on face f by the yield's move."""
+    dy_bp = (now["yield"] - at_close["yield"]) * 10000
+    spread_type, spread = None, D(0)
+    s0, s1 = at_close["spread"], now["spread"]
+    if s0 is not None and s1 is not None and s0["type"] == s1["type"]:
+        sensitivity = at_close["cs01"] if s0["type"] == "z_spread" else at_close["dv01"]
+        if sensitivity is not None:
+            spread_type = s0["type"]
+            spread = -f * sensitivity * (s1["bp"] - s0["bp"]) / 100
+    rates = -f * at_close["dv01"] * dy_bp / 100 - spread
+    convexity = f * at_close["convexity"] * p0 * (dy_bp / 10000) ** 2 / 200
+    return spread_type, rates, spread, convexity
 
 
 def book(name, holdings):
@@ -343,23 +341,17 @@ def cases():
     # coupons and its discounting together: no part, all residual.
     fr, m0 = D("0.04"), D("60")
     fp0, fcs01 = floater(fr, m0)
+    fp0 = q(fp0, PRICE_PLACES)
     at_close = margin_risk(m0, q(fcs01, RISK_PLACES))
-    margin_moves = []
-    for name, r1, m1 in [("MARGIN_WIDER", fr, D("65")), ("CURVES_UP", fr + D("0.0025"), m0)]:
-        margin_moves.append(holding(
-            name, "4000000", q(fp0, PRICE_PLACES), "4000000", q(floater(r1, m1)[0], PRICE_PLACES),
-            close_risk=at_close, current=margin_levels(m1, q(fp0, PRICE_PLACES)),
-        ))
-    # A close on a margin read now on a yield: no level of the kind the close recorded.
-    margin_moves.append(holding(
-        "KIND_CHANGED", "1000000", q(fp0, PRICE_PLACES), "1000000", q(fp0, PRICE_PLACES),
-        close_risk=at_close, current=levels(y0, q(fp0, PRICE_PLACES)),
-    ))
-    out.append(book("discount_margin_moves", margin_moves))
+    out.append(book("discount_margin_moves", [
+        holding(name, "4000000", fp0, "4000000", q(floater(r1, m1)[0], PRICE_PLACES),
+                close_risk=at_close, current=margin_levels(m1, fp0))
+        for name, r1, m1 in [("MARGIN_WIDER", fr, D("65")), ("CURVES_UP", fr + D("0.0025"), m0)]
+    ]))
 
     # Positions the explain cannot split, and ones with no P&L, beside one it can.
     out.append(book("mixed", [
-        holding("FRN", "1000000", "100.25", "1000000", "100.5"),
+        holding("UNRISKED", "1000000", "100.25", "1000000", "100.5"),
         holding("NO_LEVELS", "1000000", p0, "1000000", p0, close_risk=risk(y0, dv01, convexity)),
         holding("GROWN", "1000000", p0, "1500000", q(on_yield(y1)[0], PRICE_PLACES),
                 close_risk=risk(y0, dv01, convexity), current=levels(q(y1, RATE_PLACES), p0)),

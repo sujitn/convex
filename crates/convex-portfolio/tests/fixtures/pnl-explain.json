@@ -599,23 +599,6 @@
       "discount_margin_bp": "60",
       "rolled_dirty_price": "100.673985365515"
      }
-    },
-    {
-     "instrument_id": "KIND_CHANGED",
-     "close_face": "1000000",
-     "close_dirty_price": "100.673985365515",
-     "face": "1000000",
-     "dirty_price": "100.673985365515",
-     "entitled_cash": "0",
-     "close_risk": {
-      "discount_margin_bp": "60",
-      "cs01": "0.04509441737758"
-     },
-     "current": {
-      "yield": "0.045",
-      "spread": null,
-      "rolled_dirty_price": "100.673985365515"
-     }
     }
    ],
    "expected": {
@@ -627,7 +610,7 @@
     "convexity": "0",
     "residual": "-142.202172204",
     "excluded_count": 0,
-    "unexplained_count": 1,
+    "unexplained_count": 0,
     "positions": [
      {
       "instrument_id": "MARGIN_WIDER",
@@ -666,24 +649,6 @@
       },
       "no_pnl_reason": null,
       "position_change": null
-     },
-     {
-      "instrument_id": "KIND_CHANGED",
-      "held": {
-       "held_face": "1000000",
-       "pnl": "0",
-       "entitled_cash": "0",
-       "carry": "0",
-       "rates": "0",
-       "spread": "0",
-       "convexity": "0",
-       "residual": "0",
-       "basis": {
-        "unexplained": "no_levels_now"
-       }
-      },
-      "no_pnl_reason": null,
-      "position_change": null
      }
     ]
    }
@@ -692,7 +657,7 @@
    "name": "mixed",
    "holdings": [
     {
-     "instrument_id": "FRN",
+     "instrument_id": "UNRISKED",
      "close_face": "1000000",
      "close_dirty_price": "100.25",
      "face": "1000000",
@@ -790,7 +755,7 @@
     "unexplained_count": 2,
     "positions": [
      {
-      "instrument_id": "FRN",
+      "instrument_id": "UNRISKED",
       "held": {
        "held_face": "1000000",
        "pnl": "2500",

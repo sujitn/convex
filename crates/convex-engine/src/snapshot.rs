@@ -1842,19 +1842,14 @@ fn floating_measures(
             snapshot.content().known_at,
             &snapshot.content().fixings,
             quote,
+            spec.measures
+                .iter()
+                .any(|measure| matches!(measure.as_str(), "cs01_mid" | "spread_duration_mid")),
         )
     });
     let finite = |value: f64| {
         FiniteF64::new(value)
             .map_err(|_| failure(ErrorCode::InvalidInput, "nonfinite floating measure"))
-    };
-    let margin_risk = |valued: &crate::floating_valuation::FloatingValuation| {
-        valued.margin_risk.ok_or_else(|| {
-            failure(
-                ErrorCode::InvalidInput,
-                "the library refused the discount margin's risk",
-            )
-        })
     };
     model_measures(spec, quality, |measure| {
         let valued = valued.as_ref().map_err(Failure::clone)?;
@@ -1872,11 +1867,12 @@ fn floating_measures(
             "discount_margin_mid" => {
                 MeasureValue::ModelBps(ModelBasisPoints::new(finite(valued.discount_margin_bps)?))
             }
-            "cs01_mid" => {
-                MeasureValue::ModelPrice(ModelPricePer100::new(finite(margin_risk(valued)?.cs01)?))
-            }
+            "cs01_mid" => MeasureValue::ModelPrice(ModelPricePer100::new(finite(
+                valued.margin_cs01.clone()?,
+            )?)),
+            // The CS01 per basis point over the dirty price: years.
             "spread_duration_mid" => MeasureValue::ModelYears(ModelYears::new(finite(
-                margin_risk(valued)?.spread_duration,
+                valued.margin_cs01.clone()? * 1e4 / valued.dirty,
             )?)),
             _ => {
                 return Err(failure(
