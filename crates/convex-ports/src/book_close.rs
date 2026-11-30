@@ -105,7 +105,8 @@ impl From<&QuotedSpread> for Spread {
     }
 }
 
-/// The yield risk a valued position's result published, per 100 face as its prices are.
+/// The yield risk a valued position's result published; its DV01 and CS01 are per 100 face,
+/// as its prices are.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "status", rename_all = "snake_case", deny_unknown_fields)]
 pub enum PositionRisk {
@@ -125,9 +126,9 @@ pub enum PositionRisk {
         /// Convexity in the yield, in years squared.
         convexity_mid: ExactDecimal,
     },
-    /// The result published no yield to maturity, DV01 or convexity: a floating rate note,
-    /// a callable valued on its workouts, a perpetual, or a measure the runtime does not
-    /// compute.
+    /// The result lacks any of its yield to maturity, DV01 and convexity: a floating rate
+    /// note, a callable valued on its workouts, a perpetual, or a measure the runtime does
+    /// not compute.
     Unpublished {},
 }
 

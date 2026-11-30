@@ -852,7 +852,9 @@ the changes that matter when you upgrade.
     close and now go through, through `BoundedDecimal::rounded_sum`.
   - `holdings_since_close` lines a close up against the book now, and
     `explain_holdings` adds to each the risk its close recorded and its levels
-    now, with its rolled price: the close's dirty price on the close's
+    now (its quote's yield and spread, read from `CurrentPosition::quoted`
+    whether or not the quote now published its DV01 or convexity), with its
+    rolled price: the close's dirty price on the close's
     settlement date, and across a roll the router's
     `PricingRouter::dirty_price_from_yield` on the close's yield.
   - `position_value` records the yield risk the quote published

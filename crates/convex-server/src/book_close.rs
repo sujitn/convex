@@ -39,6 +39,7 @@ use convex_core::contracts::{
 };
 use convex_engine::book_close::{
     explain_holdings, holdings_since_close, position_value, CurrentPosition, PricedQuote,
+    QuotedBond,
 };
 use convex_engine::ports::book_close::{
     BookCloseDefinition, CloseBasis, CloseTaker, ClosedPosition, CurveVersion, PositionValue,
@@ -64,7 +65,7 @@ use crate::handlers::AppState;
 use crate::limits::{
     authorize, authorize_book_read, commit, commit_time, conflict, current, curve_versions,
     different_payload, read_master, read_positions, read_priced_terms, retained, Accepted,
-    PositionReads, PricedTerms, STATUS_DATA,
+    PositionRead, PositionReads, PricedTerms, STATUS_DATA,
 };
 use crate::reference::{key, now, reference_error, with_reference_version};
 use crate::watched_books::{is_watched, may_watch, too_many_watched, watched_books};
@@ -320,7 +321,7 @@ async fn close_book(
     let positions: Vec<ClosedPosition> = book
         .positions
         .iter()
-        .zip(position_values(book, &reads, currency))
+        .zip(position_values(book, &reads.reads, currency))
         .map(|(position, value)| ClosedPosition {
             instrument_id: position.instrument_id.clone(),
             quantity: position.quantity,
@@ -393,16 +394,16 @@ async fn read_book<'t>(
     read_positions(book, accepted, terms, Some(settlement))
 }
 
-/// Each position's value from its read, in book order: what a close records and the P&L
+/// Each position's value from its `reads` in book order: what a close records and the P&L
 /// reads now.
 pub(crate) fn position_values(
     book: &BookDefinition,
-    reads: &PositionReads<'_>,
+    reads: &[Option<PositionRead<'_>>],
     currency: convex_core::Currency,
 ) -> Vec<PositionValue> {
     book.positions
         .iter()
-        .zip(&reads.reads)
+        .zip(reads)
         .map(|(position, read)| {
             let priced = read.as_ref().map(|read| PricedQuote {
                 quote: &read.quote,
@@ -665,8 +666,8 @@ async fn pnl(
     let mut terms = PricedTerms::new();
     let accepted = accepted_runtime_results(state, book);
     let reads = read_book(state, book, &accepted, settlement, &mut terms).await;
-    let values = position_values(book, &reads, currency);
-    let current = current_positions(book, &values, &reads);
+    let values = position_values(book, &reads.reads, currency);
+    let current = current_positions(book, &values, &reads.reads);
     let holdings = holdings_now(
         &state.engine,
         close,
@@ -848,21 +849,24 @@ impl EntitledCash {
     }
 }
 
-/// Each position of `book` now, valued at `values` from `reads`.
+/// Each position of `book` now, valued at `values` from its `reads` in book order.
 pub(crate) fn current_positions<'h>(
     book: &'h BookDefinition,
     values: &'h [PositionValue],
-    reads: &PositionReads<'h>,
+    reads: &'h [Option<PositionRead<'h>>],
 ) -> Vec<CurrentPosition<'h>> {
     book.positions
         .iter()
         .zip(values)
-        .zip(&reads.reads)
+        .zip(reads)
         .map(|((position, value), read)| CurrentPosition {
             instrument_id: &position.instrument_id,
             quantity: position.quantity.decimal(),
             value,
-            bond: read.as_ref().map(|read| read.bond),
+            quoted: read.as_ref().map(|read| QuotedBond {
+                quote: &read.quote,
+                bond: read.bond,
+            }),
         })
         .collect()
 }
@@ -881,13 +885,16 @@ pub(crate) async fn holdings_now<'h>(
     let (from, to) = (close.settlement_date.date(), settlement.date());
     let by_instrument: HashMap<&str, _> = current
         .iter()
-        .filter_map(|position| match (position.value, position.bond) {
+        .filter_map(|position| match (position.value, position.quoted) {
             (
                 PositionValue::Valued {
                     instrument_version, ..
                 },
-                Some(bond),
-            ) => Some((position.instrument_id.as_str(), (*instrument_version, bond))),
+                Some(quoted),
+            ) => Some((
+                position.instrument_id.as_str(),
+                (*instrument_version, quoted.bond),
+            )),
             _ => None,
         })
         .collect();
@@ -919,8 +926,8 @@ pub(crate) async fn pnl_total(
     cash: &mut EntitledCash,
 ) -> Result<PnlTotalSinceClose, NoBookPnlReason> {
     let basis = PnlBasis::of(close, book, settlement)?;
-    let values = position_values(book, reads, basis.currency);
-    let current = current_positions(book, &values, reads);
+    let values = position_values(book, &reads.reads, basis.currency);
+    let current = current_positions(book, &values, &reads.reads);
     let refused = |error: &dyn std::fmt::Display| {
         tracing::warn!(%error, book = %close.book_id, "book P&L: refused");
         NoBookPnlReason::Refused

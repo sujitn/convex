@@ -1521,11 +1521,13 @@ Each position records its quantity and unit, and either its value or why it has 
   - `published`: the result's `ytm_mid`, `dv01_mid` and `convexity_mid`, with `cs01_mid`
     and its `spread` when it has them: the Z-spread where the runtime has a discount curve,
     else the G-spread where the bond's pricing rule names a benchmark set
-    (`{"spread_type": "z_spread", "bps": …}`). Each is per 100 face as the prices are, so
-    a sinking-fund bond's is per 100 original face;
-  - `unpublished`: the result has no yield to maturity, DV01 or convexity: a floating rate
-    note, a callable valued on its workouts, a perpetual, or a runtime that does not
-    compute them.
+    (`{"spread_type": "z_spread", "bps": …}`). The yield is a decimal rate (0.045 for
+    4.5%) and the spread is in basis points. DV01 and CS01 are the loss per 100 face for a
+    basis point up, as the prices are per 100 face, so a sinking-fund bond's are per 100
+    original face. Convexity is in years squared;
+  - `unpublished`: the result lacks any of its yield to maturity, DV01 and convexity: a
+    floating rate note, a callable valued on its workouts, a perpetual, or a runtime that
+    does not compute them.
 - **Unvalued**, with a reason:
   - `unsupported_quantity_unit`: the position is in units;
   - `missing_result`: there is no accepted Live result;
@@ -1595,13 +1597,15 @@ held through:
 - `spread`: `−S × Δspread` in basis points, `S` the close's CS01 for a Z-spread or its DV01
   for a G-spread, when the close and now quote the same one (`spread_type`);
 - `rates`: `−DV01 × Δyield` in basis points, less the spread part;
-- `convexity`: `½ × convexity × close dirty price × Δyield²`;
+- `convexity`: `½ × convexity × close dirty price × Δyield²`, with `Δyield` a decimal rate
+  (100 bp is 0.01);
 - `residual`: the P&L less the four: cross and higher-order terms, and anything the close's
   risk does not see.
 
 Each part is rounded to 10 decimal places, and the five add to `pnl` exactly. `basis` is
 `risk`, or `unexplained` with a `reason`: `no_risk_at_close` (the close recorded `risk:
-unpublished`) or `no_levels_now`, and the P&L is then all residual. The book's `explain`
+unpublished`) or `no_levels_now` (the result now has no yield to maturity), and the P&L
+is then all residual. The book's `explain`
 sums its positions' parts, its residual its P&L less them, and counts the
 `unexplained_count`. A face added or removed since the close is a `position_change`: its
 signed `face` and its `value` at the dirty price now, in no total. The book topic's P&L
