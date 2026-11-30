@@ -394,3 +394,50 @@ fn supplied_notice_forces_exact_path_and_failures_return_no_partial_quotes() {
     );
     assert!(matches!(q, Err(WorkflowError::NoRoot { .. })));
 }
+
+#[test]
+fn each_path_has_the_independent_yield_risk_at_the_price_it_quotes() {
+    let r = reference();
+    let cal = calendar(&r);
+    let risks: Value =
+        serde_json::from_str(include_str!("fixtures/workout-yield-risk.json")).unwrap();
+    let rows = risks["callables"].as_array().unwrap();
+    assert_eq!(rows.len(), r["cases"].as_array().unwrap().len());
+    for (c, row) in r["cases"].as_array().unwrap().iter().zip(rows) {
+        assert_eq!(c["id"], row["id"]);
+        let bond = contract(c, &cal);
+        let context: WorkoutContext = input_context(c);
+        let choice: WorkoutSelection = serde_json::from_value(c["selection"].clone()).unwrap();
+        let convention = serde_json::from_value(c["convention"].clone()).unwrap();
+        let input = WorkoutInputs {
+            contract: &bond,
+            context: &context,
+            exercise_calendar: (&bond.terms().calendars.exercise, &cal),
+            purchase_calendar: (&bond.terms().calendars.payment, &cal),
+        };
+        let y = numeric(&c["decimal_yield"]);
+        let risk = quote_workout_yield_risk(&input, &choice, convention, y).unwrap();
+        let id = row["id"].as_str().unwrap();
+        for (field, actual, relative) in [
+            ("dirty_per100", risk.dirty_per100, 1e-12),
+            ("modified_duration", risk.modified_duration, 1e-12),
+            ("convexity", risk.convexity, 1e-11),
+            ("dv01_per100", risk.dv01_per100, 1e-12),
+        ] {
+            let expected = numeric(&row[field]);
+            close(
+                actual,
+                expected,
+                relative * expected.abs().max(1.0),
+                &format!("{id} {field}"),
+            );
+        }
+        let WorkoutValue::Price(price) = quote_workout_price(&input, &choice, convention, y)
+            .unwrap()
+            .quotation
+        else {
+            panic!("wrong quote")
+        };
+        close(risk.dirty_per100, price.dirty_per100, 1e-12, id);
+    }
+}

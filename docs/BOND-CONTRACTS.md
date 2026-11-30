@@ -265,6 +265,14 @@ settlement before the 30th a 30/360 US yield counts a 31st one day later than a
 30th; the tail follows neither. The fixtures come from `tests/scripts/perpetual_quote_reference.py`, which sums the
 tail term by term in 60-digit `Decimal`.
 
+`quote_perpetual_yield_risk` gives one quoted path's yield risk at a dated yield,
+as `quote_workout_yield_risk` does for a dated bond: a call's cash analytically,
+or the perpetuity's explicit cash plus its tail differentiated in closed form.
+With `L(t) = −ln D(t)` and a period of `p` years, the tail's log-derivative is
+`g = −L′(s) − L′(p)/(1−d)` at the tail start `s`, so its first derivative is
+`T·g` and its second `T·(g² + g′)`. A call must be one the quotes price; the
+perpetuity needs a yield of at least 1bp and no notice already given.
+
 ## Bounds and coverage
 
 Core limits remain: 4,096 schedule/profile entries, ±366-day offsets, ≤150×366

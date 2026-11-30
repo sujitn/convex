@@ -266,6 +266,14 @@ the changes that matter when you upgrade.
 
 ### convex-analytics
 
+- **Yield risk on one workout path.** `workflow::quote_workout_yield_risk` gives a
+  dated callable's path, and `quote_perpetual_yield_risk` a perpetual's call or
+  perpetuity, at a dated yield: the dirty price, modified duration, convexity and DV01
+  per 100 face (`BondYieldRisk`), analytic on the path's cash; the perpetuity's tail is
+  differentiated in closed form. `PreparedBondCash::yield_risk` is the same for any fixed
+  cash `price_yield` prices. On the worst path at the yield to worst it is the risk to
+  worst holding the path. Checked against central differences of the independent
+  references' prices in 80-digit `Decimal`.
 - **The proceeds asset swap reads a bond's checked cash flows and accrued,** so a bond
   whose terms cannot be built is refused rather than panicking.
 - **The asset swap spread times each coupon by the fraction its bond carries.** Under

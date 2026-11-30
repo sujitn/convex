@@ -56,6 +56,43 @@ pub struct BondValue {
     /// Quote/model representation actually used.
     pub basis: BondValueBasis,
 }
+/// Fixed cash's dated-yield risk per 100 original face at one yield.
+#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize)]
+pub struct BondYieldRisk {
+    /// Dirty price per 100 original face at the yield.
+    pub dirty_per100: f64,
+    /// Minus the dirty price's first derivative in the yield, over the dirty price.
+    pub modified_duration: f64,
+    /// The dirty price's second derivative in the yield, over the dirty price.
+    pub convexity: f64,
+    /// Loss per 100 original face for a basis point up in the yield, to first order.
+    pub dv01_per100: f64,
+}
+/// A dirty price per 100 and its first two derivatives in the yield.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct YieldDerivatives {
+    pub(super) dirty_per100: f64,
+    pub(super) first: f64,
+    pub(super) second: f64,
+}
+impl YieldDerivatives {
+    pub(super) fn risk(self) -> WorkflowResult<BondYieldRisk> {
+        let Self {
+            dirty_per100,
+            first,
+            second,
+        } = self;
+        if dirty_per100 <= 0.0 {
+            return Err(invalid("yield risk", "positive dirty price required"));
+        }
+        Ok(BondYieldRisk {
+            dirty_per100,
+            modified_duration: finite(-first / dirty_per100, "modified duration")?,
+            convexity: finite(second / dirty_per100, "convexity")?,
+            dv01_per100: finite(-first * 1e-4, "DV01")?,
+        })
+    }
+}
 /// Observed representation and discount-spread semantics retained separately.
 #[derive(Debug, Clone, PartialEq, serde::Serialize)]
 pub enum BondValueBasis {
@@ -257,6 +294,61 @@ impl PreparedBondCash {
                 convention,
             },
         )
+    }
+    /// The same cash's dated-yield risk at `decimal_rate`: [`Self::price_yield`]'s dirty
+    /// price and its analytic first and second derivatives in the yield, on the same
+    /// discount times. Cash paid on the settlement date adds to the price only.
+    pub fn yield_risk(
+        &self,
+        decimal_rate: f64,
+        convention: DatedYieldConvention,
+    ) -> WorkflowResult<BondYieldRisk> {
+        self.yield_derivatives(decimal_rate, convention)?.risk()
+    }
+    pub(super) fn yield_derivatives(
+        &self,
+        decimal_rate: f64,
+        convention: DatedYieldConvention,
+    ) -> WorkflowResult<YieldDerivatives> {
+        self.fixed_yield()?;
+        if !decimal_rate.is_finite() || decimal_rate.abs() > 10.0 {
+            return Err(invalid(
+                "yield",
+                "finite annual decimal rate within +/-10 required",
+            ));
+        }
+        let mut settled = 0.0;
+        let mut future = Vec::new();
+        for cash in self.projection.cashflows()? {
+            let amount = decimal_to_f64(cash.amount, "cash")?;
+            if cash.date == self.settlement {
+                settled = finite(settled + amount, "settled cash")?;
+            } else {
+                let t = year_fraction(self.settlement, cash.date, convention.day_count)?;
+                future.push((t, amount));
+            }
+        }
+        let (present_value, first, second) = if future.is_empty() {
+            (0.0, 0.0, 0.0)
+        } else {
+            let risk = convex_bonds::pricing::dated_cash::cash_yield_risk(
+                &future,
+                decimal_rate,
+                convention.compounding,
+            )
+            .map_err(|e| invalid("yield risk", e.to_string()))?;
+            (
+                risk.present_value,
+                risk.first_derivative,
+                risk.second_derivative,
+            )
+        };
+        let per100 = 100.0 / decimal_to_f64(self.face_value(), "face")?;
+        Ok(YieldDerivatives {
+            dirty_per100: finite((present_value + settled) * per100, "dirty price")?,
+            first: finite(first * per100, "first derivative")?,
+            second: finite(second * per100, "second derivative")?,
+        })
     }
     /// Z-spread for fixed cash; frozen-projection discount margin for floating
     /// cash. ACT/365F continuous spread uses the actual settlement horizon.

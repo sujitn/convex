@@ -385,6 +385,27 @@ pub fn quote_workout_price(
         WorkoutValue::Price(Box::new(v)),
     ))
 }
+/// The dated-yield risk of one workout path at `decimal_yield`: the cash
+/// [`quote_workout_price`] prices, under the same purchase, notice and calendar checks,
+/// differentiated analytically. On the worst path at the yield to worst it is the risk to
+/// worst on that path; a move that would change the worst is not seen.
+pub fn quote_workout_yield_risk(
+    input: &WorkoutInputs<'_>,
+    choice: &WorkoutSelection,
+    convention: DatedYieldConvention,
+    decimal_yield: f64,
+) -> WorkflowResult<BondYieldRisk> {
+    purchase(input)?;
+    let WorkoutInputs {
+        contract,
+        context: c,
+        exercise_calendar: (calendar_id, calendar),
+        ..
+    } = input;
+    prepare(contract, c, choice, calendar_id, *calendar)?
+        .cash
+        .yield_risk(decimal_yield, convention)
+}
 /// Invert the same complete workout cash under unchanged native quote bounds.
 pub fn quote_workout_yield(
     input: &WorkoutInputs<'_>,
