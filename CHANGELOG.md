@@ -181,6 +181,11 @@ the changes that matter when you upgrade.
 
 ### convex-bonds
 
+- **`pricing::dated_cash::dated_discount`** gives one dated discount factor at an
+  annual yield and its first and second derivatives in the yield, under continuous,
+  simple or periodic compounding: the law dated cash's yield risk is summed from, now
+  public for cash priced outside it, such as a perpetuity's tail. Zero time discounts by
+  one with no derivative.
 - **`SinkingFundBond::cash_flows` and `accrued_interest` are its checked contract's,** as
   `try_cash_flows` and `try_accrued_interest` already were. The infallible pair kept a
   second calculation that paid each coupon as the rate over the frequency (a stub or an
@@ -266,6 +271,14 @@ the changes that matter when you upgrade.
 
 ### convex-analytics
 
+- **Yield risk on one workout path.** `workflow::quote_workout_yield_risk` gives a
+  dated callable's path, and `quote_perpetual_yield_risk` a perpetual's call or
+  perpetuity, at a dated yield: the dirty price, modified duration, convexity and DV01
+  per 100 face (`BondYieldRisk`), analytic on the path's cash; the perpetuity's tail is
+  differentiated in closed form. `PreparedBondCash::yield_risk` is the same for any fixed
+  cash `price_yield` prices, on its discount times. On the worst path at the yield to worst it is the risk to
+  worst holding the path. Checked against central differences of the independent
+  references' prices in 80-digit `Decimal`.
 - **The proceeds asset swap reads a bond's checked cash flows and accrued,** so a bond
   whose terms cannot be built is refused rather than panicking.
 - **The asset swap spread times each coupon by the fraction its bond carries.** Under

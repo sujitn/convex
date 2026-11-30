@@ -637,3 +637,84 @@ fn a_reset_fixed_on_the_valuation_date_is_read_published() {
         Err(WorkflowError::MissingInput(_))
     ));
 }
+
+#[test]
+fn each_path_has_the_reference_yield_risk_at_the_price_the_quotes_give() {
+    let risks: Value =
+        serde_json::from_str(include_str!("fixtures/workout-yield-risk.json")).unwrap();
+    let rows = risks["perpetuals"].as_array().unwrap();
+    let mut checked = 0;
+    for bond in reference()["bonds"].as_array().unwrap() {
+        let contract = contract(bond);
+        for case in bond["cases"].as_array().unwrap() {
+            let supplied = Case::new(&contract, case);
+            let inputs = supplied.inputs(&contract);
+            for quote in case["price_to_worst"].as_array().unwrap() {
+                let y = number(&quote["yield"]);
+                let quoted = quote_perpetual_price_to_worst(&inputs, CONVENTION, y).unwrap();
+                for path in &quoted.quotes {
+                    let at = |r: &&Value| {
+                        r["bond"] == bond["name"]
+                            && r["settlement"] == case["settlement"]
+                            && r["yield"] == quote["yield"]
+                            && r["workout"] == label(path.workout).as_str()
+                    };
+                    let Some(row) = rows.iter().find(at) else {
+                        continue;
+                    };
+                    let risk =
+                        quote_perpetual_yield_risk(&inputs, path.workout, CONVENTION, y).unwrap();
+                    assert!((risk.dirty_per100 - path.dirty_per100).abs() < 1e-12);
+                    for (field, actual, relative) in [
+                        ("dirty_per100", risk.dirty_per100, 1e-12),
+                        ("modified_duration", risk.modified_duration, 1e-12),
+                        ("convexity", risk.convexity, 1e-11),
+                        ("dv01_per100", risk.dv01_per100, 1e-12),
+                    ] {
+                        let expected = number(&row[field]);
+                        let gap = (actual - expected).abs();
+                        assert!(
+                            gap <= relative * expected.abs().max(1.0),
+                            "{row} {field}: {actual} gap {gap}"
+                        );
+                    }
+                    checked += 1;
+                }
+            }
+        }
+    }
+    assert_eq!(checked, rows.len());
+}
+
+#[test]
+fn yield_risk_is_refused_off_the_quoted_paths_and_below_the_floor() {
+    let reference = reference();
+    let bond = &reference["bonds"][0];
+    let (contract, case) = (contract(bond), &bond["cases"][0]);
+    let mut supplied = Case::new(&contract, case);
+    let first_call = date(&case["calls"][0]);
+    let risk = |supplied: &Case, workout: PerpetualWorkout, y: f64| {
+        quote_perpetual_yield_risk(&supplied.inputs(&contract), workout, CONVENTION, y)
+    };
+    assert!(risk(&supplied, PerpetualWorkout::Perpetuity, 0.05).is_ok());
+    // A date that is no quoted call, and a perpetuity below the 1bp floor.
+    let not_a_call = PerpetualWorkout::Call {
+        date: first_call.add_days(1),
+    };
+    assert!(risk(&supplied, not_a_call, 0.05).is_err());
+    assert!(risk(
+        &supplied,
+        PerpetualWorkout::Perpetuity,
+        0.5 * MIN_PERPETUITY_YIELD
+    )
+    .is_err());
+    // A notice given forces its call: the perpetuity is no longer a path.
+    supplied.context.notice = WorkoutNotice::Notified {
+        provision: 0,
+        exercise: first_call,
+        notice_date: supplied.context.trade_date,
+    };
+    assert!(risk(&supplied, PerpetualWorkout::Perpetuity, 0.05).is_err());
+    let call = PerpetualWorkout::Call { date: first_call };
+    assert!(risk(&supplied, call, 0.05).is_ok());
+}

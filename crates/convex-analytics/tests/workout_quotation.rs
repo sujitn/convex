@@ -95,7 +95,11 @@ fn cash(value: &BondValue, c: &Value) {
 fn predeclared_full_steps_principal_notice_cash_and_yield_controls() {
     let r = reference();
     let cal = calendar(&r);
-    for c in r["cases"].as_array().unwrap() {
+    let risks: Value =
+        serde_json::from_str(include_str!("fixtures/workout-yield-risk.json")).unwrap();
+    let risks = risks["callables"].as_array().unwrap();
+    assert_eq!(risks.len(), r["cases"].as_array().unwrap().len());
+    for (c, risk_row) in r["cases"].as_array().unwrap().iter().zip(risks) {
         let bond = contract(c, &cal);
         let context: WorkoutContext = input_context(c);
         let choice: WorkoutSelection = serde_json::from_value(c["selection"].clone()).unwrap();
@@ -106,8 +110,8 @@ fn predeclared_full_steps_principal_notice_cash_and_yield_controls() {
             exercise_calendar: (&bond.terms().calendars.exercise, &cal),
             purchase_calendar: (&bond.terms().calendars.payment, &cal),
         };
-        let q =
-            quote_workout_price(&input, &choice, convention, numeric(&c["decimal_yield"])).unwrap();
+        let yield_level = numeric(&c["decimal_yield"]);
+        let q = quote_workout_price(&input, &choice, convention, yield_level).unwrap();
         assert_eq!(serde_json::to_value(&q.source).unwrap(), c["bond"]["terms"]);
         let WorkoutValue::Price(price) = q.quotation else {
             panic!("wrong quote")
@@ -119,6 +123,19 @@ fn predeclared_full_steps_principal_notice_cash_and_yield_controls() {
             1e-8,
             c["id"].as_str().unwrap(),
         );
+        // The path's yield risk: the reference's central differences, at this price.
+        assert_eq!(c["id"], risk_row["id"]);
+        let risk = quote_workout_yield_risk(&input, &choice, convention, yield_level).unwrap();
+        close(risk.dirty_per100, price.dirty_per100, 1e-12, "risk price");
+        for (field, actual, relative) in [
+            ("dirty_per100", risk.dirty_per100, 1e-12),
+            ("modified_duration", risk.modified_duration, 1e-12),
+            ("convexity", risk.convexity, 1e-11),
+            ("dv01_per100", risk.dv01_per100, 1e-12),
+        ] {
+            let expected = numeric(&risk_row[field]);
+            close(actual, expected, relative * expected.abs().max(1.0), field);
+        }
         if let Some(ex) = q.exercise {
             assert_eq!(
                 serde_json::to_value(ex.dates).unwrap(),

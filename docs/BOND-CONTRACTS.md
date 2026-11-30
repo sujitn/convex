@@ -265,6 +265,16 @@ settlement before the 30th a 30/360 US yield counts a 31st one day later than a
 30th; the tail follows neither. The fixtures come from `tests/scripts/perpetual_quote_reference.py`, which sums the
 tail term by term in 60-digit `Decimal`.
 
+`quote_perpetual_yield_risk` gives one quoted path's yield risk at a dated yield,
+as `quote_workout_yield_risk` does for a dated bond: a call's cash analytically,
+or the perpetuity's explicit cash plus its tail differentiated in closed form.
+The tail is `T = K·A·u`, `A` the discount to the tail start and `u = d/(1−d)`,
+so `T′ = K(A′u + Au′)` and `T″ = K(A″u + 2A′u′ + Au″)`, with `u′ = d′/(1−d)²`
+and `u″ = d″/(1−d)² + 2d′²/(1−d)³`; each discount and its derivatives come from
+`convex_bonds::pricing::dated_cash::dated_discount`. A call must be one the
+quotes price; the perpetuity needs a yield of at least 1bp and no notice already
+given.
+
 ## Bounds and coverage
 
 Core limits remain: 4,096 schedule/profile entries, ±366-day offsets, ≤150×366

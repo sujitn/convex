@@ -368,22 +368,39 @@ pub fn quote_workout_price(
     convention: DatedYieldConvention,
     decimal_yield: f64,
 ) -> WorkflowResult<WorkoutQuotation> {
-    purchase(input)?;
-    let WorkoutInputs {
-        contract,
-        context: c,
-        exercise_calendar: (calendar_id, calendar),
-        ..
-    } = input;
-    let p = prepare(contract, c, choice, calendar_id, *calendar)?;
+    let p = prepare_path(input, choice)?;
     let v = p.cash.price_yield(decimal_yield, convention)?;
     Ok(output(
-        contract,
-        c,
+        input.contract,
+        input.context,
         choice,
         p,
         WorkoutValue::Price(Box::new(v)),
     ))
+}
+/// One path's cash after the purchase, notice and calendar checks every per-path quote
+/// makes.
+fn prepare_path(
+    input: &WorkoutInputs<'_>,
+    choice: &WorkoutSelection,
+) -> WorkflowResult<PreparedWorkout> {
+    purchase(input)?;
+    let (calendar_id, calendar) = input.exercise_calendar;
+    prepare(input.contract, input.context, choice, calendar_id, calendar)
+}
+/// The dated-yield risk of one workout path at `decimal_yield`: the cash
+/// [`quote_workout_price`] prices, under the same purchase, notice and calendar checks,
+/// differentiated analytically. On the worst path at the yield to worst it is the risk to
+/// worst on that path; a move that would change the worst is not seen.
+pub fn quote_workout_yield_risk(
+    input: &WorkoutInputs<'_>,
+    choice: &WorkoutSelection,
+    convention: DatedYieldConvention,
+    decimal_yield: f64,
+) -> WorkflowResult<BondYieldRisk> {
+    prepare_path(input, choice)?
+        .cash
+        .yield_risk(decimal_yield, convention)
 }
 /// Invert the same complete workout cash under unchanged native quote bounds.
 pub fn quote_workout_yield(
@@ -393,18 +410,11 @@ pub fn quote_workout_yield(
     target: BondPriceTarget,
     settings: BondInverseSettings,
 ) -> WorkflowResult<WorkoutQuotation> {
-    purchase(input)?;
-    let WorkoutInputs {
-        contract,
-        context: c,
-        exercise_calendar: (calendar_id, calendar),
-        ..
-    } = input;
-    let p = prepare(contract, c, choice, calendar_id, *calendar)?;
+    let p = prepare_path(input, choice)?;
     let v = solve_bond_yield(&p.cash, convention, target, settings)?;
     Ok(output(
-        contract,
-        c,
+        input.contract,
+        input.context,
         choice,
         p,
         WorkoutValue::Yield(Box::new(v)),

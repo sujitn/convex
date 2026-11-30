@@ -17,6 +17,7 @@ use super::*;
 use convex_bonds::contracts::{
     BondCalendarIds, BondCalendars, BondContract, BondTerms, PerpetualContract,
 };
+use convex_bonds::pricing::dated_cash::dated_discount;
 use convex_core::{
     calendars::Calendar,
     daycounts::DayCountConvention,
@@ -307,6 +308,43 @@ pub fn quote_perpetual_price_to_worst(
     })
 }
 
+/// The dated-yield risk of one quoted path at `decimal_yield`: a call's cash, as
+/// [`quote_perpetual_price_to_worst`] prices it, or the perpetuity's, its tail
+/// differentiated in closed form. On the worst path at the yield to worst it is the risk
+/// to worst on that path; a move that would change the worst is not seen. A call must be
+/// one the quotes price; the perpetuity needs a yield of at least
+/// [`MIN_PERPETUITY_YIELD`] and no notice already given.
+pub fn quote_perpetual_yield_risk(
+    input: &PerpetualInputs<'_>,
+    workout: PerpetualWorkout,
+    convention: DatedYieldConvention,
+    decimal_yield: f64,
+) -> WorkflowResult<BondYieldRisk> {
+    let prepared = prepare(input, convention, MAX_WORKOUT_DATES)?;
+    match workout {
+        PerpetualWorkout::Call { date } => {
+            if !prepared.composition.calls.contains(&date) {
+                return Err(invalid("perpetual.workout", "a call date the quotes price"));
+            }
+            prepared
+                .call(input, date)?
+                .cash
+                .yield_risk(decimal_yield, convention)
+        }
+        PerpetualWorkout::Perpetuity => {
+            if prepared.composition.forced_by_notice {
+                return Err(invalid(
+                    "perpetual.workout",
+                    "a notice already given forces its call",
+                ));
+            }
+            prepared
+                .perpetuity_derivatives(decimal_yield, convention)?
+                .risk()
+        }
+    }
+}
+
 fn lowest(values: impl Iterator<Item = f64>) -> WorkflowResult<usize> {
     values
         .enumerate()
@@ -523,39 +561,17 @@ impl PreparedPerpetual {
         decimal_yield: f64,
         convention: DatedYieldConvention,
     ) -> WorkflowResult<BondValue> {
-        if decimal_yield < MIN_PERPETUITY_YIELD {
-            return Err(WorkflowError::NotApplicable(
-                "a perpetuity has a price only at a yield of at least 1bp",
-            ));
-        }
+        let tail = self.tail_terms(decimal_yield, convention)?;
         let mut value = self.perpetuity.price_yield(decimal_yield, convention)?;
-        let tail = &self.composition.tail;
-        let periods = f64::from(
-            self.composition
-                .source
-                .schedule
-                .frequency
-                .periods_per_year(),
-        );
-        let one_period = discount_from_rate(decimal_yield, 1.0 / periods, convention.compounding)?;
-        let to_start = discount_from_rate(
-            decimal_yield,
-            year_fraction(
-                self.perpetuity.settlement(),
-                tail.start,
-                convention.day_count,
-            )?,
-            convention.compounding,
-        )?;
-        let face = decimal_to_f64(self.perpetuity.face_value(), "face")?;
+        let to_start =
+            discount_from_rate(decimal_yield, tail.years_to_start, convention.compounding)?;
+        let one_period =
+            discount_from_rate(decimal_yield, tail.period_years, convention.compounding)?;
         let tail_per100 = finite(
-            decimal_to_f64(tail.coupon_amount, "perpetuity tail")? / face
-                * 100.0
-                * to_start
-                * one_period
-                / (1.0 - one_period),
+            tail.coupon_per100 * to_start * one_period / (1.0 - one_period),
             "perpetuity tail",
         )?;
+        let face = decimal_to_f64(self.perpetuity.face_value(), "face")?;
         value.dirty_per100 = finite(value.dirty_per100 + tail_per100, "dirty price")?;
         value.clean_per100 = finite(value.clean_per100 + tail_per100, "clean price")?;
         value.present_value = crate::quote_risk::risk_reference_pv(
@@ -564,4 +580,88 @@ impl PreparedPerpetual {
         )?;
         Ok(value)
     }
+
+    /// The perpetuity's dirty price and its first two derivatives in the yield: its
+    /// explicit cash's, plus the tail's. The tail is `T = K·A·u`, `A` the discount to the
+    /// tail start and `u = d/(1−d)`, `d` one period's discount, so by the product rule
+    /// `T′ = K(A′u + Au′)` and `T″ = K(A″u + 2A′u′ + Au″)`, with `u′ = d′/(1−d)²` and
+    /// `u″ = d″/(1−d)² + 2d′²/(1−d)³`.
+    fn perpetuity_derivatives(
+        &self,
+        decimal_yield: f64,
+        convention: DatedYieldConvention,
+    ) -> WorkflowResult<YieldDerivatives> {
+        let tail = self.tail_terms(decimal_yield, convention)?;
+        let explicit = self
+            .perpetuity
+            .yield_derivatives(decimal_yield, convention)?;
+        let discount = |years| {
+            dated_discount(decimal_yield, years, convention.compounding)
+                .map_err(|e| invalid("perpetuity tail", e.to_string()))
+        };
+        let a = discount(tail.years_to_start)?;
+        let d = discount(tail.period_years)?;
+        let kept = 1.0 - d.factor;
+        let u = d.factor / kept;
+        let u_first = d.first_derivative / (kept * kept);
+        let u_second = d.second_derivative / (kept * kept)
+            + 2.0 * d.first_derivative * d.first_derivative / (kept * kept * kept);
+        let k = tail.coupon_per100;
+        Ok(YieldDerivatives {
+            dirty_per100: finite(explicit.dirty_per100 + k * a.factor * u, "dirty price")?,
+            first_derivative: finite(
+                explicit.first_derivative + k * (a.first_derivative * u + a.factor * u_first),
+                "first derivative",
+            )?,
+            second_derivative: finite(
+                explicit.second_derivative
+                    + k * (a.second_derivative * u
+                        + 2.0 * a.first_derivative * u_first
+                        + a.factor * u_second),
+                "second derivative",
+            )?,
+        })
+    }
+
+    /// What the tail is valued from at `decimal_yield`, which must be at least
+    /// [`MIN_PERPETUITY_YIELD`].
+    fn tail_terms(
+        &self,
+        decimal_yield: f64,
+        convention: DatedYieldConvention,
+    ) -> WorkflowResult<TailTerms> {
+        if decimal_yield < MIN_PERPETUITY_YIELD {
+            return Err(WorkflowError::NotApplicable(
+                "a perpetuity has a price only at a yield of at least 1bp",
+            ));
+        }
+        let tail = &self.composition.tail;
+        let periods = f64::from(
+            self.composition
+                .source
+                .schedule
+                .frequency
+                .periods_per_year(),
+        );
+        let face = decimal_to_f64(self.perpetuity.face_value(), "face")?;
+        Ok(TailTerms {
+            coupon_per100: decimal_to_f64(tail.coupon_amount, "perpetuity tail")? / face * 100.0,
+            years_to_start: year_fraction(
+                self.perpetuity.settlement(),
+                tail.start,
+                convention.day_count,
+            )?,
+            period_years: 1.0 / periods,
+        })
+    }
+}
+
+/// What the perpetuity's tail is valued from.
+struct TailTerms {
+    /// The coupon each period pays, per 100 face.
+    coupon_per100: f64,
+    /// Years from settlement to the tail start, under the yield's day count.
+    years_to_start: f64,
+    /// Years in one period.
+    period_years: f64,
 }

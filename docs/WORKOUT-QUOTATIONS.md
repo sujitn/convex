@@ -58,6 +58,17 @@ path. Cash that inverse refuses, such as signed coupons, is still priced. Puts a
 priced and reported but never selected, and supplied notice forces its path. It is a Rust function only; the shared `workout` request does
 not carry it yet.
 
+`quote_workout_yield_risk` gives one path's yield risk at a dated yield, per 100
+original face: its dirty price, modified duration, convexity and DV01 (the loss
+for a basis point up, to first order). It reads the cash `quote_workout_price`
+prices, under the same checks, and differentiates it analytically on the same
+discount times through `convex_bonds::pricing::dated_cash::dated_discount`; cash
+paid on the settlement date adds to the price only. On the
+worst path at the yield to worst it is the risk to worst holding that path, so a
+move far enough to change the worst is not in it. It is a Rust function only.
+`tests/scripts/workout_yield_risk_reference.py` checks it against central
+differences of the independent reference's prices in 80-digit `Decimal`.
+
 The purchase context needs a trade date that the contract's lag and calendar
 map onto the settlement. `convex_core::cashflows::latest_trade_date` gives the
 latest such business day, or `None` when nothing settles on that date, such as
