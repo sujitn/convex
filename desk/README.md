@@ -105,7 +105,18 @@ server publishes it, from its `desk_ui_dir` setting, at `/desk`.
   - its P&L since the close by position: the face and dirty price at the close and now,
     the face held through, the entitled cash and the P&L, or why a position has none,
     then the total. It is read again at most every 2 seconds while the book's summaries
-    arrive.
+    arrive;
+  - each P&L explained by the risk the close recorded, in a column per part: carry (the
+    entitled cash, and the price's change from time alone), rates, spread, convexity and
+    the residual, which add to the P&L. The Total row shows the book's parts. Hover a
+    part for its exact amount and what it reads: the spread that moved (a Z-spread by
+    the close's CS01, a G-spread by its DV01). `*` marks carry that is the cash alone,
+    with no price on the close's yield; a P&L that is all residual, since the close
+    recorded no risk for the position (a floating rate note, a callable valued on its
+    workouts, a perpetual) or it has no yield to maturity now; and the book's residual
+    when it holds such a P&L;
+  - a face added or removed since the close, in **Change**: its value at the dirty price
+    now, or its face when there is none, in no total.
 - **Take close** closes the book now, after a confirmation, as the desk's display basis
   for P&L; it needs `trader` on the book and each instrument it holds. A book is closed
   at most once a UTC date, and the server's refusal is shown as given.

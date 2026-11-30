@@ -9,6 +9,7 @@ import {
   formatCoupon,
   formatMeasure,
   formatPercent,
+  formatSignedAmount,
   formatThirtySeconds,
   formatYears,
   localDate,
@@ -174,6 +175,11 @@ describe('formats', () => {
   it('group amounts, keep two places of years and show fractions in percent', () => {
     expect(formatAmount('-19338.77')).toBe('-19,339')
     expect(formatAmount(5000000)).toBe('5,000,000')
+    expect(formatAmount('-0.2807')).toBe('0')
+    expect(formatAmount('-0.5')).toBe('-1')
+    expect(formatSignedAmount('5000000')).toBe('+5,000,000')
+    expect(formatSignedAmount('-1250000')).toBe('-1,250,000')
+    expect(formatSignedAmount('-0.3')).toBe('0')
     expect(formatYears('6.1')).toBe('6.10')
     expect(formatPercent('1.0526')).toBe('105.3%')
     expect(codeWords('traded_away')).toBe('traded away')

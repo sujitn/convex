@@ -53,9 +53,18 @@ const WHOLE = new Intl.NumberFormat('en-US', { maximumFractionDigits: 0 })
 /** Two places with thousands separators. */
 const TWO_PLACES = new Intl.NumberFormat('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })
 
-/** An amount in a book's currency, or a face, in whole units (`49,870,123`). */
+/** Whole units with thousands separators, signed unless zero. */
+const SIGNED_WHOLE = new Intl.NumberFormat('en-US', { maximumFractionDigits: 0, signDisplay: 'exceptZero' })
+
+/** An amount in a book's currency, or a face, in whole units (`49,870,123`); one that rounds to zero is `0`, never `-0`. */
 export function formatAmount(value: WireNumber): string {
-  return WHOLE.format(numeric(value))
+  const text = WHOLE.format(numeric(value))
+  return text === '-0' ? '0' : text
+}
+
+/** An amount or a face in whole units, signed unless it rounds to zero (`+5,000,000`, `-12`, `0`). */
+export function formatSignedAmount(value: WireNumber): string {
+  return SIGNED_WHOLE.format(numeric(value))
 }
 
 /** Years, such as a modified duration, at two places. */

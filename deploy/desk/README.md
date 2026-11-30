@@ -60,9 +60,14 @@ a port already in use. Each process logs to the work directory's `logs/`.
 - **RFQ blotter** (`/desk/rfqs`): requests arriving with a price off the desk's levels and
   a check against the book's limits. `S` sends, `A` adjusts, `P` passes. A done trade
   changes the book.
-- **Books** (`/desk/books`): each book's risk, P&L since the close and limits, live. The
-  high yield book has no DV01 or CS01: its callables and perpetuals are valued to their
-  workouts, and its floaters by margin, which publish no curve risk.
+- **Books** (`/desk/books`): each book's risk, P&L since the close and limits, live, and
+  the selected book's P&L split into carry, rates, spread, convexity and a residual. The
+  close and the server settle on the same date, so carry is zero until a roll. The feed
+  moves quotes, not the discount curve, so a bond's Z-spread takes its whole yield move:
+  the P&L shows as spread, a Treasury's included, and rates stay near zero. The high
+  yield book has no DV01 or CS01: its callables and perpetuals are valued to their
+  workouts, and its floaters by margin, which publish no curve risk, so their P&L is all
+  residual.
 
 ## Not covered
 

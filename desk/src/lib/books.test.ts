@@ -1,5 +1,20 @@
 import { describe, expect, it } from 'vitest'
-import { bookSubscription, closeTaken, holdLater, MAX_SUMMARY_BOOKS, noBookPnlText, summariesOn, withSummaries, type BookSummary } from './books'
+import {
+  bookPart,
+  bookSubscription,
+  closeTaken,
+  holdLater,
+  MAX_SUMMARY_BOOKS,
+  noBookPnlText,
+  PNL_PARTS,
+  positionChangeCell,
+  positionPart,
+  summariesOn,
+  withSummaries,
+  type BookSummary,
+  type PnlParts,
+  type PositionExplain,
+} from './books'
 import { bookList } from './followedBooks'
 import { boundsLabel, countStatuses, countsSummary, formatLimitValue, measureLabel, unknownReasonText, worstCounted } from './limits'
 
@@ -77,6 +92,59 @@ describe('the book topic', () => {
     expect(() => bookSubscription(many)).toThrow(/at most 64/)
   })
 
+})
+
+const PARTS: PnlParts = { carry: '12.5', rates: '-8091.7412', spread: '-1.01', convexity: '0.6', residual: '-0.2807' }
+
+const shown = (explain: PositionExplain) => PNL_PARTS.map(({ part }) => positionPart(explain, part))
+
+describe('the P&L explained', () => {
+  it('adds up in the order the screen heads it', () => {
+    expect(PNL_PARTS.map(({ part }) => part)).toEqual(['carry', 'rates', 'spread', 'convexity', 'residual'])
+  })
+
+  it('shows each part split by the risk, naming the spread that moved', () => {
+    const byZ = shown({ ...PARTS, basis: 'risk', spread_type: 'z_spread', is_carry_cash_only: false })
+    expect(byZ.map((part) => part?.amount)).toEqual(['12.5', '-8091.7412', '-1.01', '0.6', '-0.2807'])
+    expect(byZ.every((part) => part?.caveat === undefined)).toBe(true)
+    expect(byZ[2]?.note).toBe("the Z-spread's move times the close's CS01")
+    const byG = positionPart({ ...PARTS, basis: 'risk', spread_type: 'g_spread', is_carry_cash_only: false }, 'spread')
+    expect(byG?.note).toBe("the G-spread's move times the close's DV01")
+    const none = positionPart({ ...PARTS, basis: 'risk', is_carry_cash_only: false }, 'spread')
+    expect(none?.note).toBe("no spread quoted at the close and now: the yield's move is all rates")
+  })
+
+  it('marks carry that is the cash alone', () => {
+    const carry = positionPart({ ...PARTS, basis: 'risk', is_carry_cash_only: true }, 'carry')
+    expect(carry).toEqual({ amount: '12.5', caveat: "the cash alone: no price at now's settlement on the close's yield" })
+  })
+
+  it('leaves a P&L that was not split all residual, saying why', () => {
+    const noRisk = shown({ ...PARTS, carry: '0', rates: '0', spread: '0', convexity: '0', basis: 'unexplained', reason: 'no_risk_at_close' })
+    expect(noRisk.slice(0, 4)).toEqual([null, null, null, null])
+    expect(noRisk[4]).toEqual({ amount: '-0.2807', caveat: 'all residual: the close recorded no risk for it' })
+    const noLevels = positionPart({ ...PARTS, basis: 'unexplained', reason: 'no_levels_now' }, 'residual')
+    expect(noLevels?.caveat).toBe('all residual: it has no yield to maturity now')
+  })
+
+  it("totals the book's parts, its residual counting the positions all residual", () => {
+    const book = (unexplained_count: number) => PNL_PARTS.map(({ part }) => bookPart({ ...PARTS, unexplained_count }, part))
+    expect(book(0)).toEqual(PNL_PARTS.map(({ part }) => ({ amount: PARTS[part] })))
+    expect(book(1)[4]).toEqual({ amount: '-0.2807', caveat: 'with 1 position all residual' })
+    expect(book(6)[4]?.caveat).toBe('with 6 positions all residual')
+    expect(book(6).slice(0, 4).every((part) => part.caveat === undefined)).toBe(true)
+  })
+
+  it('values a face added or removed since the close, signed', () => {
+    expect(positionChangeCell({ face: '5000000', value: '5012345.67' })).toEqual({
+      text: '+5,012,346',
+      note: 'face +5,000,000 at the dirty price now; in no total',
+    })
+    expect(positionChangeCell({ face: '-2000000' })).toEqual({
+      text: 'face -2,000,000',
+      note: 'face -2,000,000, with no dirty price now',
+    })
+  })
 })
 
 describe('the books followed', () => {
