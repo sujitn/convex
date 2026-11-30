@@ -10,10 +10,10 @@
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use convex_analytics::workflow::{
-    quote_workout_price_to_worst, quote_workout_worst, BondInverseSettings, BondPriceTarget,
-    DatedYieldConvention, WorkflowError, WorkoutContext, WorkoutInputs, WorkoutNotice,
-    WorkoutPriceToWorst, WorkoutSelection, WorkoutSolveSettings, WorkoutWorstQuotation,
-    MAX_WORKOUT_CASH_EVALUATIONS,
+    quote_workout_price_to_worst, quote_workout_worst, quote_workout_yield_risk,
+    BondInverseSettings, BondPriceTarget, BondYieldRisk, DatedYieldConvention, WorkflowError,
+    WorkoutContext, WorkoutInputs, WorkoutNotice, WorkoutPriceToWorst, WorkoutSelection,
+    WorkoutSolveSettings, WorkoutWorstQuotation, MAX_WORKOUT_CASH_EVALUATIONS,
 };
 use convex_bonds::contracts::{BondContract, BondTerms};
 use convex_core::{
@@ -42,13 +42,17 @@ use crate::pricing_router::PricingRouter;
 /// Quantitative model for callables quoted by price or yield to worst: dated yields on
 /// each workout.
 pub const WORKOUT_SNAPSHOT_MODEL: &str = "convex-callable-workout-v1";
-/// Measures a callable on its workouts publishes.
-pub const WORKOUT_MEASURES: [&str; 5] = [
+/// Measures a callable on its workouts publishes: its prices and yield to worst, and the
+/// worst path's yield risk at the yield to worst.
+pub const WORKOUT_MEASURES: [&str; 8] = [
     "clean_price_mid",
     "dirty_price_mid",
     "accrued_interest",
     "ytw_mid",
     "years_to_worst_mid",
+    "modified_duration_mid",
+    "convexity_mid",
+    "dv01_mid",
 ];
 
 // Every path's yield lies in this closed domain: a premium bond's yield to a near call can
@@ -108,6 +112,9 @@ pub struct WorkoutValuation {
     pub yield_to_worst: f64,
     /// Years from settlement to the worst date, under the bond's day count.
     pub years_to_worst: f64,
+    /// The worst path's yield risk at the yield to worst, holding the path; `None` when
+    /// the library refuses it.
+    pub risk_to_worst: Option<BondYieldRisk>,
 }
 
 /// How a callable is redeemed on a workout.
@@ -162,23 +169,26 @@ impl WorkoutValuation {
             dirty_price: self.dirty_price,
             accrued: self.accrued,
             yield_to_worst: self.yield_to_worst,
+            risk: self.risk_to_worst,
         }
     }
 }
 
 /// What every valuation to worst gives, a callable's or a perpetual's: the clean price, the
-/// dirty price and accrued on the worst path, and the yield to worst.
+/// dirty price and accrued on the worst path, the yield to worst, and the worst path's
+/// yield risk at it.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct ValuedToWorst {
     pub clean_price: Decimal,
     pub dirty_price: f64,
     pub accrued: f64,
     pub yield_to_worst: f64,
+    pub risk: Option<BondYieldRisk>,
 }
 
 impl ValuedToWorst {
-    /// As a quote of `bond` at `settlement` under `model`: the clean price, accrued and
-    /// yield to worst, as a request-time quote reads them.
+    /// As a quote of `bond` at `settlement` under `model`: the clean price, accrued, yield
+    /// to worst and the worst path's yield risk, as a request-time quote reads them.
     pub(crate) fn bond_quote(
         &self,
         bond: &BondReferenceData,
@@ -190,6 +200,15 @@ impl ValuedToWorst {
             clean_price_mid: Some(self.clean_price),
             accrued_interest: Decimal::from_f64_retain(self.accrued),
             ytw: Decimal::from_f64_retain(self.yield_to_worst),
+            modified_duration: self
+                .risk
+                .and_then(|risk| Decimal::from_f64_retain(risk.modified_duration)),
+            convexity: self
+                .risk
+                .and_then(|risk| Decimal::from_f64_retain(risk.convexity)),
+            dv01: self
+                .risk
+                .and_then(|risk| Decimal::from_f64_retain(risk.dv01_per100)),
             ..BondQuoteOutput::without_measures(
                 bond.instrument_id.clone(),
                 bond.currency,
@@ -392,6 +411,7 @@ impl StoredWorkouts {
             accrued: path.accrued_per100,
             yield_to_worst: path.decimal_yield,
             years_to_worst: self.years_to(&path.selection)?,
+            risk_to_worst: self.risk_on(&path.selection, path.decimal_yield),
         })
     }
 
@@ -408,7 +428,16 @@ impl StoredWorkouts {
             accrued: path.accrued_per100,
             yield_to_worst: prices.decimal_yield,
             years_to_worst: self.years_to(&path.selection)?,
+            risk_to_worst: self.risk_on(&path.selection, prices.decimal_yield),
         })
+    }
+
+    /// The yield risk of the path `selection` at `decimal_yield`; `None`, logged, when the
+    /// library refuses it.
+    fn risk_on(&self, selection: &WorkoutSelection, decimal_yield: f64) -> Option<BondYieldRisk> {
+        quote_workout_yield_risk(&self.inputs(), selection, self.convention, decimal_yield)
+            .inspect_err(|error| tracing::debug!(%error, "workout yield risk refused"))
+            .ok()
     }
 
     /// The date a workout redeems the bond on.
@@ -717,6 +746,21 @@ mod tests {
         assert!((ours.accrued - street.accrued_per_100).abs() < 1e-12);
         // To 15 January 2030.
         assert!((ours.years_to_worst - (101.0 / 365.0 + 3.0)).abs() < 1e-12);
+        // Its risk to worst is maturity's: the price to worst a basis point either side,
+        // which stays on maturity at a discount, differenced.
+        let risk = ours.risk_to_worst.unwrap();
+        let ytw = Decimal::from_f64_retain(ours.yield_to_worst).unwrap();
+        let bp = Decimal::new(1, 4);
+        let dirty_at = |level| {
+            value(&bond, SETTLEMENT, WorkoutQuote::YieldToWorst(level))
+                .unwrap()
+                .dirty_price
+        };
+        let (down, up) = (dirty_at(ytw - bp), dirty_at(ytw + bp));
+        assert!((risk.dirty_per100 - ours.dirty_price).abs() < 1e-9);
+        assert!((risk.dv01_per100 - (down - up) / 2.0).abs() < 1e-7);
+        let convexity = (up + down - 2.0 * ours.dirty_price) / (ours.dirty_price * 1e-8);
+        assert!((risk.convexity - convexity).abs() < 1e-3);
     }
 
     #[test]

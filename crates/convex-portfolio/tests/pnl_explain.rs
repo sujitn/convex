@@ -9,8 +9,8 @@ use convex_analytics::pricing::price_from_mark;
 use convex_bonds::instruments::FixedRateBond;
 use convex_core::types::{Date, Frequency, Mark, Spread, SpreadType};
 use convex_portfolio::pnl_explain::{
-    explain_pnl_since_close, CloseRisk, CurrentLevels, ExplainBasis, ExplainHolding, HeldExplain,
-    PnlExplain, PnlParts, PositionChange, UnexplainedReason,
+    explain_pnl_since_close, CloseRisk, CurrentLevel, CurrentLevels, ExplainBasis, ExplainHolding,
+    HeldExplain, MarginRisk, PnlExplain, PnlParts, PositionChange, UnexplainedReason, YieldRisk,
 };
 use convex_portfolio::pnl_since_close::{HeldPnl, HoldingSinceClose, NoPnlReason};
 use convex_portfolio::PortfolioError;
@@ -62,16 +62,29 @@ fn holding(value: &Value) -> ExplainHolding<'_> {
             dirty_price: decimal(&value["dirty_price"]),
             entitled_cash: decimal(&value["entitled_cash"]),
         },
-        close_risk: (!close_risk.is_null()).then(|| CloseRisk {
-            ytm: decimal(&close_risk["ytm"]).expect("a yield"),
-            spread: spread(&close_risk["spread"]),
-            dv01: decimal(&close_risk["dv01"]).expect("a DV01"),
-            cs01: decimal(&close_risk["cs01"]),
-            convexity: decimal(&close_risk["convexity"]).expect("a convexity"),
+        close_risk: (!close_risk.is_null()).then(|| {
+            match decimal(&close_risk["discount_margin_bp"]) {
+                Some(margin_bps) => CloseRisk::DiscountMargin(MarginRisk {
+                    margin_bps,
+                    cs01: decimal(&close_risk["cs01"]).expect("a CS01"),
+                }),
+                None => CloseRisk::Yield(YieldRisk {
+                    decimal_yield: decimal(&close_risk["yield"]).expect("a yield"),
+                    spread: spread(&close_risk["spread"]),
+                    dv01: decimal(&close_risk["dv01"]).expect("a DV01"),
+                    cs01: decimal(&close_risk["cs01"]),
+                    convexity: decimal(&close_risk["convexity"]).expect("a convexity"),
+                }),
+            }
         }),
         current: (!current.is_null()).then(|| CurrentLevels {
-            ytm: decimal(&current["ytm"]).expect("a yield"),
-            spread: spread(&current["spread"]),
+            level: match decimal(&current["discount_margin_bp"]) {
+                Some(margin_bps) => CurrentLevel::DiscountMargin { margin_bps },
+                None => CurrentLevel::Yield {
+                    decimal_yield: decimal(&current["yield"]).expect("a yield"),
+                    spread: spread(&current["spread"]),
+                },
+            },
             rolled_dirty_price: decimal(&current["rolled_dirty_price"]),
         }),
     }
@@ -130,7 +143,7 @@ fn sum(parts: &PnlParts) -> Decimal {
 fn each_book_explains_as_the_reference_does() {
     let fixture: Value = serde_json::from_str(FIXTURE).expect("the fixture");
     let cases = fixture["cases"].as_array().expect("cases");
-    assert_eq!(cases.len(), 9);
+    assert_eq!(cases.len(), 10);
     for case in cases {
         let name = case["name"].as_str().expect("a name");
         let holdings: Vec<_> = case["holdings"]
@@ -226,16 +239,18 @@ fn a_real_bonds_residual_is_of_the_third_order() {
                 dirty_price: Some(exact(now.dirty_price_per_100)),
                 entitled_cash: Some(Decimal::ZERO),
             },
-            close_risk: Some(CloseRisk {
-                ytm: exact(at_close.ytm_decimal),
+            close_risk: Some(CloseRisk::Yield(YieldRisk {
+                decimal_yield: exact(at_close.ytm_decimal),
                 spread: None,
                 dv01: exact(risk.dv01_loss),
                 cs01: None,
                 convexity: exact(risk.convexity),
-            }),
+            })),
             current: Some(CurrentLevels {
-                ytm: exact(now.ytm_decimal),
-                spread: None,
+                level: CurrentLevel::Yield {
+                    decimal_yield: exact(now.ytm_decimal),
+                    spread: None,
+                },
                 rolled_dirty_price: Some(close_price),
             }),
         }])
@@ -273,16 +288,18 @@ fn a_spread_read_from_binary64_splits_whatever_its_scale() {
             dirty_price: Some(dec!(102.25)),
             entitled_cash: Some(Decimal::ZERO),
         },
-        close_risk: Some(CloseRisk {
-            ytm: dec!(0.045),
+        close_risk: Some(CloseRisk::Yield(YieldRisk {
+            decimal_yield: dec!(0.045),
             spread: Some(Spread::new(close, SpreadType::ZSpread)),
             dv01: exact(0.0823456789012345),
             cs01: Some(cs01),
             convexity: dec!(70),
-        }),
+        })),
         current: Some(CurrentLevels {
-            ytm: dec!(0.0438),
-            spread: Some(Spread::new(now, SpreadType::ZSpread)),
+            level: CurrentLevel::Yield {
+                decimal_yield: dec!(0.0438),
+                spread: Some(Spread::new(now, SpreadType::ZSpread)),
+            },
             rolled_dirty_price: Some(dec!(101.25)),
         }),
     }])
@@ -313,16 +330,18 @@ fn unmoved(
             dirty_price: Some(dirty_price),
             entitled_cash: Some(Decimal::ZERO),
         },
-        close_risk: Some(CloseRisk {
-            ytm: Decimal::ZERO,
+        close_risk: Some(CloseRisk::Yield(YieldRisk {
+            decimal_yield: Decimal::ZERO,
             spread: None,
             dv01: Decimal::ZERO,
             cs01: None,
             convexity: Decimal::ZERO,
-        }),
+        })),
         current: Some(CurrentLevels {
-            ytm: Decimal::ZERO,
-            spread: None,
+            level: CurrentLevel::Yield {
+                decimal_yield: Decimal::ZERO,
+                spread: None,
+            },
             rolled_dirty_price: Some(rolled_dirty_price),
         }),
     }
@@ -361,16 +380,18 @@ fn a_residual_too_fine_for_a_decimal_is_rounded_once_not_refused() {
             dirty_price: Some(exact(97.123_456_7)),
             entitled_cash: Some(Decimal::ZERO),
         },
-        close_risk: Some(CloseRisk {
-            ytm: exact(0.045_123),
+        close_risk: Some(CloseRisk::Yield(YieldRisk {
+            decimal_yield: exact(0.045_123),
             spread: None,
             dv01: exact(0.081_234_567_89),
             cs01: None,
             convexity: exact(70.123),
-        }),
+        })),
         current: Some(CurrentLevels {
-            ytm: exact(0.050_456),
-            spread: None,
+            level: CurrentLevel::Yield {
+                decimal_yield: exact(0.050_456),
+                spread: None,
+            },
             rolled_dirty_price: Some(exact(101.245_678_9)),
         }),
     };

@@ -110,11 +110,13 @@ server publishes it, from its `desk_ui_dir` setting, at `/desk`.
     entitled cash, and the price's change from time alone), rates, spread, convexity and
     the residual, which add to the P&L. The Total row shows the book's parts. Hover a
     part for its exact amount and what it is; a position's spread part also names the
-    spread that moved (a Z-spread by the close's CS01, a G-spread by its DV01). `*` marks
-    carry that is the cash alone, with no price on the close's yield; a P&L that is all
-    residual, since the close recorded no risk for the position (a floating rate note, a
-    callable valued on its workouts, a perpetual) or it has no yield to maturity now; and
-    the book's residual when it holds such a P&L;
+    spread that moved (a Z-spread or a floating rate note's discount margin by the close's
+    CS01, a G-spread by its DV01). A callable on its workouts or a perpetual splits on its
+    yield to worst; a floating rate note has no rates part, the curves' effect being in its
+    residual. `*` marks carry that is the cash alone, with no price on the close's level; a
+    P&L that is all residual, since the close recorded no risk for the position or it has
+    no level now of the kind the close recorded; and the book's residual when it holds
+    such a P&L;
   - a face added or removed since the close, in **Change**: its value at the dirty price
     now, or its face when there is none, in no total.
 - **Take close** closes the book now, after a confirmation, as the desk's display basis

@@ -269,6 +269,7 @@ fn the_g_spread_reads_the_set_at_the_worst_call() {
         accrued: 0.25,
         yield_to_worst: 0.0526,
         worst,
+        risk_to_worst: None,
     };
     let g_spread = |worst| {
         perpetual_g_spread_under_rule(

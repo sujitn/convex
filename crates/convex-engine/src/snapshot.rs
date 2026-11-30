@@ -1660,8 +1660,8 @@ fn valued_on_workouts<V>(
         }))
 }
 
-/// The measures every valuation to worst publishes: the clean and dirty prices, accrued and
-/// the yield to worst. None for another measure.
+/// The measures every valuation to worst publishes: the clean and dirty prices, accrued, the
+/// yield to worst and the worst path's yield risk. None for another measure.
 fn to_worst_measure(
     measure: &str,
     valued: crate::workout_valuation::ValuedToWorst,
@@ -1676,9 +1676,29 @@ fn to_worst_measure(
             .map(|price| MeasureValue::ModelPrice(ModelPricePer100::new(price))),
         "ytw_mid" => finite_to_worst(valued.yield_to_worst)
             .map(|rate| MeasureValue::ModelRate(ModelDecimalRate::new(rate))),
+        "modified_duration_mid" => risk_to_worst(valued, |risk| risk.modified_duration)
+            .map(|years| MeasureValue::ModelYears(ModelYears::new(years))),
+        "convexity_mid" => risk_to_worst(valued, |risk| risk.convexity)
+            .map(|years| MeasureValue::ModelYearsSquared(ModelYearsSquared::new(years))),
+        "dv01_mid" => risk_to_worst(valued, |risk| risk.dv01_per100)
+            .map(|price| MeasureValue::ModelPrice(ModelPricePer100::new(price))),
         _ => return None,
     };
     Some(value)
+}
+
+/// One of the worst path's risk measures, or why there is none.
+fn risk_to_worst(
+    valued: crate::workout_valuation::ValuedToWorst,
+    measure: impl FnOnce(convex_analytics::workflow::BondYieldRisk) -> f64,
+) -> Result<FiniteF64, crate::optional_valuation::Failure> {
+    let risk = valued.risk.ok_or_else(|| {
+        crate::optional_valuation::failure(
+            ErrorCode::InvalidInput,
+            "the library refused the worst path's yield risk",
+        )
+    })?;
+    finite_to_worst(measure(risk))
 }
 
 fn finite_to_worst(value: f64) -> Result<FiniteF64, crate::optional_valuation::Failure> {
@@ -1812,6 +1832,7 @@ fn floating_measures(
             .collect::<Result<Vec<_>, _>>()
             .map_err(|_| failure(ErrorCode::InvalidInput, "undecodable curve recipe"))?;
         crate::floating_valuation::value_floating(
+            snapshot.id(),
             &note,
             &recipes,
             &discount,
@@ -1826,6 +1847,14 @@ fn floating_measures(
     let finite = |value: f64| {
         FiniteF64::new(value)
             .map_err(|_| failure(ErrorCode::InvalidInput, "nonfinite floating measure"))
+    };
+    let margin_risk = |valued: &crate::floating_valuation::FloatingValuation| {
+        valued.margin_risk.ok_or_else(|| {
+            failure(
+                ErrorCode::InvalidInput,
+                "the library refused the discount margin's risk",
+            )
+        })
     };
     model_measures(spec, quality, |measure| {
         let valued = valued.as_ref().map_err(Failure::clone)?;
@@ -1843,6 +1872,12 @@ fn floating_measures(
             "discount_margin_mid" => {
                 MeasureValue::ModelBps(ModelBasisPoints::new(finite(valued.discount_margin_bps)?))
             }
+            "cs01_mid" => {
+                MeasureValue::ModelPrice(ModelPricePer100::new(finite(margin_risk(valued)?.cs01)?))
+            }
+            "spread_duration_mid" => MeasureValue::ModelYears(ModelYears::new(finite(
+                margin_risk(valued)?.spread_duration,
+            )?)),
             _ => {
                 return Err(failure(
                     ErrorCode::InvalidInput,

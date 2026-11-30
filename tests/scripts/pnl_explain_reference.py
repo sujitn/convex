@@ -16,9 +16,12 @@ Each position held through the close, on the face held at both ends `F`, per 100
 - rates     = −F × DV01 × Δy / 100 − spread, Δy the yield's move in bp;
 - convexity = F × ½ × convexity × P0 × (Δy / 10000)² / 100;
 - residual  = P&L less the four.
-Each of the four is rounded nearest/even to 10 decimal places; the residual is the P&L less
-the four as rounded. A position the close holds no risk for, or with no levels now, is all
-residual. A position change is `face − close face`, valued at the dirty price now.
+The yield is to maturity or to worst alike. A floating rate note's close records its
+discount margin m and CS01 instead: its spread is −F × CS01 × Δm / 100, Δm in bp, and its
+rates and convexity are zero. Each of the four is rounded nearest/even to 10 decimal places;
+the residual is the P&L less the four as rounded. A position the close holds no risk for,
+or with no level now of the kind the close recorded, is all residual. A position change is
+`face − close face`, valued at the dirty price now.
 
 The bonds behind the cases are a 5% semi-annual bullet with ten years to run, settled on a
 coupon date so that every payment is a whole number of half years away:
@@ -27,6 +30,10 @@ coupon date so that every payment is a whole number of half years away:
   its yield solved to 1e-60.
 DV01 = 1e-4 × Σ t_k cf_k (1 + y/2)^-(k+1), CS01 = 1e-4 × Σ t_k cf_k e^-(r+z)t_k and
 convexity = Σ t_k (t_k + ½) cf_k (1 + y/2)^-(k+2) / P, all analytic.
+
+The floating rate note is quarterly for five years, its coupons projected at a flat
+continuously compounded rate r plus a 75bp quoted margin, discounted at r plus its
+discount margin m: P = Σ cf_k e^-(r+m)t_k, CS01 = 1e-4 × Σ t_k cf_k e^-(r+m)t_k.
 """
 
 import argparse
@@ -73,6 +80,16 @@ def off_curve(r, z_bp):
     return price, cs01
 
 
+def floater(r, m_bp):
+    """Price and CS01 per 100 face of the quarterly floater at rate r and margin m."""
+    coupon = (((r + D("0.0075")) / 4).exp() - 1) * 100
+    rate = r + m_bp / 10000
+    flows = [(D(k) / 4, coupon + (100 if k == 20 else 0)) for k in range(1, 21)]
+    price = sum(cf * (-rate * t).exp() for t, cf in flows)
+    cs01 = sum(t * cf * (-rate * t).exp() for t, cf in flows) / 10000
+    return price, cs01
+
+
 def solve_yield(price):
     """The semi-annual yield at which the bond is worth `price`, by Newton's method."""
     y = D("0.05")
@@ -110,12 +127,20 @@ def holding(instrument_id, close_face, close_price, face, price, cash="0", close
     }
 
 
-def risk(ytm, dv01, convexity, spread=None, cs01=None):
-    return {"ytm": ytm, "dv01": dv01, "cs01": cs01, "convexity": convexity, "spread": spread}
+def risk(y, dv01, convexity, spread=None, cs01=None):
+    return {"yield": y, "dv01": dv01, "cs01": cs01, "convexity": convexity, "spread": spread}
 
 
-def levels(ytm, rolled, spread=None):
-    return {"ytm": ytm, "spread": spread, "rolled_dirty_price": rolled}
+def margin_risk(m_bp, cs01):
+    return {"discount_margin_bp": m_bp, "cs01": cs01}
+
+
+def levels(y, rolled, spread=None):
+    return {"yield": y, "spread": spread, "rolled_dirty_price": rolled}
+
+
+def margin_levels(m_bp, rolled):
+    return {"discount_margin_bp": m_bp, "rolled_dirty_price": rolled}
 
 
 def no_pnl_reason(h):
@@ -151,14 +176,26 @@ def explain(h):
         p0, p1, c = h["close_dirty_price"], h["dirty_price"], h["entitled_cash"]
         pnl = f * (p1 - p0 + c) / 100
         zero = {"carry": D(0), "rates": D(0), "spread": D(0), "convexity": D(0)}
-        if h["close_risk"] is None or h["current"] is None:
-            basis = {"unexplained": "no_risk_at_close" if h["close_risk"] is None else "no_levels_now"}
+        at_close, now = h["close_risk"], h["current"]
+        is_margin = lambda levels: levels is not None and "discount_margin_bp" in levels
+        if at_close is None or now is None or is_margin(at_close) != is_margin(now):
+            basis = {"unexplained": "no_risk_at_close" if at_close is None else "no_levels_now"}
             parts = zero
-        else:
-            at_close, now = h["close_risk"], h["current"]
+        elif is_margin(at_close):
             rolled = now["rolled_dirty_price"]
             carry = f * ((p0 if rolled is None else rolled) - p0 + c) / 100
-            dy_bp = (now["ytm"] - at_close["ytm"]) * 10000
+            spread = -f * at_close["cs01"] * (now["discount_margin_bp"] - at_close["discount_margin_bp"]) / 100
+            parts = {
+                "carry": q(carry, PART_PLACES),
+                "rates": D(0),
+                "spread": q(spread, PART_PLACES),
+                "convexity": D(0),
+            }
+            basis = {"spread_type": "discount_margin", "is_carry_cash_only": rolled is None}
+        else:
+            rolled = now["rolled_dirty_price"]
+            carry = f * ((p0 if rolled is None else rolled) - p0 + c) / 100
+            dy_bp = (now["yield"] - at_close["yield"]) * 10000
             spread_type, spread = None, D(0)
             s0, s1 = at_close["spread"], now["spread"]
             if s0 is not None and s1 is not None and s0["type"] == s1["type"]:
@@ -300,6 +337,25 @@ def cases():
         close_risk=risk(y0, dv01, convexity),
         current=levels(y0 + D("1e-15"), p0),
     )]))
+
+    # A floating rate note's margin 5bp wider on unchanged curves: spread, by its CS01, the
+    # residual of the second order. The curves 25bp higher at an unchanged margin move its
+    # coupons and its discounting together: no part, all residual.
+    fr, m0 = D("0.04"), D("60")
+    fp0, fcs01 = floater(fr, m0)
+    at_close = margin_risk(m0, q(fcs01, RISK_PLACES))
+    margin_moves = []
+    for name, r1, m1 in [("MARGIN_WIDER", fr, D("65")), ("CURVES_UP", fr + D("0.0025"), m0)]:
+        margin_moves.append(holding(
+            name, "4000000", q(fp0, PRICE_PLACES), "4000000", q(floater(r1, m1)[0], PRICE_PLACES),
+            close_risk=at_close, current=margin_levels(m1, q(fp0, PRICE_PLACES)),
+        ))
+    # A close on a margin read now on a yield: no level of the kind the close recorded.
+    margin_moves.append(holding(
+        "KIND_CHANGED", "1000000", q(fp0, PRICE_PLACES), "1000000", q(fp0, PRICE_PLACES),
+        close_risk=at_close, current=levels(y0, q(fp0, PRICE_PLACES)),
+    ))
+    out.append(book("discount_margin_moves", margin_moves))
 
     # Positions the explain cannot split, and ones with no P&L, beside one it can.
     out.append(book("mixed", [
