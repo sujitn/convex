@@ -113,6 +113,70 @@ pub(crate) fn prepared_yield_risk(
     evaluate_risk(cash.discount_cash(), annual_yield, compounding)
 }
 
+/// One dated discount factor at an annual yield and its exact first and second
+/// derivatives in that yield.
+#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize)]
+pub struct DatedDiscount {
+    /// The discount factor over the time, in (0, 1] for a nonnegative yield.
+    pub factor: f64,
+    /// Its first derivative in the annual decimal yield.
+    pub first_derivative: f64,
+    /// Its second derivative in the annual decimal yield.
+    pub second_derivative: f64,
+}
+
+/// The discount over `time` years at `annual_yield` under `compounding`, and its first
+/// and second derivatives in the yield: the law dated cash is priced and risked by.
+/// Zero time discounts by one with no derivative.
+pub fn dated_discount(
+    annual_yield: f64,
+    time: f64,
+    compounding: Compounding,
+) -> BondResult<DatedDiscount> {
+    let (factor, first, second) = match compounding {
+        Compounding::Continuous => {
+            let df = portable::exp(-annual_yield * time);
+            (df, -time * df, time * time * df)
+        }
+        Compounding::Simple => {
+            let denominator = finite(1.0 + annual_yield * time)?;
+            if denominator <= 0.0 {
+                return Err(BondError::invalid_spec(
+                    "yield outside simple interest domain",
+                ));
+            }
+            let df = 1.0 / denominator;
+            (df, -time * df * df, 2.0 * time * time * df * df * df)
+        }
+        periodic => {
+            let frequency = periodic.periods_per_year() as f64;
+            let denominator = finite(1.0 + annual_yield / frequency)?;
+            if denominator <= 0.0 {
+                return Err(BondError::invalid_spec(
+                    "yield outside periodic compounding domain",
+                ));
+            }
+            // log1p retains the small periodic rate before exponentiation.
+            let df = portable::exp(-frequency * time * portable::log1p(annual_yield / frequency));
+            (
+                df,
+                -time * df / denominator,
+                time * (time + 1.0 / frequency) * df / (denominator * denominator),
+            )
+        }
+    };
+    if !factor.is_finite() || factor <= 0.0 {
+        return Err(BondError::pricing_failed(
+            "positive finite dated cash discount factor required",
+        ));
+    }
+    Ok(DatedDiscount {
+        factor,
+        first_derivative: finite(first)?,
+        second_derivative: finite(second)?,
+    })
+}
+
 fn evaluate_risk(
     cash: &[(f64, f64)],
     annual_yield: f64,
@@ -123,47 +187,14 @@ fn evaluate_risk(
     let mut second = 0.0;
     let mut weighted = 0.0;
     for &(time, amount) in cash {
-        let (df, d1, d2) = match compounding {
-            Compounding::Continuous => {
-                let df = portable::exp(-annual_yield * time);
-                (df, -time * df, time * time * df)
-            }
-            Compounding::Simple => {
-                let denominator = finite(1.0 + annual_yield * time)?;
-                if denominator <= 0.0 {
-                    return Err(BondError::invalid_spec(
-                        "yield outside simple interest domain",
-                    ));
-                }
-                let df = 1.0 / denominator;
-                (df, -time * df * df, 2.0 * time * time * df * df * df)
-            }
-            periodic => {
-                let frequency = periodic.periods_per_year() as f64;
-                let denominator = finite(1.0 + annual_yield / frequency)?;
-                if denominator <= 0.0 {
-                    return Err(BondError::invalid_spec(
-                        "yield outside periodic compounding domain",
-                    ));
-                }
-                // log1p retains the small periodic rate before exponentiation.
-                let df =
-                    portable::exp(-frequency * time * portable::log1p(annual_yield / frequency));
-                (
-                    df,
-                    -time * df / denominator,
-                    time * (time + 1.0 / frequency) * df / (denominator * denominator),
-                )
-            }
-        };
-        if !df.is_finite() || df <= 0.0 {
-            return Err(BondError::pricing_failed(
-                "positive finite dated cash discount factor required",
-            ));
-        }
+        let DatedDiscount {
+            factor: df,
+            first_derivative: d1,
+            second_derivative: d2,
+        } = dated_discount(annual_yield, time, compounding)?;
         pv = finite(pv + yield_cash::product(amount, df)?)?;
-        first = finite(first + yield_cash::product(amount, finite(d1)?)?)?;
-        second = finite(second + yield_cash::product(amount, finite(d2)?)?)?;
+        first = finite(first + yield_cash::product(amount, d1)?)?;
+        second = finite(second + yield_cash::product(amount, d2)?)?;
         weighted = finite(weighted + yield_cash::product(yield_cash::product(amount, df)?, time)?)?;
     }
     if pv <= 0.0 {

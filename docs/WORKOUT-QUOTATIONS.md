@@ -62,7 +62,8 @@ not carry it yet.
 original face: its dirty price, modified duration, convexity and DV01 (the loss
 for a basis point up, to first order). It reads the cash `quote_workout_price`
 prices, under the same checks, and differentiates it analytically on the same
-discount times; cash paid on the settlement date adds to the price only. On the
+discount times through `convex_bonds::pricing::dated_cash::dated_discount`; cash
+paid on the settlement date adds to the price only. On the
 worst path at the yield to worst it is the risk to worst holding that path, so a
 move far enough to change the worst is not in it. It is a Rust function only.
 `tests/scripts/workout_yield_risk_reference.py` checks it against central

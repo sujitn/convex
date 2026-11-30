@@ -355,7 +355,8 @@ def case_record(case, clean_prices, yields):
     return record
 
 
-def build():
+def cases():
+    """Each bond, with each case and the clean prices and yields it is quoted at."""
     fixed = Bond("fixed", D("0.065"), None)
     reset = Bond(
         "reset",
@@ -364,8 +365,7 @@ def build():
     )
     held = D("0.0385")
     first_fixing = {business_days_before(FIRST_CALL, 2): D("0.0362")}
-    bonds = []
-    for bond, cases in [
+    return [
         (
             fixed,
             [
@@ -405,14 +405,18 @@ def build():
                 ),
             ],
         ),
-    ]:
-        bonds.append(
-            {
-                "name": bond.name,
-                "terms": bond.terms(),
-                "cases": [case_record(c, p, y) for c, p, y in cases],
-            }
-        )
+    ]
+
+
+def build():
+    bonds = [
+        {
+            "name": bond.name,
+            "terms": bond.terms(),
+            "cases": [case_record(c, p, y) for c, p, y in quoted],
+        }
+        for bond, quoted in cases()
+    ]
     return {
         "generator": "tests/scripts/perpetual_quote_reference.py",
         "convention": {"day_count": "Thirty360US", "compounding": "SemiAnnual"},

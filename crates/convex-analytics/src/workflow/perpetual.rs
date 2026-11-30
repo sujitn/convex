@@ -17,6 +17,7 @@ use super::*;
 use convex_bonds::contracts::{
     BondCalendarIds, BondCalendars, BondContract, BondTerms, PerpetualContract,
 };
+use convex_bonds::pricing::dated_cash::dated_discount;
 use convex_core::{
     calendars::Calendar,
     daycounts::DayCountConvention,
@@ -315,12 +316,12 @@ pub fn quote_perpetual_price_to_worst(
 /// [`MIN_PERPETUITY_YIELD`] and no notice already given.
 pub fn quote_perpetual_yield_risk(
     input: &PerpetualInputs<'_>,
-    workout: &PerpetualWorkout,
+    workout: PerpetualWorkout,
     convention: DatedYieldConvention,
     decimal_yield: f64,
 ) -> WorkflowResult<BondYieldRisk> {
     let prepared = prepare(input, convention, MAX_WORKOUT_DATES)?;
-    match *workout {
+    match workout {
         PerpetualWorkout::Call { date } => {
             if !prepared.composition.calls.contains(&date) {
                 return Err(invalid("perpetual.workout", "a call date the quotes price"));
@@ -560,13 +561,16 @@ impl PreparedPerpetual {
         decimal_yield: f64,
         convention: DatedYieldConvention,
     ) -> WorkflowResult<BondValue> {
-        if decimal_yield < MIN_PERPETUITY_YIELD {
-            return Err(WorkflowError::NotApplicable(
-                "a perpetuity has a price only at a yield of at least 1bp",
-            ));
-        }
+        let tail = self.tail_terms(decimal_yield, convention)?;
         let mut value = self.perpetuity.price_yield(decimal_yield, convention)?;
-        let tail_per100 = self.tail(decimal_yield, convention)?.per100;
+        let to_start =
+            discount_from_rate(decimal_yield, tail.years_to_start, convention.compounding)?;
+        let one_period =
+            discount_from_rate(decimal_yield, tail.period_years, convention.compounding)?;
+        let tail_per100 = finite(
+            tail.coupon_per100 * to_start * one_period / (1.0 - one_period),
+            "perpetuity tail",
+        )?;
         let face = decimal_to_f64(self.perpetuity.face_value(), "face")?;
         value.dirty_per100 = finite(value.dirty_per100 + tail_per100, "dirty price")?;
         value.clean_per100 = finite(value.clean_per100 + tail_per100, "clean price")?;
@@ -578,47 +582,59 @@ impl PreparedPerpetual {
     }
 
     /// The perpetuity's dirty price and its first two derivatives in the yield: its
-    /// explicit cash's, plus the tail's `T = K·D(s)·d/(1−d)`, `D(s)` the discount to the
-    /// tail start and `d` one period's. With `L(t) = −ln D(t)`, `(ln T)′ = g =
-    /// −L′(s) − L′(p)/(1−d)` for a period of `p` years, `T′ = T·g` and
-    /// `T″ = T·(g² + g′)`, `g′ = −L″(s) − L″(p)/(1−d) + L′(p)²·d/(1−d)²`.
+    /// explicit cash's, plus the tail's. The tail is `T = K·A·u`, `A` the discount to the
+    /// tail start and `u = d/(1−d)`, `d` one period's discount, so by the product rule
+    /// `T′ = K(A′u + Au′)` and `T″ = K(A″u + 2A′u′ + Au″)`, with `u′ = d′/(1−d)²` and
+    /// `u″ = d″/(1−d)² + 2d′²/(1−d)³`.
     fn perpetuity_derivatives(
         &self,
         decimal_yield: f64,
         convention: DatedYieldConvention,
     ) -> WorkflowResult<YieldDerivatives> {
-        if decimal_yield < MIN_PERPETUITY_YIELD {
-            return Err(WorkflowError::NotApplicable(
-                "a perpetuity has a price only at a yield of at least 1bp",
-            ));
-        }
+        let tail = self.tail_terms(decimal_yield, convention)?;
         let explicit = self
             .perpetuity
             .yield_derivatives(decimal_yield, convention)?;
-        let tail = self.tail(decimal_yield, convention)?;
-        let slopes = |years| log_discount_slopes(decimal_yield, years, convention.compounding);
-        let (start_first, start_second) = slopes(tail.years_to_start)?;
-        let (period_first, period_second) = slopes(tail.period_years)?;
-        let kept = 1.0 - tail.one_period;
-        let g = -start_first - period_first / kept;
-        let g_slope = -start_second - period_second / kept
-            + period_first * period_first * tail.one_period / (kept * kept);
+        let discount = |years| {
+            dated_discount(decimal_yield, years, convention.compounding)
+                .map_err(|e| invalid("perpetuity tail", e.to_string()))
+        };
+        let a = discount(tail.years_to_start)?;
+        let d = discount(tail.period_years)?;
+        let kept = 1.0 - d.factor;
+        let u = d.factor / kept;
+        let u_first = d.first_derivative / (kept * kept);
+        let u_second = d.second_derivative / (kept * kept)
+            + 2.0 * d.first_derivative * d.first_derivative / (kept * kept * kept);
+        let k = tail.coupon_per100;
         Ok(YieldDerivatives {
-            dirty_per100: finite(explicit.dirty_per100 + tail.per100, "dirty price")?,
-            first: finite(explicit.first + tail.per100 * g, "first derivative")?,
-            second: finite(
-                explicit.second + tail.per100 * (g * g + g_slope),
+            dirty_per100: finite(explicit.dirty_per100 + k * a.factor * u, "dirty price")?,
+            first_derivative: finite(
+                explicit.first_derivative + k * (a.first_derivative * u + a.factor * u_first),
+                "first derivative",
+            )?,
+            second_derivative: finite(
+                explicit.second_derivative
+                    + k * (a.second_derivative * u
+                        + 2.0 * a.first_derivative * u_first
+                        + a.factor * u_second),
                 "second derivative",
             )?,
         })
     }
 
-    /// The tail's value per 100 face at the yield, and the discounts it is built from.
-    fn tail(
+    /// What the tail is valued from at `decimal_yield`, which must be at least
+    /// [`MIN_PERPETUITY_YIELD`].
+    fn tail_terms(
         &self,
         decimal_yield: f64,
         convention: DatedYieldConvention,
-    ) -> WorkflowResult<PerpetuityTailValue> {
+    ) -> WorkflowResult<TailTerms> {
+        if decimal_yield < MIN_PERPETUITY_YIELD {
+            return Err(WorkflowError::NotApplicable(
+                "a perpetuity has a price only at a yield of at least 1bp",
+            ));
+        }
         let tail = &self.composition.tail;
         let periods = f64::from(
             self.composition
@@ -627,64 +643,25 @@ impl PreparedPerpetual {
                 .frequency
                 .periods_per_year(),
         );
-        let period_years = 1.0 / periods;
-        let one_period = discount_from_rate(decimal_yield, period_years, convention.compounding)?;
-        let years_to_start = year_fraction(
-            self.perpetuity.settlement(),
-            tail.start,
-            convention.day_count,
-        )?;
-        let to_start = discount_from_rate(decimal_yield, years_to_start, convention.compounding)?;
         let face = decimal_to_f64(self.perpetuity.face_value(), "face")?;
-        let per100 = finite(
-            decimal_to_f64(tail.coupon_amount, "perpetuity tail")? / face
-                * 100.0
-                * to_start
-                * one_period
-                / (1.0 - one_period),
-            "perpetuity tail",
-        )?;
-        Ok(PerpetuityTailValue {
-            per100,
-            years_to_start,
-            period_years,
-            one_period,
+        Ok(TailTerms {
+            coupon_per100: decimal_to_f64(tail.coupon_amount, "perpetuity tail")? / face * 100.0,
+            years_to_start: year_fraction(
+                self.perpetuity.settlement(),
+                tail.start,
+                convention.day_count,
+            )?,
+            period_years: 1.0 / periods,
         })
     }
 }
 
-/// The perpetuity's tail at one yield.
-struct PerpetuityTailValue {
-    /// Its value per 100 face.
-    per100: f64,
+/// What the perpetuity's tail is valued from.
+struct TailTerms {
+    /// The coupon each period pays, per 100 face.
+    coupon_per100: f64,
     /// Years from settlement to the tail start, under the yield's day count.
     years_to_start: f64,
     /// Years in one period.
     period_years: f64,
-    /// One period's discount.
-    one_period: f64,
-}
-
-/// The first and second derivatives in the yield of `−ln` of the discount over `years`.
-fn log_discount_slopes(
-    decimal_yield: f64,
-    years: f64,
-    compounding: Compounding,
-) -> WorkflowResult<(f64, f64)> {
-    let slopes = match compounding {
-        Compounding::Continuous => (years, 0.0),
-        Compounding::Simple => {
-            let base = 1.0 + decimal_yield * years;
-            (years / base, -(years / base) * (years / base))
-        }
-        periodic => {
-            let periods = f64::from(periodic.periods_per_year());
-            let base = 1.0 + decimal_yield / periods;
-            (years / base, -years / (periods * base * base))
-        }
-    };
-    Ok((
-        finite(slopes.0, "discount slope")?,
-        finite(slopes.1, "discount curvature")?,
-    ))
 }
