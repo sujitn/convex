@@ -15,7 +15,7 @@ It builds the server, its tools and the desk app, then on a fresh database:
 5. starts the RFQ and BMS simulators.
 
 Open the printed URL. Ctrl-C stops everything; so does any process stopping, and so does
-a day less an hour, since the seed's curves are fresh for a day. Logs are in
+a day less an hour, since the runtime settles on the launch's date. Logs are in
 the work directory's `logs/`. Every output is labelled demo, and nothing is published:
 the server listens on loopback only, with no authentication.
 """
@@ -41,7 +41,7 @@ import seed  # noqa: E402
 ROOT = seed.ROOT
 VALUED_WITHIN_S = 120
 LISTENING_WITHIN_S = 30
-# The seed's curves are fresh for a day, so a run stops short of one: launch again.
+# The runtime settles on the launch's date, so a run stops short of a day: launch again.
 RUNS_FOR_S = 23 * 3600
 
 
@@ -272,7 +272,7 @@ def main() -> None:
         stops_at = time.monotonic() + RUNS_FOR_S
         while not processes.stopped():
             if time.monotonic() >= stops_at:
-                raise SystemExit('desk demo: the seed\'s curves are fresh for a day; launch again for a new one')
+                raise SystemExit('desk demo: the runtime settles on the launch\'s date; launch again for a new one')
             time.sleep(1)
         raise SystemExit(f'desk demo: {", ".join(processes.stopped())} stopped; see {logs}')
     except KeyboardInterrupt:

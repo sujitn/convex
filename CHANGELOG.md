@@ -386,6 +386,12 @@ the changes that matter when you upgrade.
 
 ### convex-server
 
+- **The desk demo's curves move with rates.** Every 10 seconds the feed moves Treasury
+  yields and posts a new revision of the discount and SOFR curves, shifted in parallel by
+  the same move; credit still moves each second. A bond's Z-spread now moves with credit
+  rather than taking the whole yield move, so the book screen's P&L splits into rates and
+  spread. A run still stops after 23 hours, now because the runtime settles on the
+  launch's date.
 - **The desk demo runs on Windows.** Its server settings name the database and the desk
   app with forward slashes (a backslash path was a bad TOML escape, so the server refused
   them), and its build finds `npm` as `npm.cmd`.
