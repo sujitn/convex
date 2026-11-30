@@ -1517,7 +1517,17 @@ not an official result.
 A close reads the book in force and the current Live results as limit status reads them.
 Each position records its quantity and unit, and either its value or why it has none:
 - **Valued:** the clean price mid and accrued interest per 100 face of the accepted result,
-  as quoted, and the instrument version that result priced.
+  as quoted, the instrument version that result priced, and its `risk`:
+  - `published`: the result's `ytm_mid`, `dv01_mid` and `convexity_mid`, with `cs01_mid`
+    and its `spread` when it has them: the Z-spread where the runtime has a discount curve,
+    else the G-spread where the bond's pricing rule names a benchmark set
+    (`{"spread_type": "z_spread", "bps": …}`). The yield is a decimal rate (0.045 for
+    4.5%) and the spread is in basis points. DV01 and CS01 are the loss per 100 face for a
+    basis point up, as the prices are per 100 face, so a sinking-fund bond's are per 100
+    original face. Convexity is in years squared;
+  - `unpublished`: the result lacks any of its yield to maturity, DV01 and convexity: a
+    floating rate note, a callable valued on its workouts, a perpetual, or a runtime that
+    does not compute them.
 - **Unvalued**, with a reason:
   - `unsupported_quantity_unit`: the position is in units;
   - `missing_result`: there is no accepted Live result;
@@ -1529,10 +1539,17 @@ The close also names:
 - the currency every value is in;
 - the runtime's settlement date;
 - the snapshots whose results it read, which pin the levels in force;
+- `curve_versions`: each curve and version those results read, from their provenance;
 - who took it: the desk subject, or the schedule.
 
-A close of a 1,000-position book took 16.3 ms (median, optimized test build, macOS loopback), and
-its positions are 189 KiB as JSON.
+A close of a 1,000-position book took 25.2 ms (median, optimized test build, macOS
+loopback), its runtime computing each bond's yield, DV01, convexity, Z-spread and CS01, and
+its positions and curve versions are 467 KiB as JSON. Before the risk was recorded, a close
+took 15.3 ms and its positions were 189 KiB: each position's risk is about 280 bytes, its
+measures at the digits the runtime publishes them.
+
+A close stored before the risk and curve versions were recorded no longer reads: a
+database holding one is replaced.
 
 The desk takes a close with `POST`, which needs `Idempotency-Key` and the `trader` role
 (`BookClose`) on the book and each instrument it holds (see [access](ACCESS.md)). An exact
@@ -1569,9 +1586,34 @@ P&L says why in `no_pnl`:
 `pnl` and `entitled_cash` total the positions that have one, and `excluded_count` counts the
 rest. The sums are exact; only each reported amount is rounded. Within one runtime, the
 close and now settle on the same date, so the cash is zero. After a roll to a later
-settlement date, each held bond's cash is projected from the schedule its accrued reads. A
-P&L request for a 1,000-position book took 7.2 ms on the close's settlement date, and
-13.6 ms across a roll, with every position's cash projected.
+settlement date, each held bond's cash is projected from the schedule its accrued reads.
+
+Each P&L is explained in `explain` by the risk the close recorded, per 100 face on the face
+held through:
+- `carry`: the dirty price at now's settlement date on the close's yield, less the close's
+  dirty price, plus the entitled cash. On the close's settlement date the first two are the
+  same price. Across a roll the router prices it; when it cannot, carry is the cash alone
+  and `is_carry_cash_only` is `true`;
+- `spread`: `−S × Δspread` in basis points, `S` the close's CS01 for a Z-spread or its DV01
+  for a G-spread, when the close and now quote the same one (`spread_type`);
+- `rates`: `−DV01 × Δyield` in basis points, less the spread part;
+- `convexity`: `½ × convexity × close dirty price × Δyield²`, with `Δyield` a decimal rate
+  (100 bp is 0.01);
+- `residual`: the P&L less the four: cross and higher-order terms, and anything the close's
+  risk does not see.
+
+Each part is rounded to 10 decimal places, and the five add to `pnl` exactly. `basis` is
+`risk`, or `unexplained` with a `reason`: `no_risk_at_close` (the close recorded `risk:
+unpublished`) or `no_levels_now` (the result now has no yield to maturity), and the P&L
+is then all residual. The book's `explain`
+sums its positions' parts, its residual its P&L less them, and counts the
+`unexplained_count`. A face added or removed since the close is a `position_change`: its
+signed `face` and its `value` at the dirty price now, in no total. The book topic's P&L
+is the total alone.
+
+A P&L request for a 1,000-position book, explained, took 8.4 ms on the close's settlement
+date, and 22.4 ms across a roll, with every position's cash projected and rolled price
+priced; before the explain it took 5.4 ms and 11.9 ms.
 
 | Code | When |
 |---|---|

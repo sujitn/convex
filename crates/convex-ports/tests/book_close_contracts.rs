@@ -15,10 +15,23 @@ fn record() -> Value {
         "currency": "USD",
         "settlement_date": "2026-10-06",
         "snapshot_ids": ["snapshot-1", "snapshot-2"],
+        "curve_versions": [
+            {"curve_id": "USD.SOFR", "version": 3},
+            {"curve_id": "USD.SOFR", "version": 4},
+            {"curve_id": "USD.UST", "version": 1},
+        ],
         "positions": [
             {"instrument_id": "BOND-001", "quantity": "1000000", "unit": "face",
              "value": {"status": "valued", "instrument_version": 1,
-                       "clean_price_mid": "99.25", "accrued_interest": "1.1956521739130434"}},
+                       "clean_price_mid": "99.25", "accrued_interest": "1.1956521739130434",
+                       "risk": {"status": "published", "ytm_mid": "0.0512",
+                                "spread": {"spread_type": "z_spread", "bps": "84.5"},
+                                "dv01_mid": "0.0712", "cs01_mid": "0.0705",
+                                "convexity_mid": "61.2"}}},
+            {"instrument_id": "BOND-004", "quantity": "250000", "unit": "face",
+             "value": {"status": "valued", "instrument_version": 2,
+                       "clean_price_mid": "100.5", "accrued_interest": "0",
+                       "risk": {"status": "unpublished"}}},
             {"instrument_id": "BOND-002", "quantity": "-25", "unit": "units",
              "value": {"status": "unvalued", "reason": {"code": "unsupported_quantity_unit"}}},
             {"instrument_id": "BOND-003", "quantity": "500000", "unit": "face",
@@ -68,13 +81,41 @@ fn a_close_refuses_unknown_fields() {
     assert!(serde_json::from_value::<BookCloseDefinition>(unknown).is_err());
 }
 
+/// A close records each valued position's risk and the curve versions its results read;
+/// a close without them does not read.
+#[test]
+fn a_close_requires_its_risk_and_curve_versions() {
+    let mut no_risk = record();
+    no_risk["positions"][0]["value"]
+        .as_object_mut()
+        .unwrap()
+        .remove("risk");
+    assert!(serde_json::from_value::<BookCloseDefinition>(no_risk).is_err());
+    let mut no_curves = record();
+    no_curves.as_object_mut().unwrap().remove("curve_versions");
+    assert!(serde_json::from_value::<BookCloseDefinition>(no_curves).is_err());
+    // A spread and a CS01 are each recorded only when the result quoted them.
+    let mut no_spread = record();
+    let risk = no_spread["positions"][0]["value"]["risk"]
+        .as_object_mut()
+        .unwrap();
+    risk.remove("spread");
+    risk.remove("cs01_mid");
+    let close = definition(no_spread.clone());
+    assert_eq!(serde_json::to_value(&close).unwrap(), no_spread);
+    let mut other_spread = record();
+    other_spread["positions"][0]["value"]["risk"]["spread"]["spread_type"] = json!("i_spread");
+    assert!(serde_json::from_value::<BookCloseDefinition>(other_spread).is_err());
+}
+
 #[test]
 fn a_close_refuses_what_it_cannot_hold() {
     let cases = [
         (
             "none valued",
-            "/positions/0/value",
-            json!({"status": "unvalued", "reason": {"code": "missing_result"}}),
+            "/positions",
+            json!([{"instrument_id": "BOND-001", "quantity": "100", "unit": "face",
+                    "value": {"status": "unvalued", "reason": {"code": "missing_result"}}}]),
         ),
         (
             "an instrument twice",
@@ -98,6 +139,16 @@ fn a_close_refuses_what_it_cannot_hold() {
         ),
         ("no snapshot", "/snapshot_ids", json!([])),
         (
+            "a curve version twice",
+            "/curve_versions/1",
+            json!({"curve_id": "USD.SOFR", "version": 3}),
+        ),
+        (
+            "unsorted curve versions",
+            "/curve_versions/0/version",
+            json!(5),
+        ),
+        (
             "a retirement",
             "/effective/until",
             json!("2026-10-06T00:00:00Z"),
@@ -110,7 +161,7 @@ fn a_close_refuses_what_it_cannot_hold() {
         ),
         (
             "a long refusal",
-            "/positions/2/value/reason/detail",
+            "/positions/3/value/reason/detail",
             json!("x".repeat(257)),
         ),
     ];

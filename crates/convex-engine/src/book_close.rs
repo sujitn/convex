@@ -2,14 +2,15 @@
 //!
 //! [`position_value`] values one position as the limit evaluator admits its quote
 //! (`portfolio_analytics::quoted_prices`): the book's currency, face quantities, a
-//! non-stale quote with a bounded lineage and non-negative prices. A close records it for
-//! each position, and the P&L reads it again now.
+//! non-stale quote with a bounded lineage and non-negative prices, with the yield risk the
+//! quote published. A close records it for each position, and the P&L reads it again now.
 //!
 //! [`holdings_since_close`] lines a close up against the book now, a pure function of
 //! both. The caller supplies the entitled cash of each holding that
 //! [`HoldingSinceClose::needs_entitled_cash`], from
 //! [`PricingEngine::entitled_cash`](crate::PricingEngine::entitled_cash), and sums them with
-//! `convex_portfolio::pnl_since_close`.
+//! `convex_portfolio::pnl_since_close`. [`explain_holdings`] adds the close's risk and the
+//! levels now to each, for `convex_portfolio::pnl_explain`.
 #![forbid(unsafe_code)]
 #![deny(
     unused_must_use,
@@ -20,6 +21,7 @@
 
 use std::collections::HashMap;
 
+use convex::portfolio::pnl_explain::{CloseRisk, CurrentLevels, ExplainHolding};
 use convex::portfolio::pnl_since_close::HoldingSinceClose;
 use convex_core::contracts::{ExactDecimal, InstrumentId, UtcTimestamp, Version};
 use convex_core::{Currency, Date};
@@ -30,7 +32,9 @@ use crate::error::EngineError;
 use crate::floating_valuation::FloatingNote;
 use crate::limits::detail;
 use crate::portfolio_analytics::quoted_prices;
-use crate::ports::book_close::{BookCloseDefinition, PositionValue, UnvaluedReason};
+use crate::ports::book_close::{
+    BookCloseDefinition, PositionRisk, PositionValue, QuotedSpread, UnvaluedReason,
+};
 use crate::ports::output::BondQuoteOutput;
 use crate::ports::reference_data::{BondReferenceData, BondType};
 use crate::ports::reference_master::{
@@ -76,10 +80,40 @@ pub fn position_value(
             instrument_version,
             clean_price_mid: ExactDecimal::new(prices.clean),
             accrued_interest: ExactDecimal::new(prices.accrued),
+            risk: position_risk(quote),
         },
         Err(error) => unvalued(UnvaluedReason::QuoteRefused {
             detail: detail(&error),
         }),
+    }
+}
+
+/// The yield risk `quote` published: its yield to maturity, DV01 and convexity mid when it
+/// has all three, with its Z-spread, else its G-spread, and its CS01.
+fn position_risk(quote: &BondQuoteOutput) -> PositionRisk {
+    let (Some(ytm), Some(dv01), Some(convexity)) = (quote.ytm_mid, quote.dv01, quote.convexity)
+    else {
+        return PositionRisk::Unpublished {};
+    };
+    PositionRisk::Published {
+        ytm_mid: ExactDecimal::new(ytm),
+        spread: quoted_spread(quote),
+        dv01_mid: ExactDecimal::new(dv01),
+        cs01_mid: quote.cs01.map(ExactDecimal::new),
+        convexity_mid: ExactDecimal::new(convexity),
+    }
+}
+
+/// The spread `quote` published: its Z-spread, else its G-spread.
+fn quoted_spread(quote: &BondQuoteOutput) -> Option<QuotedSpread> {
+    match (quote.z_spread_mid, quote.g_spread_mid) {
+        (Some(bps), _) => Some(QuotedSpread::ZSpread {
+            bps: ExactDecimal::new(bps),
+        }),
+        (None, Some(bps)) => Some(QuotedSpread::GSpread {
+            bps: ExactDecimal::new(bps),
+        }),
+        (None, None) => None,
     }
 }
 
@@ -100,6 +134,15 @@ pub fn dirty_price(value: &PositionValue) -> Result<Option<Decimal>, EngineError
         .map_err(|error| EngineError::PricingError(format!("dirty price: {error}")))
 }
 
+/// A position's quote now, with the terms it priced.
+#[derive(Debug, Clone, Copy)]
+pub struct QuotedBond<'a> {
+    /// The quote its value was read from.
+    pub quote: &'a BondQuoteOutput,
+    /// The terms it priced.
+    pub bond: &'a BondReferenceData,
+}
+
 /// One position of the book now, with its value.
 #[derive(Debug, Clone, Copy)]
 pub struct CurrentPosition<'a> {
@@ -109,6 +152,9 @@ pub struct CurrentPosition<'a> {
     pub quantity: Decimal,
     /// Its value now.
     pub value: &'a PositionValue,
+    /// The quote its value was read from, with the terms it priced; `None` when it has no
+    /// result.
+    pub quoted: Option<QuotedBond<'a>>,
 }
 
 /// Each instrument held at the close or now, as the P&L since the close reads it: the
@@ -176,6 +222,91 @@ pub fn holdings_since_close<'a>(
         });
     }
     Ok(holdings)
+}
+
+/// Each of `holdings`, from [`holdings_since_close`] of `close` and `now`, as the explain
+/// reads it, joined by instrument: the risk the close recorded, and the levels now when the
+/// quote now has a yield to maturity, whether or not it published its DV01 or convexity. The
+/// rolled price is the dirty price per 100 at
+/// `settlement` on the close's yield: the close's dirty price itself when `settlement` is the
+/// close's, and otherwise priced by the router on the terms now. One the router cannot price
+/// is left out, so the position's carry is its entitled cash alone and says so.
+pub fn explain_holdings<'a>(
+    close: &BookCloseDefinition,
+    now: &[CurrentPosition<'_>],
+    holdings: Vec<HoldingSinceClose<'a>>,
+    settlement: Date,
+) -> Vec<ExplainHolding<'a>> {
+    let at_close: HashMap<&str, &PositionValue> = close
+        .positions
+        .iter()
+        .map(|position| (position.instrument_id.as_str(), &position.value))
+        .collect();
+    let current: HashMap<&str, &CurrentPosition<'_>> = now
+        .iter()
+        .map(|position| (position.instrument_id.as_str(), position))
+        .collect();
+    let is_rolled = close.settlement_date.date() != settlement;
+    let router = PricingRouter::new();
+    holdings
+        .into_iter()
+        .map(|since_close| {
+            let id = since_close.instrument_id;
+            let close_risk = at_close.get(id).and_then(|value| recorded_risk(value));
+            let current = current.get(id).and_then(|position| {
+                let quoted = position.quoted?;
+                let ytm = quoted.quote.ytm_mid?;
+                let rolled_dirty_price = if !is_rolled {
+                    since_close.close_dirty_price
+                } else {
+                    match close_risk {
+                        Some(at_close) if since_close.needs_entitled_cash() => router
+                            .dirty_price_from_yield(quoted.bond, settlement, at_close.ytm)
+                            .inspect_err(|error| {
+                                tracing::debug!(%error, instrument = id, "rolled price: not priced");
+                            })
+                            .ok(),
+                        _ => None,
+                    }
+                };
+                Some(CurrentLevels {
+                    ytm,
+                    spread: quoted_spread(quoted.quote).as_ref().map(Into::into),
+                    rolled_dirty_price,
+                })
+            });
+            ExplainHolding {
+                since_close,
+                close_risk,
+                current,
+            }
+        })
+        .collect()
+}
+
+/// The risk a close recorded for `value`, as the explain reads it.
+fn recorded_risk(value: &PositionValue) -> Option<CloseRisk> {
+    let PositionValue::Valued {
+        risk:
+            PositionRisk::Published {
+                ytm_mid,
+                spread,
+                dv01_mid,
+                cs01_mid,
+                convexity_mid,
+            },
+        ..
+    } = value
+    else {
+        return None;
+    };
+    Some(CloseRisk {
+        ytm: ytm_mid.decimal(),
+        spread: spread.as_ref().map(Into::into),
+        dv01: dv01_mid.decimal(),
+        cs01: cs01_mid.map(|cs01| cs01.decimal()),
+        convexity: convexity_mid.decimal(),
+    })
 }
 
 impl crate::PricingEngine {
@@ -297,7 +428,9 @@ mod tests {
     use super::*;
     use crate::ports::book_close::{BookCloseDefinition, CloseBasis, CloseTaker, ClosedPosition};
     use crate::ports::reference_master::{EffectiveInterval, ReferenceProvenance};
+    use crate::pricing_router::PricingInput;
     use convex_core::contracts::{BusinessDate, ReferenceDataId, SnapshotId, SourceId};
+    use convex_core::types::{Spread, SpreadType};
     use rust_decimal_macros::dec;
 
     fn bond() -> BondReferenceData {
@@ -347,6 +480,7 @@ mod tests {
                 instrument_version: version,
                 clean_price_mid: ExactDecimal::new(dec!(99.25)),
                 accrued_interest: ExactDecimal::new(dec!(1.1956521739130434)),
+                risk: PositionRisk::Unpublished {},
             }
         );
         let reason = |value| match value {
@@ -401,6 +535,7 @@ mod tests {
             instrument_version: Version::new(1).unwrap(),
             clean_price_mid: ExactDecimal::new(clean),
             accrued_interest: ExactDecimal::new(accrued),
+            risk: PositionRisk::Unpublished {},
         };
         assert_eq!(
             dirty_price(&value(dec!(99.25), dec!(1.25))).unwrap(),
@@ -426,6 +561,7 @@ mod tests {
             currency: "USD".into(),
             settlement_date: BusinessDate::parse("2026-10-06").unwrap(),
             snapshot_ids: vec![SnapshotId::new("snapshot-1").unwrap()],
+            curve_versions: vec![],
             positions: positions
                 .into_iter()
                 .map(|(instrument, quantity, value)| ClosedPosition {
@@ -452,6 +588,7 @@ mod tests {
             instrument_version: Version::new(1).unwrap(),
             clean_price_mid: ExactDecimal::new(dec!(99)),
             accrued_interest: ExactDecimal::new(dec!(1)),
+            risk: PositionRisk::Unpublished {},
         };
         let missing = PositionValue::Unvalued {
             reason: UnvaluedReason::MissingResult {},
@@ -468,21 +605,25 @@ mod tests {
                 instrument_id: &added,
                 quantity: dec!(300),
                 value: &valued,
+                quoted: None,
             },
             CurrentPosition {
                 instrument_id: &held,
                 quantity: dec!(1500),
                 value: &valued,
+                quoted: None,
             },
             CurrentPosition {
                 instrument_id: &unvalued,
                 quantity: dec!(200),
                 value: &valued,
+                quoted: None,
             },
             CurrentPosition {
                 instrument_id: &zero,
                 quantity: Decimal::ZERO,
                 value: &valued,
+                quoted: None,
             },
         ];
         let holdings = holdings_since_close(&closed, &now).unwrap();
@@ -522,6 +663,187 @@ mod tests {
         assert_eq!(needing, ["HELD"]);
         let twice = [now[1], now[1]];
         assert!(holdings_since_close(&closed, &twice).is_err());
+    }
+
+    /// A quote with a yield, DV01, convexity and G-spread mid.
+    fn risked(clean: Decimal, accrued: Decimal) -> BondQuoteOutput {
+        BondQuoteOutput {
+            ytm_mid: Some(dec!(0.0512)),
+            dv01: Some(dec!(0.0712)),
+            convexity: Some(dec!(61.2)),
+            g_spread_mid: Some(dec!(95)),
+            ..quote(clean, accrued)
+        }
+    }
+
+    fn risk_of(value: PositionValue) -> PositionRisk {
+        match value {
+            PositionValue::Valued { risk, .. } => risk,
+            unvalued => panic!("unvalued: {unvalued:?}"),
+        }
+    }
+
+    #[test]
+    fn a_value_records_the_yield_risk_its_quote_published() {
+        let value = |quote: &BondQuoteOutput| {
+            risk_of(position_value(
+                &id("A"),
+                QuantityUnit::Face,
+                priced(quote),
+                Currency::USD,
+            ))
+        };
+        let mut read = risked(dec!(99.25), dec!(1.25));
+        let published = |spread, cs01_mid| PositionRisk::Published {
+            ytm_mid: ExactDecimal::new(dec!(0.0512)),
+            spread: Some(spread),
+            dv01_mid: ExactDecimal::new(dec!(0.0712)),
+            cs01_mid,
+            convexity_mid: ExactDecimal::new(dec!(61.2)),
+        };
+        let g_spread = QuotedSpread::GSpread {
+            bps: ExactDecimal::new(dec!(95)),
+        };
+        assert_eq!(value(&read), published(g_spread, None));
+        // A Z-spread, with its CS01, before a G-spread.
+        read.z_spread_mid = Some(dec!(88));
+        read.cs01 = Some(dec!(0.0705));
+        let z_spread = QuotedSpread::ZSpread {
+            bps: ExactDecimal::new(dec!(88)),
+        };
+        assert_eq!(
+            value(&read),
+            published(z_spread, Some(ExactDecimal::new(dec!(0.0705))))
+        );
+        // A floating rate note publishes no yield to maturity; nor is a risk without its
+        // convexity published.
+        for unpublished in [
+            BondQuoteOutput {
+                ytm_mid: None,
+                ..read.clone()
+            },
+            BondQuoteOutput {
+                convexity: None,
+                ..read.clone()
+            },
+        ] {
+            assert_eq!(value(&unpublished), PositionRisk::Unpublished {});
+        }
+    }
+
+    /// The explain reads each holding's close risk and levels now by instrument, past a
+    /// close position held at neither end; on the close's settlement date the rolled price
+    /// is the close's dirty price, and across a roll it is priced on the close's yield.
+    #[test]
+    fn the_explain_joins_the_close_risk_and_the_levels_now_by_instrument() {
+        let bond = bond();
+        let quote_at = |settlement: &str, clean: Decimal| {
+            PricingRouter::new()
+                .price(&PricingInput::with_mid_price(
+                    bond.clone(),
+                    date(settlement),
+                    Some(clean),
+                    None,
+                    None,
+                    None,
+                    None,
+                ))
+                .unwrap()
+        };
+        let at_close = quote_at("2026-10-06", dec!(99.25));
+        let valued = |quote: &BondQuoteOutput| {
+            position_value(
+                &id("HELD"),
+                QuantityUnit::Face,
+                priced(quote),
+                Currency::USD,
+            )
+        };
+        let floater_quote = quote(dec!(100), dec!(0.5));
+        let unpublished = position_value(
+            &id("FLOATER"),
+            QuantityUnit::Face,
+            priced(&floater_quote),
+            Currency::USD,
+        );
+        let held_at_close = valued(&at_close);
+        let closed = close(vec![
+            ("ZERO", Decimal::ZERO, held_at_close.clone()),
+            ("FLOATER", dec!(1000), unpublished.clone()),
+            ("HELD", dec!(1000), held_at_close.clone()),
+        ]);
+        let close_dirty = dirty_price(&held_at_close).unwrap();
+        // The yield and spread now are levels whether or not the quote now published its
+        // DV01.
+        let now_quote = BondQuoteOutput {
+            ytm_mid: Some(dec!(0.06)),
+            z_spread_mid: Some(dec!(88)),
+            dv01: None,
+            ..at_close.clone()
+        };
+        let now_value = valued(&now_quote);
+        let (held, floater) = (id("HELD"), id("FLOATER"));
+        let now = [
+            CurrentPosition {
+                instrument_id: &floater,
+                quantity: dec!(1000),
+                value: &unpublished,
+                quoted: Some(QuotedBond {
+                    quote: &floater_quote,
+                    bond: &bond,
+                }),
+            },
+            CurrentPosition {
+                instrument_id: &held,
+                quantity: dec!(1000),
+                value: &now_value,
+                quoted: Some(QuotedBond {
+                    quote: &now_quote,
+                    bond: &bond,
+                }),
+            },
+        ];
+        let explain = |settlement: &str| {
+            let holdings = holdings_since_close(&closed, &now).unwrap();
+            explain_holdings(&closed, &now, holdings, date(settlement))
+        };
+        let same_date = explain("2026-10-06");
+        let ids: Vec<_> = same_date
+            .iter()
+            .map(|h| h.since_close.instrument_id)
+            .collect();
+        assert_eq!(ids, ["FLOATER", "HELD"]);
+        assert_eq!(same_date[0].close_risk, None);
+        assert_eq!(same_date[0].current, None);
+        let risk = same_date[1].close_risk.unwrap();
+        assert_eq!(Some(risk.ytm), at_close.ytm_mid);
+        assert_eq!(Some(risk.dv01), at_close.dv01);
+        assert!(matches!(
+            now_value,
+            PositionValue::Valued {
+                risk: PositionRisk::Unpublished {},
+                ..
+            }
+        ));
+        let levels = same_date[1].current.unwrap();
+        assert_eq!(levels.ytm, dec!(0.06));
+        assert_eq!(
+            levels.spread,
+            Some(Spread::new(dec!(88), SpreadType::ZSpread))
+        );
+        assert_eq!(levels.rolled_dirty_price, close_dirty);
+
+        // Across a roll the close's yield prices the bond at the later date: quoted back
+        // there, it yields the close's yield.
+        let rolled = explain("2027-01-19")[1]
+            .current
+            .unwrap()
+            .rolled_dirty_price
+            .unwrap();
+        let accrued = quote_at("2027-01-19", dec!(99)).accrued_interest.unwrap();
+        let requoted = quote_at("2027-01-19", rolled - accrued);
+        let drift = requoted.ytm_mid.unwrap() - risk.ytm;
+        assert!(drift.abs() < dec!(0.000000001), "{drift}");
     }
 
     #[test]

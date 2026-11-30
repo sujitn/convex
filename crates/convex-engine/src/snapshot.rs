@@ -69,6 +69,8 @@ pub const SINKING_FUND_SNAPSHOT_MODEL: &str = "convex-sinking-fund-router-v1";
 pub const FACTOR_MEASURE: &str = "factor";
 /// The measures a sinking-fund bond publishes: the router's, and its factor.
 pub const SINKING_FUND_MEASURES: [&str; 27] = with_factor(RUNTIME_MEASURES);
+/// The kind a result's provenance names each curve version it read under.
+const CURVE_INPUT_KIND: &str = "curve";
 /// The spread to the benchmark set's interpolated yield, published only for a fixed bullet
 /// or a sinking-fund bond whose pricing rule names a set it reads within.
 pub const G_SPREAD_MEASURE: &str = "g_spread_mid";
@@ -1973,6 +1975,20 @@ fn callable_measures(
     })
 }
 
+/// Each version of a curve a result read, as its `provenance` names them.
+pub fn curve_versions(
+    provenance: &Provenance,
+) -> impl Iterator<Item = convex_ports::book_close::CurveVersion> + '_ {
+    provenance
+        .input_versions
+        .iter()
+        .filter(|input| input.kind.as_str() == CURVE_INPUT_KIND)
+        .map(|input| convex_ports::book_close::CurveVersion {
+            curve_id: input.id.clone(),
+            version: input.version,
+        })
+}
+
 pub(crate) fn consumed_versions(
     snapshot: &MarketSnapshot,
     reference: &ResolvedBondReference,
@@ -2066,10 +2082,10 @@ pub(crate) fn consumed_versions(
         Version::new(snapshot.content().configuration.version).map_err(contract_error)?,
     )?;
     for curve in &snapshot.content().curves {
-        push("curve", curve.curve_id.as_str(), curve.version)?;
+        push(CURVE_INPUT_KIND, curve.curve_id.as_str(), curve.version)?;
     }
     for curve in &snapshot.content().curve_recipes {
-        push("curve", curve.curve_id.as_str(), curve.version)?;
+        push(CURVE_INPUT_KIND, curve.curve_id.as_str(), curve.version)?;
     }
     if let Some(calibration) = &snapshot.content().calibration {
         push(
@@ -2078,7 +2094,7 @@ pub(crate) fn consumed_versions(
             calibration.version,
         )?;
         for pin in &calibration.curves {
-            push("curve", pin.curve_id.as_str(), pin.version)?;
+            push(CURVE_INPUT_KIND, pin.curve_id.as_str(), pin.version)?;
         }
     }
     let mut exact = BTreeMap::new();

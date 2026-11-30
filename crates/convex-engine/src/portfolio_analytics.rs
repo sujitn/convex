@@ -164,7 +164,12 @@ fn envelope_quote(
                 model(p.value().get())
             }
             (
-                "z_spread_mid" | "i_spread_mid" | "asw_mid" | "oas_mid" | "discount_margin_mid",
+                "z_spread_mid"
+                | crate::snapshot::G_SPREAD_MEASURE
+                | "i_spread_mid"
+                | "asw_mid"
+                | "oas_mid"
+                | "discount_margin_mid",
                 MeasureValue::ModelBps(p),
             ) => model(p.value().get()),
             _ => Err(failure(id, "runtime measure has an unexpected unit")),
@@ -195,6 +200,7 @@ fn envelope_quote(
         ytm_mid: ytm,
         ytw: read("ytw_mid")?,
         z_spread_mid: z_spread,
+        g_spread_mid: read(crate::snapshot::G_SPREAD_MEASURE)?,
         i_spread_mid: read("i_spread_mid")?,
         asw_mid: read("asw_mid")?,
         oas_mid: read("oas_mid")?,

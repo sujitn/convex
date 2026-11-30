@@ -2,7 +2,9 @@
 //! real composition, fed by posted quote images. A close records each position's clean
 //! price and accrued as the runtime's results hold them, at most once a UTC date; P&L since
 //! it is zero when nothing moves, follows a price, and carries a coupon paid between the
-//! close and a later settlement date as cash, not a loss. At most 64 books are watched.
+//! close and a later settlement date as cash, not a loss. Explained by the risk the close
+//! recorded, its parts add to it; without that risk it is all residual. At most 64 books
+//! are watched.
 //! `close_and_pnl_time_at_the_bounds` measures a close and P&L at a full book
 //! (`--ignored --nocapture`).
 #[path = "support/live_server.rs"]
@@ -15,20 +17,44 @@ use convex_engine::ports::quote_event::QuoteKey;
 use convex_server::ServerConfig;
 use live_server::{images, Running};
 use reqwest::{Method, StatusCode};
+use rust_decimal::Decimal;
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
 /// A Live server valuing `width` bonds (`BOND-001`, then `BOND-W001`...), each quoted at
-/// `price`.
+/// `price`, computing `measures`, or the plan's own when none is named.
 async fn started(
     width: usize,
+    measures: &[&str],
     price: &str,
 ) -> (tempfile::TempDir, ServerConfig, Vec<QuoteKey>, Running) {
-    let (dir, _, config, keys) = live_server::wide_live_setup(width).await;
+    let (dir, _, config, keys) = live_server::wide_live_setup_measuring(width, measures).await;
     let server = quoted(&config, &keys, 1, price).await;
     (dir, config, keys, server)
+}
+
+/// Post `price` for the first of `keys`, `BOND-001`, and wait for its Live result to
+/// change: each instrument's prices then.
+async fn moved_to(
+    server: &Running,
+    keys: &[QuoteKey],
+    price: &str,
+) -> BTreeMap<String, (f64, f64, u64)> {
+    let before = live_prices(server).await["BOND-001"].2;
+    server.post_all_quotes(&images(&keys[..1], 2, price)).await;
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let prices = live_prices(server).await;
+            if prices["BOND-001"].2 > before {
+                return prices;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .unwrap()
 }
 
 /// Start a server on `config` and post `price` for every key, then wait for readiness.
@@ -165,7 +191,7 @@ fn assert_near(actual: f64, expected: f64, what: &str) {
 
 #[tokio::test]
 async fn a_close_records_each_position_once_a_date() {
-    let (_dir, _, _, server) = started(3, "99.25").await;
+    let (_dir, _, _, server) = started(3, &[], "99.25").await;
     put_book(
         &server,
         "DESK",
@@ -205,6 +231,8 @@ async fn a_close_records_each_position_once_a_date() {
         let (clean, accrued, _) = prices[id];
         assert_eq!(number(&value["clean_price_mid"]), clean, "{id}");
         assert_eq!(number(&value["accrued_interest"]), accrued, "{id}");
+        // The runtime computes no DV01 or convexity, so the close records no risk.
+        assert_eq!(value["risk"], json!({"status": "unpublished"}), "{id}");
     }
     assert_eq!(
         positions["BOND-W002"]["value"],
@@ -249,9 +277,11 @@ async fn a_close_records_each_position_once_a_date() {
         "currency": "USD",
         "settlement_date": "2026-10-06",
         "snapshot_ids": ["snapshot-1"],
+        "curve_versions": [],
         "positions": [{"instrument_id": "BOND-001", "quantity": "1000000", "unit": "face",
             "value": {"status": "valued", "instrument_version": 1,
-                      "clean_price_mid": "99.25", "accrued_interest": "1.25"}}],
+                      "clean_price_mid": "99.25", "accrued_interest": "1.25",
+                      "risk": {"status": "unpublished"}}}],
         "effective": {"from": "2026-10-05T21:30:00Z", "until": null},
         "provenance": {"source": "elsewhere", "evidence_reference": "elsewhere"},
     }});
@@ -275,7 +305,7 @@ async fn a_close_records_each_position_once_a_date() {
 
 #[tokio::test]
 async fn pnl_is_zero_when_nothing_moves_and_follows_a_price() {
-    let (_dir, _, keys, server) = started(3, "99.25").await;
+    let (_dir, _, keys, server) = started(3, &[], "99.25").await;
     put_book(
         &server,
         "DESK",
@@ -327,21 +357,7 @@ async fn pnl_is_zero_when_nothing_moves_and_follows_a_price() {
         ]}),
     )
     .await;
-    let before = live_prices(&server).await;
-    server
-        .post_all_quotes(&images(&keys[..1], 2, "100.25"))
-        .await;
-    let after = tokio::time::timeout(Duration::from_secs(10), async {
-        loop {
-            let prices = live_prices(&server).await;
-            if prices["BOND-001"].2 > before["BOND-001"].2 {
-                return prices;
-            }
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
-    })
-    .await
-    .unwrap();
+    let after = moved_to(&server, &keys, "100.25").await;
     let moved = pnl(&server, "DESK").await;
     let positions = by_instrument(&moved);
     let close_dirty = number(&positions["BOND-001"]["close_dirty_price"]);
@@ -364,12 +380,149 @@ async fn pnl_is_zero_when_nothing_moves_and_follows_a_price() {
     assert_near(number(&moved["pnl"]), expected, "book P&L");
     assert_eq!(moved["excluded_count"], 2);
     assert_eq!(moved["book_version"], 3);
+    // The close recorded no risk, so the P&L is all residual and says why; the face
+    // added and removed since are position changes.
+    let explain = &positions["BOND-001"]["explain"];
+    assert_eq!(explain["basis"], "unexplained", "{explain}");
+    assert_eq!(explain["reason"], "no_risk_at_close");
+    assert_eq!(explain["residual"], positions["BOND-001"]["pnl"]);
+    assert_eq!(explain["rates"], "0");
+    assert_eq!(moved["explain"]["residual"], moved["pnl"]);
+    assert_eq!(moved["explain"]["unexplained_count"], 1);
+    assert_eq!(
+        positions["BOND-001"]["position_change"]["face"], "500000",
+        "{moved}"
+    );
+    assert_eq!(
+        positions["BOND-W001"]["position_change"],
+        json!({"face": "400000"})
+    );
+    assert!(positions["BOND-W001"].get("explain").is_none());
+    server.stop().await;
+}
+
+/// What the runtime computes for a P&L to be explained, as well as the prices.
+const EXPLAINED_MEASURES: [&str; 8] = [
+    "clean_price_mid",
+    "dirty_price_mid",
+    "accrued_interest",
+    "ytm_mid",
+    "dv01_mid",
+    "convexity_mid",
+    "z_spread_mid",
+    "cs01_mid",
+];
+
+fn decimal(value: &Value) -> Decimal {
+    value
+        .as_str()
+        .unwrap_or_else(|| panic!("not a decimal: {value}"))
+        .parse()
+        .unwrap()
+}
+
+/// The sum of an explain's parts.
+fn parts_sum(explain: &Value) -> Decimal {
+    ["carry", "rates", "spread", "convexity", "residual"]
+        .iter()
+        .map(|part| decimal(&explain[part]))
+        .sum()
+}
+
+/// A close of a runtime computing each bond's yield, DV01, convexity, Z-spread and CS01
+/// records them, and the curve versions its results read. A price move since is then
+/// rates, spread and convexity, the residual what they do not explain; each position's
+/// parts add to its P&L and the book's to its, exactly. A position added since the close is
+/// a position change, with no P&L to explain.
+#[tokio::test]
+async fn pnl_is_explained_by_the_risk_the_close_recorded() {
+    let (_dir, _, keys, server) = started(3, &EXPLAINED_MEASURES, "99.25").await;
+    put_book(
+        &server,
+        "DESK",
+        "book-1",
+        json!({"currency": "USD", "positions": [
+            {"instrument_id": "BOND-001", "quantity": "1000000"},
+            {"instrument_id": "BOND-W001", "quantity": "-400000"},
+        ]}),
+    )
+    .await;
+    let (status, taken) = close(&server, "DESK", "close-1").await;
+    assert_eq!(status, StatusCode::CREATED, "{taken}");
+    let curves = taken["curve_versions"].as_array().unwrap();
+    assert!(!curves.is_empty(), "{taken}");
+    for id in ["BOND-001", "BOND-W001"] {
+        let risk = &by_instrument(&taken)[id]["value"]["risk"];
+        assert_eq!(risk["status"], "published", "{risk}");
+        assert_eq!(risk["spread"]["spread_type"], "z_spread", "{risk}");
+        for measure in ["ytm_mid", "dv01_mid", "cs01_mid", "convexity_mid"] {
+            assert!(
+                decimal(&risk[measure]) > Decimal::ZERO,
+                "{id} {measure}: {risk}"
+            );
+        }
+    }
+
+    let still = pnl(&server, "DESK").await;
+    assert_eq!(still["explain"]["unexplained_count"], 0, "{still}");
+    for position in still["positions"].as_array().unwrap() {
+        let explain = &position["explain"];
+        assert_eq!(explain["basis"], "risk", "{position}");
+        assert_eq!(explain["spread_type"], "z_spread");
+        assert_eq!(explain["is_carry_cash_only"], false);
+        assert_eq!(parts_sum(explain), Decimal::ZERO, "{position}");
+    }
+
+    put_book_over(
+        &server,
+        "DESK",
+        "book-2",
+        Some(1),
+        json!({"currency": "USD", "positions": [
+            {"instrument_id": "BOND-001", "quantity": "1000000"},
+            {"instrument_id": "BOND-W001", "quantity": "-400000"},
+            {"instrument_id": "BOND-W002", "quantity": "250000"},
+        ]}),
+    )
+    .await;
+    moved_to(&server, &keys, "100.25").await;
+    let moved = pnl(&server, "DESK").await;
+    let positions = by_instrument(&moved);
+    let bond = &positions["BOND-001"];
+    let explain = &bond["explain"];
+    assert_eq!(explain["basis"], "risk", "{bond}");
+    assert_eq!(parts_sum(explain), decimal(&bond["pnl"]), "{bond}");
+    // A point up on 1,000,000 is a fall in the yield: rates and spread together are
+    // most of the 10,000, convexity a little, and the residual less than either.
+    let first_order = decimal(&explain["rates"]) + decimal(&explain["spread"]);
+    assert!(first_order > Decimal::from(9_000), "{explain}");
+    assert!(decimal(&explain["convexity"]) > Decimal::ZERO, "{explain}");
+    assert!(
+        decimal(&explain["residual"]).abs() < decimal(&explain["convexity"]),
+        "{explain}"
+    );
+    assert_eq!(decimal(&explain["carry"]), Decimal::ZERO);
+    // The short position's price did not move: its P&L, and each part, is nothing.
+    assert_eq!(parts_sum(&positions["BOND-W001"]["explain"]), Decimal::ZERO);
+    let book = &moved["explain"];
+    assert_eq!(parts_sum(book), decimal(&moved["pnl"]), "{moved}");
+    assert_eq!(book["rates"], explain["rates"]);
+    let added = &positions["BOND-W002"];
+    assert_eq!(added["no_pnl"], "added_since_close", "{added}");
+    assert!(added.get("explain").is_none());
+    let change = &added["position_change"];
+    assert_eq!(change["face"], "250000");
+    assert_eq!(
+        decimal(&change["value"]),
+        (Decimal::from(250_000) * decimal(&added["dirty_price"]) / Decimal::ONE_HUNDRED)
+            .round_dp(10)
+    );
     server.stop().await;
 }
 
 #[tokio::test]
 async fn a_close_and_pnl_refuse_what_they_cannot_value() {
-    let (_dir, _, _, server) = started(1, "99.25").await;
+    let (_dir, _, _, server) = started(1, &[], "99.25").await;
     put_book(
         &server,
         "NO-CCY",
@@ -491,7 +644,7 @@ async fn the_schedule_closes_each_watched_book_at_its_time() {
 
 #[tokio::test]
 async fn at_most_64_books_are_watched_and_retiring_one_frees_its_place() {
-    let (_dir, _, _, server) = started(1, "99.25").await;
+    let (_dir, _, _, server) = started(1, &[], "99.25").await;
     let held = json!({"currency": "USD", "positions": [
         {"instrument_id": "BOND-001", "quantity": "100"},
     ]});
@@ -593,7 +746,7 @@ async fn a_coupon_paid_between_the_close_and_a_later_settlement_is_cash_not_a_lo
     // BOND-001 pays 5.375% on 15 January and 15 July, ACT/ACT: a holder settling on
     // 6 October 2026 is owed the 15 January 2027 coupon, on the period's 184 days of a
     // 365-day year, and one settling on 19 January 2027 is not.
-    let (_dir, config, keys, server) = started(2, "99.25").await;
+    let (_dir, config, keys, server) = started(2, &[], "99.25").await;
     put_book(
         &server,
         "DESK",
@@ -653,12 +806,26 @@ fn summary(mut times: Vec<Duration>) -> String {
     )
 }
 
-/// A close of a 1,000-position book, and P&L since it across a settlement roll, at the
-/// bounds: 1,000 valued positions, the cash of each projected.
+/// Whether every position of a P&L reply is explained by the close's risk, and its carry
+/// read a rolled price.
+fn is_all_explained(reply: &Value) -> bool {
+    reply["positions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|position| {
+            position["explain"]["basis"] == "risk"
+                && position["explain"]["is_carry_cash_only"] == false
+        })
+}
+
+/// A close of a 1,000-position book, and P&L since it explained across a settlement roll,
+/// at the bounds: 1,000 valued positions, each with its risk recorded, the cash of each
+/// projected and each rolled price priced.
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "measurement"]
 async fn close_and_pnl_time_at_the_bounds() {
-    let (_dir, config, keys, server) = started(1_000, "99.25").await;
+    let (_dir, config, keys, server) = started(1_000, &EXPLAINED_MEASURES, "99.25").await;
     let ids: Vec<String> = std::iter::once("BOND-001".to_owned())
         .chain((1..1_000).map(|index| format!("BOND-W{index:03}")))
         .collect();
@@ -685,10 +852,11 @@ async fn close_and_pnl_time_at_the_bounds() {
         let (status, reply) = close(&server, &id, &format!("close-{book:02}")).await;
         closes.push(started.elapsed());
         assert_eq!(status, StatusCode::CREATED, "{reply}");
-        bytes = serde_json::to_vec(&reply["positions"]).unwrap().len();
+        bytes = serde_json::to_vec(&reply["positions"]).unwrap().len()
+            + serde_json::to_vec(&reply["curve_versions"]).unwrap().len();
     }
     println!(
-        "close of 1,000 positions: {}; its positions {} KiB as JSON",
+        "close of 1,000 positions: {}; its positions and curve versions {} KiB as JSON",
         summary(closes),
         bytes / 1024
     );
@@ -698,6 +866,7 @@ async fn close_and_pnl_time_at_the_bounds() {
         let reply = pnl(&server, "BIG-00").await;
         same_date.push(started.elapsed());
         assert_eq!(reply["excluded_count"], 0);
+        assert!(is_all_explained(&reply), "{}", reply["positions"][0]);
     }
     println!("P&L, same settlement date: {}", summary(same_date));
     server.stop().await;
@@ -710,9 +879,10 @@ async fn close_and_pnl_time_at_the_bounds() {
         let reply = pnl(&server, "BIG-00").await;
         rolled.push(started.elapsed());
         assert_eq!(reply["excluded_count"], 0, "{}", reply["positions"][0]);
+        assert!(is_all_explained(&reply), "{}", reply["positions"][0]);
     }
     println!(
-        "P&L across a roll, every position's cash projected: {}",
+        "P&L across a roll, every position's cash projected and rolled price priced: {}",
         summary(rolled)
     );
     server.stop().await;

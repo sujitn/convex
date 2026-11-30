@@ -8,8 +8,11 @@
 //!
 //! A valued position records the clean price and accrued interest of the accepted Live
 //! result it read, both per 100 face as quoted, and the instrument version that result
-//! priced. The snapshot ids pin the information set those results consumed, so the levels
-//! in force are those snapshots' quotes. A position the close could not value records why.
+//! priced. It also records the yield risk that result published, which explains the P&L
+//! since the close, or that it published none. The snapshot ids pin the information set
+//! those results consumed, so the levels in force are those snapshots' quotes, and the
+//! curve versions name each curve they read. A position the close could not value records
+//! why.
 #![forbid(unsafe_code)]
 #![deny(
     unused_must_use,
@@ -21,8 +24,9 @@
 use std::collections::BTreeSet;
 
 use convex_core::contracts::{
-    BusinessDate, ExactDecimal, InstrumentId, SnapshotId, UtcTimestamp, Version,
+    BusinessDate, ExactDecimal, InstrumentId, SnapshotId, SourceId, UtcTimestamp, Version,
 };
+use convex_core::types::{Spread, SpreadType};
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 
@@ -31,6 +35,10 @@ use crate::reference_master::{
     BookId, EffectiveInterval, QuantityUnit, ReferenceProvenance, MAX_BOOK_POSITIONS,
 };
 use crate::reference_repository::ReferenceError;
+use crate::snapshot::MAX_SNAPSHOT_CURVES;
+
+/// The most curve versions a close names: each of its snapshots' curves.
+const MAX_CLOSE_CURVE_VERSIONS: usize = MAX_BOOK_POSITIONS * MAX_SNAPSHOT_CURVES;
 
 /// What a close is: the desk's display basis, not an official result.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -70,6 +78,70 @@ pub enum UnvaluedReason {
     },
 }
 
+/// The spread a result quoted, whose move is the P&L's spread part: the Z-spread where the
+/// runtime has a discount curve, else the G-spread where the bond's pricing rule names a
+/// benchmark set.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "spread_type", rename_all = "snake_case", deny_unknown_fields)]
+pub enum QuotedSpread {
+    /// Over the configuration's discount curve.
+    ZSpread {
+        /// Mid, in basis points.
+        bps: ExactDecimal,
+    },
+    /// Over the yield of the benchmark set, interpolated at the bond's tenor.
+    GSpread {
+        /// Mid, in basis points.
+        bps: ExactDecimal,
+    },
+}
+
+impl From<&QuotedSpread> for Spread {
+    fn from(spread: &QuotedSpread) -> Self {
+        match spread {
+            QuotedSpread::ZSpread { bps } => Spread::new(bps.decimal(), SpreadType::ZSpread),
+            QuotedSpread::GSpread { bps } => Spread::new(bps.decimal(), SpreadType::GSpread),
+        }
+    }
+}
+
+/// The yield risk a valued position's result published; its DV01 and CS01 are per 100 face,
+/// as its prices are.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case", deny_unknown_fields)]
+pub enum PositionRisk {
+    /// The result published a yield to maturity, DV01 and convexity.
+    Published {
+        /// Yield to maturity mid, as a rate (0.045 for 4.5%).
+        ytm_mid: ExactDecimal,
+        /// The spread, when the result quoted one.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        spread: Option<QuotedSpread>,
+        /// Loss per 100 face for a basis point up in the yield.
+        dv01_mid: ExactDecimal,
+        /// Loss per 100 face for a basis point up in the Z-spread, when the result had a
+        /// discount curve.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cs01_mid: Option<ExactDecimal>,
+        /// Convexity in the yield, in years squared.
+        convexity_mid: ExactDecimal,
+    },
+    /// The result lacks any of its yield to maturity, DV01 and convexity: a floating rate
+    /// note, a callable valued on its workouts, a perpetual, or a measure the runtime does
+    /// not compute.
+    Unpublished {},
+}
+
+/// One version of a curve a close's results read.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CurveVersion {
+    /// The curve.
+    pub curve_id: SourceId,
+    /// The version read.
+    pub version: Version,
+}
+
 /// A position's value from its accepted Live result, or why it has none.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "status", rename_all = "snake_case", deny_unknown_fields)]
@@ -82,6 +154,8 @@ pub enum PositionValue {
         clean_price_mid: ExactDecimal,
         /// Accrued interest per 100 face.
         accrued_interest: ExactDecimal,
+        /// The yield risk the result published.
+        risk: PositionRisk,
     },
     /// Not valued.
     Unvalued {
@@ -124,6 +198,8 @@ pub struct BookCloseDefinition {
     pub settlement_date: BusinessDate,
     /// The snapshots whose results the close read, sorted and unique.
     pub snapshot_ids: Vec<SnapshotId>,
+    /// Each version of a curve those results read, sorted and unique.
+    pub curve_versions: Vec<CurveVersion>,
     /// Each position of the book version, in book order; at least one valued.
     pub positions: Vec<ClosedPosition>,
     /// From the commit; the record is never retired.
@@ -140,7 +216,8 @@ impl BookCloseDefinition {
     }
 
     /// Validate the record on its own: bounded unique positions, at least one valued, a
-    /// non-negative dirty price for each, the currency, the subject and the snapshots.
+    /// non-negative dirty price for each, the currency, the subject, the snapshots and the
+    /// curve versions.
     pub fn validate(&self) -> Result<(), ReferenceError> {
         if self.positions.len() > MAX_BOOK_POSITIONS {
             return Err(ReferenceError::CapacityExceeded);
@@ -193,6 +270,16 @@ impl BookCloseDefinition {
         {
             return Err(invalid(
                 "a close names 1 to 1,000 snapshots, sorted and unique",
+            ));
+        }
+        if self.curve_versions.len() > MAX_CLOSE_CURVE_VERSIONS
+            || self
+                .curve_versions
+                .windows(2)
+                .any(|pair| pair[0] >= pair[1])
+        {
+            return Err(invalid(
+                "a close names at most 64,000 curve versions, sorted and unique",
             ));
         }
         Ok(())

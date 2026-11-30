@@ -344,10 +344,12 @@ the changes that matter when you upgrade.
   digit a `Decimal` carries, position by position and for the book. Each of the book's
   parts is its positions' summed, refused rather than rounded. A position with no risk at
   the close, or no yield now, is all residual with its reason. A face added or removed is
-  a position change, valued at the dirty price now and in no total. An independent
-  reference (`tests/scripts/pnl_explain_reference.py`) writes the fixture the tests read,
-  and a real bond's residual, from the library's own yield, DV01 and convexity, is of the
-  third order in the yield's move.
+  a position change, valued at the dirty price now and in no total. Each held position's
+  explain carries its `HeldPnl` from `pnl_since_close` (`since_close`), and the book's its
+  P&L and entitled cash; the spread a spread part reads is an `ExplainedSpread`. An
+  independent reference (`tests/scripts/pnl_explain_reference.py`) writes the fixture the
+  tests read, and a real bond's residual, from the library's own yield, DV01 and
+  convexity, is of the third order in the yield's move.
 - **Breaking:** `KeyRateProfile::to_key_rate_durations` is removed.
 - **P&L since a desk close** (`pnl_since_close`). For each position, it is the
   value now less the value at the close, plus the cash owed in between:
@@ -422,22 +424,36 @@ the changes that matter when you upgrade.
   - `POST /api/v1/books/:book_id/close` records each position of the book and
     its value from the current Live results, read as limit status reads them:
     the clean price mid and accrued as quoted, and the instrument version priced,
-    or why it has none. The close also records the runtime's settlement date
-    and the snapshots read. It needs the `trader` role's new `BookClose`
-    action, and a book is closed at most once a UTC date.
+    or why it has none. Each valued position also records the yield risk its
+    result published (`ytm_mid`, `dv01_mid`, `convexity_mid`, and `cs01_mid` and
+    a Z- or else G-spread when it has them), or that it published none. The
+    close also records the runtime's settlement date, the snapshots read and
+    each curve version their results read. It needs the `trader` role's new
+    `BookClose` action, and a book is closed at most once a UTC date.
   - `GET /api/v1/books/:book_id/close` and `.../close/versions/:version` read a
     close.
   - `GET /api/v1/books/:book_id/pnl` gives P&L since the latest close. Each
     position is listed with its P&L on the face held through, cash included,
     or why it has none, and the total leaves those out and counts them.
+  - Each P&L, and the book's, is explained (`explain`) by the risk the close
+    recorded: carry, rates, spread, convexity and a residual that add to it
+    exactly, through `convex_portfolio::pnl_explain`. Across a settlement roll
+    the carry's rolled price is priced on the close's yield. A position whose
+    close recorded no risk is all residual, `no_risk_at_close`; a face added or
+    removed is a `position_change`, valued now. The `book` topic's P&L stays the
+    total alone.
+  - A database holding a close stored before the risk and curve versions were
+    recorded is replaced: such a close no longer reads.
   - `[books] close_time_utc` takes a close of each watched book at that UTC
     time, Monday to Friday, and none late.
   - **Breaking:** at most 64 books are watched, those with a non-empty limit
     set or in force with a close. The limit set route's
     `LIMITED_BOOKS_EXCEEDED` is now `WATCHED_BOOKS_EXCEEDED`, shared with a
     first close and with a book snapshot that revives a retired, closed book.
-  - Measured: a close of 1,000 positions takes 16.3 ms. P&L takes 7.2 ms, and
-    13.6 ms across a settlement roll.
+  - Measured: a close of 1,000 positions takes 25.2 ms and records 467 KiB of
+    positions (15.3 ms and 189 KiB before it recorded their risk). P&L,
+    explained, takes 8.4 ms, and 22.4 ms across a settlement roll with each
+    rolled price priced (5.4 ms and 11.9 ms before).
 
 - **Book summaries: the `book` topic.** `subscribe_books` follows up to 64
   books' `book_summary` messages: each book's latest on subscribing, then each
@@ -834,7 +850,17 @@ the changes that matter when you upgrade.
     quote.
   - `dirty_price` is the one rounding of clean plus accrued that both the
     close and now go through, through `BoundedDecimal::rounded_sum`.
-  - `holdings_since_close` lines a close up against the book now.
+  - `holdings_since_close` lines a close up against the book now, and
+    `explain_holdings` adds to each the risk its close recorded and its levels
+    now (its quote's yield and spread, read from `CurrentPosition::quoted`
+    whether or not the quote now published its DV01 or convexity), with its
+    rolled price: the close's dirty price on the close's
+    settlement date, and across a roll the router's
+    `PricingRouter::dirty_price_from_yield` on the close's yield.
+  - `position_value` records the yield risk the quote published
+    (`PositionRisk`).
+  - A runtime result's `g_spread_mid` is read into its quote, and
+    `snapshot::curve_versions` reads the curve versions its provenance names.
   - `PricingEngine::entitled_cash` projects one priced version's cash between
     two settlement dates. A fixed bullet or callable reads its bullet schedule,
     a zero its redemption, and a floating rate note its contract with its own
@@ -1017,7 +1043,12 @@ the changes that matter when you upgrade.
     `UnvaluedReason`.
   - A close is labelled `desk_close`, values at least one position, and names
     its snapshots once.
-  - A valued position records `clean_price_mid` and `accrued_interest`.
+  - A valued position records `clean_price_mid` and `accrued_interest`, and its
+    `PositionRisk`: `published`, with `ytm_mid`, `dv01_mid`, `convexity_mid`, an
+    optional `cs01_mid` and an optional `QuotedSpread` (a Z- or a G-spread), or
+    `unpublished`. The field is required.
+  - A close names each `CurveVersion` its results read, sorted and unique, at most
+    64 for each of its snapshots. The field is required.
 - **`ReferenceRepository::resolve_pinned`** resolves one read instrument version
   with its pinned resources, without a pricing rule; `for_valuation` adds the
   rule in force and validates the whole.

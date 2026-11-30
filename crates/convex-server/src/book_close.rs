@@ -11,9 +11,10 @@
 //! as it allows (409 `WATCHED_BOOKS_EXCEEDED`).
 //!
 //! P&L since the close (`GET /api/v1/books/{book_id}/pnl`) lines the latest close up
-//! against the book and the Live results now: `convex_portfolio::pnl_since_close`, with the
-//! cash each position held through became entitled to between the close's settlement date
-//! and now's.
+//! against the book and the Live results now, with the cash each position held through
+//! became entitled to between the close's settlement date and now's, and explains it by the
+//! risk the close recorded: `convex_portfolio::pnl_explain::explain_pnl_since_close`. The
+//! book topic's P&L total is `convex_portfolio::pnl_since_close`'s alone.
 #![forbid(unsafe_code)]
 #![deny(
     unused_must_use,
@@ -37,16 +38,21 @@ use convex_core::contracts::{
     BusinessDate, ExactDecimal, RequestId, SnapshotId, SourceId, UtcTimestamp, Version,
 };
 use convex_engine::book_close::{
-    holdings_since_close, position_value, CurrentPosition, PricedQuote,
+    explain_holdings, holdings_since_close, position_value, CurrentPosition, PricedQuote,
+    QuotedBond,
 };
 use convex_engine::ports::book_close::{
-    BookCloseDefinition, CloseBasis, CloseTaker, ClosedPosition, PositionValue,
+    BookCloseDefinition, CloseBasis, CloseTaker, ClosedPosition, CurveVersion, PositionValue,
 };
 use convex_engine::ports::reference_master::*;
 use convex_engine::ports::reference_repository::*;
 use convex_engine::PricingEngine;
+use convex_portfolio::pnl_explain::{
+    explain_pnl_since_close, ExplainBasis, ExplainedSpread, PnlParts, PositionChange,
+    UnexplainedReason,
+};
 use convex_portfolio::pnl_since_close::{
-    pnl_since_close, pnl_total_since_close, HoldingSinceClose, NoPnlReason, PnlTotalSinceClose,
+    pnl_total_since_close, HoldingSinceClose, NoPnlReason, PnlTotalSinceClose,
 };
 use rust_decimal::Decimal;
 use serde::Serialize;
@@ -57,9 +63,9 @@ use crate::access::{recorded_subject, AccessContext, Action};
 use crate::books::{accepted_runtime_results, book_id, book_of, in_force, typed_error};
 use crate::handlers::AppState;
 use crate::limits::{
-    authorize, authorize_book_read, commit, commit_time, conflict, current, different_payload,
-    read_master, read_positions, read_priced_terms, retained, PositionReads, PricedTerms,
-    STATUS_DATA,
+    authorize, authorize_book_read, commit, commit_time, conflict, current, curve_versions,
+    different_payload, read_master, read_positions, read_priced_terms, retained, Accepted,
+    PositionRead, PositionReads, PricedTerms, STATUS_DATA,
 };
 use crate::reference::{key, now, reference_error, with_reference_version};
 use crate::watched_books::{is_watched, may_watch, too_many_watched, watched_books};
@@ -109,6 +115,7 @@ struct CloseView<'a> {
     currency: &'a str,
     settlement_date: BusinessDate,
     snapshot_ids: &'a [SnapshotId],
+    curve_versions: &'a [CurveVersion],
     evidence_reference: &'a str,
     positions: &'a [ClosedPosition],
 }
@@ -130,6 +137,7 @@ fn close_response(record: &MasterRecord, status: StatusCode) -> Response {
         currency: &close.currency,
         settlement_date: close.settlement_date,
         snapshot_ids: &close.snapshot_ids,
+        curve_versions: &close.curve_versions,
         evidence_reference: &close.provenance.evidence_reference,
         positions: &close.positions,
     };
@@ -308,11 +316,12 @@ async fn close_book(
         .runtime_settlement_date()
         .ok_or_else(unavailable)?;
     let mut terms = PricedTerms::new();
-    let reads = read_book(state, book, settlement, &mut terms).await;
+    let accepted = accepted_runtime_results(state, book);
+    let reads = read_book(state, book, &accepted, settlement, &mut terms).await;
     let positions: Vec<ClosedPosition> = book
         .positions
         .iter()
-        .zip(position_values(book, &reads, currency))
+        .zip(position_values(book, &reads.reads, currency))
         .map(|(position, value)| ClosedPosition {
             instrument_id: position.instrument_id.clone(),
             quantity: position.quantity,
@@ -345,6 +354,9 @@ async fn close_book(
         book_version: book_record.version,
         currency: currency.to_string(),
         settlement_date: settlement,
+        curve_versions: curve_versions(book, &accepted, &reads)
+            .into_iter()
+            .collect(),
         snapshot_ids: reads.snapshot_ids.into_iter().collect(),
         positions,
         effective: EffectiveInterval {
@@ -368,30 +380,30 @@ async fn close_book(
         .ok_or_else(unavailable)?)
 }
 
-/// Each position of `book` read from the Live results now, at the runtime's `settlement`
-/// date, with the priced terms it reads in `terms`.
+/// Each position of `book` read from its `accepted` Live results now, at the runtime's
+/// `settlement` date, with the priced terms it reads in `terms`.
 async fn read_book<'t>(
     state: &AppState,
     book: &BookDefinition,
+    accepted: &Accepted,
     settlement: BusinessDate,
     terms: &'t mut PricedTerms,
 ) -> PositionReads<'t> {
-    let accepted = accepted_runtime_results(state, book);
     let repo: &dyn ReferenceRepository = state.engine.reference_repository().as_ref();
-    read_priced_terms(repo, book, &accepted, terms).await;
-    read_positions(book, &accepted, terms, Some(settlement))
+    read_priced_terms(repo, book, accepted, terms).await;
+    read_positions(book, accepted, terms, Some(settlement))
 }
 
-/// Each position's value from its read, in book order: what a close records and the P&L
+/// Each position's value from its `reads` in book order: what a close records and the P&L
 /// reads now.
 pub(crate) fn position_values(
     book: &BookDefinition,
-    reads: &PositionReads<'_>,
+    reads: &[Option<PositionRead<'_>>],
     currency: convex_core::Currency,
 ) -> Vec<PositionValue> {
     book.positions
         .iter()
-        .zip(&reads.reads)
+        .zip(reads)
         .map(|(position, read)| {
             let priced = read.as_ref().map(|read| PricedQuote {
                 quote: &read.quote,
@@ -505,6 +517,92 @@ struct PositionPnlView<'a> {
     entitled_cash: Option<ExactDecimal>,
     #[serde(skip_serializing_if = "Option::is_none")]
     no_pnl: Option<NoPnlReason>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    explain: Option<PositionExplainView>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    position_change: Option<PositionChangeView>,
+}
+
+/// A P&L's parts, which add to it.
+#[derive(Serialize)]
+struct PartsView {
+    carry: ExactDecimal,
+    rates: ExactDecimal,
+    spread: ExactDecimal,
+    convexity: ExactDecimal,
+    residual: ExactDecimal,
+}
+
+impl From<PnlParts> for PartsView {
+    fn from(parts: PnlParts) -> Self {
+        Self {
+            carry: ExactDecimal::new(parts.carry),
+            rates: ExactDecimal::new(parts.rates),
+            spread: ExactDecimal::new(parts.spread),
+            convexity: ExactDecimal::new(parts.convexity),
+            residual: ExactDecimal::new(parts.residual),
+        }
+    }
+}
+
+/// How a position's P&L was split.
+#[derive(Serialize)]
+#[serde(tag = "basis", rename_all = "snake_case")]
+enum ExplainBasisView {
+    /// By the close's risk.
+    Risk {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        spread_type: Option<ExplainedSpread>,
+        is_carry_cash_only: bool,
+    },
+    /// Not split: all residual.
+    Unexplained { reason: UnexplainedReason },
+}
+
+impl From<ExplainBasis> for ExplainBasisView {
+    fn from(basis: ExplainBasis) -> Self {
+        match basis {
+            ExplainBasis::Risk {
+                spread_type,
+                is_carry_cash_only,
+            } => Self::Risk {
+                spread_type,
+                is_carry_cash_only,
+            },
+            ExplainBasis::Unexplained(reason) => Self::Unexplained { reason },
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct PositionExplainView {
+    #[serde(flatten)]
+    basis: ExplainBasisView,
+    #[serde(flatten)]
+    parts: PartsView,
+}
+
+#[derive(Serialize)]
+struct PositionChangeView {
+    face: ExactDecimal,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    value: Option<ExactDecimal>,
+}
+
+impl From<PositionChange> for PositionChangeView {
+    fn from(change: PositionChange) -> Self {
+        Self {
+            face: ExactDecimal::new(change.face),
+            value: change.value.map(ExactDecimal::new),
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct BookExplainView {
+    #[serde(flatten)]
+    parts: PartsView,
+    unexplained_count: usize,
 }
 
 #[derive(Serialize)]
@@ -519,6 +617,7 @@ struct PnlView<'a> {
     pnl: ExactDecimal,
     entitled_cash: ExactDecimal,
     excluded_count: usize,
+    explain: BookExplainView,
     positions: Vec<PositionPnlView<'a>>,
 }
 
@@ -528,7 +627,9 @@ struct PnlView<'a> {
 ///
 /// Each position held at the close or now is listed: the face and dirty price per 100 at
 /// each, and its P&L on the face held through with the entitled cash, or why it has none.
-/// The total leaves out each position with none, and counts them. Refused: a book retired
+/// The total leaves out each position with none, and counts them. Each P&L, and the
+/// total's, is explained: carry, rates, spread, convexity and a residual, which add to it;
+/// a face added or removed since the close is a position change. Refused: a book retired
 /// (409 `BOOK_RETIRED`) or without a close (404 `BOOK_CLOSE_NOT_FOUND`); a book currency
 /// other than the close's (409 `BOOK_CURRENCY_CHANGED`); and a close that settles after
 /// the runtime (409 `BOOK_CLOSE_SETTLES_LATER`).
@@ -563,14 +664,14 @@ async fn pnl(
         .map_err(NoBookPnlReason::into_response)?;
     let evaluated_at = now().map_err(reference_error)?;
     let mut terms = PricedTerms::new();
-    let reads = read_book(state, book, settlement, &mut terms).await;
-    let values = position_values(book, &reads, currency);
+    let accepted = accepted_runtime_results(state, book);
+    let reads = read_book(state, book, &accepted, settlement, &mut terms).await;
+    let values = position_values(book, &reads.reads, currency);
+    let current = current_positions(book, &values, &reads.reads);
     let holdings = holdings_now(
         &state.engine,
         close,
-        book,
-        &values,
-        &reads,
+        &current,
         settlement,
         &mut EntitledCash::default(),
     )
@@ -579,7 +680,8 @@ async fn pnl(
         tracing::error!(%error, book = %close.book_id, "book P&L: refused");
         unavailable()
     })?;
-    let pnl = pnl_since_close(&holdings).map_err(|error| {
+    let holdings = explain_holdings(close, &current, holdings, settlement.date());
+    let pnl = explain_pnl_since_close(&holdings).map_err(|error| {
         typed_error(
             StatusCode::UNPROCESSABLE_ENTITY,
             "BOOK_PNL_REFUSED",
@@ -588,19 +690,25 @@ async fn pnl(
     })?;
     let positions = holdings
         .iter()
+        .map(|holding| &holding.since_close)
         .zip(&pnl.positions)
         .map(|(holding, position)| {
-            let held = position.held.ok();
+            let held = position.held.as_ref().ok();
             PositionPnlView {
                 instrument_id: holding.instrument_id,
                 close_face: ExactDecimal::new(holding.close_face),
                 close_dirty_price: holding.close_dirty_price.map(ExactDecimal::new),
                 face: ExactDecimal::new(holding.face),
                 dirty_price: holding.dirty_price.map(ExactDecimal::new),
-                held_face: held.map(|held| ExactDecimal::new(held.held_face)),
-                pnl: held.map(|held| ExactDecimal::new(held.pnl)),
-                entitled_cash: held.map(|held| ExactDecimal::new(held.entitled_cash)),
+                held_face: held.map(|held| ExactDecimal::new(held.since_close.held_face)),
+                pnl: held.map(|held| ExactDecimal::new(held.since_close.pnl)),
+                entitled_cash: held.map(|held| ExactDecimal::new(held.since_close.entitled_cash)),
                 no_pnl: position.held.err(),
+                explain: held.map(|held| PositionExplainView {
+                    basis: held.basis.into(),
+                    parts: held.parts.into(),
+                }),
+                position_change: position.position_change.map(PositionChangeView::from),
             }
         })
         .collect();
@@ -621,6 +729,10 @@ async fn pnl(
         pnl: ExactDecimal::new(pnl.pnl),
         entitled_cash: ExactDecimal::new(pnl.entitled_cash),
         excluded_count: pnl.excluded_count(),
+        explain: BookExplainView {
+            parts: pnl.parts.into(),
+            unexplained_count: pnl.unexplained_count(),
+        },
         positions,
     };
     Ok(Json(view).into_response())
@@ -737,47 +849,64 @@ impl EntitledCash {
     }
 }
 
-/// Each instrument held at `close` or now in `book`, valued now at `values` from `reads`,
-/// with the entitled cash between the close's settlement date and `settlement` of each that
-/// needs it, projected through `cash`.
-pub(crate) async fn holdings_now<'h>(
-    engine: &PricingEngine,
-    close: &'h BookCloseDefinition,
+/// Each position of `book` now, valued at `values` from its `reads` in book order.
+pub(crate) fn current_positions<'h>(
     book: &'h BookDefinition,
     values: &'h [PositionValue],
-    reads: &PositionReads<'_>,
-    settlement: BusinessDate,
-    cash: &mut EntitledCash,
-) -> Result<Vec<HoldingSinceClose<'h>>, convex_engine::EngineError> {
-    let current: Vec<CurrentPosition<'h>> = book
-        .positions
+    reads: &'h [Option<PositionRead<'h>>],
+) -> Vec<CurrentPosition<'h>> {
+    book.positions
         .iter()
         .zip(values)
-        .map(|(position, value)| CurrentPosition {
+        .zip(reads)
+        .map(|((position, value), read)| CurrentPosition {
             instrument_id: &position.instrument_id,
             quantity: position.quantity.decimal(),
             value,
+            quoted: read.as_ref().map(|read| QuotedBond {
+                quote: &read.quote,
+                bond: read.bond,
+            }),
+        })
+        .collect()
+}
+
+/// Each instrument held at `close` or `current`ly, with the entitled cash between the
+/// close's settlement date and `settlement` of each that needs it, projected through `cash`
+/// from the terms its value priced.
+pub(crate) async fn holdings_now<'h>(
+    engine: &PricingEngine,
+    close: &'h BookCloseDefinition,
+    current: &[CurrentPosition<'h>],
+    settlement: BusinessDate,
+    cash: &mut EntitledCash,
+) -> Result<Vec<HoldingSinceClose<'h>>, convex_engine::EngineError> {
+    let mut holdings = holdings_since_close(close, current)?;
+    let (from, to) = (close.settlement_date.date(), settlement.date());
+    let by_instrument: HashMap<&str, _> = current
+        .iter()
+        .filter_map(|position| match (position.value, position.quoted) {
+            (
+                PositionValue::Valued {
+                    instrument_version, ..
+                },
+                Some(quoted),
+            ) => Some((
+                position.instrument_id.as_str(),
+                (*instrument_version, quoted.bond),
+            )),
+            _ => None,
         })
         .collect();
-    let mut holdings = holdings_since_close(close, &current)?;
-    let (from, to) = (close.settlement_date.date(), settlement.date());
-    let by_instrument: HashMap<&str, _> = book
-        .positions
-        .iter()
-        .zip(&reads.reads)
-        .filter_map(|(position, read)| Some((position.instrument_id.as_str(), read.as_ref()?)))
-        .collect();
     for holding in holdings.iter_mut().filter(|h| h.needs_entitled_cash()) {
-        let Some(read) = by_instrument.get(holding.instrument_id) else {
+        let Some(&(version, bond)) = by_instrument.get(holding.instrument_id) else {
             continue;
         };
-        let key = (read.instrument_version, from, to);
+        let key = (version, from, to);
         holding.entitled_cash = match cash.kept(holding.instrument_id, &key) {
             Some(kept) => kept,
             None => {
-                let projected = engine
-                    .entitled_cash(read.instrument_version, read.bond, from, to)
-                    .await?;
+                let projected = engine.entitled_cash(version, bond, from, to).await?;
                 cash.keep(holding.instrument_id, key, projected);
                 projected
             }
@@ -797,12 +926,13 @@ pub(crate) async fn pnl_total(
     cash: &mut EntitledCash,
 ) -> Result<PnlTotalSinceClose, NoBookPnlReason> {
     let basis = PnlBasis::of(close, book, settlement)?;
-    let values = position_values(book, reads, basis.currency);
+    let values = position_values(book, &reads.reads, basis.currency);
+    let current = current_positions(book, &values, &reads.reads);
     let refused = |error: &dyn std::fmt::Display| {
         tracing::warn!(%error, book = %close.book_id, "book P&L: refused");
         NoBookPnlReason::Refused
     };
-    let holdings = holdings_now(engine, close, book, &values, reads, basis.settlement, cash)
+    let holdings = holdings_now(engine, close, &current, basis.settlement, cash)
         .await
         .map_err(|error| refused(&error))?;
     pnl_total_since_close(&holdings).map_err(|error| refused(&error))
