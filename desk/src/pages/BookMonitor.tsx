@@ -216,13 +216,14 @@ function pnlTone(text: string): string {
 }
 
 /**
- * A P&L amount in whole units, coloured, with its exact amount and what it reads on hover;
- * a caveat marks it `*`.
+ * A P&L amount in whole units, coloured; on hover its exact amount, what its column holds,
+ * what it reads beyond that and what it lacks. A caveat marks it `*`.
  */
-function PnlCell({ amount, note, caveat }: ShownPart) {
+function PnlCell({ amount, description, note, caveat }: ShownPart & { description?: string }) {
   const text = formatAmount(amount)
+  const title = [amount, description, note, caveat].filter((line) => line !== undefined).join('\n')
   return (
-    <td className={`${NUMBER_CELL} ${pnlTone(text)}`} title={[amount, note, caveat].filter((line) => line !== undefined).join('\n')}>
+    <td className={`${NUMBER_CELL} ${pnlTone(text)}`} title={title}>
       {text}
       {caveat !== undefined && <span className="text-amber-300">*</span>}
     </td>
@@ -503,9 +504,9 @@ const PositionRow = memo(function PositionRow({ position }: { position: Position
       ) : (
         <EmptyCell>{position.no_pnl && codeWords(position.no_pnl)}</EmptyCell>
       )}
-      {PNL_PARTS.map(({ part }) => {
+      {PNL_PARTS.map(({ part, description }) => {
         const shownPart = explain && positionPart(explain, part)
-        return shownPart ? <PnlCell key={part} {...shownPart} /> : <EmptyCell key={part} />
+        return shownPart ? <PnlCell key={part} description={description} {...shownPart} /> : <EmptyCell key={part} />
       })}
       {changeCell ? (
         <td className={`${NUMBER_CELL} text-slate-300`} title={changeCell.note}>
@@ -534,8 +535,8 @@ const PositionTable = memo(function PositionTable({ detail }: { detail: BookPnlD
           </td>
           <td className={`${NUMBER_CELL} text-slate-300`}>{formatAmount(detail.entitled_cash)}</td>
           <PnlCell amount={detail.pnl} />
-          {PNL_PARTS.map(({ part }) => (
-            <PnlCell key={part} {...bookPart(detail.explain, part)} />
+          {PNL_PARTS.map(({ part, description }) => (
+            <PnlCell key={part} description={description} {...bookPart(detail.explain, part)} />
           ))}
           <td />
         </tr>
