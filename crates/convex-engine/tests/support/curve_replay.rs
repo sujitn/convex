@@ -41,17 +41,6 @@ pub fn recipe() -> serde_json::Value {
     })
 }
 
-/// [`recipe`] on its own nodes, linear in continuous zeros: a shape the library's joint
-/// move of a note's discount and projection curves shifts, so a note on it publishes its
-/// rate risk. Flat forwards it does not shift.
-pub fn linear_zero_recipe() -> serde_json::Value {
-    let mut recipe = recipe();
-    recipe["source"] = serde_json::json!({"Nodes": recipe["source"]["FlatForward"]["nodes"]});
-    recipe["interpolation"] = "Linear".into();
-    recipe["extrapolation"] = "Flat".into();
-    recipe
-}
-
 pub fn content(records: Vec<SnapshotCurveRecipe>) -> SnapshotContent {
     let mut content = fixture::content();
     content.schema_version = 2;

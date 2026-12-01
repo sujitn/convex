@@ -97,8 +97,14 @@ recipes are available through the shared library and
 [schema-2 snapshot replay](CURVE-SNAPSHOT-REPLAY.md). Existing flat-zero
 snapshots keep their policy.
 
+A zero-node move, or the joint zero move of a note's discount and projection
+curves, rebuilds the curve on its moved nodes in its own method, so moving every
+node moves the whole curve by exactly the shift, tails included. A flat-forward
+origin must still equal its first interval's zero, so a move of the origin or of
+that node alone is refused.
+
 Not supported on these sources: DF, survival, issuer-basis and periodic-zero
-reinterpretations, UFR, product/helper fitting and quote-risk rebuilding.
+reinterpretations, UFR, and product/helper fitting, so no quote risk refits them.
 
 Run the example and reference checks:
 

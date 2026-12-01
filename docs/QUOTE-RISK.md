@@ -149,7 +149,11 @@ must not be treated as a valid additive approximation.
 
 `joint_zero_curves` moves the discount and projection curves a joint zero key
 names by the same amount in continuous zeros, each on its own interpolation
-grid, and leaves every other curve unchanged. A projection curve that is the
+grid, and leaves every other curve unchanged. A flat-forward, piecewise-constant
+or monotone-convex curve is rebuilt in its own source and method, so it moves by
+exactly that amount between its nodes and in its tails too, except where a
+monotone-convex curve's nonnegative forward bound binds (see
+[monotone convex](CURVE-MONOTONE-CONVEX.md)). A projection curve that is the
 zero-basis overnight view of the discount curve has no grid of its own; it is
 rebuilt over the moved discount curve instead. The discount curve must be the
 key currency's collateral discount and the projection curve an index projection

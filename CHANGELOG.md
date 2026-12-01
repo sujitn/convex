@@ -155,8 +155,8 @@ the changes that matter when you upgrade.
   projections of the note's coupons, and a margin's risk none. Checked against an
   independent 60-digit `Decimal` reference (`tests/scripts/frn_rate_risk_reference.py`)
   for a note compounding in arrears and one fixed in advance, on discount-factor and zero
-  discount curves, on a zero-basis overnight projection view, and with every coupon
-  fixed.
+  discount curves, on flat-forward, piecewise-constant and monotone-convex curves, on a
+  zero-basis overnight projection view, and with every coupon fixed.
 
 ### convex-core
 
@@ -302,6 +302,13 @@ the changes that matter when you upgrade.
   graph scenarios already made, now public for a bond's quote risk. A projection curve
   that is the zero-basis overnight view of the discount curve is rebuilt over the moved
   discount curve, where graph scenarios used to fail for want of its grid.
+- **A zero-node or joint zero move keeps a curve's own method.** A flat-forward,
+  piecewise-constant or monotone-convex curve is rebuilt on its moved nodes in its own
+  source and method, where the move was refused. Moving every node moves it by exactly
+  the shift between its nodes and in its tails, except where a monotone-convex curve's
+  nonnegative forward bound binds. A move that leaves a flat-forward origin unequal to
+  its first interval's zero, or makes a monotone-convex interval's forward negative, is
+  refused.
 - **Yield risk on one workout path.** `workflow::quote_workout_yield_risk` gives a
   dated callable's path, and `quote_perpetual_yield_risk` a perpetual's call or
   perpetuity, at a dated yield: the dirty price, modified duration, convexity and DV01
@@ -869,9 +876,9 @@ the changes that matter when you upgrade.
     own measures; when the margin's key prices alone, the refusal is the rate key's and
     nothing more is asked.
   - The library moves both curves on their own node grids: nodes in continuous zeros or
-    discount factors, linear, log-linear on discount factors or cubic spline, and a
-    zero-basis overnight view of the discount curve. On flat-forward, piecewise-constant
-    or monotone-convex curves the two rate measures fail with the library's reason.
+    discount factors, flat-forward, piecewise-constant and monotone-convex curves, and a
+    zero-basis overnight view of the discount curve. On zeros with other compounding the
+    two rate measures fail with the library's reason.
   - The close and the explain are unchanged: a note's close records its margin and its
     CS01, and its curves' effect stays in the residual.
 - **A book's duration is its DV01 times 10,000 over its net value.** The `modified_duration`

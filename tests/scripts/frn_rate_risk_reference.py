@@ -10,7 +10,9 @@ fails when the file on disk differs from what this script writes; after writing,
 tools/fixtures.py pack tests/fixtures/library/frn-rate-risk.json` updates the archive.
 
 The curves are flat: the projection curve in continuous zeros, the discount curve in
-discount factors (log-linear) or in continuous zeros. A forecast overnight or term rate
+discount factors (log-linear) or in continuous zeros; or both curves flat-forward,
+piecewise-constant or monotone-convex, which on flat curves price the same, so those
+cases show that the joint move rebuilds each curve in its own method. A forecast overnight or term rate
 over [start, end) is (exp(z_p * t365) - 1) / t360; cash at a payment date is discounted
 to settlement at exp(-(z_d + margin) * t365). Each note's
 - margin risk (CS01) moves the margin a basis point either side;
@@ -142,17 +144,24 @@ def expected(note, z_projection=Z_PROJECTION):
         price_absolute_bound="1e-11", risk_absolute_bound="1e-11")
 
 
+# Continuous-zero curve methods with a source of their own, by case name.
+METHODS = dict(flat_forward="FlatForward", piecewise_constant="PiecewiseConstant", monotone_convex="MonotoneConvex")
+
+
 def curve(key, role, z, representation):
-    pillars = (0.0, 5.0)
+    # A monotone-convex curve derives its origin; its first pillar must be positive.
+    pillars = (1.0, 5.0) if representation == "monotone_convex" else (0.0, 5.0)
     if representation == "discount_factors":
         nodes = [dict(pillar={"Tenor": t}, quote=dict(unit="DiscountFactor", value=float((-z * D(str(t))).exp())))
                  for t in pillars]
-        shape = dict(representation="DiscountFactors", interpolation="LogLinear")
+        shape = dict(representation="DiscountFactors", interpolation="LogLinear", source={"Nodes": nodes})
     else:
         nodes = [dict(pillar={"Tenor": t}, quote=dict(unit="DecimalRate", value=float(z))) for t in pillars]
-        shape = dict(representation={"ZeroRates": {"compounding": "Continuous"}}, interpolation="Linear")
+        method = METHODS.get(representation)
+        shape = dict(representation={"ZeroRates": {"compounding": "Continuous"}}, interpolation=method or "Linear",
+                     source={method: dict(nodes=nodes)} if method else {"Nodes": nodes})
     return dict(key=key, reference_date=VALUATION.isoformat(), currency="USD", role=role, time_basis="Act365Fixed",
-                extrapolation="Flat", calibration="Direct", dependencies=[], source={"Nodes": nodes}, **shape)
+                extrapolation="Flat", calibration="Direct", dependencies=[], **shape)
 
 
 def terms(note):
@@ -197,7 +206,8 @@ def inputs(note, representation):
     return pins, dict(
         calendars=[dict(pin=pin, **CALENDAR) for pin in pins.values()], helper_calendars=[], calibration=None,
         curves=[curve(DISCOUNT, dict(kind="Discount", collateral_currency="USD"), Z_DISCOUNT, representation),
-                curve(PROJECTION, dict(kind="Projection", index_id=note["index"]), Z_PROJECTION, "zero_rates")],
+                curve(PROJECTION, dict(kind="Projection", index_id=note["index"]), Z_PROJECTION,
+                      representation if representation in METHODS else "zero_rates")],
         fixings=fixings, publications=publications)
 
 
@@ -282,7 +292,7 @@ def corpus():
     for note in NOTES:
         reference = expected(note)
         name = note["kind"]
-        for representation in ("discount_factors", "zero_rates"):
+        for representation in ("discount_factors", "zero_rates", *METHODS):
             add(f"{name}.{representation}", request(note, representation, both(note)), reference)
         add(f"{name}.joint_only", request(note, "discount_factors", risk_action(
             "quote_risk", method=MARGIN_METHOD, key=joint_key())), reference)

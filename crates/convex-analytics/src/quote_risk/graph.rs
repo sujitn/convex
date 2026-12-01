@@ -662,6 +662,12 @@ pub(super) fn replace(curves: &CurveSet, replacement: BuiltCurve) -> QuoteRiskRe
     }
     Ok(next)
 }
+/// `base` rebuilt on its own interpolation grid with the key's node, or every node when
+/// it names none, moved by `delta`. A flat-forward, piecewise-constant or monotone-convex
+/// curve keeps its own source and method, so moving every node moves it by exactly
+/// `delta` in continuous zeros between its nodes and in its tails too, except where a
+/// monotone-convex curve's nonnegative forward bound binds. Any other source becomes a
+/// node grid in its own representation.
 pub(super) fn shifted(
     base: &BuiltCurve,
     key: &QuoteRiskKey,
@@ -734,7 +740,12 @@ pub(super) fn shifted(
             })
         })
         .collect::<QuoteRiskResult<Vec<_>>>()?;
-    recipe.source = CurveSource::Nodes(nodes);
+    recipe.source = match recipe.source {
+        CurveSource::FlatForward { .. } => CurveSource::FlatForward { nodes },
+        CurveSource::PiecewiseConstant { .. } => CurveSource::PiecewiseConstant { nodes },
+        CurveSource::MonotoneConvex { .. } => CurveSource::MonotoneConvex { nodes },
+        _ => CurveSource::Nodes(nodes),
+    };
     recipe.dependencies.clear();
     recipe.calibration = CalibrationMode::Direct;
     built(&recipe, &CurveSet::new())
@@ -749,7 +760,8 @@ fn built(recipe: &CurveRecipe, supplied: &CurveSet) -> QuoteRiskResult<BuiltCurv
 }
 /// `curves` with the discount and projection curves a joint zero key names both moved by
 /// `delta` in continuous zeros; every other curve is unchanged. The discount curve is
-/// rebuilt on its own interpolation grid. So is the projection curve, unless it is a
+/// rebuilt on its own interpolation grid, in its own method when it is flat-forward,
+/// piecewise-constant or monotone-convex. So is the projection curve, unless it is a
 /// zero-basis overnight view of that discount curve, which is rebuilt over the moved one.
 /// The discount curve must be the key currency's collateral discount and the projection
 /// curve an index projection in the same currency.

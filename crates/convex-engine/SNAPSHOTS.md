@@ -331,12 +331,12 @@ of either sign, since the projected growth to each payment nearly offsets its
 discounting.
 
 The library moves both curves on their own node grids, so the DV01 needs curves it can
-rebuild there: nodes in continuous zeros or discount factors, interpolated linearly,
-log-linearly on discount factors or by cubic spline, with no, flat or linear
-extrapolation, as the demo's are. A projection curve that is the zero-basis overnight
-view of the discount curve is rebuilt over the moved one. Flat-forward, piecewise-constant
-and monotone-convex curves are refused, and so are other derived views: the two rate
-measures then fail with the library's reason, and every other measure publishes.
+rebuild there: nodes in continuous zeros or discount factors, as the demo's are, and
+flat-forward, piecewise-constant and monotone-convex curves, each rebuilt in its own
+method. A projection curve that is the zero-basis overnight view of the discount curve
+is rebuilt over the moved one. Zeros with other compounding are refused, and so are
+other derived views: the two rate measures then fail with the library's reason, and
+every other measure publishes.
 
 Each risk is computed only when the plan asks for one of its measures. Valued from a
 margin, the price and every risk asked for are one library request

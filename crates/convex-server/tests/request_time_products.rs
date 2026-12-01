@@ -72,14 +72,6 @@ const NOTE_FIELDS: [&str; 8] = [
 /// model assumption and the projection curve; both recipes are in the curve store and the
 /// note's fixings are published. The runtime values all three at 99.25.
 async fn products_setup() -> (Setup, BondReferenceData, BondReferenceData) {
-    products_setup_on(recipes::recipe()).await
-}
-
-/// [`products_setup`] with `discount` as the discount recipe, and the projection recipe
-/// the same curve re-keyed.
-async fn products_setup_on(
-    discount: serde_json::Value,
-) -> (Setup, BondReferenceData, BondReferenceData) {
     let mut setup = setup().await;
     let callable = products::callable(renamed("CALL-001"), CallStyle::Bermudan);
     let note = products::frn(renamed("FRN-001"));
@@ -113,8 +105,8 @@ async fn products_setup_on(
         Some(convex_core::ids::CurveId::new("USD-SOFR-PROJECTION"));
     setup.storage.configs.save(&config).await.unwrap();
     let records = [
-        recipes::record(discount.clone()),
-        recipes::record(products::projection(discount)),
+        recipes::record(recipes::recipe()),
+        recipes::record(products::projection(recipes::recipe())),
     ];
     for record in &records {
         setup.storage.curves.save_recipe(record).await.unwrap();
@@ -253,8 +245,7 @@ fn cutoff(time: UtcTimestamp) -> String {
 /// callable and a note together.
 #[tokio::test]
 async fn stored_callables_and_notes_price_at_request_time_as_the_stream_values_them() {
-    // Curves the library's joint move shifts, so the note publishes its rate risk.
-    let (setup, callable, note) = products_setup_on(recipes::linear_zero_recipe()).await;
+    let (setup, callable, note) = products_setup().await;
     let engine = make_engine(
         &setup,
         archive(&setup),

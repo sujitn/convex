@@ -24,8 +24,7 @@ use rust_decimal::Decimal;
 use std::str::FromStr;
 
 /// Version 2 of BOND-001 is the note; configuration version 2 names the projection curve.
-/// The plan requests every router measure and the discount margin, over stored recipes
-/// linear in continuous zeros.
+/// The plan requests every router measure and the discount margin, over stored recipes.
 async fn frn_setup(fixings: Vec<PublishedFixing>, projection_role: bool) -> Setup {
     frn_setup_from(setup().await, fixings, projection_role).await
 }
@@ -66,8 +65,8 @@ async fn frn_setup_from(
     plan.assembly.configuration.version = fixture::version(2);
     plan.assembly.curves.clear();
     plan.assembly.curve_recipes = vec![
-        recipes::record(recipes::linear_zero_recipe()),
-        recipes::record(products::projection(recipes::linear_zero_recipe())),
+        recipes::record(recipes::recipe()),
+        recipes::record(products::projection(recipes::recipe())),
     ];
     plan.assembly
         .required_curves
@@ -113,10 +112,7 @@ async fn margin_setup(margin: Decimal) -> Setup {
 /// A started captured runtime over `setup`'s plan, with its discount and projection
 /// recipes stored and configuration version 2 activated.
 async fn request_runtime(setup: &Setup) -> std::sync::Arc<convex_engine::PricingEngine> {
-    let recipes = [
-        recipes::linear_zero_recipe(),
-        products::projection(recipes::linear_zero_recipe()),
-    ];
+    let recipes = [recipes::recipe(), products::projection(recipes::recipe())];
     configuration::request_runtime(setup, recipes.map(recipes::record).to_vec()).await
 }
 
@@ -237,15 +233,18 @@ async fn a_stored_sofr_note_publishes_its_discount_margin_from_derived_fixings()
         .any(|v| v.kind.as_str() == "rate_index" && v.id.as_str() == "usd-sofr"));
 }
 
-/// On curves the library's joint move does not shift, flat forwards here, a note's rate
-/// risk fails with the library's reason and every other measure publishes.
+/// On a curve the library's joint move refuses, a projection curve in annually
+/// compounded zeros here, a note's rate risk fails with the library's reason and every
+/// other measure publishes.
 #[tokio::test]
 async fn a_note_on_curves_the_joint_move_refuses_publishes_all_but_its_rate_risk() {
+    let mut annual = products::projection(recipes::recipe());
+    annual["source"] = serde_json::json!({"Nodes": annual["source"]["FlatForward"]["nodes"]});
+    annual["representation"] = serde_json::json!({"ZeroRates":{"compounding":"Annual"}});
+    annual["interpolation"] = "Linear".into();
+    annual["extrapolation"] = "Flat".into();
     let mut setup = frn_setup(published(), true).await;
-    setup.plan.assembly.curve_recipes = vec![
-        recipes::record(recipes::recipe()),
-        recipes::record(products::projection(recipes::recipe())),
-    ];
+    setup.plan.assembly.curve_recipes[1] = recipes::record(annual);
     let outcome = run(&setup).await;
     let result = &outcome[0].result;
     assert_eq!(result.status(), ResultStatus::Partial);
@@ -253,8 +252,8 @@ async fn a_note_on_curves_the_joint_move_refuses_publishes_all_but_its_rate_risk
         .errors()
         .iter()
         .map(|error| {
-            assert_eq!(error.code(), ErrorCode::UnsupportedConvention, "{error:?}");
-            assert!(error.message().contains("interpolation"), "{error:?}");
+            assert_eq!(error.code(), ErrorCode::InvalidInput, "{error:?}");
+            assert!(error.message().contains("continuous-zero"), "{error:?}");
             error.field().unwrap()
         })
         .collect();
