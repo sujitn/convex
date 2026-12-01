@@ -34749,13 +34749,17 @@
       ],
       "boundary_examples": [
         "frn_rate_risk.overnight.zero_rates",
-        "frn_rate_risk.term.zero_rates"
+        "frn_rate_risk.term.zero_rates",
+        "frn_rate_risk.overnight.zero_basis_view",
+        "frn_rate_risk.term.last_coupon_fixed"
       ],
       "negative_examples": [
         "frn_rate_risk.refused.other_discount_revision",
         "frn_rate_risk.refused.swapped_curves",
         "frn_rate_risk.refused.no_keys",
-        "frn_rate_risk.refused.duplicate_keys"
+        "frn_rate_risk.refused.duplicate_keys",
+        "frn_rate_risk.refused.government_reference",
+        "frn_rate_risk.refused.other_index_projection"
       ],
       "entry_points": {
         "rust": "convex::library::execute",
@@ -34773,7 +34777,7 @@
         }
       ],
       "certified": false,
-      "qualification": "The price at the quotation and the quote risk to each key from one preparation of the cash. Two fictional two-year quarterly USD notes on flat supplied curves, one compounding an overnight rate in arrears with a lookback and payment lag, one paying a term rate fixed in advance, against an independent Decimal reference (tests/scripts/frn_rate_risk_reference.py). The joint zero factor moves the note's own collateral discount and index projection continuous zeros together at an unchanged margin and projects every unpublished rate again; published fixings are held. Central difference with the half-step check. No calibrated-curve rebuild, key-rate or other-curve risk is claimed."
+      "qualification": "The price at the quotation and the quote risk to each key from one preparation of the cash. Two fictional two-year quarterly USD notes on flat supplied curves, one compounding an overnight rate in arrears with a lookback and payment lag, one paying a term rate fixed in advance, with the overnight note also on a zero-basis overnight projection view of its discount curve and the term note also with its last coupon fixed, against an independent Decimal reference (tests/scripts/frn_rate_risk_reference.py). The joint zero factor moves the note's own collateral discount and index projection continuous zeros together at an unchanged margin and projects every unpublished rate again; published fixings are held. Central difference with the half-step check. No calibrated-curve rebuild, key-rate or other-curve risk is claimed."
     },
     "bond.quote_risk.joint_zero": {
       "required_record_ids": [

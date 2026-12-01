@@ -22,7 +22,9 @@ pub(super) struct BondQuoteRiskInputs<'a> {
     pub(super) resources: &'a ResolvedInputs<'a>,
 }
 
-/// A bond's price at its quotation, per 100 original face, with its risk to each key.
+/// A bond's price at its quotation with its risk to each key: `present_value` in currency
+/// at the original face, unscaled by the position; the prices per 100 original face; each
+/// risk scaled by the position.
 #[derive(Serialize)]
 struct BondPriceWithQuoteRisk {
     present_value: ModelMoney,
@@ -127,20 +129,31 @@ impl BondQuoteRiskInputs<'_> {
         }
         let BondMethod::DiscountSpread {
             curve,
+            role: BondReferenceRole::Collateral {},
             decimal_spread,
-            ..
         } = self.method
         else {
             return Err(LibraryError::invalid(
                 "joint zero risk",
-                "a discount margin required",
+                "a discount margin over the collateral curve required",
             ));
         };
         let (discount, projection) = q::joint_curve_keys(key)?;
-        if discount != *curve || self.projection != Some(&projection) {
+        // Checked here too, since cash whose coupons are all fixed never projects.
+        let is_index_projection = match (
+            self.cash.contract().terms().coupon.index_id(),
+            self.resources.curves.get(&projection),
+        ) {
+            (Some(index), Ok(curve)) => matches!(
+                &curve.recipe().role,
+                CurveRole::Projection { index_id } if index_id == index.as_str()
+            ),
+            _ => false,
+        };
+        if discount != *curve || self.projection != Some(&projection) || !is_index_projection {
             return Err(LibraryError::invalid(
                 "joint zero risk",
-                "floating cash's own discount and projection curve revisions required",
+                "floating cash's own discount and index projection curve revisions required",
             ));
         }
         Ok(KeyMove::JointZero {

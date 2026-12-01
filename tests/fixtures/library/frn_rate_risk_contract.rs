@@ -79,6 +79,14 @@ pub fn check(case: &Value, text: &str) {
                 format!("{id} {field}"),
             );
         }
+        // The present value is in currency at the original face, not per 100.
+        let scale = number(&operation["bond"]["terms"]["face_value"]) / 100.0;
+        bounded(
+            &json!(data["present_value"]["value"].as_f64().unwrap() / scale),
+            &reference["dirty_per100"],
+            &reference["price_absolute_bound"],
+            format!("{id} present_value"),
+        );
         let risks = data["risks"].as_array().unwrap();
         assert_eq!(risks.len(), 2, "{id}");
         risk(&risks[0], reference, "cs01", id);

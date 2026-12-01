@@ -96,7 +96,9 @@ pub enum BondOperation {
         settings: convex_analytics::quote_risk::QuoteRiskSettings,
     },
     /// The price at `method` and its quote risk to each key, in order, from one
-    /// preparation of the cash: the price per 100 without the cash's lineage.
+    /// preparation of the cash, without the cash's lineage. `present_value` is in currency
+    /// at the original face, unscaled by `position`; the prices are per 100 original face;
+    /// each risk is scaled by `position`.
     PriceWithQuoteRisk {
         /// Explicit yield or frozen-cash spread representation.
         method: BondMethod,

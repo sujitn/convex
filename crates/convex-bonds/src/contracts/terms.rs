@@ -104,6 +104,17 @@ pub enum BondCoupon {
     Overnight(OvernightRateTerms),
 }
 
+impl BondCoupon {
+    /// The index a floating coupon resets on; none for a fixed coupon.
+    pub fn index_id(&self) -> Option<&IndexId> {
+        match self {
+            Self::Fixed => None,
+            Self::Term(terms) => Some(&terms.index_id),
+            Self::Overnight(terms) => Some(&terms.index_id),
+        }
+    }
+}
+
 // Serde's internally tagged unit variant can ignore extra fields even with
 // deny_unknown_fields. Keep the public unit variant and its existing JSON bytes,
 // but decode Fixed as an empty struct so cap/floor/payoff fields cannot vanish.

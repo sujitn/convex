@@ -582,11 +582,7 @@ impl LifecycleState {
 }
 pub(super) fn product_index(i: &LifecycleInstrument) -> Option<IndexId> {
     match i {
-        LifecycleInstrument::Bond { contract, .. } => match &contract.terms().coupon {
-            convex_bonds::contracts::BondCoupon::Fixed => None,
-            convex_bonds::contracts::BondCoupon::Term(t) => Some(t.index_id.clone()),
-            convex_bonds::contracts::BondCoupon::Overnight(t) => Some(t.index_id.clone()),
-        },
+        LifecycleInstrument::Bond { contract, .. } => contract.terms().coupon.index_id().cloned(),
         LifecycleInstrument::Swap(c) => Some(c.terms().floating.index_id().clone()),
         LifecycleInstrument::Futures { contract, .. } => match &contract.settlement {
             convex_core::futures::FuturesSettlement::Rate { accrual, .. } => match accrual {

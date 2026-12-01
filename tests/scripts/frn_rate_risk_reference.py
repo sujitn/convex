@@ -52,10 +52,10 @@ DISCOUNT = dict(id="FRN.DISCOUNT", version="r3")
 PROJECTION = dict(id="FRN.PROJECTION", version="r5")
 
 
-def periods():
-    """Quarterly accrual periods, unadjusted."""
+def periods(end):
+    """Quarterly accrual periods to `end`, unadjusted."""
     result, a = [], START
-    while a < END:
+    while a < end:
         month = a.month + 3
         b = date(a.year + (month - 1) // 12, (month - 1) % 12 + 1, a.day)
         result.append((a, b))
@@ -104,8 +104,8 @@ def term_coupon(a, b, cutoff, z_projection):
 
 def cash(note, z_projection):
     """Every flow paid after settlement, and the accrued at settlement."""
-    flows, accrued = [], D(0)
-    for a, b in periods():
+    flows, accrued, end = [], D(0), note["end"]
+    for a, b in periods(end):
         pay = payment(b, note["delay"])
         if pay <= SETTLEMENT:
             continue
@@ -116,7 +116,7 @@ def cash(note, z_projection):
         flows.append((pay, coupon(b)))
         if a < SETTLEMENT < b:
             accrued = coupon(SETTLEMENT)
-    flows.append((payment(END, note["delay"]), FACE))
+    flows.append((payment(end, note["delay"]), FACE))
     return flows, accrued
 
 
@@ -126,13 +126,13 @@ def dirty(flows, z):
     return pv / FACE * 100
 
 
-def expected(note):
-    flows, accrued = cash(note, Z_PROJECTION)
+def expected(note, z_projection=Z_PROJECTION):
+    flows, accrued = cash(note, z_projection)
     price = dirty(flows, Z_DISCOUNT + MARGIN)
     accrued = accrued / FACE * 100
     half = lambda f, h: (f(h) - f(-h)) / 2 * (BUMP / h)
     margin = lambda h: dirty(flows, Z_DISCOUNT + MARGIN + h)
-    curves = lambda h: dirty(cash(note, Z_PROJECTION + h)[0], Z_DISCOUNT + h + MARGIN)
+    curves = lambda h: dirty(cash(note, z_projection + h)[0], Z_DISCOUNT + h + MARGIN)
     next_payment = min(pay for pay, _ in flows)
     return dict(
         dirty_per100=str(price), accrued_per100=str(accrued), clean_per100=str(price - accrued),
@@ -156,16 +156,17 @@ def curve(key, role, z, representation):
 
 
 def terms(note):
+    end = note["end"]
     if note["kind"] == "overnight":
         coupon = dict(kind="overnight", index_id=note["index"], convention=dict(
             lookback_business_days=2, observation_shift=False, lockout_business_days=0))
     else:
         coupon = dict(kind="term", index_id=note["index"], fixing_offset={"BusinessDays": -2},
                       projection_day_count="Act360", reset_adjustment="Unadjusted",
-                      resets=dict(start_date=START.isoformat(), end_date=END.isoformat(), frequency="Quarterly",
+                      resets=dict(start_date=START.isoformat(), end_date=end.isoformat(), frequency="Quarterly",
                                   stub_type="None", end_of_month=False, first_regular_date=None,
                                   penultimate_date=None))
-    whole = lambda value: [dict(start=START.isoformat(), end=END.isoformat(), value=value)]
+    whole = lambda value: [dict(start=START.isoformat(), end=end.isoformat(), value=value)]
     return dict(
         schema_version=1, currency="USD", face_value=str(FACE), issue_date=START.isoformat(),
         calendars={role: "FRN." + role.upper() for role in ROLES}, coupon=coupon,
@@ -173,7 +174,7 @@ def terms(note):
         negative_coupons="Allow", principal_prices=[], redemption_multiplier="1", rounding="Unrounded",
         dates=dict(accrual_adjustment="Unadjusted", ex_coupon=None, fixing_offset=None, observation_offset=None,
                    payment_adjustment="Following", payment_delay={"BusinessDays": note["delay"]}),
-        schedule=dict(start_date=START.isoformat(), end_date=END.isoformat(), frequency="Quarterly",
+        schedule=dict(start_date=START.isoformat(), end_date=end.isoformat(), frequency="Quarterly",
                       stub_type="ShortLast", end_of_month=False, first_regular_date=None, penultimate_date=None),
         settlement_adjustment="Following", settlement_lag={"BusinessDays": 2}, exercise=[],
         profiles=dict(coupon=whole("0"), spread=whole(str(SPREAD)), gearing=whole("1"), notional=whole(str(FACE))))
@@ -198,6 +199,15 @@ def inputs(note, representation):
         curves=[curve(DISCOUNT, dict(kind="Discount", collateral_currency="USD"), Z_DISCOUNT, representation),
                 curve(PROJECTION, dict(kind="Projection", index_id=note["index"]), Z_PROJECTION, "zero_rates")],
         fixings=fixings, publications=publications)
+
+
+def zero_basis_view(body):
+    """`body` with its projection curve the zero-basis overnight view of its discount curve."""
+    discount, projection = body["inputs"]["curves"]
+    projection.update(dependencies=[DISCOUNT], source={"OvernightProjection": dict(
+        discount=DISCOUNT, index_id=projection["role"]["index_id"])}, representation=discount["representation"],
+        interpolation=discount["interpolation"])
+    return body
 
 
 def margin_key(note):
@@ -254,8 +264,8 @@ def graph_request(note):
     return body
 
 
-NOTES = [dict(id="FRN.ARREARS", kind="overnight", index="USD.SUPPLIED.ON", delay=2),
-         dict(id="FRN.ADVANCE", kind="term", index="USD.SUPPLIED.TERM", delay=0)]
+NOTES = [dict(id="FRN.ARREARS", kind="overnight", index="USD.SUPPLIED.ON", delay=2, end=END),
+         dict(id="FRN.ADVANCE", kind="term", index="USD.SUPPLIED.TERM", delay=0, end=END)]
 
 
 def corpus():
@@ -267,17 +277,23 @@ def corpus():
     def refuse(identity, body, field):
         add("refused." + identity, body, dict(field=field), "invalid_input")
 
+    both = lambda note, method=MARGIN_METHOD: risk_action("price_with_quote_risk", method=method,
+                                                          keys=[margin_key(note), joint_key()])
     for note in NOTES:
         reference = expected(note)
         name = note["kind"]
-        both = [margin_key(note), joint_key()]
         for representation in ("discount_factors", "zero_rates"):
-            add(f"{name}.{representation}", request(note, representation, risk_action(
-                "price_with_quote_risk", method=MARGIN_METHOD, keys=both)), reference)
+            add(f"{name}.{representation}", request(note, representation, both(note)), reference)
         add(f"{name}.joint_only", request(note, "discount_factors", risk_action(
             "quote_risk", method=MARGIN_METHOD, key=joint_key())), reference)
         add(f"{name}.graph", graph_request(note), reference)
     arrears = NOTES[0]
+    view = expected(arrears, Z_DISCOUNT)
+    add("overnight.zero_basis_view", zero_basis_view(request(arrears, "discount_factors", both(arrears))), view)
+    add("overnight.graph_zero_basis_view", zero_basis_view(graph_request(arrears)), view)
+    # Its last coupon fixed before the valuation date, so no rate is projected.
+    fixed_last = dict(NOTES[1], end=date(2025, 1, 15))
+    add("term.last_coupon_fixed", request(fixed_last, "discount_factors", both(fixed_last)), expected(fixed_last))
     with_keys = lambda *keys: request(arrears, "discount_factors", risk_action(
         "price_with_quote_risk", method=MARGIN_METHOD, keys=list(keys)))
     refuse("other_discount_revision", with_keys(joint_key(discount=dict(DISCOUNT, version="r2"))),
@@ -286,6 +302,12 @@ def corpus():
     by_yield = dict(kind="yield", decimal_rate=0.05, convention=dict(compounding="Quarterly", day_count="Act360"))
     refuse("yield_method", request(arrears, "discount_factors", risk_action(
         "quote_risk", method=by_yield, key=joint_key())), "joint zero risk")
+    by_government = dict(MARGIN_METHOD, role=dict(kind="government", sovereign="US"))
+    refuse("government_reference", request(arrears, "discount_factors", both(arrears, by_government)),
+           "joint zero risk")
+    other_index = request(fixed_last, "discount_factors", both(fixed_last))
+    other_index["inputs"]["curves"][1]["role"]["index_id"] = "USD.SUPPLIED.OTHER"
+    refuse("other_index_projection", other_index, "joint zero risk")
     refuse("no_keys", with_keys(), "keys")
     refuse("duplicate_keys", with_keys(joint_key(), joint_key()), "keys")
     fixed = request(arrears, "discount_factors", risk_action("quote_risk", method=MARGIN_METHOD, key=joint_key()),
@@ -300,8 +322,9 @@ def corpus():
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--check", action="store_true")
+    is_check = parser.parse_args().check
     text = json.dumps(corpus(), sort_keys=True, separators=(",", ":")) + "\n"
-    if parser.parse_args().check:
+    if is_check:
         if FIXTURE.read_text() != text:
             sys.exit(f"{FIXTURE.relative_to(ROOT)} differs from the reference")
         return

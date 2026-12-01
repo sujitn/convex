@@ -152,7 +152,8 @@ the changes that matter when you upgrade.
   projections of the note's coupons, and a margin's risk none. Checked against an
   independent 60-digit `Decimal` reference (`tests/scripts/frn_rate_risk_reference.py`)
   for a note compounding in arrears and one fixed in advance, on discount-factor and zero
-  discount curves.
+  discount curves, on a zero-basis overnight projection view, and with every coupon
+  fixed.
 
 ### convex-core
 
@@ -199,6 +200,9 @@ the changes that matter when you upgrade.
   the convention moves onto it, however long the closure.
 
 ### convex-bonds
+
+- **`BondCoupon::index_id`** gives the index a floating coupon resets on, and none for
+  a fixed coupon.
 
 - **`pricing::dated_cash::dated_discount`** gives one dated discount factor at an
   annual yield and its first and second derivatives in the yield, under continuous,
@@ -292,7 +296,9 @@ the changes that matter when you upgrade.
 
 - **`quote_risk::joint_zero_curves`** moves the discount and projection curves a joint
   zero key names together in continuous zeros, every other curve unchanged: the move
-  graph scenarios already made, now public for a bond's quote risk.
+  graph scenarios already made, now public for a bond's quote risk. A projection curve
+  that is the zero-basis overnight view of the discount curve is rebuilt over the moved
+  discount curve, where graph scenarios used to fail for want of its grid.
 - **Yield risk on one workout path.** `workflow::quote_workout_yield_risk` gives a
   dated callable's path, and `quote_perpetual_yield_risk` a perpetual's call or
   perpetuity, at a dated yield: the dirty price, modified duration, convexity and DV01

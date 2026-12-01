@@ -170,15 +170,20 @@ joint zero rate of its own discount and projection curves (`curve_pair` target,
 `joint_zero_rate`, raw coordinate `joint_zero`). Each move shifts both curves'
 continuous zeros together, projects every rate not yet published again from the
 moved projection curve, holds published fixings, and prices at the unchanged
-margin. That is the note's rate DV01, with the margin's risk kept separate. A
-key naming other curve revisions, a yield quotation and cash with no projection
-curve are refused.
+margin. A projection curve that is the zero-basis overnight view of the discount
+curve is rebuilt over the moved discount curve. The result's `value` is the
+signed change in currency for a basis point up, negative for a long note, so the
+note's rate DV01 is `-value`; the margin's risk stays separate. A key naming other
+curve revisions or a projection curve for another index, a yield quotation, a
+government reference and cash with no projection curve are refused.
 
 `price_with_quote_risk` takes the same `method`, `position`, `snapshot_id` and
 `settings` with one to sixteen distinct `keys`. It prepares the cash once and
-returns the price at the quotation (`present_value`, `clean_per100`,
-`dirty_per100`, `accrued_per100`, without the cash's lineage) and `risks`, one
-sensitivity per key in order, each as `quote_risk` returns it. A margin's own
+returns the price at the quotation, without the cash's lineage, and `risks`, one
+sensitivity per key in order, each as `quote_risk` returns it and scaled by the
+position. `present_value` is in currency at the original face, unscaled by the
+position; `clean_per100`, `dirty_per100` and `accrued_per100` are per 100
+original face. A margin's own
 key reprices the prepared cash; a joint zero key projects again on each of its
 four moves. `frn_rate_risk.*` in `tests/fixtures/library/frn-rate-risk.json`
 shows the shapes, checked against `tests/scripts/frn_rate_risk_reference.py`.

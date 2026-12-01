@@ -149,7 +149,9 @@ must not be treated as a valid additive approximation.
 
 `joint_zero_curves` moves the discount and projection curves a joint zero key
 names by the same amount in continuous zeros, each on its own interpolation
-grid, and leaves every other curve unchanged. The discount curve must be the
+grid, and leaves every other curve unchanged. A projection curve that is the
+zero-basis overnight view of the discount curve has no grid of its own; it is
+rebuilt over the moved discount curve instead. The discount curve must be the
 key currency's collateral discount and the projection curve an index projection
 in that currency. Graph scenarios and the library's bond quote risk share it.
 
@@ -157,12 +159,14 @@ For a floating note at a discount margin, the library's bond `quote_risk` and
 `price_with_quote_risk` reprice the note on each move: the rates not yet
 published are projected again from the moved projection curve, published
 fixings are held, and the cash is discounted at the unchanged margin over the
-moved discount curve. The result is the note's rate DV01 (minus `value`). A note
-that compounds an overnight rate in arrears carries little of it, mostly its
-margin's annuity and its payment lag, while one fixed in advance carries about
-its dirty price times the time to its next payment.
+moved discount curve. The result is the note's rate DV01 (minus `value`). The
+corpus checks two approximations for its own notes, as sanity checks rather than
+rules: the note fixed in advance carries within 2% of its dirty price times the
+years to its next payment times 1e-4, and the note compounding in arrears less
+than a tenth of that, mostly its margin's annuity and its payment lag.
 
 ```sh
+python3 tools/fixtures.py materialize
 cargo test --locked -p convex --test frn_rate_risk
 python3 tests/scripts/frn_rate_risk_reference.py --check
 ```
