@@ -627,15 +627,34 @@ pub(super) fn execute(
                             position,
                             snapshot_id,
                             settings,
-                        } => super::risk::bond_quote_risk(
-                            &cash,
+                        } => super::risk::BondQuoteRisk {
+                            cash: &cash,
+                            context,
+                            projection: projection.as_ref(),
                             method,
-                            key,
                             position,
                             snapshot_id,
                             settings,
-                            r,
-                        ),
+                            resources: r,
+                        }
+                        .quote_risk(key),
+                        BondOperation::PriceWithQuoteRisk {
+                            method,
+                            keys,
+                            position,
+                            snapshot_id,
+                            settings,
+                        } => super::risk::BondQuoteRisk {
+                            cash: &cash,
+                            context,
+                            projection: projection.as_ref(),
+                            method,
+                            position,
+                            snapshot_id,
+                            settings,
+                            resources: r,
+                        }
+                        .price_with_quote_risk(keys),
                         BondOperation::YieldInverse {
                             target,
                             convention,

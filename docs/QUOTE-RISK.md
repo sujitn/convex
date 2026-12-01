@@ -145,6 +145,28 @@ fail even if their sensitivity is zero. Both use monetary discrepancy
 tolerances that the caller supplies. A failed reconciliation stays failed and
 must not be treated as a valid additive approximation.
 
+## A floating note's rate risk
+
+`joint_zero_curves` moves the discount and projection curves a joint zero key
+names by the same amount in continuous zeros, each on its own interpolation
+grid, and leaves every other curve unchanged. The discount curve must be the
+key currency's collateral discount and the projection curve an index projection
+in that currency. Graph scenarios and the library's bond quote risk share it.
+
+For a floating note at a discount margin, the library's bond `quote_risk` and
+`price_with_quote_risk` reprice the note on each move: the rates not yet
+published are projected again from the moved projection curve, published
+fixings are held, and the cash is discounted at the unchanged margin over the
+moved discount curve. The result is the note's rate DV01 (minus `value`). A note
+that compounds an overnight rate in arrears carries little of it, mostly its
+margin's annuity and its payment lag, while one fixed in advance carries about
+its dirty price times the time to its next payment.
+
+```sh
+cargo test --locked -p convex --test frn_rate_risk
+python3 tests/scripts/frn_rate_risk_reference.py --check
+```
+
 ## Portfolio and FX
 
 `aggregate_signed_quote_risk` takes the complete expected trade manifest, the

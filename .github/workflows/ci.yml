@@ -812,6 +812,9 @@ jobs:
       - name: Verify future zero-time independent references
         run: python3 tests/scripts/future_zero_time_reference.py
 
+      - name: Verify floating note rate risk independent references
+        run: python3 tests/scripts/frn_rate_risk_reference.py --check
+
       - name: Qualify 30E/360 ISDA termination
         run: cargo test --locked -p convex-core --test thirty360_isda --all-features
 

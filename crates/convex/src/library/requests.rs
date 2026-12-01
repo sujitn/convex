@@ -84,13 +84,29 @@ pub enum BondOperation {
     QuoteRisk {
         /// Explicit yield or frozen-cash spread representation.
         method: BondMethod,
-        /// Actual raw instrument quote identity and native units.
+        /// Actual raw instrument quote identity and native units, or, for floating
+        /// cash at a collateral discount margin, the joint zero rate of its own discount
+        /// and projection curves.
         key: Box<convex_analytics::quote_risk::QuoteRiskKey>,
         /// Original signed face/trade quantity, scaled once.
         position: convex_analytics::quote_risk::RiskPosition,
         /// Exact immutable source snapshot.
         snapshot_id: convex_core::contracts::SnapshotId,
         /// Original native bump and stability policy.
+        settings: convex_analytics::quote_risk::QuoteRiskSettings,
+    },
+    /// The price at `method` and its quote risk to each key, in order, from one
+    /// preparation of the cash: the price per 100 without the cash's lineage.
+    PriceWithQuoteRisk {
+        /// Explicit yield or frozen-cash spread representation.
+        method: BondMethod,
+        /// One to sixteen distinct keys, each as `QuoteRisk` admits it.
+        keys: Vec<convex_analytics::quote_risk::QuoteRiskKey>,
+        /// Original signed face/trade quantity, scaled once for every key.
+        position: convex_analytics::quote_risk::RiskPosition,
+        /// Exact immutable source snapshot.
+        snapshot_id: convex_core::contracts::SnapshotId,
+        /// Original native bump and stability policy, shared by every key.
         settings: convex_analytics::quote_risk::QuoteRiskSettings,
     },
     /// Full actual fixed-cash dated yield inverse with final native residual.

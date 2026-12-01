@@ -139,6 +139,21 @@ the changes that matter when you upgrade.
   helpers moved into `api-client`, which both apps use. Build an app with
   `npm run build -w <app>` from the root. The CI job is now `Web Apps`.
 
+### convex
+
+- **A floating note's rate risk, and its price with its risks in one request.** The
+  library's bond `quote_risk` takes, for floating cash at a discount margin over its
+  collateral curve, the joint zero rate of its own discount and projection curves: both
+  curves' continuous zeros move together, every rate not yet published is projected again
+  and the margin is held, so the result is the note's rate DV01, separate from its
+  margin's. A new bond operation, `price_with_quote_risk`, returns the price at the
+  quotation per 100 face and the risk to one to sixteen keys from one preparation of the
+  cash; the price leaves out the cash's lineage. The joint move costs four further
+  projections of the note's coupons, and a margin's risk none. Checked against an
+  independent 60-digit `Decimal` reference (`tests/scripts/frn_rate_risk_reference.py`)
+  for a note compounding in arrears and one fixed in advance, on discount-factor and zero
+  discount curves.
+
 ### convex-core
 
 - **A client tier's factor on a two-way quote's width.** `WidthFactor` is a unit-free
@@ -275,6 +290,9 @@ the changes that matter when you upgrade.
 
 ### convex-analytics
 
+- **`quote_risk::joint_zero_curves`** moves the discount and projection curves a joint
+  zero key names together in continuous zeros, every other curve unchanged: the move
+  graph scenarios already made, now public for a bond's quote risk.
 - **Yield risk on one workout path.** `workflow::quote_workout_yield_risk` gives a
   dated callable's path, and `quote_perpetual_yield_risk` a perpetual's call or
   perpetuity, at a dated yield: the dirty price, modified duration, convexity and DV01

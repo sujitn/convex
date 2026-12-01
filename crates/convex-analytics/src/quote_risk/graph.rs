@@ -741,6 +741,38 @@ pub(super) fn shifted(
     let c = build_curve_set(&[recipe.clone()], &CurveSet::new())?.curves;
     Ok(c.get(&recipe.key)?.as_ref().clone())
 }
+/// `curves` with the discount and projection curves a joint zero key names both moved by
+/// `delta` in continuous zeros, each rebuilt on its own interpolation grid; every other
+/// curve is unchanged. The discount curve must be the key currency's collateral discount
+/// and the projection curve an index projection in the same currency.
+pub fn joint_zero_curves(
+    curves: &CurveSet,
+    key: &QuoteRiskKey,
+    delta: f64,
+) -> QuoteRiskResult<CurveSet> {
+    finite(delta, "shock")?;
+    if key.definition().factor.definition().quote_type != QuoteType::JointZeroRate
+        || !matches!(key.definition().coordinate, RiskCoordinate::Raw { .. })
+    {
+        return Err(invalid("joint zero", "a joint zero rate key required"));
+    }
+    let (discount, projection) = joint_curve_keys(key)?;
+    let d = curves.get(&discount)?;
+    let p = curves.get(&projection)?;
+    let currency = key.definition().factor.definition().currency;
+    if d.recipe().currency != currency
+        || p.recipe().currency != currency
+        || !matches!(d.recipe().role, CurveRole::Discount { collateral_currency } if collateral_currency == currency)
+        || !matches!(p.recipe().role, CurveRole::Projection { .. })
+    {
+        return Err(invalid(
+            "joint zero",
+            "exact independent same-currency discount and index projection roles required",
+        ));
+    }
+    let moved = replace(curves, shifted(d, key, delta)?)?;
+    replace(&moved, shifted(p, key, delta)?)
+}
 /// Evaluate one actual curve coordinate without mutating baseline inputs. Quote
 /// moves rebuild every full recipe. Node/basis risk explicitly freezes other
 /// curves; dependent rebuilding of a supplied node is supported via a new supplied
@@ -766,24 +798,8 @@ pub fn evaluate_quote_graph(
         RiskCoordinate::Raw { .. }
             if key.definition().factor.definition().quote_type == QuoteType::JointZeroRate =>
         {
-            let (discount, projection) = joint_curve_keys(key)?;
-            let d = prepared.baseline.curves.get(&discount)?;
-            let p = prepared.baseline.curves.get(&projection)?;
-            let currency = key.definition().factor.definition().currency;
-            if d.recipe().currency != currency
-                || p.recipe().currency != currency
-                || !matches!(d.recipe().role, CurveRole::Discount { collateral_currency } if collateral_currency == currency)
-                || !matches!(p.recipe().role, CurveRole::Projection { .. })
-            {
-                return Err(invalid(
-                    "joint zero",
-                    "exact independent same-currency discount and index projection roles required",
-                ));
-            }
-            let curves = replace(&prepared.baseline.curves, shifted(d, key, delta)?)?;
-            let curves = replace(&curves, shifted(p, key, delta)?)?;
             Ok(QuoteGraphScenario {
-                curves,
+                curves: joint_zero_curves(&prepared.baseline.curves, key, delta)?,
                 build_order: Vec::new(),
                 repricing: Vec::new(),
                 price_evaluations: 0,
