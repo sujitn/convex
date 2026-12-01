@@ -12,7 +12,7 @@
      "dirty_price": "103.990928092494",
      "entitled_cash": "0",
      "close_risk": {
-      "ytm": "0.045",
+      "yield": "0.045",
       "dv01": "0.08172378676962",
       "cs01": "0.08172378676962",
       "convexity": "74.55061498032138",
@@ -22,7 +22,7 @@
       }
      },
      "current": {
-      "ytm": "0.045",
+      "yield": "0.045",
       "spread": {
        "type": "z_spread",
        "bp": "80"
@@ -75,14 +75,14 @@
      "dirty_price": "103.177553205301",
      "entitled_cash": "0",
      "close_risk": {
-      "ytm": "0.045",
+      "yield": "0.045",
       "dv01": "0.08172378676962",
       "cs01": null,
       "convexity": "74.55061498032138",
       "spread": null
      },
      "current": {
-      "ytm": "0.046",
+      "yield": "0.046",
       "spread": null,
       "rolled_dirty_price": "103.990928092494"
      }
@@ -95,14 +95,14 @@
      "dirty_price": "104.812055640595",
      "entitled_cash": "0",
      "close_risk": {
-      "ytm": "0.045",
+      "yield": "0.045",
       "dv01": "0.08172378676962",
       "cs01": null,
       "convexity": "74.55061498032138",
       "spread": null
      },
      "current": {
-      "ytm": "0.044",
+      "yield": "0.044",
       "spread": null,
       "rolled_dirty_price": "103.990928092494"
      }
@@ -171,7 +171,7 @@
      "dirty_price": "100.710128377546",
      "entitled_cash": "0",
      "close_risk": {
-      "ytm": "0.0485806357812431",
+      "yield": "0.0485806357812431",
       "dv01": "0.07899854911039",
       "cs01": "0.08091744898118",
       "convexity": "73.89042494933312",
@@ -181,7 +181,7 @@
       }
      },
      "current": {
-      "ytm": "0.0490928449636684",
+      "yield": "0.0490928449636684",
       "spread": {
        "type": "z_spread",
        "bp": "85"
@@ -197,7 +197,7 @@
      "dirty_price": "100.710128377546",
      "entitled_cash": "0",
      "close_risk": {
-      "ytm": "0.0485806357812431",
+      "yield": "0.0485806357812431",
       "dv01": "0.07899854911039",
       "cs01": "0.08091744898118",
       "convexity": "73.89042494933312",
@@ -207,7 +207,7 @@
       }
      },
      "current": {
-      "ytm": "0.0490928449636684",
+      "yield": "0.0490928449636684",
       "spread": {
        "type": "z_spread",
        "bp": "80"
@@ -279,7 +279,7 @@
      "dirty_price": "103.583276565655",
      "entitled_cash": "0",
      "close_risk": {
-      "ytm": "0.045",
+      "yield": "0.045",
       "dv01": "0.08172378676962",
       "cs01": null,
       "convexity": "74.55061498032138",
@@ -289,7 +289,7 @@
       }
      },
      "current": {
-      "ytm": "0.0455",
+      "yield": "0.0455",
       "spread": {
        "type": "g_spread",
        "bp": "47.5"
@@ -342,14 +342,14 @@
      "dirty_price": "103.990928092494",
      "entitled_cash": "2.5",
      "close_risk": {
-      "ytm": "0.045",
+      "yield": "0.045",
       "dv01": "0.08172378676962",
       "cs01": null,
       "convexity": "74.55061498032138",
       "spread": null
      },
      "current": {
-      "ytm": "0.045",
+      "yield": "0.045",
       "spread": null,
       "rolled_dirty_price": "103.990928092494"
      }
@@ -399,7 +399,7 @@
      "dirty_price": "103.583276565655",
      "entitled_cash": "0",
      "close_risk": {
-      "ytm": "0.045",
+      "yield": "0.045",
       "dv01": "0.08172378676962",
       "cs01": "0.08172378676962",
       "convexity": "74.55061498032138",
@@ -409,7 +409,7 @@
       }
      },
      "current": {
-      "ytm": "0.0455",
+      "yield": "0.0455",
       "spread": {
        "type": "g_spread",
        "bp": "47.5"
@@ -462,14 +462,14 @@
      "dirty_price": "103.990928092494",
      "entitled_cash": "2.5",
      "close_risk": {
-      "ytm": "0.045",
+      "yield": "0.045",
       "dv01": "0.08172378676962",
       "cs01": null,
       "convexity": "74.55061498032138",
       "spread": null
      },
      "current": {
-      "ytm": "0.045",
+      "yield": "0.045",
       "spread": null,
       "rolled_dirty_price": null
      }
@@ -519,14 +519,14 @@
      "dirty_price": "103.990928092494",
      "entitled_cash": "0",
      "close_risk": {
-      "ytm": "0.045",
+      "yield": "0.045",
       "dv01": "0.08172378676962",
       "cs01": null,
       "convexity": "74.55061498032138",
       "spread": null
      },
      "current": {
-      "ytm": "0.045000000000001",
+      "yield": "0.045000000000001",
       "spread": null,
       "rolled_dirty_price": "103.990928092494"
      }
@@ -566,10 +566,98 @@
    }
   },
   {
+   "name": "discount_margin_moves",
+   "holdings": [
+    {
+     "instrument_id": "MARGIN_WIDER",
+     "close_face": "4000000",
+     "close_dirty_price": "100.673985365515",
+     "face": "4000000",
+     "dirty_price": "100.448783819245",
+     "entitled_cash": "0",
+     "close_risk": {
+      "discount_margin_bp": "60",
+      "cs01": "0.04509441737758"
+     },
+     "current": {
+      "discount_margin_bp": "65",
+      "rolled_dirty_price": "100.673985365515"
+     }
+    },
+    {
+     "instrument_id": "CURVES_UP",
+     "close_face": "4000000",
+     "close_dirty_price": "100.673985365515",
+     "face": "4000000",
+     "dirty_price": "100.670159770592",
+     "entitled_cash": "0",
+     "close_risk": {
+      "discount_margin_bp": "60",
+      "cs01": "0.04509441737758"
+     },
+     "current": {
+      "discount_margin_bp": "60",
+      "rolled_dirty_price": "100.673985365515"
+     }
+    }
+   ],
+   "expected": {
+    "pnl": "-9161.08564772",
+    "entitled_cash": "0",
+    "carry": "0",
+    "rates": "0",
+    "spread": "-9018.883475516",
+    "convexity": "0",
+    "residual": "-142.202172204",
+    "excluded_count": 0,
+    "unexplained_count": 0,
+    "positions": [
+     {
+      "instrument_id": "MARGIN_WIDER",
+      "held": {
+       "held_face": "4000000",
+       "pnl": "-9008.0618508",
+       "entitled_cash": "0",
+       "carry": "0",
+       "rates": "0",
+       "spread": "-9018.883475516",
+       "convexity": "0",
+       "residual": "10.821624716",
+       "basis": {
+        "spread_type": "discount_margin",
+        "is_carry_cash_only": false
+       }
+      },
+      "no_pnl_reason": null,
+      "position_change": null
+     },
+     {
+      "instrument_id": "CURVES_UP",
+      "held": {
+       "held_face": "4000000",
+       "pnl": "-153.02379692",
+       "entitled_cash": "0",
+       "carry": "0",
+       "rates": "0",
+       "spread": "0",
+       "convexity": "0",
+       "residual": "-153.02379692",
+       "basis": {
+        "spread_type": "discount_margin",
+        "is_carry_cash_only": false
+       }
+      },
+      "no_pnl_reason": null,
+      "position_change": null
+     }
+    ]
+   }
+  },
+  {
    "name": "mixed",
    "holdings": [
     {
-     "instrument_id": "FRN",
+     "instrument_id": "UNRISKED",
      "close_face": "1000000",
      "close_dirty_price": "100.25",
      "face": "1000000",
@@ -586,7 +674,7 @@
      "dirty_price": "103.990928092494",
      "entitled_cash": "0",
      "close_risk": {
-      "ytm": "0.045",
+      "yield": "0.045",
       "dv01": "0.08172378676962",
       "cs01": null,
       "convexity": "74.55061498032138",
@@ -602,14 +690,14 @@
      "dirty_price": "103.583276565655",
      "entitled_cash": "0",
      "close_risk": {
-      "ytm": "0.045",
+      "yield": "0.045",
       "dv01": "0.08172378676962",
       "cs01": null,
       "convexity": "74.55061498032138",
       "spread": null
      },
      "current": {
-      "ytm": "0.0455",
+      "yield": "0.0455",
       "spread": null,
       "rolled_dirty_price": "103.990928092494"
      }
@@ -667,7 +755,7 @@
     "unexplained_count": 2,
     "positions": [
      {
-      "instrument_id": "FRN",
+      "instrument_id": "UNRISKED",
       "held": {
        "held_face": "1000000",
        "pnl": "2500",

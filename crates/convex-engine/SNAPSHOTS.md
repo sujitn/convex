@@ -283,6 +283,13 @@ compiled before its rule moved to a yield still carries one.
 | `dirty_price_mid`, `accrued_interest` | Finite model price per 100, on the worst path |
 | `ytw_mid` | Finite model decimal rate: the lowest yield among the calls and maturity |
 | `years_to_worst_mid` | Finite model years in the bond's day count, from settlement to the worst call or maturity |
+| `modified_duration_mid`, `convexity_mid` | Finite model years and years squared: the worst path's yield risk at the yield to worst, holding the path (`quote_workout_yield_risk`) |
+| `dv01_mid` | Finite model loss per 100 for a basis point up in the yield to worst, on that path |
+
+A perpetual (model `convex-perpetual-workout-v1`) publishes the same three risk measures
+on its worst path, a call or the perpetuity (`quote_perpetual_yield_risk`). A move far
+enough to change the worst path is not in them. When the library refuses the risk, those
+three measures fail and the prices still publish.
 
 - **Yield convention.** Dated yields in the bond's own day count, compounded at its
   coupon frequency. For 30/360 and ACT/ACT ISDA that is the street yield (the maturity
@@ -312,6 +319,13 @@ observed clean mid, discounted on the configuration's collateral discount curve.
 | `clean_price_mid` | Exact observed price per 100 |
 | `dirty_price_mid`, `accrued_interest` | Finite model price per 100, from known and forecast fixings |
 | `discount_margin_mid` | Finite model basis points over the frozen projection |
+| `cs01_mid` | Finite model loss per 100 for a basis point up in the margin, holding the projection: the library's `QuoteRisk` at the margin, a central 1bp difference checked against the half step |
+| `spread_duration_mid` | Finite model years: the CS01 times 10,000 over the dirty price |
+
+The margin's risk is a second library call on the same inputs. It is the note's credit
+risk, as a Z-spread's CS01 is a fixed bond's; the note publishes no DV01, which would need
+its curves shifted at a constant margin. When the library refuses the risk, those two
+measures fail and the prices still publish.
 
 The inputs are exactly the pinned ones:
 - **Terms:** the bullet schedule of the stored bond, with an overnight or term coupon

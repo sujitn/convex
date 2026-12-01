@@ -101,6 +101,10 @@ the changes that matter when you upgrade.
 
 ### Web apps
 
+- **A callable on its workouts, a perpetual and a floating rate note explain on the book
+  screen.** The first two split on their yield to worst; a floater's spread part is its
+  discount margin's move by its CS01, with no rates part. Hover names the margin, and a
+  P&L all residual for want of a level now says so in words that fit every kind.
 - **The book screen explains the P&L since the close.** Each position's P&L is split into
   carry, rates, spread, convexity and a residual, and the Total row shows the book's. Hover
   a part for its exact amount and what it is: the spread that moved, carry that is the
@@ -346,6 +350,14 @@ the changes that matter when you upgrade.
 
 ### convex-portfolio
 
+- **Breaking: the explain reads a yield or a discount margin.** `ExplainHolding::risk` is a
+  `HoldingRisk`: `Yield`, the close's `CloseYieldRisk` (a yield to maturity or to worst with
+  its spread, DV01, CS01 and convexity) and the `YieldNow`, or `DiscountMargin`, a floating
+  rate note's `CloseMarginRisk` (its margin and CS01) and the `MarginNow`; each level now
+  carries its rolled price. A level now of another kind than the close's cannot be given.
+  A margin's spread part is `−F × CS01 × Δm / 100` (`ExplainedSpread::DiscountMargin`), with
+  no rates or convexity part. The reference adds a margin wider, and curves higher at an
+  unchanged margin.
 - **The explain of P&L since a desk close** (`pnl_explain::explain_pnl_since_close`).
   It takes `pnl_since_close`'s P&L for each position held through, with the risk its
   close recorded and its levels now, and splits it on the face held at both ends, per
@@ -399,6 +411,16 @@ the changes that matter when you upgrade.
 
 ### convex-server
 
+- **Callables on their workouts, perpetuals and floating rate notes now explain on `/pnl`.**
+  A close records each position's risk in the level it is quoted on: `risk` is
+  `{"kind": "yield", "yield_type": "to_maturity" | "to_worst", "yield_mid", …}`,
+  `{"kind": "discount_margin", "discount_margin_mid", "cs01_mid"}` or
+  `{"kind": "unpublished"}`. A database holding a close stored in the earlier shape is
+  replaced: such a close no longer reads. A callable or perpetual splits on its yield to
+  worst; a note's spread part is its margin's move by its CS01 (`spread_type`
+  `discount_margin`), with no rates part. Across a settlement roll only a yield to
+  maturity has a rolled price. A book's DV01 and duration limits now read its workout
+  callables and perpetuals, and its CS01 limit its notes.
 - **The desk demo's curves move with rates.** Every 10 seconds the feed moves Treasury
   yields and posts a new revision of the discount and SOFR curves, shifted in parallel by
   the same move; credit still moves each second. A bond's Z-spread now moves with credit
@@ -807,6 +829,15 @@ the changes that matter when you upgrade.
 
 ### convex-engine
 
+- **Risk for the bonds that published none.** A callable on its workouts and a perpetual
+  publish `modified_duration_mid`, `convexity_mid` and `dv01_mid` on the worst path at the
+  yield to worst, from `quote_workout_yield_risk` and `quote_perpetual_yield_risk`; a
+  request-time quote carries them too. A floating rate note publishes `cs01_mid` and
+  `spread_duration_mid` in its discount margin, from the library's `QuoteRisk` at the
+  margin, one more call on the same inputs and made only when a plan asks for either; it
+  publishes no DV01. A refused risk fails its measures alone, a note's with the library's
+  reason. `book_close::position_value` records the risk in the level each quote
+  is on, and `explain_holdings` reads the same kind of level now.
 - **Runtime health counts instruments:** `configured_instruments`, those the running plan
   values, and `valued_instruments`, those with a current `Complete` result of an accepted
   quality, beside `failed_instruments`. `GET /api/v1/runtime` returns both.
@@ -1012,6 +1043,10 @@ the changes that matter when you upgrade.
 
 ### convex-ports
 
+- **Breaking: `book_close::PositionRisk`** is `Yield { yield_type: QuotedYield, yield_mid,
+  spread, dv01_mid, cs01_mid, convexity_mid }`, `DiscountMargin { discount_margin_mid,
+  cs01_mid }` or `Unpublished {}`, tagged `kind`; `QuotedYield` is `ToMaturity` or
+  `ToWorst`.
 - **Perpetuals.** `BondType::Perpetual`, and `BondContractTerms::perpetual`, a
   `PerpetualTerms`: the first call date, the call interval in months, the call
   price and the notice days. It is omitted when absent.

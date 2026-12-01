@@ -24,14 +24,15 @@ fn record() -> Value {
             {"instrument_id": "BOND-001", "quantity": "1000000", "unit": "face",
              "value": {"status": "valued", "instrument_version": 1,
                        "clean_price_mid": "99.25", "accrued_interest": "1.1956521739130434",
-                       "risk": {"status": "published", "ytm_mid": "0.0512",
+                       "risk": {"kind": "yield", "yield_type": "to_maturity", "yield_mid": "0.0512",
                                 "spread": {"spread_type": "z_spread", "bps": "84.5"},
                                 "dv01_mid": "0.0712", "cs01_mid": "0.0705",
                                 "convexity_mid": "61.2"}}},
             {"instrument_id": "BOND-004", "quantity": "250000", "unit": "face",
              "value": {"status": "valued", "instrument_version": 2,
                        "clean_price_mid": "100.5", "accrued_interest": "0",
-                       "risk": {"status": "unpublished"}}},
+                       "risk": {"kind": "discount_margin", "discount_margin_mid": "62.5",
+                                "cs01_mid": "0.0451"}}},
             {"instrument_id": "BOND-002", "quantity": "-25", "unit": "units",
              "value": {"status": "unvalued", "reason": {"code": "unsupported_quantity_unit"}}},
             {"instrument_id": "BOND-003", "quantity": "500000", "unit": "face",
@@ -81,8 +82,8 @@ fn a_close_refuses_unknown_fields() {
     assert!(serde_json::from_value::<BookCloseDefinition>(unknown).is_err());
 }
 
-/// A close records each valued position's risk and the curve versions its results read;
-/// a close without them does not read.
+/// A close records each valued position's risk, in a yield or a discount margin, and the
+/// curve versions its results read; a close without them does not read.
 #[test]
 fn a_close_requires_its_risk_and_curve_versions() {
     let mut no_risk = record();
@@ -106,6 +107,20 @@ fn a_close_requires_its_risk_and_curve_versions() {
     let mut other_spread = record();
     other_spread["positions"][0]["value"]["risk"]["spread"]["spread_type"] = json!("i_spread");
     assert!(serde_json::from_value::<BookCloseDefinition>(other_spread).is_err());
+    // A yield to worst reads; a margin without its CS01, or another yield, does not.
+    let mut to_worst = record();
+    to_worst["positions"][0]["value"]["risk"]["yield_type"] = json!("to_worst");
+    let close = definition(to_worst.clone());
+    assert_eq!(serde_json::to_value(&close).unwrap(), to_worst);
+    let mut no_margin_cs01 = record();
+    no_margin_cs01["positions"][1]["value"]["risk"]
+        .as_object_mut()
+        .unwrap()
+        .remove("cs01_mid");
+    assert!(serde_json::from_value::<BookCloseDefinition>(no_margin_cs01).is_err());
+    let mut to_call = record();
+    to_call["positions"][0]["value"]["risk"]["yield_type"] = json!("to_call");
+    assert!(serde_json::from_value::<BookCloseDefinition>(to_call).is_err());
 }
 
 #[test]

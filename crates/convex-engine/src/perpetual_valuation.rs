@@ -15,9 +15,10 @@ use std::collections::HashMap;
 use std::sync::Mutex;
 
 use convex_analytics::workflow::{
-    quote_perpetual_price_to_worst, quote_perpetual_worst, BondInverseSettings, BondPriceTarget,
-    DatedYieldConvention, PerpetualInputs, PerpetualPriceToWorst, PerpetualWorkout,
-    PerpetualYieldToWorst, WorkoutContext, WorkoutSolveSettings,
+    quote_perpetual_price_to_worst, quote_perpetual_worst, quote_perpetual_yield_risk,
+    BondInverseSettings, BondPriceTarget, BondYieldRisk, DatedYieldConvention, PerpetualInputs,
+    PerpetualPriceToWorst, PerpetualWorkout, PerpetualYieldToWorst, WorkoutContext,
+    WorkoutSolveSettings,
 };
 use convex_bonds::contracts::{
     BondCalendars, BondContractError, BondRedemption, ExerciseAccrued, PerpetualCall,
@@ -52,12 +53,16 @@ use crate::workout_valuation::{
 /// Quantitative model for perpetuals: dated yields to each call within the horizon, and
 /// the perpetuity's closed-form tail.
 pub const PERPETUAL_SNAPSHOT_MODEL: &str = "convex-perpetual-workout-v1";
-/// Measures a perpetual publishes.
-pub const PERPETUAL_MEASURES: [&str; 4] = [
+/// Measures a perpetual publishes: its prices and yield to worst, and the worst path's
+/// yield risk at the yield to worst.
+pub const PERPETUAL_MEASURES: [&str; 7] = [
     "clean_price_mid",
     "dirty_price_mid",
     "accrued_interest",
     "ytw_mid",
+    "modified_duration_mid",
+    "convexity_mid",
+    "dv01_mid",
 ];
 
 /// Why a bond is not valued as a perpetual.
@@ -91,6 +96,9 @@ pub struct PerpetualValuation {
     pub yield_to_worst: f64,
     /// The worst path: a call, or the perpetuity.
     pub worst: PerpetualWorkout,
+    /// The worst path's yield risk at the yield to worst, holding the path; `None` when
+    /// the library refuses it.
+    pub risk_to_worst: Option<BondYieldRisk>,
 }
 
 impl PerpetualValuation {
@@ -101,6 +109,7 @@ impl PerpetualValuation {
             dirty_price: self.dirty_price,
             accrued: self.accrued,
             yield_to_worst: self.yield_to_worst,
+            risk: self.risk_to_worst,
         }
     }
 }
@@ -163,11 +172,11 @@ fn calculate(
     let (valuation, yields) = match quote {
         WorkoutQuote::CleanPrice(clean) => {
             let yields = perpetual.yields_at_price(clean)?;
-            (valuation_from_price(clean, &yields), yields)
+            (perpetual.valuation_from_price(clean, &yields), yields)
         }
         WorkoutQuote::YieldToWorst(level) => {
             // Every path's yield is solved at the price to worst.
-            let valuation = valuation_from_yield(&perpetual.prices_at_yield(level)?)?;
+            let valuation = perpetual.valuation_from_yield(&perpetual.prices_at_yield(level)?)?;
             let yields = perpetual.yields_at_price(valuation.clean_price)?;
             (valuation, yields)
         }
@@ -202,12 +211,11 @@ pub(crate) fn value_perpetual(
 ) -> Result<PerpetualValuation, Failure> {
     let perpetual = StoredPerpetual::new(bond, calendar, settlement)?;
     match quote {
-        WorkoutQuote::CleanPrice(clean) => Ok(valuation_from_price(
-            clean,
-            &perpetual.yields_at_price(clean)?,
-        )),
+        WorkoutQuote::CleanPrice(clean) => {
+            Ok(perpetual.valuation_from_price(clean, &perpetual.yields_at_price(clean)?))
+        }
         WorkoutQuote::YieldToWorst(level) => {
-            valuation_from_yield(&perpetual.prices_at_yield(level)?)
+            perpetual.valuation_from_yield(&perpetual.prices_at_yield(level)?)
         }
     }
 }
@@ -270,31 +278,6 @@ impl PerpetualValuationCache {
         }
         valued
     }
-}
-
-/// The valuation at a quoted clean price, from its paths' yields.
-fn valuation_from_price(clean: Decimal, yields: &PerpetualYieldToWorst) -> PerpetualValuation {
-    let path = &yields.quotes[yields.selected_index];
-    PerpetualValuation {
-        clean_price: clean,
-        dirty_price: path.dirty_per100,
-        accrued: path.accrued_per100,
-        yield_to_worst: path.decimal_yield,
-        worst: path.workout,
-    }
-}
-
-/// The valuation at a quoted yield to worst, from its paths' prices.
-fn valuation_from_yield(prices: &PerpetualPriceToWorst) -> Result<PerpetualValuation, Failure> {
-    let path = &prices.quotes[prices.selected_index];
-    Ok(PerpetualValuation {
-        clean_price: Decimal::from_f64_retain(path.clean_per100)
-            .ok_or_else(|| invalid("the price to worst is not finite".into()))?,
-        dirty_price: path.dirty_per100,
-        accrued: path.accrued_per100,
-        yield_to_worst: prices.decimal_yield,
-        worst: path.workout,
-    })
 }
 
 /// Admit each perpetual `command` creates or updates: its stored terms first, then the
@@ -428,6 +411,50 @@ impl StoredPerpetual {
         self.with_inputs(|inputs| {
             quote_perpetual_price_to_worst(inputs, self.convention, level).map_err(workflow_failure)
         })
+    }
+
+    /// The valuation at a quoted clean price, from its paths' yields.
+    fn valuation_from_price(
+        &self,
+        clean: Decimal,
+        yields: &PerpetualYieldToWorst,
+    ) -> PerpetualValuation {
+        let path = &yields.quotes[yields.selected_index];
+        PerpetualValuation {
+            clean_price: clean,
+            dirty_price: path.dirty_per100,
+            accrued: path.accrued_per100,
+            yield_to_worst: path.decimal_yield,
+            worst: path.workout,
+            risk_to_worst: self.risk_on(path.workout, path.decimal_yield),
+        }
+    }
+
+    /// The valuation at a quoted yield to worst, from its paths' prices.
+    fn valuation_from_yield(
+        &self,
+        prices: &PerpetualPriceToWorst,
+    ) -> Result<PerpetualValuation, Failure> {
+        let path = &prices.quotes[prices.selected_index];
+        Ok(PerpetualValuation {
+            clean_price: Decimal::from_f64_retain(path.clean_per100)
+                .ok_or_else(|| invalid("the price to worst is not finite".into()))?,
+            dirty_price: path.dirty_per100,
+            accrued: path.accrued_per100,
+            yield_to_worst: prices.decimal_yield,
+            worst: path.workout,
+            risk_to_worst: self.risk_on(path.workout, prices.decimal_yield),
+        })
+    }
+
+    /// The yield risk of the path `workout` at `decimal_yield`; `None`, logged, when the
+    /// library refuses it.
+    fn risk_on(&self, workout: PerpetualWorkout, decimal_yield: f64) -> Option<BondYieldRisk> {
+        self.with_inputs(|inputs| {
+            quote_perpetual_yield_risk(inputs, workout, self.convention, decimal_yield)
+        })
+        .inspect_err(|error| tracing::debug!(%error, "perpetual yield risk refused"))
+        .ok()
     }
 }
 

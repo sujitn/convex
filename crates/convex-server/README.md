@@ -667,9 +667,10 @@ perpetuals, step-ups, and American or make-whole calls have no terms, and are re
   cash the pinned calendar covers within the shared 150-year schedule bound. A
   calendar ending before the next call fails the bond.
 - **Measures.** It publishes `clean_price_mid`, `dirty_price_mid`, `accrued_interest`
-  and `ytw_mid`, and no years to worst, since the worst may be the perpetuity. It has no
-  yield to maturity, no DV01, and is quoted mid only; an RFQ on it is priced at its Live
-  mid.
+  and `ytw_mid`, and no years to worst, since the worst may be the perpetuity; and the
+  worst path's `modified_duration_mid`, `convexity_mid` and `dv01_mid` at the yield to
+  worst, holding the path. It has no yield to maturity and is quoted mid only; an RFQ on
+  it is priced at its Live mid.
 - **G-spread.** A rule naming a set with `tenor_basis` `workout` publishes
   `g_spread_mid` in Live and the calculator: the yield to worst less the set's yield at
   the worst, in whole basis points. A call inside the set's maturities reads there, and
@@ -699,10 +700,12 @@ request time, with no option model and no curve.
   that settles on the valuation's settlement date. No notice is stored, so none is
   taken as given. A settlement date nothing settles on, a weekend or holiday, fails
   the bond.
-- It publishes `clean_price_mid`, `dirty_price_mid`, `accrued_interest`, `ytw_mid` and
+- It publishes `clean_price_mid`, `dirty_price_mid`, `accrued_interest`, `ytw_mid`,
   `years_to_worst_mid` (years in the bond's day count from settlement to the worst call
-  or maturity). It publishes no OAS and no DV01, so a book's DV01 limit on it reads
-  `unknown`. A request-time quote carries `ytw`.
+  or maturity), and the worst path's `modified_duration_mid`, `convexity_mid` and
+  `dv01_mid` at the yield to worst, holding the path, so a book's DV01 and duration limits
+  read it. A move far enough to change the worst path is not in them. It publishes no
+  OAS and no CS01. A request-time quote carries `ytw`, the duration, convexity and DV01.
 - `GET /api/v1/quotes/:id` takes `level` (a decimal yield to worst) or `market_price`.
   Its `pricing_rule` report names the workout model and the level.
 - These callables are not counted against the cap of 8 callables valued on HW1F trees.
@@ -722,8 +725,11 @@ by its own model, `convex-floating-dm-v1`, in Live and at request time.
   `convex::library` (`Bond` `Price` with a discount spread); from a clean price it solves
   the margin, as for a note with no rule. Each inverts the other.
 - It publishes `clean_price_mid`, `dirty_price_mid`, `accrued_interest` and
-  `discount_margin_mid`, which is the margin as quoted. It reads the discount and
-  projection curves and the note's fixings, as from a price.
+  `discount_margin_mid`, which is the margin as quoted, and the margin's `cs01_mid` and
+  `spread_duration_mid` (loss per 100 for a basis point up in the margin, holding the
+  projection, and that times 10,000 over the dirty price, in years). It publishes no DV01,
+  so a book's DV01 limit on it reads `unknown` and its CS01 limit reads it. It reads the
+  discount and projection curves and the note's fixings, as from a price.
 - A margin is from -2,000 to 5,000 basis points, inside the margin solver's domain, so
   the price at any margin solves back to it.
 - `GET /api/v1/quotes/:id` takes `level` (basis points of margin) or `market_price`. Its
@@ -1518,16 +1524,22 @@ A close reads the book in force and the current Live results as limit status rea
 Each position records its quantity and unit, and either its value or why it has none:
 - **Valued:** the clean price mid and accrued interest per 100 face of the accepted result,
   as quoted, the instrument version that result priced, and its `risk`:
-  - `published`: the result's `ytm_mid`, `dv01_mid` and `convexity_mid`, with `cs01_mid`
-    and its `spread` when it has them: the Z-spread where the runtime has a discount curve,
-    else the G-spread where the bond's pricing rule names a benchmark set
-    (`{"spread_type": "z_spread", "bps": …}`). The yield is a decimal rate (0.045 for
-    4.5%) and the spread is in basis points. DV01 and CS01 are the loss per 100 face for a
-    basis point up, as the prices are per 100 face, so a sinking-fund bond's are per 100
-    original face. Convexity is in years squared;
-  - `unpublished`: the result lacks any of its yield to maturity, DV01 and convexity: a
-    floating rate note, a callable valued on its workouts, a perpetual, or a runtime that
-    does not compute them.
+  - `{"kind": "yield"}`: the result's `yield_mid`, `dv01_mid` and `convexity_mid`, with
+    `cs01_mid` and its `spread` when it has them: the Z-spread where the runtime has a
+    discount curve, else the G-spread where the bond's pricing rule names a benchmark set
+    (`{"spread_type": "z_spread", "bps": …}`). `yield_type` is `to_maturity` for a bond
+    the router values, or `to_worst` for a callable on its workouts or a perpetual, its
+    risk on the worst path. The yield is a decimal rate (0.045 for 4.5%) and the spread is
+    in basis points. DV01 and CS01 are the loss per 100 face for a basis point up, as the
+    prices are per 100 face, so a sinking-fund bond's are per 100 original face. Convexity
+    is in years squared;
+  - `{"kind": "discount_margin"}`: a floating rate note's `discount_margin_mid` in basis
+    points and its `cs01_mid`, the loss per 100 face for a basis point up in the margin;
+  - `{"kind": "unpublished"}`: the result lacks the risk of either level, a runtime that
+    does not compute it or one the library refused.
+
+  A close taken before this shape does not read, so its book has no P&L until it closes
+  again.
 - **Unvalued**, with a reason:
   - `unsupported_quantity_unit`: the position is in units;
   - `missing_result`: there is no accepted Live result;
@@ -1590,13 +1602,18 @@ settlement date, each held bond's cash is projected from the schedule its accrue
 
 Each P&L is explained in `explain` by the risk the close recorded, per 100 face on the face
 held through:
-- `carry`: the dirty price at now's settlement date on the close's yield, less the close's
+- `carry`: the dirty price at now's settlement date on the close's level, less the close's
   dirty price, plus the entitled cash. On the close's settlement date the first two are the
-  same price. Across a roll the router prices it; when it cannot, carry is the cash alone
-  and `is_carry_cash_only` is `true`;
+  same price. Across a roll the router prices a yield to maturity; when it cannot, and for
+  a yield to worst or a discount margin, carry is the cash alone and `is_carry_cash_only`
+  is `true`;
 - `spread`: `−S × Δspread` in basis points, `S` the close's CS01 for a Z-spread or its DV01
-  for a G-spread, when the close and now quote the same one (`spread_type`);
-- `rates`: `−DV01 × Δyield` in basis points, less the spread part;
+  for a G-spread, when the close and now quote the same one (`spread_type`); for a
+  floating rate note, the close's CS01 times its discount margin's move
+  (`discount_margin`);
+- `rates`: `−DV01 × Δyield` in basis points, less the spread part. The yield is the one the
+  close recorded, to maturity or to worst. A floating rate note has none: the curves move
+  its coupons and its discounting together, and their small net effect is in the residual;
 - `convexity`: `½ × convexity × close dirty price × Δyield²`, with `Δyield` a decimal rate
   (100 bp is 0.01);
 - `residual`: the P&L less the four: cross and higher-order terms, and anything the close's
@@ -1604,8 +1621,8 @@ held through:
 
 Each part is rounded to 10 decimal places, and the five add to `pnl` exactly. `basis` is
 `risk`, or `unexplained` with a `reason`: `no_risk_at_close` (the close recorded `risk:
-unpublished`) or `no_levels_now` (the result now has no yield to maturity), and the P&L
-is then all residual. The book's `explain`
+unpublished`) or `no_levels_now` (the result now has no level of the kind the close
+recorded), and the P&L is then all residual. The book's `explain`
 sums its positions' parts, its residual its P&L less them, and counts the
 `unexplained_count`. A face added or removed since the close is a `position_change`: its
 signed `face` and its `value` at the dirty price now, in no total. The book topic's P&L

@@ -232,7 +232,7 @@ async fn a_close_records_each_position_once_a_date() {
         assert_eq!(number(&value["clean_price_mid"]), clean, "{id}");
         assert_eq!(number(&value["accrued_interest"]), accrued, "{id}");
         // The runtime computes no DV01 or convexity, so the close records no risk.
-        assert_eq!(value["risk"], json!({"status": "unpublished"}), "{id}");
+        assert_eq!(value["risk"], json!({"kind": "unpublished"}), "{id}");
     }
     assert_eq!(
         positions["BOND-W002"]["value"],
@@ -281,7 +281,7 @@ async fn a_close_records_each_position_once_a_date() {
         "positions": [{"instrument_id": "BOND-001", "quantity": "1000000", "unit": "face",
             "value": {"status": "valued", "instrument_version": 1,
                       "clean_price_mid": "99.25", "accrued_interest": "1.25",
-                      "risk": {"status": "unpublished"}}}],
+                      "risk": {"kind": "unpublished"}}}],
         "effective": {"from": "2026-10-05T21:30:00Z", "until": null},
         "provenance": {"source": "elsewhere", "evidence_reference": "elsewhere"},
     }});
@@ -453,9 +453,10 @@ async fn pnl_is_explained_by_the_risk_the_close_recorded() {
     assert!(!curves.is_empty(), "{taken}");
     for id in ["BOND-001", "BOND-W001"] {
         let risk = &by_instrument(&taken)[id]["value"]["risk"];
-        assert_eq!(risk["status"], "published", "{risk}");
+        assert_eq!(risk["kind"], "yield", "{risk}");
+        assert_eq!(risk["yield_type"], "to_maturity", "{risk}");
         assert_eq!(risk["spread"]["spread_type"], "z_spread", "{risk}");
-        for measure in ["ytm_mid", "dv01_mid", "cs01_mid", "convexity_mid"] {
+        for measure in ["yield_mid", "dv01_mid", "cs01_mid", "convexity_mid"] {
             assert!(
                 decimal(&risk[measure]) > Decimal::ZERO,
                 "{id} {measure}: {risk}"

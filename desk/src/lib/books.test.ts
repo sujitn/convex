@@ -110,13 +110,15 @@ describe('the P&L explained', () => {
     expect(byZ[2]?.note).toBe("the Z-spread's move times the close's CS01")
     const byG = positionPart({ ...PARTS, basis: 'risk', spread_type: 'g_spread', is_carry_cash_only: false }, 'spread')
     expect(byG?.note).toBe("the G-spread's move times the close's DV01")
+    const byMargin = positionPart({ ...PARTS, basis: 'risk', spread_type: 'discount_margin', is_carry_cash_only: false }, 'spread')
+    expect(byMargin?.note).toBe("the discount margin's move times the close's CS01; the curves' effect on a floater is in the residual")
     const none = positionPart({ ...PARTS, basis: 'risk', is_carry_cash_only: false }, 'spread')
     expect(none?.note).toBe("no spread quoted at the close and now: the yield's move is all rates")
   })
 
   it('marks carry that is the cash alone', () => {
     const carry = positionPart({ ...PARTS, basis: 'risk', is_carry_cash_only: true }, 'carry')
-    expect(carry).toEqual({ amount: '12.5', caveat: "the cash alone: no price at now's settlement on the close's yield" })
+    expect(carry).toEqual({ amount: '12.5', caveat: "the cash alone: no price at now's settlement on the close's level" })
   })
 
   it('leaves a P&L that was not split all residual, saying why', () => {
@@ -124,7 +126,7 @@ describe('the P&L explained', () => {
     expect(noRisk.slice(0, 4)).toEqual([null, null, null, null])
     expect(noRisk[4]).toEqual({ amount: '-0.2807', caveat: 'all residual: the close recorded no risk for it' })
     const noLevels = positionPart({ ...PARTS, basis: 'unexplained', reason: 'no_levels_now' }, 'residual')
-    expect(noLevels?.caveat).toBe('all residual: it has no yield to maturity now')
+    expect(noLevels?.caveat).toBe('all residual: it has no level now of the kind the close recorded')
   })
 
   it("totals the book's parts, its residual counting the positions all residual", () => {

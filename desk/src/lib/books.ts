@@ -82,9 +82,9 @@ export type PnlPart = keyof PnlParts
 
 /** The parts in the order they add up, as the screen heads them, and what each is. */
 export const PNL_PARTS: readonly { part: PnlPart; heading: string; description: string }[] = [
-  { part: 'carry', heading: 'Carry', description: "The cash entitled since the close, and the price's change from time alone on the close's yield" },
-  { part: 'rates', heading: 'Rates', description: "Minus the close's DV01 times the yield's move in bp, less the spread part" },
-  { part: 'spread', heading: 'Spread', description: "Minus the close's CS01 times a Z-spread's move in bp, or its DV01 times a G-spread's" },
+  { part: 'carry', heading: 'Carry', description: "The cash entitled since the close, and the price's change from time alone on the close's level" },
+  { part: 'rates', heading: 'Rates', description: "Minus the close's DV01 times the yield's move in bp, less the spread part; none for a floater" },
+  { part: 'spread', heading: 'Spread', description: "Minus the close's CS01 times a Z-spread's or a floater's discount margin's move in bp, or its DV01 times a G-spread's" },
   { part: 'convexity', heading: 'Convexity', description: "Half the close's convexity times the dirty value times the yield's move squared" },
   { part: 'residual', heading: 'Residual', description: 'The P&L less the four: cross and higher-order terms, and what the risk does not see' },
 ]
@@ -93,7 +93,7 @@ export const PNL_PARTS: readonly { part: PnlPart; heading: string; description: 
 export type UnexplainedReason = 'no_risk_at_close' | 'no_levels_now'
 
 /** The spread a spread part reads. */
-export type ExplainedSpread = 'z_spread' | 'g_spread'
+export type ExplainedSpread = 'z_spread' | 'g_spread' | 'discount_margin'
 
 /** How a position's P&L was split: by the close's risk, or not at all. */
 export type PositionExplain = PnlParts &
@@ -203,13 +203,14 @@ export function noBookPnlText(reason: NoBookPnlReason): string {
 /** Why a position's P&L is all residual, in a line. */
 const UNEXPLAINED_TEXT: Record<UnexplainedReason, string> = {
   no_risk_at_close: 'all residual: the close recorded no risk for it',
-  no_levels_now: 'all residual: it has no yield to maturity now',
+  no_levels_now: 'all residual: it has no level now of the kind the close recorded',
 }
 
 /** What a spread part reads, by the spread that moved. */
 const SPREAD_NOTE: Record<ExplainedSpread, string> = {
   z_spread: "the Z-spread's move times the close's CS01",
   g_spread: "the G-spread's move times the close's DV01",
+  discount_margin: "the discount margin's move times the close's CS01; the curves' effect on a floater is in the residual",
 }
 
 /** A part as a cell shows it: its amount, what it reads beyond its column, and what it lacks. */
@@ -217,7 +218,7 @@ export interface ShownPart {
   amount: string
   /** The spread a spread part moved by. */
   note?: string
-  /** Carry without a price on the close's yield, or a P&L, or positions, all residual. */
+  /** Carry without a price on the close's level, or a P&L, or positions, all residual. */
   caveat?: string
 }
 
@@ -226,7 +227,7 @@ export function positionPart(explain: PositionExplain, part: PnlPart): ShownPart
   const amount = explain[part]
   if (explain.basis === 'unexplained') return part === 'residual' ? { amount, caveat: UNEXPLAINED_TEXT[explain.reason] } : null
   if (part === 'carry' && explain.is_carry_cash_only) {
-    return { amount, caveat: "the cash alone: no price at now's settlement on the close's yield" }
+    return { amount, caveat: "the cash alone: no price at now's settlement on the close's level" }
   }
   if (part !== 'spread') return { amount }
   const note = explain.spread_type ? SPREAD_NOTE[explain.spread_type] : "no spread quoted at the close and now: the yield's move is all rates"

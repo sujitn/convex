@@ -23,6 +23,10 @@ use convex::library::{
     execute, BondCalendarPins, BondInput, BondMethod, BondOperation, BondReferenceRole,
     CalendarInput, LibraryInputs, LibraryOperation, LibraryRequest, LIBRARY_SCHEMA_VERSION,
 };
+use convex_analytics::quote_risk::{
+    QuoteRiskDefinition, QuoteRiskKey, QuoteRiskSettings, QuoteRiskUnit, RiskCoordinate,
+    RiskPosition, RiskQuantityUnit, RiskResponse, RiskTolerance,
+};
 use convex_analytics::workflow::{BondInverseSettings, BondPriceTarget};
 use convex_bonds::contracts::{
     BondCalendars, BondContract, BondContractError, BondCoupon, BondProfiles,
@@ -31,22 +35,29 @@ use convex_bonds::contracts::{
 use convex_core::{
     calendars::checked::add_business_days,
     cashflows::{CashflowError, DateOffset, OvernightConvention, PaymentDateEntitlement},
-    contracts::{BusinessDate, ErrorCode, IndexId, ReferenceDataId, SourceId, UtcTimestamp},
+    contracts::{
+        BusinessDate, ErrorCode, ExactDecimal, FactorDefinition, FactorFamily, FactorTarget,
+        FactorTenor, IndexId, InstrumentId, ModelId, QuoteType, ReferenceDataId, RiskBasis,
+        RiskFactorKey, SnapshotId, SourceId, UtcTimestamp, Version,
+    },
     fixings::{FixingContext, FixingRequirement, UnpublishedFixingPolicy},
     Date,
 };
-use convex_curves::contracts::{CurveKey, CurveRecipe};
+use convex_curves::contracts::{CurveKey, CurveRecipe, QuoteUnit};
 use rust_decimal::Decimal;
 use serde_json::Value;
 
 /// Quantitative model for floating rate notes: the library's frozen-projection DM inverse.
 pub const FLOATING_SNAPSHOT_MODEL: &str = "convex-floating-dm-v1";
-/// Measures a floating rate note publishes, each from the solved discount margin.
-pub const FLOATING_MEASURES: [&str; 4] = [
+/// Measures a floating rate note publishes, each from the solved discount margin: its
+/// prices, the margin, and the margin's risk.
+pub const FLOATING_MEASURES: [&str; 6] = [
     "clean_price_mid",
     "dirty_price_mid",
     "accrued_interest",
     "discount_margin_mid",
+    "cs01_mid",
+    "spread_duration_mid",
 ];
 
 // The repository's qualified floating DM inverse controls
@@ -64,6 +75,7 @@ const CALENDAR_MARGIN_DAYS: i64 = 92;
 
 /// A floating rate note's native terms, with the calendars and publication rule they use.
 pub(crate) struct FloatingNote {
+    instrument_id: InstrumentId,
     terms: BondTerms,
     pins: BondCalendarPins,
     payment: CalendarInput,
@@ -114,6 +126,10 @@ pub(crate) struct FloatingValuation {
     pub accrued: f64,
     /// Unrounded basis points over the frozen projection, discounted on the collateral curve.
     pub discount_margin_bps: f64,
+    /// Loss per 100 face for a basis point up in the margin, holding the frozen projection:
+    /// the margin is to a floater what a Z-spread is to a fixed bond. Why there is none:
+    /// the library refused it, or it was not asked for.
+    pub margin_cs01: Result<f64, Failure>,
 }
 
 impl FloatingNote {
@@ -220,6 +236,8 @@ impl FloatingNote {
             &native,
         )?;
         Ok(Self {
+            instrument_id: InstrumentId::new(reference.record.instrument_id.as_str())
+                .map_err(|error| invalid(error.to_string()))?,
             pins: BondCalendarPins {
                 payment: payment.pin.clone(),
                 reset: index_table.pin.clone(),
@@ -408,9 +426,12 @@ fn calendars(
 
 /// Value one floating rate note at `quote`: from a clean price, the discount margin over
 /// `projection`, discounted on the collateral curve `discount`, that reprices it; from a
-/// discount margin, the price at that margin over the same curves.
+/// discount margin, the price at that margin over the same curves. When
+/// `is_margin_risk_requested`, the margin's CS01 is the library's quote risk at the margin,
+/// one more call on the same inputs, in `snapshot_id`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn value_floating(
+    snapshot_id: &SnapshotId,
     note: &FloatingNote,
     recipes: &[CurveRecipe],
     discount: &CurveKey,
@@ -420,8 +441,14 @@ pub(crate) fn value_floating(
     known_at: UtcTimestamp,
     fixings: &[SnapshotFixing],
     quote: FloatingQuote,
+    is_margin_risk_requested: bool,
 ) -> Result<FloatingValuation, Failure> {
     let invalid = |reason: &str| failure(ErrorCode::InvalidInput, reason);
+    let at_margin = |decimal_spread| BondMethod::DiscountSpread {
+        curve: discount.clone(),
+        role: BondReferenceRole::Collateral {},
+        decimal_spread,
+    };
     let action = match quote {
         FloatingQuote::CleanPrice(clean) => BondOperation::SpreadInverse {
             target: BondPriceTarget::Clean(to_f64(clean, "clean price")?),
@@ -430,11 +457,7 @@ pub(crate) fn value_floating(
             settings: DM_SOLVE,
         },
         FloatingQuote::DiscountMarginBps(margin) => BondOperation::Price {
-            method: BondMethod::DiscountSpread {
-                curve: discount.clone(),
-                role: BondReferenceRole::Collateral {},
-                decimal_spread: to_f64(margin, "discount margin")? * 1e-4,
-            },
+            method: at_margin(to_f64(margin, "discount margin")? * 1e-4),
         },
     };
     let observations = fixings
@@ -447,7 +470,7 @@ pub(crate) fn value_floating(
     if note.index.pin != note.payment.pin {
         calendars.push(note.index.clone());
     }
-    let request = LibraryRequest {
+    let mut request = LibraryRequest {
         schema_version: LIBRARY_SCHEMA_VERSION,
         inputs: LibraryInputs {
             calendars,
@@ -478,26 +501,105 @@ pub(crate) fn value_floating(
         },
     };
     let solved = execute(&request).map_err(library_failure)?;
-    let number = |path: &[&str]| {
+    let number = |value: &Value, path: &[&str]| {
         path.iter()
-            .try_fold(&solved, |node, key| node.get(key))
+            .try_fold(value, |node, key| node.get(key))
             .and_then(Value::as_f64)
             .filter(|v| v.is_finite())
             .ok_or_else(|| invalid("incomplete library response"))
     };
-    Ok(match quote {
-        FloatingQuote::CleanPrice(clean) => FloatingValuation {
+    let (clean, dirty, accrued, discount_margin_bps) = match quote {
+        FloatingQuote::CleanPrice(clean) => (
             clean,
-            dirty: number(&["data", "valuation", "dirty_per100"])?,
-            accrued: number(&["data", "valuation", "accrued_per100"])?,
-            discount_margin_bps: number(&["data", "decimal_parameter"])? * 1e4,
-        },
-        FloatingQuote::DiscountMarginBps(margin) => FloatingValuation {
-            clean: Decimal::from_f64_retain(number(&["data", "clean_per100"])?)
+            number(&solved, &["data", "valuation", "dirty_per100"])?,
+            number(&solved, &["data", "valuation", "accrued_per100"])?,
+            number(&solved, &["data", "decimal_parameter"])? * 1e4,
+        ),
+        FloatingQuote::DiscountMarginBps(margin) => (
+            Decimal::from_f64_retain(number(&solved, &["data", "clean_per100"])?)
                 .ok_or_else(|| invalid("the price at the margin is not finite"))?,
-            dirty: number(&["data", "dirty_per100"])?,
-            accrued: number(&["data", "accrued_per100"])?,
-            discount_margin_bps: to_f64(margin, "discount margin")?,
+            number(&solved, &["data", "dirty_per100"])?,
+            number(&solved, &["data", "accrued_per100"])?,
+            to_f64(margin, "discount margin")?,
+        ),
+    };
+    let margin_cs01 = if is_margin_risk_requested {
+        margin_quote_risk(note, snapshot_id, at_margin(discount_margin_bps * 1e-4)).and_then(
+            |quote_risk| {
+                if let LibraryOperation::Bond { action, .. } = &mut request.operation {
+                    *action = quote_risk;
+                }
+                let risk = execute(&request).map_err(library_failure)?;
+                // The loss per 100 face for a basis point up: minus the reported change.
+                Ok(-number(&risk, &["data", "value"])?)
+            },
+        )
+    } else {
+        Err(invalid("no measure asks for the margin's risk"))
+    };
+    Ok(FloatingValuation {
+        clean,
+        dirty,
+        accrued,
+        discount_margin_bps,
+        margin_cs01,
+    })
+}
+
+/// The library's quote risk of the note at `method`'s margin: the change per 100 face for
+/// a basis point up in the margin, as a raw credit-spread quote with the curves frozen,
+/// by a central 1bp difference checked against the half step.
+fn margin_quote_risk(
+    note: &FloatingNote,
+    snapshot_id: &SnapshotId,
+    method: BondMethod,
+) -> Result<BondOperation, Failure> {
+    let invalid =
+        |error: &dyn std::fmt::Display| failure(ErrorCode::InvalidInput, error.to_string());
+    let first = Version::new(1).map_err(|e| invalid(&e))?;
+    let currency = note.terms.currency;
+    let factor = RiskFactorKey::new(FactorDefinition {
+        family: FactorFamily::CreditSpread,
+        target: FactorTarget::Instrument {
+            instrument_id: note.instrument_id.clone(),
+        },
+        currency,
+        tenor: FactorTenor::new("spot").map_err(|e| invalid(&e))?,
+        quote_type: QuoteType::ZSpread,
+        basis: RiskBasis::RawQuote,
+        convention_version: first,
+        model_version: ModelId::new(FLOATING_SNAPSHOT_MODEL).map_err(|e| invalid(&e))?,
+    })
+    .map_err(|e| invalid(&e))?;
+    let key = QuoteRiskKey::new(QuoteRiskDefinition {
+        factor,
+        coordinate: RiskCoordinate::Raw {
+            input_id: note.instrument_id.as_str().to_owned(),
+            version: first,
+        },
+        native_unit: QuoteUnit::DecimalRate,
+        response: RiskResponse::FrozenCurves,
+        unit: QuoteRiskUnit::CurrencyPerBp,
+    })
+    .map_err(|e| invalid(&e))?;
+    Ok(BondOperation::QuoteRisk {
+        method,
+        key: Box::new(key),
+        // 100 face of the note's whole face.
+        position: RiskPosition {
+            quantity: ExactDecimal::new(Decimal::ONE_HUNDRED),
+            reference_quantity: ExactDecimal::new(note.terms.face_value),
+            quantity_unit: RiskQuantityUnit::Notional,
+            currency,
+        },
+        snapshot_id: snapshot_id.clone(),
+        settings: QuoteRiskSettings {
+            bump: 1e-4,
+            stability: RiskTolerance {
+                absolute: 1e-6,
+                relative: 1e-4,
+            },
+            policy_version: first,
         },
     })
 }
@@ -698,6 +800,7 @@ mod tests {
     ) -> Result<FloatingValuation, Failure> {
         let recipes = curves();
         value_floating(
+            &SnapshotId::new("floating-test").unwrap(),
             note,
             &recipes,
             &recipes[0].key,
@@ -707,6 +810,7 @@ mod tests {
             UtcTimestamp::parse(KNOWN_AT).unwrap(),
             fixings,
             quote,
+            true,
         )
     }
     fn quote(
@@ -773,6 +877,20 @@ mod tests {
         let wide = at_margin(&note, &fixings, Decimal::from(150));
         let tight = at_margin(&note, &fixings, Decimal::from(25));
         assert!(wide.clean < tight.clean);
+    }
+
+    /// The margin's CS01 is the price's change a basis point either side of the margin.
+    #[test]
+    fn a_notes_margin_cs01_is_its_price_a_basis_point_either_side() {
+        let note = FloatingNote::new(&reference(frn(), index(sofr()))).unwrap();
+        let fixings = fixings(&note);
+        let solved = quote(&note, &fixings, "99.40").unwrap();
+        let cs01 = solved.margin_cs01.unwrap();
+        let margin = Decimal::from_f64_retain(solved.discount_margin_bps).unwrap();
+        let down = at_margin(&note, &fixings, margin - Decimal::ONE).dirty;
+        let up = at_margin(&note, &fixings, margin + Decimal::ONE).dirty;
+        assert!((cs01 - (down - up) / 2.0).abs() < 1e-9, "{cs01}");
+        assert!(cs01 > 0.0);
     }
 
     /// A note is quoted by a price or by a margin in range; the range lies inside the

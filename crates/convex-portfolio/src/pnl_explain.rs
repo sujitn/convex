@@ -18,8 +18,14 @@
 //! - **residual**: the P&L less the four. It holds the cross and higher-order terms and
 //!   whatever the close's risk does not see.
 //!
-//! A position the close recorded no risk for, or with no yield now, is all residual, and
-//! says why. A position with no P&L since the close keeps [`pnl_since_close`]'s reason.
+//! The yield is the one the bond is quoted on: to maturity, or to worst for a callable on
+//! its workouts or a perpetual. A floating rate note's level is its discount margin, a
+//! spread over its frozen projection: its spread part is `−F × CS01 × Δm / 100` for the
+//! margin's move `Δm` in basis points, and it has no rates or convexity part, so the
+//! curves' effect on its coupons and discounting is in the residual.
+//!
+//! A position the close recorded no risk for, or with no level now of the kind it
+//! recorded, is all residual, and says why. A position with no P&L since the close keeps [`pnl_since_close`]'s reason.
 //! Each position with a face added or removed since the close reports the change, valued
 //! at its dirty price now, in no total.
 //!
@@ -48,11 +54,31 @@ use crate::pnl_since_close::{
 /// The decimal places of the currency each part is rounded to.
 pub const PART_DECIMAL_PLACES: u32 = 10;
 
-/// The risk a close recorded of a position, per 100 face, as the close's result published it.
+/// The risk a close recorded of a position, per 100 face, as the close's result published it,
+/// with the level of the same kind now.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct CloseRisk {
-    /// Yield to maturity, as a rate (0.045 for 4.5%).
-    pub ytm: Decimal,
+pub enum HoldingRisk {
+    /// Risk in the yield the bond is quoted on: to maturity, or to worst.
+    Yield {
+        /// The close's risk.
+        at_close: CloseYieldRisk,
+        /// The yield now; `None` when there is none.
+        now: Option<YieldNow>,
+    },
+    /// A floating rate note's risk in its discount margin.
+    DiscountMargin {
+        /// The close's risk.
+        at_close: CloseMarginRisk,
+        /// The margin now; `None` when there is none.
+        now: Option<MarginNow>,
+    },
+}
+
+/// A close's risk in a yield.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CloseYieldRisk {
+    /// The yield, as a rate (0.045 for 4.5%).
+    pub decimal_yield: Decimal,
     /// The spread, when the close quoted one.
     pub spread: Option<Spread>,
     /// Loss per 100 face for a basis point up in the yield.
@@ -64,14 +90,33 @@ pub struct CloseRisk {
     pub convexity: Decimal,
 }
 
-/// A position's levels now.
+/// A close's risk in a floating rate note's discount margin.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct CurrentLevels {
-    /// Yield to maturity, as a rate.
-    pub ytm: Decimal,
+pub struct CloseMarginRisk {
+    /// The margin, in basis points.
+    pub margin_bps: Decimal,
+    /// Loss per 100 face for a basis point up in the margin.
+    pub cs01: Decimal,
+}
+
+/// A position's yield now, of the kind its close recorded.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct YieldNow {
+    /// The yield, as a rate.
+    pub decimal_yield: Decimal,
     /// The spread, when one is quoted now.
     pub spread: Option<Spread>,
-    /// The dirty price per 100 at now's settlement date on the close's yield; the close's
+    /// The dirty price per 100 at now's settlement date on the close's yield (the rolled
+    /// price); the close's dirty price when the settlement date has not moved.
+    pub rolled_dirty_price: Option<Decimal>,
+}
+
+/// A floating rate note's discount margin now.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MarginNow {
+    /// The margin, in basis points.
+    pub margin_bps: Decimal,
+    /// The dirty price per 100 at now's settlement date on the close's margin; the close's
     /// dirty price when the settlement date has not moved.
     pub rolled_dirty_price: Option<Decimal>,
 }
@@ -81,10 +126,8 @@ pub struct CurrentLevels {
 pub struct ExplainHolding<'a> {
     /// Its P&L's inputs, as [`pnl_since_close`] reads them.
     pub since_close: HoldingSinceClose<'a>,
-    /// The risk the close recorded; `None` when it recorded none.
-    pub close_risk: Option<CloseRisk>,
-    /// Its levels now; `None` when it has no yield now.
-    pub current: Option<CurrentLevels>,
+    /// The risk the close recorded, with the level now; `None` when it recorded none.
+    pub risk: Option<HoldingRisk>,
 }
 
 /// A P&L split into its parts. The parts and the residual add to the P&L.
@@ -92,7 +135,7 @@ pub struct ExplainHolding<'a> {
 pub struct PnlParts {
     /// Entitled cash and the price's drift at an unchanged yield.
     pub carry: Decimal,
-    /// The yield's first-order move, less the spread's.
+    /// The yield's first-order move, less the spread's; none for a discount margin.
     pub rates: Decimal,
     /// The spread's first-order move.
     pub spread: Decimal,
@@ -130,7 +173,7 @@ impl PnlParts {
 pub enum UnexplainedReason {
     /// The close recorded no risk for it.
     NoRiskAtClose,
-    /// It has no yield now.
+    /// It has no level now of the kind the close recorded.
     NoLevelsNow,
 }
 
@@ -142,6 +185,8 @@ pub enum ExplainedSpread {
     ZSpread,
     /// A G-spread, by the close's DV01.
     GSpread,
+    /// A floating rate note's discount margin, by the close's CS01.
+    DiscountMargin,
 }
 
 /// How a position's P&L was split.
@@ -289,60 +334,101 @@ fn explain_held(
         parts,
         basis,
     };
-    let (Some(at_close), Some(now)) = (holding.close_risk, holding.current) else {
-        let reason = if holding.close_risk.is_none() {
-            UnexplainedReason::NoRiskAtClose
-        } else {
-            UnexplainedReason::NoLevelsNow
-        };
+    let unexplained = |reason| {
         let parts = PnlParts {
             residual: pnl,
             ..PnlParts::default()
         };
-        return Ok(held_explain(parts, ExplainBasis::Unexplained(reason)));
+        held_explain(parts, ExplainBasis::Unexplained(reason))
     };
-    let spread_move = spread_move(&at_close, now.spread);
-    let parts = explained_parts(through, &at_close, &now, spread_move.as_ref())
+    let (rolled_dirty_price, moves, spread_type) = match holding.risk {
+        None => return Ok(unexplained(UnexplainedReason::NoRiskAtClose)),
+        Some(
+            HoldingRisk::Yield { now: None, .. } | HoldingRisk::DiscountMargin { now: None, .. },
+        ) => return Ok(unexplained(UnexplainedReason::NoLevelsNow)),
+        Some(HoldingRisk::Yield {
+            at_close,
+            now: Some(now),
+        }) => {
+            let spread_move = yield_spread_move(&at_close, now.spread);
+            (
+                now.rolled_dirty_price,
+                yield_moves(through, &at_close, now.decimal_yield, spread_move.as_ref()),
+                spread_move.map(|spread| spread.spread_type),
+            )
+        }
+        Some(HoldingRisk::DiscountMargin {
+            at_close,
+            now: Some(now),
+        }) => {
+            let spread_move = SpreadMove {
+                spread_type: ExplainedSpread::DiscountMargin,
+                sensitivity: at_close.cs01,
+                close_bps: at_close.margin_bps,
+                now_bps: now.margin_bps,
+            };
+            let moves = spread_move
+                .spread_part()
+                .map(|(_, spread)| [BoundedDecimal::zero(), spread, BoundedDecimal::zero()]);
+            (now.rolled_dirty_price, moves, Some(spread_move.spread_type))
+        }
+    };
+    let parts = moves
+        .and_then(|[rates, spread, convexity]| {
+            let carry = carry(through, rolled_dirty_price)?;
+            on_held_face(through, [carry, rates, spread, convexity])
+        })
         .and_then(|explained| PnlParts::explaining(pnl, explained))
         .map_err(|_| amount_overflow(id))?;
     Ok(held_explain(
         parts,
         ExplainBasis::Risk {
-            spread_type: spread_move.map(|spread| spread.spread_type),
-            is_carry_cash_only: now.rolled_dirty_price.is_none(),
+            spread_type,
+            is_carry_cash_only: rolled_dirty_price.is_none(),
         },
     ))
 }
 
-/// Carry, rates, spread and convexity on the face held through, each rounded to
-/// [`PART_DECIMAL_PLACES`].
-fn explained_parts(
-    through: &HeldThrough,
-    at_close: &CloseRisk,
-    now: &CurrentLevels,
-    spread_move: Option<&SpreadMove>,
-) -> MathResult<[Decimal; 4]> {
+/// Carry: the entitled cash, plus the rolled price less the close's when there is one.
+fn carry(through: &HeldThrough, rolled_dirty_price: Option<Decimal>) -> MathResult<BoundedDecimal> {
     let mut carry = BoundedDecimal::decimal(through.entitled_cash);
-    if let Some(rolled) = now.rolled_dirty_price {
+    if let Some(rolled) = rolled_dirty_price {
         carry.add(&BoundedDecimal::decimal(rolled))?;
         carry.add(&BoundedDecimal::decimal(-through.close_dirty_price))?;
     }
-    let yield_move = now
-        .ytm
-        .checked_sub(at_close.ytm)
+    Ok(carry)
+}
+
+/// The four parts per 100 face on the face held through, each rounded to
+/// [`PART_DECIMAL_PLACES`].
+fn on_held_face(through: &HeldThrough, per_100: [BoundedDecimal; 4]) -> MathResult<[Decimal; 4]> {
+    let mut parts = [Decimal::ZERO; 4];
+    for (part, per_100) in parts.iter_mut().zip(per_100) {
+        *part = on_face(&per_100, through.held_face)?.round_to_places(PART_DECIMAL_PLACES)?;
+    }
+    Ok(parts)
+}
+
+/// Rates, spread and convexity per 100 face by the yield's move.
+fn yield_moves(
+    through: &HeldThrough,
+    at_close: &CloseYieldRisk,
+    decimal_yield: Decimal,
+    spread_move: Option<&SpreadMove>,
+) -> MathResult<[BoundedDecimal; 3]> {
+    let yield_move = decimal_yield
+        .checked_sub(at_close.decimal_yield)
         .ok_or_else(|| convex_math::MathError::invalid_input("the yield's move overflows"))?;
     // −DV01 × Δy per 100 face, Δy in basis points: the rate × 10 000.
     let mut rates = BoundedDecimal::decimal(-at_close.dv01)
         .multiply(yield_move)?
         .multiply(Decimal::from(10_000))?;
-    // −S × Δs, the move Δs exact whatever the two levels' scales; and rates the
-    // first-order move less it.
+    // Rates is the first-order move less the spread's.
     let spread = match spread_move {
-        Some(spread) => {
-            let mut moved = BoundedDecimal::decimal(spread.now_bps);
-            moved.add(&BoundedDecimal::decimal(-spread.close_bps))?;
-            rates.add(&moved.multiply(spread.sensitivity)?)?;
-            moved.multiply(-spread.sensitivity)?
+        Some(spread_move) => {
+            let (moved, spread) = spread_move.spread_part()?;
+            rates.add(&moved.multiply(spread_move.sensitivity)?)?;
+            spread
         }
         None => BoundedDecimal::zero(),
     };
@@ -351,11 +437,7 @@ fn explained_parts(
         .multiply(yield_move)?
         .multiply(yield_move)?
         .multiply(Decimal::new(5, 1))?;
-    let mut parts = [Decimal::ZERO; 4];
-    for (part, per_100) in parts.iter_mut().zip([carry, rates, spread, convexity]) {
-        *part = on_face(&per_100, through.held_face)?.round_to_places(PART_DECIMAL_PLACES)?;
-    }
-    Ok(parts)
+    Ok([rates, spread, convexity])
 }
 
 /// A spread's levels at the close and now, and its own sensitivity at the close.
@@ -369,9 +451,20 @@ struct SpreadMove {
     now_bps: Decimal,
 }
 
+impl SpreadMove {
+    /// The move `Δs` in basis points, exact whatever the two levels' scales, and the spread
+    /// part per 100 face, `−S × Δs`.
+    fn spread_part(&self) -> MathResult<(BoundedDecimal, BoundedDecimal)> {
+        let mut moved = BoundedDecimal::decimal(self.now_bps);
+        moved.add(&BoundedDecimal::decimal(-self.close_bps))?;
+        let spread = moved.multiply(-self.sensitivity)?;
+        Ok((moved, spread))
+    }
+}
+
 /// The spread's move when the close and now quote the same Z- or G-spread and the close
 /// has its sensitivity; `None` otherwise.
-fn spread_move(at_close: &CloseRisk, now: Option<Spread>) -> Option<SpreadMove> {
+fn yield_spread_move(at_close: &CloseYieldRisk, now: Option<Spread>) -> Option<SpreadMove> {
     let (close, now) = (at_close.spread?, now?);
     if !close.same_type(&now) {
         return None;

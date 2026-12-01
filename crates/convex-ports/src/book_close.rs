@@ -105,15 +105,17 @@ impl From<&QuotedSpread> for Spread {
     }
 }
 
-/// The yield risk a valued position's result published; its DV01 and CS01 are per 100 face,
-/// as its prices are.
+/// The risk a valued position's result published, in the level it is quoted on; its DV01
+/// and CS01 are per 100 face, as its prices are.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "status", rename_all = "snake_case", deny_unknown_fields)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum PositionRisk {
-    /// The result published a yield to maturity, DV01 and convexity.
-    Published {
-        /// Yield to maturity mid, as a rate (0.045 for 4.5%).
-        ytm_mid: ExactDecimal,
+    /// The result published a yield, its DV01 and its convexity.
+    Yield {
+        /// Which yield: to maturity, or to worst.
+        yield_type: QuotedYield,
+        /// The yield mid, as a rate (0.045 for 4.5%).
+        yield_mid: ExactDecimal,
         /// The spread, when the result quoted one.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         spread: Option<QuotedSpread>,
@@ -126,10 +128,26 @@ pub enum PositionRisk {
         /// Convexity in the yield, in years squared.
         convexity_mid: ExactDecimal,
     },
-    /// The result lacks any of its yield to maturity, DV01 and convexity: a floating rate
-    /// note, a callable valued on its workouts, a perpetual, or a measure the runtime does
-    /// not compute.
+    /// A floating rate note's result published its discount margin and the margin's CS01.
+    DiscountMargin {
+        /// Discount margin mid, in basis points over the frozen projection.
+        discount_margin_mid: ExactDecimal,
+        /// Loss per 100 face for a basis point up in the margin.
+        cs01_mid: ExactDecimal,
+    },
+    /// The result lacks the risk of either level: a measure the runtime does not compute,
+    /// or one the library refused.
     Unpublished {},
+}
+
+/// The yield a position's risk is in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum QuotedYield {
+    /// Yield to maturity: a bond the router values.
+    ToMaturity,
+    /// Yield to worst: a callable on its workouts or a perpetual, on its worst path.
+    ToWorst,
 }
 
 /// One version of a curve a close's results read.
@@ -154,7 +172,7 @@ pub enum PositionValue {
         clean_price_mid: ExactDecimal,
         /// Accrued interest per 100 face.
         accrued_interest: ExactDecimal,
-        /// The yield risk the result published.
+        /// The risk the result published.
         risk: PositionRisk,
     },
     /// Not valued.
