@@ -34814,7 +34814,7 @@
         },
         {
           "path": "crates/convex/src/library/risk.rs",
-          "text": "fn joint_zero_sensitivity("
+          "text": "fn admit(&self, key: &q::QuoteRiskKey) -> LibraryResult<KeyMove> {"
         }
       ],
       "certified": false,

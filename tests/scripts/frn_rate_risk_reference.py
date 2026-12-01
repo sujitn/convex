@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Independent reference for a floating rate note's price and quote risk at a margin.
 
-Writes tests/fixtures/library/frn-rate-risk.json: `price_with_quote_risk` and `quote_risk`
-requests for two fictional two-year quarterly notes, one compounding an overnight rate in
+Writes tests/fixtures/library/frn-rate-risk.json: `price_with_quote_risk`, `quote_risk` and
+calibration-graph `product_risk` requests for two fictional two-year quarterly notes, one compounding an overnight rate in
 arrears (two-day lookback, paid two business days late), one paying a term rate fixed two
 business days before each period. Python Decimal at 60 digits; it imports only the
 calendar helpers of floating_workout_reference.py, nothing from the library. `--check`
@@ -20,7 +20,6 @@ Both are half the change in the price per 100 face, for a position of 100 face.
 """
 
 import argparse
-import copy
 import json
 import pathlib
 import sys
@@ -121,22 +120,20 @@ def cash(note, z_projection):
     return flows, accrued
 
 
-def dirty(note, shift=D(0), margin=MARGIN):
-    """Dirty price per 100 face with both curves' zeros moved by `shift`."""
-    flows, _ = cash(note, Z_PROJECTION + shift)
-    z = Z_DISCOUNT + shift + margin
+def dirty(flows, z):
+    """Dirty price per 100 face of `flows` discounted to settlement at the rate `z`."""
     pv = sum((amount * (-z * floating.fraction(SETTLEMENT, pay, "Act365Fixed")).exp() for pay, amount in flows), D(0))
     return pv / FACE * 100
 
 
 def expected(note):
-    price = dirty(note)
-    _, accrued = cash(note, Z_PROJECTION)
+    flows, accrued = cash(note, Z_PROJECTION)
+    price = dirty(flows, Z_DISCOUNT + MARGIN)
     accrued = accrued / FACE * 100
     half = lambda f, h: (f(h) - f(-h)) / 2 * (BUMP / h)
-    margin = lambda h: dirty(note, margin=MARGIN + h)
-    curves = lambda h: dirty(note, shift=h)
-    next_payment = min(pay for pay, _ in cash(note, Z_PROJECTION)[0])
+    margin = lambda h: dirty(flows, Z_DISCOUNT + MARGIN + h)
+    curves = lambda h: dirty(cash(note, Z_PROJECTION + h)[0], Z_DISCOUNT + h + MARGIN)
+    next_payment = min(pay for pay, _ in flows)
     return dict(
         dirty_per100=str(price), accrued_per100=str(accrued), clean_per100=str(price - accrued),
         cs01=str(half(margin, BUMP)), cs01_half=str(half(margin, BUMP / 2)),
@@ -231,17 +228,30 @@ def request(note, representation, action, projection=PROJECTION):
     return dict(schema_version=1, inputs=resources, operation=operation)
 
 
-def risk_action(kind, keys, method=None):
-    action = dict(kind=kind, method=method or dict(kind="discount_spread", curve=DISCOUNT, role=dict(kind="collateral"),
-                                                   decimal_spread=float(MARGIN)),
-                  position=dict(quantity="100", reference_quantity=str(FACE), quantity_unit="notional", currency="USD"),
-                  snapshot_id=SNAPSHOT,
-                  settings=dict(bump=float(BUMP), stability=dict(absolute=1e-6, relative=1e-4), policy_version=1))
-    if kind == "quote_risk":
-        action["key"] = keys
-    else:
-        action["keys"] = keys
-    return action
+MARGIN_METHOD = dict(kind="discount_spread", curve=DISCOUNT, role=dict(kind="collateral"), decimal_spread=float(MARGIN))
+
+
+def risk_action(kind, **fields):
+    """A risk action for 100 face, a basis point either side and half that."""
+    return dict(kind=kind, position=dict(quantity="100", reference_quantity=str(FACE), quantity_unit="notional",
+                                         currency="USD"),
+                snapshot_id=SNAPSHOT,
+                settings=dict(bump=float(BUMP), stability=dict(absolute=1e-6, relative=1e-4), policy_version=1),
+                **fields)
+
+
+def graph_request(note):
+    """The joint zero risk through the calibration graph over the supplied curves."""
+    body = request(note, "discount_factors", None)
+    bond = body["operation"]
+    product = dict(kind="bond", bond=bond["bond"], context=bond["context"], projection=bond["projection"],
+                   method=MARGIN_METHOD)
+    original = json.loads((ROOT / "tests/fixtures/library/cases.json").read_bytes())["cases"]
+    controls = next(c["request"]["operation"]["controls"] for c in original if c["id"] == "curve.fit.dated")
+    body["operation"] = dict(kind="calibration",
+                             input=dict(rates=[], credit=[], cash=[], rate_context=None, controls=controls),
+                             action=risk_action("product_risk", product=product, key=joint_key()))
+    return body
 
 
 NOTES = [dict(id="FRN.ARREARS", kind="overnight", index="USD.SUPPLIED.ON", delay=2),
@@ -251,39 +261,39 @@ NOTES = [dict(id="FRN.ARREARS", kind="overnight", index="USD.SUPPLIED.ON", delay
 def corpus():
     cases = []
 
-    def add(identity, body, reference=None, error=None, field=None):
-        if error:
-            reference = dict(field=field)
+    def add(identity, body, reference, error=None):
         cases.append(dict(id="frn_rate_risk." + identity, request=body, expected=reference, expected_error=error))
+
+    def refuse(identity, body, field):
+        add("refused." + identity, body, dict(field=field), "invalid_input")
 
     for note in NOTES:
         reference = expected(note)
         name = note["kind"]
         both = [margin_key(note), joint_key()]
         for representation in ("discount_factors", "zero_rates"):
-            add(f"{name}.{representation}", request(note, representation, risk_action("price_with_quote_risk", both)),
-                reference)
-        add(f"{name}.joint_only", request(note, "discount_factors", risk_action("quote_risk", joint_key())), reference)
+            add(f"{name}.{representation}", request(note, representation, risk_action(
+                "price_with_quote_risk", method=MARGIN_METHOD, keys=both)), reference)
+        add(f"{name}.joint_only", request(note, "discount_factors", risk_action(
+            "quote_risk", method=MARGIN_METHOD, key=joint_key())), reference)
+        add(f"{name}.graph", graph_request(note), reference)
     arrears = NOTES[0]
-    keys = lambda *k: risk_action("price_with_quote_risk", list(k))
-    wrong = dict(DISCOUNT, version="r2")
-    add("refused.other_discount_revision", request(arrears, "discount_factors", keys(joint_key(discount=wrong))),
-        error="invalid_input", field="joint zero risk")
-    add("refused.swapped_curves", request(arrears, "discount_factors",
-                                          keys(joint_key(discount=PROJECTION, projection=DISCOUNT))),
-        error="invalid_input", field="joint zero risk")
-    add("refused.yield_method", request(arrears, "discount_factors", risk_action(
-        "quote_risk", joint_key(), dict(kind="yield", decimal_rate=0.05,
-                                        convention=dict(compounding="Quarterly", day_count="Act360")))),
-        error="invalid_input", field="joint zero risk")
-    add("refused.no_keys", request(arrears, "discount_factors", keys()), error="invalid_input", field="keys")
-    add("refused.duplicate_keys", request(arrears, "discount_factors", keys(joint_key(), joint_key())),
-        error="invalid_input", field="keys")
-    fixed = request(arrears, "discount_factors", risk_action("quote_risk", joint_key()), projection=None)
+    with_keys = lambda *keys: request(arrears, "discount_factors", risk_action(
+        "price_with_quote_risk", method=MARGIN_METHOD, keys=list(keys)))
+    refuse("other_discount_revision", with_keys(joint_key(discount=dict(DISCOUNT, version="r2"))),
+           "joint zero risk")
+    refuse("swapped_curves", with_keys(joint_key(discount=PROJECTION, projection=DISCOUNT)), "joint zero risk")
+    by_yield = dict(kind="yield", decimal_rate=0.05, convention=dict(compounding="Quarterly", day_count="Act360"))
+    refuse("yield_method", request(arrears, "discount_factors", risk_action(
+        "quote_risk", method=by_yield, key=joint_key())), "joint zero risk")
+    refuse("no_keys", with_keys(), "keys")
+    refuse("duplicate_keys", with_keys(joint_key(), joint_key()), "keys")
+    fixed = request(arrears, "discount_factors", risk_action("quote_risk", method=MARGIN_METHOD, key=joint_key()),
+                    projection=None)
     fixed["operation"]["bond"]["terms"]["coupon"] = dict(kind="fixed")
     profiles = fixed["operation"]["bond"]["terms"]["profiles"]
     profiles["coupon"][0]["value"], profiles["gearing"][0]["value"] = "0.04", "0"
-    add("refused.fixed_cash", fixed, error="invalid_input", field="joint zero risk")
+    refuse("fixed_cash", fixed, "joint zero risk")
     return dict(schema_version=1, certified=False, cases=cases)
 
 

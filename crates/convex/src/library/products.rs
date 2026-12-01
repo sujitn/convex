@@ -618,6 +618,18 @@ pub(super) fn execute(
                 }
                 action => {
                     let cash = prepare_bond(bond, context, projection.as_ref(), r)?;
+                    let risk_inputs = |method, position, snapshot_id, settings| {
+                        super::risk::BondQuoteRiskInputs {
+                            cash: &cash,
+                            projection_context: context,
+                            projection: projection.as_ref(),
+                            method,
+                            position,
+                            snapshot_id,
+                            settings,
+                            resources: r,
+                        }
+                    };
                     match action {
                         BondOperation::Cashflows {} => value(cash.cashflows()),
                         BondOperation::Price { method } => value(price_bond(&cash, method, r)?),
@@ -627,34 +639,15 @@ pub(super) fn execute(
                             position,
                             snapshot_id,
                             settings,
-                        } => super::risk::BondQuoteRisk {
-                            cash: &cash,
-                            context,
-                            projection: projection.as_ref(),
-                            method,
-                            position,
-                            snapshot_id,
-                            settings,
-                            resources: r,
-                        }
-                        .quote_risk(key),
+                        } => risk_inputs(method, position, snapshot_id, settings).quote_risk(key),
                         BondOperation::PriceWithQuoteRisk {
                             method,
                             keys,
                             position,
                             snapshot_id,
                             settings,
-                        } => super::risk::BondQuoteRisk {
-                            cash: &cash,
-                            context,
-                            projection: projection.as_ref(),
-                            method,
-                            position,
-                            snapshot_id,
-                            settings,
-                            resources: r,
-                        }
-                        .price_with_quote_risk(keys),
+                        } => risk_inputs(method, position, snapshot_id, settings)
+                            .price_with_quote_risk(keys),
                         BondOperation::YieldInverse {
                             target,
                             convention,
