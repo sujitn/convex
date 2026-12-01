@@ -2,19 +2,259 @@
 use super::inputs::ResolvedInputs;
 use super::*;
 use convex_analytics::{quote_risk as q, workflow as w};
-use convex_core::contracts::SnapshotId;
+use convex_bonds::contracts::BondProjectionContext;
+use convex_core::contracts::{ModelMoney, QuoteType, SnapshotId};
 use serde::{Deserialize, Serialize};
 
-pub(super) fn bond_quote_risk(
-    cash: &w::PreparedBondCash,
-    method: &BondMethod,
-    key: &q::QuoteRiskKey,
-    position: &q::RiskPosition,
-    snapshot: &SnapshotId,
-    settings: &q::QuoteRiskSettings,
-    r: &ResolvedInputs<'_>,
-) -> LibraryResult<Value> {
-    let native_method = match method {
+/// At most this many keys in one `PriceWithQuoteRisk` request.
+const MAX_BOND_RISK_KEYS: usize = 16;
+
+/// One bond's prepared cash at its quotation, and what its quote risks share: the
+/// position, snapshot and numerical policy.
+pub(super) struct BondQuoteRiskInputs<'a> {
+    pub(super) cash: &'a w::PreparedBondCash,
+    pub(super) projection_context: &'a BondProjectionContext,
+    pub(super) projection: Option<&'a CurveKey>,
+    pub(super) method: &'a BondMethod,
+    pub(super) position: &'a q::RiskPosition,
+    pub(super) snapshot_id: &'a SnapshotId,
+    pub(super) settings: &'a q::QuoteRiskSettings,
+    pub(super) resources: &'a ResolvedInputs<'a>,
+}
+
+/// A bond's price at its quotation with its risk to each key: `present_value` in currency
+/// at the original face, unscaled by the position; the prices per 100 original face; each
+/// risk scaled by the position.
+#[derive(Serialize)]
+struct BondPriceWithQuoteRisk {
+    present_value: ModelMoney,
+    clean_per100: f64,
+    dirty_per100: f64,
+    accrued_per100: f64,
+    risks: Vec<q::QuoteSensitivity>,
+}
+
+/// What an admitted key moves.
+enum KeyMove {
+    /// The bond's own raw yield or spread, repricing the prepared cash.
+    Quotation,
+    /// Floating cash's own discount and projection curves together, at its margin.
+    JointZero {
+        discount: CurveKey,
+        projection: CurveKey,
+        decimal_spread: f64,
+    },
+}
+
+impl BondQuoteRiskInputs<'_> {
+    /// The risk to one key.
+    pub(super) fn quote_risk(&self, key: &q::QuoteRiskKey) -> LibraryResult<Value> {
+        let moved = self.admit(key)?;
+        let price = self.price()?;
+        value(self.sensitivity(key, &moved, price.present_value)?)
+    }
+
+    /// The price at the quotation and the quote risk to each key, in order; every key is
+    /// admitted before anything is priced.
+    pub(super) fn price_with_quote_risk(&self, keys: &[q::QuoteRiskKey]) -> LibraryResult<Value> {
+        if keys.is_empty() || keys.len() > MAX_BOND_RISK_KEYS {
+            return Err(LibraryError::invalid(
+                "keys",
+                "one to sixteen quote risk keys required",
+            ));
+        }
+        let mut seen = std::collections::HashSet::new();
+        if keys.iter().any(|key| !seen.insert(key)) {
+            return Err(LibraryError::invalid("keys", "duplicate quote risk key"));
+        }
+        let moves = keys
+            .iter()
+            .map(|key| self.admit(key))
+            .collect::<LibraryResult<Vec<_>>>()?;
+        let price = self.price()?;
+        let risks = keys
+            .iter()
+            .zip(&moves)
+            .map(|(key, moved)| self.sensitivity(key, moved, price.present_value))
+            .collect::<LibraryResult<Vec<_>>>()?;
+        value(BondPriceWithQuoteRisk {
+            present_value: price.present_value,
+            clean_per100: price.clean_per100,
+            dirty_per100: price.dirty_per100,
+            accrued_per100: price.accrued_per100,
+            risks,
+        })
+    }
+
+    /// The price at the quotation, once the position holds the cash's currency and
+    /// original face.
+    fn price(&self) -> LibraryResult<w::BondValue> {
+        w::ValuationInputs::Bond {
+            cash: self.cash,
+            method: native_method(self.method),
+            market: self.resources.market(),
+        }
+        .validate_position(self.position)?;
+        super::products::price_bond(self.cash, self.method, self.resources)
+    }
+
+    /// A raw decimal key in the bond's currency with curves frozen: the quotation's own
+    /// yield or Z/DM, or, at a discount margin, the joint zero rate of the floating cash's
+    /// own discount and projection curve revisions.
+    fn admit(&self, key: &q::QuoteRiskKey) -> LibraryResult<KeyMove> {
+        let definition = key.definition();
+        let factor = definition.factor.definition();
+        if factor.currency != self.cash.currency()
+            || !matches!(definition.coordinate, q::RiskCoordinate::Raw { .. })
+            || definition.response != q::RiskResponse::FrozenCurves
+            || definition.native_unit != QuoteUnit::DecimalRate
+        {
+            return Err(LibraryError::invalid(
+                "bond quote risk",
+                "actual raw decimal yield/Z-or-frozen-DM or joint zero factor and native currency required",
+            ));
+        }
+        if factor.quote_type != QuoteType::JointZeroRate {
+            let quote = match self.method {
+                BondMethod::Yield { .. } => QuoteType::Yield,
+                BondMethod::DiscountSpread { .. } => QuoteType::ZSpread,
+            };
+            if factor.quote_type != quote {
+                return Err(LibraryError::invalid(
+                    "bond quote risk",
+                    "the quotation's own yield or Z/DM factor required",
+                ));
+            }
+            return Ok(KeyMove::Quotation);
+        }
+        let BondMethod::DiscountSpread {
+            curve,
+            role: BondReferenceRole::Collateral {},
+            decimal_spread,
+        } = self.method
+        else {
+            return Err(LibraryError::invalid(
+                "joint zero risk",
+                "a discount margin over the collateral curve required",
+            ));
+        };
+        let (discount, projection) = q::joint_curve_keys(key)?;
+        // Checked here too, since cash whose coupons are all fixed never projects.
+        let is_index_projection = match (
+            self.cash.contract().terms().coupon.index_id(),
+            self.resources.curves.get(&projection),
+        ) {
+            (Some(index), Ok(curve)) => matches!(
+                &curve.recipe().role,
+                CurveRole::Projection { index_id } if index_id == index.as_str()
+            ),
+            _ => false,
+        };
+        if discount != *curve || self.projection != Some(&projection) || !is_index_projection {
+            return Err(LibraryError::invalid(
+                "joint zero risk",
+                "floating cash's own discount and index projection curve revisions required",
+            ));
+        }
+        Ok(KeyMove::JointZero {
+            discount,
+            projection,
+            decimal_spread: *decimal_spread,
+        })
+    }
+
+    /// The risk to an admitted key about the price `base` at the quotation. A joint zero
+    /// move projects the coupons not yet fixed again from the moved projection curve,
+    /// holding published fixings, and prices at the unchanged margin over the moved
+    /// discount curve.
+    fn sensitivity(
+        &self,
+        key: &q::QuoteRiskKey,
+        moved: &KeyMove,
+        base: ModelMoney,
+    ) -> LibraryResult<q::QuoteSensitivity> {
+        self.central_difference(key, base, |delta| match moved {
+            KeyMove::Quotation => {
+                let method = match self.method {
+                    BondMethod::Yield {
+                        decimal_rate,
+                        convention,
+                    } => BondMethod::Yield {
+                        decimal_rate: decimal_rate + delta,
+                        convention: *convention,
+                    },
+                    BondMethod::DiscountSpread {
+                        curve,
+                        role,
+                        decimal_spread,
+                    } => BondMethod::DiscountSpread {
+                        curve: curve.clone(),
+                        role: role.clone(),
+                        decimal_spread: decimal_spread + delta,
+                    },
+                };
+                Ok(super::products::price_bond(self.cash, &method, self.resources)?.present_value)
+            }
+            KeyMove::JointZero {
+                discount,
+                projection,
+                decimal_spread,
+            } => {
+                let curves = q::joint_zero_curves(&self.resources.curves, key, delta)?;
+                Ok(w::ValuationInputs::FloatingBond {
+                    contract: self.cash.contract(),
+                    context: self.projection_context,
+                    discount: discount.clone(),
+                    projection: Some(projection.clone()),
+                    discount_margin: *decimal_spread,
+                    market: w::SuppliedMarket {
+                        curves: &curves,
+                        ..self.resources.market()
+                    },
+                }
+                .monetary_value()?)
+            }
+        })
+    }
+
+    /// The central difference of `price` about `base`, checked against the half step; a
+    /// failed price keeps its own error.
+    fn central_difference(
+        &self,
+        key: &q::QuoteRiskKey,
+        base: ModelMoney,
+        mut price: impl FnMut(f64) -> LibraryResult<ModelMoney>,
+    ) -> LibraryResult<q::QuoteSensitivity> {
+        let mut failure = None;
+        let result = q::reference_quote_sensitivity(
+            key.clone(),
+            self.position.clone(),
+            self.snapshot_id.clone(),
+            self.settings.clone(),
+            |delta| {
+                if delta == 0.0 {
+                    return Ok(base);
+                }
+                price(delta).map_err(|e| {
+                    let reason = e.to_string();
+                    failure = Some(e);
+                    q::QuoteRiskError::Invalid {
+                        field: "original bond price".into(),
+                        reason,
+                    }
+                })
+            },
+        );
+        if let Some(error) = failure {
+            return Err(error);
+        }
+        Ok(result?)
+    }
+}
+
+/// The analytics method a library quotation names.
+fn native_method(method: &BondMethod) -> w::BondPriceMethod {
+    match method {
         BondMethod::Yield {
             decimal_rate,
             convention,
@@ -31,70 +271,7 @@ pub(super) fn bond_quote_risk(
             role: role.native(),
             decimal_spread: *decimal_spread,
         },
-    };
-    w::ValuationInputs::Bond {
-        cash,
-        method: native_method,
-        market: r.market(),
     }
-    .validate_position(position)?;
-    let definition = key.definition();
-    let quote = match method {
-        BondMethod::Yield { .. } => convex_core::contracts::QuoteType::Yield,
-        BondMethod::DiscountSpread { .. } => convex_core::contracts::QuoteType::ZSpread,
-    };
-    if definition.factor.definition().quote_type != quote
-        || definition.factor.definition().currency != cash.currency()
-        || !matches!(definition.coordinate, q::RiskCoordinate::Raw { .. })
-        || definition.response != q::RiskResponse::FrozenCurves
-        || definition.native_unit != QuoteUnit::DecimalRate
-    {
-        return Err(LibraryError::invalid(
-            "bond quote risk",
-            "actual raw decimal yield/Z-or-frozen-DM factor and native currency required",
-        ));
-    }
-    let mut failure = None;
-    let result = q::reference_quote_sensitivity(
-        key.clone(),
-        position.clone(),
-        snapshot.clone(),
-        settings.clone(),
-        |delta| {
-            let changed = match method {
-                BondMethod::Yield {
-                    decimal_rate,
-                    convention,
-                } => BondMethod::Yield {
-                    decimal_rate: decimal_rate + delta,
-                    convention: *convention,
-                },
-                BondMethod::DiscountSpread {
-                    curve,
-                    role,
-                    decimal_spread,
-                } => BondMethod::DiscountSpread {
-                    curve: curve.clone(),
-                    role: role.clone(),
-                    decimal_spread: decimal_spread + delta,
-                },
-            };
-            super::products::price_bond(cash, &changed, r)
-                .map(|v| v.present_value)
-                .map_err(|e| {
-                    let reason = e.to_string();
-                    failure = Some(e);
-                    q::QuoteRiskError::Invalid {
-                        field: "original bond price".into(),
-                        reason,
-                    }
-                })
-        },
-    );
-    if let Some(error) = failure {
-        return Err(error);
-    }
-    value(result?)
 }
 
 /// Full product data for original graph revaluation. Model-specific optional
@@ -185,27 +362,9 @@ pub(super) fn with_product<T>(
                 convex_bonds::contracts::BondCoupon::Fixed => {
                     let cash =
                         super::products::prepare_bond(bond, context, projection.as_ref(), r)?;
-                    let method = match method {
-                        BondMethod::Yield {
-                            decimal_rate,
-                            convention,
-                        } => w::BondPriceMethod::Yield {
-                            decimal_rate: *decimal_rate,
-                            convention: *convention,
-                        },
-                        BondMethod::DiscountSpread {
-                            curve,
-                            role,
-                            decimal_spread,
-                        } => w::BondPriceMethod::DiscountSpread {
-                            curve: curve.clone(),
-                            role: role.native(),
-                            decimal_spread: *decimal_spread,
-                        },
-                    };
                     f(&w::ValuationInputs::Bond {
                         cash: &cash,
-                        method,
+                        method: native_method(method),
                         market: r.market(),
                     })
                 }

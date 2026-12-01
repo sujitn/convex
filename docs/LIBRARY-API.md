@@ -130,7 +130,7 @@ own error envelope. Those errors can occur before the request is decoded.
 | `parametric_fit` | Nelson–Siegel/Svensson continuous-zero observations, full initial parameters, bounds, objective, rank and work controls, and every residual; no sampled-grid or product-price substitute |
 | `curve_time`, `rate_conversion` | Bounded date/tenor inverse with explicit rounding, and discount/rate/compounding conversions over dates and a day count, or over a year fraction you pass in |
 | `calibration` | Full rate/CDS/cash graph build, product price, quote scenario, stable quote risk and calculated bucket reconciliation; keeps the helpers and history |
-| `bond` | Construction, requirements, full entitled cash, fixed and floating model PV, dated fixed-cash yield or spread/DM inverse, guarded raw quote risk |
+| `bond` | Construction, requirements, full entitled cash, fixed and floating model PV, dated fixed-cash yield or spread/DM inverse, guarded raw quote risk, a floating note's rate risk at its margin, and the price with its quote risk in one request |
 | `swap`, `basis_swap` | Full IRS/OIS or two-floating-leg basis construction, requirements, projected cash and signed valuation |
 | `cds`, `credit_risk` | Full single-name pricing and conversion, calibrated scenarios, signed quote and recovery risk, and pending or supplied JTD |
 | `helper`, `repo_forward` | Helper descriptions and builds where supported, complete rate/CDS/cash helper repricing against the curves you pass in, cash quote conversions, the basis-bond model and all dated repo cash horizons |
@@ -163,6 +163,30 @@ use a contractual fixed-cash yield. Raw futures quote sensitivity is distinct
 from remaining-rate risk and posted variation margin. OAS risk must pass the
 price and duration/convexity refinement at both h and h/2. Price convergence
 alone is not enough.
+
+A bond's `quote_risk` takes its own raw yield, Z-spread or discount-margin key.
+Floating cash at a discount margin over its collateral curve also takes the
+joint zero rate of its own discount and projection curves (`curve_pair` target,
+`joint_zero_rate`, raw coordinate `joint_zero`). Each move shifts both curves'
+continuous zeros together, projects every rate not yet published again from the
+moved projection curve, holds published fixings, and prices at the unchanged
+margin. A projection curve that is the zero-basis overnight view of the discount
+curve is rebuilt over the moved discount curve. The result's `value` is the
+signed change in currency for a basis point up, negative for a long note, so the
+note's rate DV01 is `-value`; the margin's risk stays separate. A key naming other
+curve revisions or a projection curve for another index, a yield quotation, a
+government reference and cash with no projection curve are refused.
+
+`price_with_quote_risk` takes the same `method`, `position`, `snapshot_id` and
+`settings` with one to sixteen distinct `keys`. It prepares the cash once and
+returns the price at the quotation, without the cash's lineage, and `risks`, one
+sensitivity per key in order, each as `quote_risk` returns it and scaled by the
+position. `present_value` is in currency at the original face, unscaled by the
+position; `clean_per100`, `dirty_per100` and `accrued_per100` are per 100
+original face. A margin's own
+key reprices the prepared cash; a joint zero key projects again on each of its
+four moves. `frn_rate_risk.*` in `tests/fixtures/library/frn-rate-risk.json`
+shows the shapes, checked against `tests/scripts/frn_rate_risk_reference.py`.
 
 ## Dated transformations and bucket reconciliation
 

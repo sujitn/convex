@@ -2,7 +2,7 @@
 use super::*;
 use crate::{cash_quotation as invoice, quote_risk::RiskPosition};
 use convex_bonds::contracts::{
-    BondCoupon, BondProjection, BondProjectionContext, BondProjectionPolicy, BondTerms,
+    BondProjection, BondProjectionContext, BondProjectionPolicy, BondTerms,
     PreparedFloatingWorkout, WorkoutExercise,
 };
 use convex_core::contracts::ModelMoney;
@@ -145,15 +145,11 @@ fn prepare<'a>(input: &FloatingWorkoutInputs<'a>) -> invoice::CashQuotationResul
         )
         .into());
     }
-    let index = match &w.contract.terms().coupon {
-        BondCoupon::Term(t) => &t.index_id,
-        BondCoupon::Overnight(t) => &t.index_id,
-        BondCoupon::Fixed => {
-            return Err(WorkflowError::NotApplicable(
-                "floating workout requires actual term or overnight cash",
-            )
-            .into())
-        }
+    let Some(index) = w.contract.terms().coupon.index_id() else {
+        return Err(WorkflowError::NotApplicable(
+            "floating workout requires actual term or overnight cash",
+        )
+        .into());
     };
     let projection = input
         .market
