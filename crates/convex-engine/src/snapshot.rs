@@ -1842,9 +1842,9 @@ fn floating_measures(
             snapshot.content().known_at,
             &snapshot.content().fixings,
             quote,
-            spec.measures
-                .iter()
-                .any(|measure| matches!(measure.as_str(), "cs01_mid" | "spread_duration_mid")),
+            &crate::floating_valuation::requested_risks(
+                spec.measures.iter().map(|measure| measure.as_str()),
+            ),
         )
     });
     let finite = |value: f64| {
@@ -1873,6 +1873,16 @@ fn floating_measures(
             // The CS01 times 10,000 over the dirty price: years.
             "spread_duration_mid" => MeasureValue::ModelYears(ModelYears::new(finite(
                 valued.margin_cs01.clone()? * 1e4 / valued.dirty,
+            )?)),
+            // A basis point up in the discount and projection continuous zeros together, at
+            // the margin, with every rate not yet published projected again: the note has no
+            // yield, so its DV01 is its curves'.
+            "dv01_mid" => {
+                MeasureValue::ModelPrice(ModelPricePer100::new(finite(valued.rate_dv01.clone()?)?))
+            }
+            // The DV01 times 10,000 over the dirty price: years.
+            "effective_duration_mid" => MeasureValue::ModelYears(ModelYears::new(finite(
+                valued.rate_dv01.clone()? * 1e4 / valued.dirty,
             )?)),
             _ => {
                 return Err(failure(

@@ -799,6 +799,7 @@ fn risk_measures_publish_the_router_quote_in_explicit_units() {
         envelope.errors()
     );
     assert_eq!(envelope.results().len(), RUNTIME_MEASURES.len());
+    assert_dv01_is_duration_times_dirty(envelope);
     // The oracle is the router itself, on the inputs the valuator reads from the snapshot.
     let content = snapshot.content();
     let curve = || Some(convex_engine::BuiltCurve::from_snapshot(&content.curves[0]).unwrap());
@@ -951,6 +952,22 @@ fn a_snapshot_built_once_values_as_a_build_per_valuation_does() {
     assert_eq!(shared, separate);
 }
 
+/// A yield-priced bond's DV01 is its modified duration times its dirty price over 10,000,
+/// so a book's DV01 over its net value is its value-weighted modified duration.
+fn assert_dv01_is_duration_times_dirty(envelope: &ResultEnvelope) {
+    let model = |name: &str| match &envelope.results()[&MeasureId::new(name).unwrap()].value {
+        MeasureValue::ModelPrice(v) => v.value().get(),
+        MeasureValue::ModelYears(v) => v.value().get(),
+        other => panic!("{name}: {other:?}"),
+    };
+    let duration = model("modified_duration_mid");
+    let implied = model("dv01_mid") * 1e4 / model("dirty_price_mid");
+    assert!(
+        (implied - duration).abs() <= duration * 1e-12,
+        "{implied} vs {duration}"
+    );
+}
+
 #[test]
 fn a_zero_prices_its_yield_measures_and_keeps_the_router_reason_for_curve_measures() {
     // An unadjusted zero; its calendar/convention resources are rebuilt from its own terms.
@@ -1006,6 +1023,7 @@ fn a_zero_prices_its_yield_measures_and_keeps_the_router_reason_for_curve_measur
             envelope.errors()
         );
     }
+    assert_dv01_is_duration_times_dirty(&envelope);
     // Every spread and curve-risk measure carries the router's own code, never a generic one.
     assert_eq!(
         envelope.results().len() + envelope.errors().len(),

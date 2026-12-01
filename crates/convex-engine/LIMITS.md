@@ -42,13 +42,17 @@ Validation refuses anything else with a fixed reason, and infers no default.
 | `dv01` | | `dv01_mid × face / 100`, summed | book currency per bp |
 | `cs01` | | `cs01_mid × face / 100`, summed | book currency per bp |
 | `key_rate_dv01` | `tenor` (dated) | `value × key-rate duration / 10,000`, summed | book currency per bp |
-| `modified_duration` | | `Σ value × duration / net value` | years |
+| `modified_duration` | | the `dv01` above × 10,000 / net value | years |
 | `group_market_value` | `by`, `group` | a group's net value | book currency |
 | `group_share` | `by`, `group` | a group's net value over gross value | fraction |
 
 Market values are admitted by the same rule as analytics by book
-(`portfolio_analytics::admit_quote`). So `market_value`, `dv01` and `modified_duration`
-equal what `POST /api/v1/portfolio/analytics` returns for the same book. Groups are by
+(`portfolio_analytics::admit_quote`). So `market_value` and `dv01` equal what
+`POST /api/v1/portfolio/analytics` returns for the same book. A yield-priced bond's DV01
+is its modified duration times its dirty price over 10,000, so on a book the analyzer
+admits, `modified_duration` is its value-weighted modified duration to rounding. A
+floating rate note has no yield and no modified duration; its DV01 is its curves', so a
+book holding notes has a duration too, which the analyzer refuses. Groups are by
 issuer, country of risk or sector, taken from the priced bond's terms, or by rating, taken
 from the position (the only rating the server holds). The analyzer's existing breakdowns
 by supplied labels are unchanged.

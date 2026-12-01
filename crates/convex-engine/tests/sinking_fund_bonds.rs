@@ -123,6 +123,16 @@ fn a_price_per_current_face_is_valued_on_the_sinking_cash() {
         assert!(accrued.abs() < Decimal::new(1, 12), "{case}: {accrued}");
         let ytm = quote.ytm_mid.unwrap() - decimal(&case["ytm_mid"]);
         assert!(ytm.abs() < Decimal::new(1, 10), "{case}: {ytm}");
+        // Per 100 original face, its DV01 is its modified duration times its dirty price
+        // over 10,000, so a book's DV01 over its net value is its value-weighted modified
+        // duration.
+        let dirty = quote.clean_price_mid.unwrap() + quote.accrued_interest.unwrap();
+        let implied = quote.dv01.unwrap() * Decimal::from(10_000) / dirty;
+        let duration = quote.modified_duration.unwrap();
+        assert!(
+            (implied - duration).abs() <= duration * Decimal::new(1, 12),
+            "{case}: {implied} vs {duration}"
+        );
     }
 }
 

@@ -24,7 +24,8 @@ use rust_decimal::Decimal;
 use std::str::FromStr;
 
 /// Version 2 of BOND-001 is the note; configuration version 2 names the projection curve.
-/// The plan requests every router measure and the discount margin, over stored recipes.
+/// The plan requests every router measure and the discount margin, over stored recipes
+/// linear in continuous zeros.
 async fn frn_setup(fixings: Vec<PublishedFixing>, projection_role: bool) -> Setup {
     frn_setup_from(setup().await, fixings, projection_role).await
 }
@@ -65,8 +66,8 @@ async fn frn_setup_from(
     plan.assembly.configuration.version = fixture::version(2);
     plan.assembly.curves.clear();
     plan.assembly.curve_recipes = vec![
-        recipes::record(recipes::recipe()),
-        recipes::record(products::projection(recipes::recipe())),
+        recipes::record(recipes::linear_zero_recipe()),
+        recipes::record(products::projection(recipes::linear_zero_recipe())),
     ];
     plan.assembly
         .required_curves
@@ -112,7 +113,10 @@ async fn margin_setup(margin: Decimal) -> Setup {
 /// A started captured runtime over `setup`'s plan, with its discount and projection
 /// recipes stored and configuration version 2 activated.
 async fn request_runtime(setup: &Setup) -> std::sync::Arc<convex_engine::PricingEngine> {
-    let recipes = [recipes::recipe(), products::projection(recipes::recipe())];
+    let recipes = [
+        recipes::linear_zero_recipe(),
+        products::projection(recipes::linear_zero_recipe()),
+    ];
     configuration::request_runtime(setup, recipes.map(recipes::record).to_vec()).await
 }
 
@@ -167,6 +171,15 @@ async fn a_stored_sofr_note_publishes_its_discount_margin_from_derived_fixings()
     ));
     assert!(model("discount_margin_mid").is_finite());
     assert!(model("accrued_interest") > 0.0);
+    // Its rate risk, from both curves moved together, and that over the dirty price. It
+    // compounds in arrears, so the projected growth to each payment nearly offsets its
+    // discounting: what is left is far smaller than the margin's CS01, and below par a
+    // basis point up in both curves shrinks the annuity of a margin above the spread.
+    let dv01 = model("dv01_mid");
+    assert!(dv01.abs() < model("cs01_mid") / 10.0, "{dv01}");
+    assert!(
+        (model("effective_duration_mid") - dv01 * 1e4 / model("dirty_price_mid")).abs() < 1e-12
+    );
     // The solve reprices the observed clean mid to its 1e-9 price tolerance.
     assert!((model("dirty_price_mid") - 99.25 - model("accrued_interest")).abs() < 1e-8);
     // The snapshot holds exactly the due observations, from the current period's
@@ -222,6 +235,37 @@ async fn a_stored_sofr_note_publishes_its_discount_margin_from_derived_fixings()
         .input_versions
         .iter()
         .any(|v| v.kind.as_str() == "rate_index" && v.id.as_str() == "usd-sofr"));
+}
+
+/// On curves the library's joint move does not shift, flat forwards here, a note's rate
+/// risk fails with the library's reason and every other measure publishes.
+#[tokio::test]
+async fn a_note_on_curves_the_joint_move_refuses_publishes_all_but_its_rate_risk() {
+    let mut setup = frn_setup(published(), true).await;
+    setup.plan.assembly.curve_recipes = vec![
+        recipes::record(recipes::recipe()),
+        recipes::record(products::projection(recipes::recipe())),
+    ];
+    let outcome = run(&setup).await;
+    let result = &outcome[0].result;
+    assert_eq!(result.status(), ResultStatus::Partial);
+    let failed: Vec<_> = result
+        .errors()
+        .iter()
+        .map(|error| {
+            assert_eq!(error.code(), ErrorCode::UnsupportedConvention, "{error:?}");
+            assert!(error.message().contains("interpolation"), "{error:?}");
+            error.field().unwrap()
+        })
+        .collect();
+    assert_eq!(failed, ["dv01_mid", "effective_duration_mid"]);
+    let published: Vec<_> = result.results().keys().map(|m| m.as_str()).collect();
+    let mut expected: Vec<_> = FLOATING_MEASURES
+        .into_iter()
+        .filter(|m| !failed.contains(m))
+        .collect();
+    expected.sort_unstable();
+    assert_eq!(published, expected);
 }
 
 #[tokio::test]

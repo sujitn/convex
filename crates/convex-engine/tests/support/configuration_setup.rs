@@ -102,6 +102,16 @@ pub fn measure(result: &ResultEnvelope, name: &str) -> f64 {
         other => panic!("{name}: {other:?}"),
     }
 }
+/// A yield-priced bond's DV01 is its modified duration times its dirty price over 10,000,
+/// so a book's DV01 over its net value is its value-weighted modified duration.
+pub fn assert_dv01_is_duration_times_dirty(result: &ResultEnvelope) {
+    let duration = measure(result, "modified_duration_mid");
+    let implied = measure(result, "dv01_mid") * 1e4 / measure(result, "dirty_price_mid");
+    assert!(
+        (implied - duration).abs() <= duration * 1e-12,
+        "{implied} vs {duration}"
+    );
+}
 /// Stage `config` in a fixture document and activate it, as an operator approves a
 /// configuration, so request-time pricing resolves it.
 pub async fn activate_pricing(setup: &Setup, config: &convex_ports::storage::BondPricingConfig) {

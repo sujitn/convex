@@ -1580,7 +1580,7 @@ mod tests {
                 gross_market_value: RiskMeasure::Known { value: finest },
                 dv01: unknown("dv01_mid"),
                 cs01: unknown("cs01_mid"),
-                modified_duration: unknown("modified_duration_mid"),
+                modified_duration: unknown("dv01_mid"),
                 key_rate_dv01: convex_engine::pricing_router::runtime_key_rate_tenors()
                     .into_iter()
                     .map(|tenor| KeyRateDv01 {

@@ -189,7 +189,7 @@ const BOOK_COLUMNS: Column[] = [
   { heading: 'Market value', isNumeric: true },
   { heading: 'DV01', isNumeric: true },
   { heading: 'CS01', isNumeric: true },
-  { heading: 'Mod dur', isNumeric: true },
+  { heading: 'Duration', isNumeric: true, title: 'DV01 × 10,000 / net market value, in years' },
   { heading: 'P&L since close', isNumeric: true },
   { heading: 'Close' },
   { heading: 'Limits' },

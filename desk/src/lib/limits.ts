@@ -107,7 +107,7 @@ export function measureLabel(measure: LimitMeasure): string {
     case 'cs01':
       return 'CS01'
     case 'modified_duration':
-      return 'Modified duration'
+      return 'Duration'
     case 'key_rate_dv01':
       return `Key-rate DV01 ${measure.tenor}`
     case 'group_market_value':

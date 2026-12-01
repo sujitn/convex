@@ -321,11 +321,29 @@ observed clean mid, discounted on the configuration's collateral discount curve.
 | `discount_margin_mid` | Finite model basis points over the frozen projection |
 | `cs01_mid` | Finite model loss per 100 for a basis point up in the margin, holding the projection: the library's `QuoteRisk` at the margin, a central 1bp difference checked against the half step |
 | `spread_duration_mid` | Finite model years: the CS01 times 10,000 over the dirty price |
+| `dv01_mid` | Finite model loss per 100 for a basis point up in the discount and projection continuous zeros together, at the unchanged margin, with every rate not yet published projected again and published fixings held: the library's joint zero key, a central 1bp difference checked against the half step |
+| `effective_duration_mid` | Finite model years: the DV01 times 10,000 over the dirty price |
 
-The margin's risk is a second library call on the same inputs. It is the note's credit
-risk, as a Z-spread's CS01 is a fixed bond's; the note publishes no DV01, which would need
-its curves shifted at a constant margin. When the library refuses the risk, those two
-measures fail and the prices still publish.
+The margin's CS01 is the note's credit risk, as a Z-spread's CS01 is a fixed bond's. A
+note has no yield, so its DV01 is its curves': it is not the loss for a basis point of a
+quoted yield, as a fixed bond's is. A note compounding in arrears carries little of it,
+of either sign, since the projected growth to each payment nearly offsets its
+discounting.
+
+The library moves both curves on their own node grids, so the DV01 needs curves it can
+rebuild there: nodes in continuous zeros or discount factors, interpolated linearly,
+log-linearly on discount factors or by cubic spline, with no, flat or linear
+extrapolation, as the demo's are. A projection curve that is the zero-basis overnight
+view of the discount curve is rebuilt over the moved one. Flat-forward, piecewise-constant
+and monotone-convex curves are refused, and so are other derived views: the two rate
+measures then fail with the library's reason, and every other measure publishes.
+
+Each risk is computed only when the plan asks for one of its measures. Valued from a
+margin, the price and every risk asked for are one library request
+(`price_with_quote_risk`); from a price, the margin is solved first, then one more
+request gives the risks at it. When the library refuses that request, the price is taken
+on its own and each risk alone, so a refused risk fails only its own two measures and the
+prices still publish.
 
 The inputs are exactly the pinned ones:
 - **Terms:** the bullet schedule of the stored bond, with an overnight or term coupon

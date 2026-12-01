@@ -66,9 +66,10 @@ a port already in use. Each process logs to the work directory's `logs/`.
   close and the server settle on the same date, so carry is zero until a roll. The curves
   move with Treasury yields, so a Treasury's P&L is mostly rates and a credit bond's
   splits between rates and spread. The high
-  yield book has no DV01 or CS01: its callables and perpetuals are valued to their
-  workouts, and its floaters by margin, which publish no curve risk, so their P&L is all
-  residual.
+  yield book has no CS01: its callables and perpetuals are valued on their yield to
+  worst, with no curve. The floaters in `BOOK-FLOW` are valued by margin: their DV01 is
+  their curves' and counts in the book's DV01 and duration, and their P&L is spread by
+  their margin, with the curves' effect in the residual.
 
 ## Not covered
 
