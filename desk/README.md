@@ -89,7 +89,8 @@ server publishes it, from its `desk_ui_dir` setting, at `/desk`.
   by id, when the identity may list books; otherwise the books typed, kept in the URL
   (`/desk/books?books=BOOK-IG,BOOK-HY`).
 - **Rows.** One a book, from its latest summary on the stream: its currency, market
-  value, DV01, CS01 and modified duration, each in the book's currency or `unknown`
+  value, DV01, CS01 and duration (the DV01 times 10,000 over the net value), each in the
+  book's currency or `unknown`
   (hover for why); its P&L since its close (`*` when positions without P&L are left
   out; hover for the entitled cash) and the close's date; how many limits are in each
   status, the worst first; and how long ago it was evaluated, on the server's clock. A

@@ -727,9 +727,12 @@ by its own model, `convex-floating-dm-v1`, in Live and at request time.
 - It publishes `clean_price_mid`, `dirty_price_mid`, `accrued_interest` and
   `discount_margin_mid`, which is the margin as quoted, and the margin's `cs01_mid` and
   `spread_duration_mid` (loss per 100 for a basis point up in the margin, holding the
-  projection, and that times 10,000 over the dirty price, in years). It publishes no DV01,
-  so a book's DV01 limit on it reads `unknown` and its CS01 limit reads it. It reads the
-  discount and projection curves and the note's fixings, as from a price.
+  projection, and that times 10,000 over the dirty price, in years). Its `dv01_mid` is
+  its curves': the loss per 100 for a basis point up in its discount and projection
+  continuous zeros together, at the margin, with every rate not yet published projected
+  again; `effective_duration_mid` is that times 10,000 over the dirty price. A book's
+  DV01, CS01 and duration limits read them. It reads the discount and projection curves
+  and the note's fixings, as from a price.
 - A margin is from -2,000 to 5,000 basis points, inside the margin solver's domain, so
   the price at any margin solves back to it.
 - `GET /api/v1/quotes/:id` takes `level` (basis points of margin) or `market_price`. Its
@@ -1482,8 +1485,9 @@ including one reached through an identifier (D91; see [access](ACCESS.md)).
 
 Each evaluation of a watched book also gives its summary, the `book_summary` message on
 the [`book` topic](#websocket-streaming), from the same results:
-- `risk`: `market_value`, `gross_market_value`, `dv01`, `cs01`, `modified_duration` and
-  `key_rate_dv01` at each tenor a position's result carries, each as a limit on it reports
+- `risk`: `market_value`, `gross_market_value`, `dv01`, `cs01`, `modified_duration` (the
+  DV01 times 10,000 over the net value) and `key_rate_dv01` at each tenor a position's
+  result carries, each as a limit on it reports
   its value (`{"status":"known","value":…}`), or why it is not known, with the reason a
   limit on it would give (`{"status":"unknown","reason":…}`). A book whose market values
   are not admitted has `{"status":"unknown","reason":…}` for the whole of `risk`.

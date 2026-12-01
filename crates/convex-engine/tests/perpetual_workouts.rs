@@ -131,6 +131,7 @@ async fn a_perpetual_quoted_by_price_publishes_its_yield_to_worst_with_no_option
         (model(&result, "dirty_price_mid") - 92.5 - model(&result, "accrued_interest")).abs()
             < 1e-12
     );
+    configuration::assert_dv01_is_duration_times_dirty(&result);
     // Below par the worst is the perpetuity: above its 6.5% coupon, below every call's.
     let ytw = model(&result, "ytw_mid");
     assert!((0.065..0.075).contains(&ytw), "{ytw}");

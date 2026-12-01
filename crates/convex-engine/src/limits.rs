@@ -3,12 +3,14 @@
 //! [`evaluate_limits`] is a pure function of one book's positions, each position's
 //! accepted runtime result read as an analyzer quote, the priced bond's classifications,
 //! the book's limit set and the time of the evaluation, which decides whether a temporary
-//! excess applies. It reads no clock, store or runtime. Each aggregate is
-//! computed once per evaluation, however many limits read it.
+//! excess applies. It reads no clock, store or runtime. Each sum over the
+//! positions is computed once per evaluation, however many limits read it.
 //!
 //! Market values are admitted exactly as analytics by book admit them
-//! (`portfolio_analytics::admit_quote`), so a limit on net market value, DV01 or modified
-//! duration reads the number `POST /api/v1/portfolio/analytics` returns for the same book.
+//! (`portfolio_analytics::admit_quote`), so a limit on net market value or DV01 reads the
+//! number `POST /api/v1/portfolio/analytics` returns for the same book. A limit on modified
+//! duration reads the book's DV01 times 10,000 over its net value: on a book the analyzer
+//! admits, its duration to rounding.
 //! Every status is decided on exact state: a value exactly at a bound is within it, and a
 //! ratio is compared as `numerator` against `bound × denominator`. Only the reported value
 //! and utilisation are rounded.
@@ -461,23 +463,19 @@ fn key_rate_dv01(market: &Market<'_>, tenor: &FactorTenor) -> Judged<Exact> {
     Ok(Exact::whole(sum))
 }
 
-/// Modified duration weighted by net market value, as the analyzer weights it.
-fn modified_duration(market: &Market<'_>) -> Judged<Exact> {
-    not_computed("modified_duration_mid".to_owned(), &market.rows, |r| {
-        r.quote.modified_duration.is_none()
-    })?;
+/// The book's DV01 times 10,000 over its net market value. A yield-priced bond's DV01 is
+/// its modified duration times its dirty price over 10,000, so for a book of them this is
+/// their modified durations weighted by net market value, as the analyzer weights them. A
+/// floating rate note's DV01 is its curves', so a book holding one has a duration too.
+fn modified_duration(market: &Market<'_>, dv01: &Exact) -> Judged<Exact> {
     if market.net.is_zero() {
         return Err(UnknownReason::ZeroNetValue {});
     }
-    let mut sum = BoundedDecimal::zero();
-    for row in &market.rows {
-        let Some(duration) = row.quote.modified_duration else {
-            continue;
-        };
-        sum.add(&row.value.multiply(duration).map_err(|_| bound())?)
-            .map_err(|_| bound())?;
-    }
-    Exact::ratio(sum, &market.net)
+    let scaled = dv01
+        .n
+        .multiply(Decimal::from(10_000))
+        .map_err(|_| bound())?;
+    Exact::ratio(scaled, &market.net)
 }
 
 fn classification<'a>(position: &LimitPosition<'a>, by: LimitGroup) -> Option<&'a str> {
@@ -515,12 +513,11 @@ fn groups<'a>(market: &Market<'a>, by: LimitGroup) -> Judged<BTreeMap<&'a str, B
     Ok(sums)
 }
 
-/// The aggregates of one evaluation, each computed at most once.
+/// The sums over the positions of one evaluation, each computed at most once.
 #[derive(Default)]
 struct Aggregates<'a> {
     dv01: Option<Judged<Exact>>,
     cs01: Option<Judged<Exact>>,
-    duration: Option<Judged<Exact>>,
     key_rates: Vec<(FactorTenor, Judged<Exact>)>,
     groups: BTreeMap<LimitGroup, Judged<BTreeMap<&'a str, BoundedDecimal>>>,
 }
@@ -534,8 +531,9 @@ impl Aggregates<'_> {
         cached(&mut self.cs01, || per_face(market, "cs01_mid", |q| q.cs01))
     }
 
+    /// From the cached DV01, so it needs no pass of its own.
     fn modified_duration(&mut self, market: &Market<'_>) -> Judged<Exact> {
-        cached(&mut self.duration, || modified_duration(market))
+        modified_duration(market, &self.dv01(market)?)
     }
 
     /// Key-rate DV01 at `tenor`, computed once an evaluation.

@@ -144,10 +144,10 @@ fn each_measure_matches_a_hand_computed_long_short_book() {
         (json!({"kind":"cs01"}), "100"),
         // (1,000,000 × 4 − 510,000 × 3) / 10,000.
         (json!({"kind":"key_rate_dv01","tenor":"5Y"}), "247"),
-        // (1,000,000 × 5 − 510,000 × 6) / 490,000.
+        // The DV01 times 10,000 over the net value: 100 × 10,000 / 490,000.
         (
             json!({"kind":"modified_duration"}),
-            "3.9591836734693877551020408163",
+            "2.0408163265306122448979591837",
         ),
         (
             json!({"kind":"group_market_value","by":"issuer","group":{"one":"ISS-B"}}),
@@ -270,18 +270,23 @@ fn the_books_risk_is_what_a_limit_on_each_measure_reports() {
     );
 }
 
-/// The limits read the numbers analytics by book return for the same positions.
+/// The limits read the numbers analytics by book return for the same positions. Each
+/// quote's DV01 is its modified duration times its dirty price over 10,000, as a
+/// yield-priced bond's is, so the book's DV01 over its net value is the analyzer's
+/// value-weighted duration.
 #[test]
 fn market_value_dv01_and_duration_are_the_analyzers() {
     let quotes: Vec<_> = (0..5)
         .map(|i| {
-            let n = i.to_string();
+            let clean = d(&format!("9{i}.125"));
+            let duration = d(&format!("{}.5", i + 2));
+            let dv01 = duration * (clean + Decimal::ONE) / Decimal::from(10_000);
             let mut q = quote(
                 &format!("P{i}"),
-                &format!("9{n}.125"),
-                &format!("0.0{}", i + 3),
+                &clean.to_string(),
+                &dv01.to_string(),
                 "0.02",
-                &format!("{}.5", i + 2),
+                &duration.to_string(),
                 "1.5",
             );
             // The analyzer also requires these.
@@ -540,6 +545,28 @@ fn every_missing_input_makes_its_limits_unknown_and_face_limits_still_evaluate()
             measure: "krd_7y_mid".into(),
             instruments: list(&[&book.a, &book.b])
         }
+    );
+
+    // The book's duration is its DV01's: a result without a DV01 leaves it unknown, and
+    // one with a DV01 and no modified duration, as a floating rate note's, counts in it.
+    let mut no_dv01 = book.qb.clone();
+    no_dv01.dv01 = None;
+    let mut partial = book.positions();
+    partial[1].quote = Some(&no_dv01);
+    let duration = json!({"limit_id":"md","measure":{"kind":"modified_duration"},"upper":"10"});
+    assert_eq!(
+        reason(&evaluate(&usd(&partial), json!([duration.clone()]))[0]),
+        &UnknownReason::MeasureNotComputed {
+            measure: "dv01_mid".into(),
+            instruments: list(&[&book.b])
+        }
+    );
+    let mut note = book.qb.clone();
+    note.modified_duration = None;
+    partial[1].quote = Some(&note);
+    assert_eq!(
+        value(&evaluate(&usd(&partial), json!([duration.clone()]))[0]),
+        value(&evaluate(&usd(&book.positions()), json!([duration]))[0])
     );
 
     // A blank issuer: every issuer limit is unknown, a rating limit is known.

@@ -97,7 +97,8 @@ pub enum LimitMeasure {
         /// Dated tenor, as the runtime labels its key rates (`5Y`).
         tenor: FactorTenor,
     },
-    /// Modified duration weighted by net market value, in years.
+    /// The book's DV01 times 10,000 over its net market value, in years: for a book of
+    /// yield-priced bonds, their modified durations weighted by net market value.
     ModifiedDuration {},
     /// Net market value of a group, in book currency.
     GroupMarketValue {
@@ -783,7 +784,7 @@ pub struct RiskMeasures {
     pub dv01: RiskMeasure,
     /// `Σ cs01 × face / 100`.
     pub cs01: RiskMeasure,
-    /// Modified duration weighted by net market value.
+    /// The book's DV01 times 10,000 over its net market value.
     pub modified_duration: RiskMeasure,
     /// Key-rate DV01 at each tenor a position's result carries, shortest first.
     pub key_rate_dv01: Vec<KeyRateDv01>,

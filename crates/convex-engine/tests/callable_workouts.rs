@@ -124,6 +124,7 @@ async fn a_callable_quoted_by_price_publishes_its_yield_to_worst_with_no_option_
         (model(&result, "dirty_price_mid") - 99.25 - model(&result, "accrued_interest")).abs()
             < 1e-12
     );
+    configuration::assert_dv01_is_duration_times_dirty(&result);
     // Below every call price, the worst is maturity: 3 years and 101 days, ACT/ACT ISDA.
     assert!((model(&result, "years_to_worst_mid") - (3.0 + 101.0 / 365.0)).abs() < 1e-12);
     let ytw = model(&result, "ytw_mid");

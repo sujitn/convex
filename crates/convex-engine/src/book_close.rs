@@ -771,10 +771,12 @@ mod tests {
                 convexity_mid: ExactDecimal::new(dec!(61.2)),
             }
         );
-        // A floating rate note: its discount margin and the margin's CS01.
+        // A floating rate note: its discount margin and the margin's CS01. It has no yield,
+        // so its rate DV01 and effective duration are not recorded.
         let floater = BondQuoteOutput {
             ytm_mid: None,
-            dv01: None,
+            dv01: Some(dec!(0.0031)),
+            effective_duration: Some(dec!(0.031)),
             convexity: None,
             discount_margin_mid: Some(dec!(62.5)),
             cs01: Some(dec!(0.0451)),

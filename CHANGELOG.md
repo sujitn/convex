@@ -101,6 +101,9 @@ the changes that matter when you upgrade.
 
 ### Web apps
 
+- **The book screen's duration column is "Duration"** (was "Mod dur"), and a duration
+  limit reads "Duration": the book's DV01 times 10,000 over its net value, which counts
+  its floating rate notes.
 - **A callable on its workouts, a perpetual and a floating rate note explain on the book
   screen.** The first two split on their yield to worst; a floater's spread part is its
   discount margin's move by its CS01, with no rates part. Hover names the margin, and a
@@ -853,6 +856,31 @@ the changes that matter when you upgrade.
 
 ### convex-engine
 
+- **A floating rate note publishes its rate risk.** `dv01_mid` is the loss per 100 for a
+  basis point up in its discount and projection continuous zeros together, at its
+  unchanged margin, with every rate not yet published projected again; a note has no
+  yield, so its DV01 is its curves'. `effective_duration_mid` is that times 10,000 over
+  the dirty price. A request-time quote carries both.
+  - Each risk is computed only when a plan asks for one of its measures. From a margin,
+    the price and every risk asked for are one library request
+    (`price_with_quote_risk`), where the margin's CS01 was a second one; from a price,
+    the margin is solved first, then one request gives the risks.
+  - A refused request is retried key by key, so a refused risk still fails only its
+    own measures; when the margin's key prices alone, the refusal is the rate key's and
+    nothing more is asked.
+  - The library moves both curves on their own node grids: nodes in continuous zeros or
+    discount factors, linear, log-linear on discount factors or cubic spline, and a
+    zero-basis overnight view of the discount curve. On flat-forward, piecewise-constant
+    or monotone-convex curves the two rate measures fail with the library's reason.
+  - The close and the explain are unchanged: a note's close records its margin and its
+    CS01, and its curves' effect stays in the residual.
+- **A book's duration is its DV01 times 10,000 over its net value.** The `modified_duration`
+  limit and the book summary's `modified_duration` read it. A yield-priced bond's DV01 is
+  its modified duration times its dirty price over 10,000, so a book of them reads the same
+  value-weighted duration as before, to rounding; a book holding floating rate notes now
+  has one. A position with no DV01 leaves it `unknown` with `measure_not_computed` naming
+  `dv01_mid`, where it named `modified_duration_mid`; a plan that asks for
+  `modified_duration_mid` but not `dv01_mid` no longer gives a book duration.
 - **Risk for the bonds that published none.** A callable on its workouts and a perpetual
   publish `modified_duration_mid`, `convexity_mid` and `dv01_mid` on the worst path at the
   yield to worst, from `quote_workout_yield_risk` and `quote_perpetual_yield_risk`; a

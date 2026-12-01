@@ -55,11 +55,31 @@ async fn commit(
     setup.storage.bonds.commit(&command, at).await.unwrap();
 }
 
+/// A floating rate note's measures, as a quote names its fields.
+const NOTE_FIELDS: [&str; 8] = [
+    "clean_price_mid",
+    "dirty_price_mid",
+    "accrued_interest",
+    "discount_margin_mid",
+    "cs01",
+    "spread_duration",
+    "dv01",
+    "effective_duration",
+];
+
 /// The runtime fixture with a stored callable (`CALL-001`) and floating rate note
 /// (`FRN-001`) beside the bullet `BOND-001`. Configuration version 2 carries the callable
 /// model assumption and the projection curve; both recipes are in the curve store and the
 /// note's fixings are published. The runtime values all three at 99.25.
 async fn products_setup() -> (Setup, BondReferenceData, BondReferenceData) {
+    products_setup_on(recipes::recipe()).await
+}
+
+/// [`products_setup`] with `discount` as the discount recipe, and the projection recipe
+/// the same curve re-keyed.
+async fn products_setup_on(
+    discount: serde_json::Value,
+) -> (Setup, BondReferenceData, BondReferenceData) {
     let mut setup = setup().await;
     let callable = products::callable(renamed("CALL-001"), CallStyle::Bermudan);
     let note = products::frn(renamed("FRN-001"));
@@ -93,8 +113,8 @@ async fn products_setup() -> (Setup, BondReferenceData, BondReferenceData) {
         Some(convex_core::ids::CurveId::new("USD-SOFR-PROJECTION"));
     setup.storage.configs.save(&config).await.unwrap();
     let records = [
-        recipes::record(recipes::recipe()),
-        recipes::record(products::projection(recipes::recipe())),
+        recipes::record(discount.clone()),
+        recipes::record(products::projection(discount)),
     ];
     for record in &records {
         setup.storage.curves.save_recipe(record).await.unwrap();
@@ -233,7 +253,8 @@ fn cutoff(time: UtcTimestamp) -> String {
 /// callable and a note together.
 #[tokio::test]
 async fn stored_callables_and_notes_price_at_request_time_as_the_stream_values_them() {
-    let (setup, callable, note) = products_setup().await;
+    // Curves the library's joint move shifts, so the note publishes its rate risk.
+    let (setup, callable, note) = products_setup_on(recipes::linear_zero_recipe()).await;
     let engine = make_engine(
         &setup,
         archive(&setup),
@@ -566,11 +587,13 @@ async fn stored_callables_and_notes_price_at_request_time_as_the_stream_values_t
     let (status, headers, by_price) =
         calculate_note(json!({"kind": "price"}), "99.25".into()).await;
     assert_eq!(status, StatusCode::OK, "{by_price}");
-    for measure in convex_engine::floating_valuation::FLOATING_MEASURES {
-        assert_eq!(
-            by_price[measure], priced[1].1[measure],
-            "{measure}: {by_price}"
-        );
+    assert_eq!(
+        NOTE_FIELDS.len(),
+        convex_engine::floating_valuation::FLOATING_MEASURES.len()
+    );
+    for field in NOTE_FIELDS {
+        assert!(by_price[field].is_number(), "{field}: {by_price}");
+        assert_eq!(by_price[field], priced[1].1[field], "{field}: {by_price}");
     }
     assert!(by_price["pricing_rule"].is_null(), "{by_price}");
     assert!(by_price.get("workouts").is_none(), "{by_price}");
@@ -624,11 +647,9 @@ async fn stored_callables_and_notes_price_at_request_time_as_the_stream_values_t
     assert_eq!(headers["x-convex-curve-versions"], note_curves);
     let (status, _, calculated) = calculate_note(margin(), dm.to_string()).await;
     assert_eq!(status, StatusCode::OK, "{calculated}");
-    for measure in convex_engine::floating_valuation::FLOATING_MEASURES {
-        assert_eq!(
-            calculated[measure], quoted[measure],
-            "{measure}: {calculated}"
-        );
+    for field in NOTE_FIELDS {
+        assert!(calculated[field].is_number(), "{field}: {calculated}");
+        assert_eq!(calculated[field], quoted[field], "{field}: {calculated}");
     }
     assert_eq!(
         calculated["pricing_rule"],
