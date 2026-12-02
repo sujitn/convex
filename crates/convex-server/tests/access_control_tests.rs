@@ -1168,6 +1168,20 @@ async fn live_quote_ingress_needs_writer_market_and_each_event_scope() {
     }
 }
 
+/// A schema 2 image of a key's mid from one source, a second old.
+fn observation(market_data_key: &str, source: &str) -> serde_json::Value {
+    json!({
+        "schema_version": 2,
+        "key": {"market_data_key": market_data_key, "source": source},
+        "binding_version": 1, "session": "A", "sequence": 1,
+        "source_time_ms": chrono::Utc::now().timestamp_millis() - 1_000,
+        "receive_time_ms": 0, "quality": "live", "entitled": true,
+        "entitlement_tags": [], "evidence_reference": null,
+        "event": {"kind": "image", "fields": [{"field": "mid", "update": {"action": "set",
+            "value": {"value": "0.0341", "unit": "decimal_rate"}}}]}
+    })
+}
+
 #[tokio::test]
 async fn observations_need_the_writer_market_and_each_key_and_source_scope() {
     let issuer = IssuerFixture::start().await;
@@ -1188,18 +1202,7 @@ async fn observations_need_the_writer_market_and_each_key_and_source_scope() {
         convex_engine::RuntimeInput::Captured,
     );
     let router = convex_server::routes::create_router_with_access(engine, true, access);
-    let event = |key: &str, source: &str| {
-        json!({"events": [{
-            "schema_version": 2,
-            "key": {"market_data_key": key, "source": source},
-            "binding_version": 1, "session": "A", "sequence": 1,
-            "source_time_ms": chrono::Utc::now().timestamp_millis() - 1_000,
-            "receive_time_ms": 0, "quality": "live", "entitled": true,
-            "entitlement_tags": [], "evidence_reference": null,
-            "event": {"kind": "image", "fields": [{"field": "mid", "update": {"action": "set",
-                "value": {"value": "0.0341", "unit": "decimal_rate"}}}]}
-        }]})
-    };
+    let event = |key: &str, source: &str| json!({"events": [observation(key, source)]});
     // Admitted by access: the handler finds no definition of the key.
     let (status, _, body) = request(
         router.clone(),
@@ -1249,6 +1252,140 @@ async fn observations_need_the_writer_market_and_each_key_and_source_scope() {
         )
         .await;
         assert_eq!(status, expected, "{uri}: {body}");
+    }
+}
+
+/// A read of observations is scoped by the key its query names, the source when it names
+/// one, and each source its reply holds. A key's `/` and `_` are identity bytes.
+#[tokio::test]
+async fn an_observation_read_needs_a_grant_for_each_source_it_returns() {
+    const KEY: &str = "curve_value:D.OIS/zero_rate:t5";
+    let issuer = IssuerFixture::start().await;
+    let mut document = policy();
+    let [reader, writer] = &mut document.grants[..] else {
+        panic!("the fixture has a human and a service grant");
+    };
+    reader
+        .resources
+        .insert(ResourceKind::Source, vec!["rates-feed".into()]);
+    reader
+        .resources
+        .insert(ResourceKind::Observable, vec![KEY.into()]);
+    // A master commit is scoped to every instrument.
+    writer.roles.push(Role::ReferenceWriter);
+    writer
+        .resources
+        .insert(ResourceKind::Instrument, vec!["*".into()]);
+    writer
+        .resources
+        .insert(ResourceKind::Observable, vec!["*".into()]);
+    let access = AccessControl::new(issuer.verifier.clone(), document).unwrap();
+    let s = support::setup().await;
+    let engine = support::make_engine(
+        &s,
+        support::archive(&s),
+        s.plan.clone(),
+        s.store.clone(),
+        convex_engine::RuntimeInput::Captured,
+    );
+    let router = convex_server::routes::create_router_with_access(engine, true, access);
+
+    let effective = json!({"from": "2026-01-01T00:00:00Z", "until": null});
+    let provenance = json!({"source": "fixture", "evidence_reference": "access-test"});
+    let create = |kind: &str, definition: serde_json::Value| json!({"expected_version": null, "definition": {"kind": kind, "definition": definition}});
+    let binding = |source: &str| {
+        create(
+            "source_binding",
+            json!({
+            "market_data_key": KEY, "source": source,
+            "external": {"kind": "provider", "namespace": source, "value": "D.OIS-5"},
+            "fields": {"mid": "value"}, "scale": "1",
+            "effective": effective, "provenance": provenance}),
+        )
+    };
+    let command = json!({
+    "idempotency_key": "observation-read-scope", "changes": [],
+    "master_changes": [
+        create("observable", json!({
+            "market_data_key": KEY,
+            "kind": {"kind": "curve_value", "curve_id": "D.OIS", "measure": "zero_rate"},
+            "schedule": {"kind": "model_time", "years": "5"},
+            "unit": "decimal_rate", "sides": "mid",
+            "effective": effective, "provenance": provenance})),
+        binding("rates-feed"),
+        binding("other-feed"),
+    ]});
+    let (status, _, body) = request(
+        router.clone(),
+        "POST",
+        "/api/v1/reference/transactions",
+        Some(SERVICE_TOKEN),
+        Some(command),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let images =
+        json!({"events": [observation(KEY, "rates-feed"), observation(KEY, "other-feed")]});
+    let (status, _, body) = request(
+        router.clone(),
+        "POST",
+        "/api/v1/market/observations",
+        Some(SERVICE_TOKEN),
+        Some(images),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+
+    // `None`: refused, since the reply would hold a source the grant does not cover.
+    for (token, source, returned) in [
+        (HUMAN_TOKEN, "&source=rates-feed", Some(&["rates-feed"][..])),
+        (HUMAN_TOKEN, "", None),
+        (SERVICE_TOKEN, "", Some(&["other-feed", "rates-feed"][..])),
+    ] {
+        let query = format!("market_data_key={KEY}{source}");
+        let (status, _, body) = request(
+            router.clone(),
+            "GET",
+            &format!("/api/v1/market/observations?{query}"),
+            Some(token),
+            None,
+        )
+        .await;
+        let Some(returned) = returned else {
+            assert_eq!(status, StatusCode::FORBIDDEN, "{query}: {body}");
+            continue;
+        };
+        assert_eq!(status, StatusCode::OK, "{query}: {body}");
+        let sources: Vec<_> = body["observations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|o| o["watermark"]["key"]["source"].as_str().unwrap())
+            .collect();
+        assert_eq!(sources, returned, "{query}: {body}");
+    }
+    // A repeated key never reads. Access checks the last one, so an ungranted last key is
+    // refused there; the handler refuses the repeat itself.
+    let other = "curve_value:D.OIS/zero_rate:t7";
+    for (query, expected) in [
+        (
+            format!("market_data_key={KEY}&market_data_key={other}"),
+            StatusCode::FORBIDDEN,
+        ),
+        (
+            format!("market_data_key={other}&market_data_key={KEY}"),
+            StatusCode::BAD_REQUEST,
+        ),
+    ] {
+        let (status, _, body) = request(
+            router.clone(),
+            "GET",
+            &format!("/api/v1/market/observations?{query}&source=rates-feed"),
+            Some(HUMAN_TOKEN),
+            None,
+        )
+        .await;
+        assert_eq!(status, expected, "{query}: {body}");
     }
 }
 
