@@ -559,7 +559,7 @@ DiscountFactor | SurvivalProbability | ZeroSpread }`.
   (§5.5). `measure` is `Price`, `Yield` or `Spread(SpreadType)`.
 
 **`QuoteUnit`.** `ObservableDefinition.unit` is the ports `QuoteUnit`, extended with
-`DecimalRate`, `FuturePrice100MinusRate`, `UpfrontFraction`, `ForwardPoints`,
+`DecimalRate`, `PercentRate`, `FuturePrice100MinusRate`, `UpfrontFraction`, `ForwardPoints`,
 `ExchangeRate`, `IndexLevel`, `DiscountFactor` and `SurvivalProbability`. One engine
 function maps each to the curves `QuoteUnit`, and a test checks that the mapping is
 total. That is an extension, not a third unit enum (§5.5).
@@ -574,8 +574,10 @@ total. That is an extension, not a third unit enum (§5.5).
 - `effective`, `provenance`.
 
 The binding is applied by the connector, outside analytics, which keeps the existing
-adapter rule. The event names the binding version it applied, and ingress checks that
-version exists for (key, source) and is effective at the source time.
+adapter rule. A schema 2 event names the binding version it applied, and ingress checks
+that version exists for (key, source) and is effective at the source time. A schema 1
+bond quote names none: the bond stream keeps its bytes and its admission, and a
+`BondLevel` binding records the bond's source for lineage only.
 
 **`CurveDefinition`** holds:
 
@@ -684,8 +686,8 @@ Phase 4 wires the set in.
 |---|---|---|---|
 | 1. Keys and bindings | `reference_master.rs`: kinds, links, the FRN index pin, the convention rates family. `quote_event.rs`: §5.4. `market_ingestion.rs`: observable keys, crossed-rate check. `market.rs`: binding-checked admission of observable keys, `UNBOUND_SOURCE`. `reference.rs`: `OwnRoute` arms. `access/policy.rs` and `access/http.rs`: `ResourceKind::Observable` and the `market_data_key` scan. `engine/lib.rs`: observable admission. `tools/market_data_adapter.py`, `tools/market_data_stream.py` and their tests: the `observation` kind and `observations` subscription. `deploy/showcase/seed.json`, `deploy/desk/seed.py`: first keys and bindings. `master_conformance.rs` and the two adapter wrappers. | `convex-ports/src/market_data_keys.rs`: `MarketDataKey`, `ObservableDefinition`, `ObservableKind`, `ObservableSchedule`, `SourceBinding`, `QuoteSides`. A read route `GET /api/v1/market/observations/:key` for the last value. | `docs/MARKET-DATA-KEYS.md` |
 | 2. Curve definitions and instances | `reference_master.rs`: kinds and link checks. `engine/lib.rs`: curve admission. `configuration/compile.rs` and `curve_resolution.rs`: `required_curves` becomes the closure (§4.9). `admin/src/pages/CurvesPage.tsx`: definitions, read-only. | `convex-ports/src/curve_definition.rs`: `CurveDefinition`, `CurveGroupDefinition`, `NodeDefinition`, `NodeDateRule`, `ClashPolicy`, `NodeSide`. `convex-engine/src/curve_instances.rs`. `convex-engine/tests/curve_instances.rs` (golden). | `docs/CURVE-DEFINITIONS.md` |
-| 3. Overrides and approval | `convex-ports/src/limits.rs`: `LimitProposal` is kept, and its two-subject rule becomes the limits row of `ApprovalPolicy`. `convex-server/src/limits.rs`: handlers call the generic flow over the existing `LimitProposal` record, routes unchanged. `desk_levels.rs` and `market.rs`: a mark is a `BondLevel` override, and the in-memory `desk_marks` map goes. `quote_event.rs`: `QuoteInput` gains `source`, `quality`, `override_id`. `engine/snapshot.rs`: overrides applied at assembly. `access/policy.rs`: `Role` moves to ports, plus new actions. | `convex-ports/src/market_override.rs`: `MarketOverride`, `OverrideTarget`, `OverrideReason`. `convex-ports/src/approval.rs`: `ApprovalPolicyDefinition`, `ApprovalScope`, `ProposalDefinition`, `ProposalClosure`. `convex-ports/src/access.rs`: `Role`. `convex-server/src/approvals.rs`: generic propose, approve, withdraw. | `docs/MARKET-OVERRIDES.md` |
-| 4. Market data sets | `convex-ports/src/book_close.rs`: `BookCloseDefinition` gains `market_data_set: SetPin` (no second close record). `convex-server/src/book_close.rs`: pins the close set. `storage.rs`: the image store trait. | `convex-ports/src/market_data_set.rs`: `MarketDataSetDefinition`, `MarketDataSet`, `SetPurpose`, `SetState`, `CutoffRule`, `KeySelector`, `FrozenValue`. `convex-ext-redb/src/market_data_set_store.rs`: table `market_data_set_images_v1`. `convex-engine/src/market_data_sets.rs`: freeze and resolve. `convex-server/src/market_data_sets.rs`: routes. | `docs/MARKET-DATA-SETS.md` |
+| 3. Overrides and approval | `convex-ports/src/limits.rs`: `LimitProposal` is kept, and its two-subject rule becomes the limits row of `ApprovalPolicy`. `convex-server/src/limits.rs`: handlers call the generic flow over the existing `LimitProposal` record, routes unchanged. `desk_levels.rs` and `market.rs`: a mark is a `BondLevel` override, and the in-memory `desk_marks` map goes. `quote_event.rs`: `QuoteInput` gains `source`, `quality`, `override_id`. `engine/snapshot.rs`: overrides applied at assembly. `access/policy.rs`: `Role` moves to ports, plus new actions. | `convex-ports/src/market_override.rs`: `MarketOverride`, `OverrideTarget`, `OverrideReason`. `convex-ports/src/approval.rs`: `ApprovalPolicyDefinition`, `ApprovalScope`, `ProposalDefinition`, `ProposalClosure`. `convex-ports/src/access.rs`: `Role`. `convex-server/src/approvals.rs`: generic propose, approve, withdraw. `convex-ports/src/market_data_set.rs`: the `MarketDataSetDefinition` template (`SetPurpose`, `CutoffRule`, `KeySelector`), whose DeskClose cutoff sets a mark's expiry. | `docs/MARKET-OVERRIDES.md` |
+| 4. Market data sets | `convex-ports/src/book_close.rs`: `BookCloseDefinition` gains `market_data_set: SetPin` (no second close record). `convex-server/src/book_close.rs`: pins the close set. `storage.rs`: the image store trait. | `convex-ports/src/market_data_set.rs`: `MarketDataSet`, `SetState`, `FrozenValue`. `convex-ext-redb/src/market_data_set_store.rs`: table `market_data_set_images_v1`. `convex-engine/src/market_data_sets.rs`: freeze and resolve. `convex-server/src/market_data_sets.rs`: routes. | `docs/MARKET-DATA-SETS.md` |
 | 5. Rules and live rebuild | `market_ingestion.rs`: rules and quarantine. `runtime/actor.rs`: triggers on the existing tick and deadline loop, with no new scheduler. `runtime/worker.rs`. `curve_group`: trigger and failure policy. `convex-feed-sim.rs`: streams observations instead of curves. `CurveGroupDefinition` gains `rebuild`, typed per decision 12. | `convex-ports/src/market_data_rules.rs`: `ValidationRule`, `RuleSelector`, `FallbackPolicy`, `FallbackExhaustion`, `CalibrationFailurePolicy`. | `docs/MARKET-DATA-RULES.md` |
 | 6. Calendars and admin | `CalendarDefinition`: `rules: CalendarRules::{Compiled{code, rule_version}, Holidays{weekend_days, holidays, fallback: Option<BondCalendar>}}`. `optional_valuation.rs` and `floating_valuation.rs`: `holiday_table` builds a `CalendarInput` from either. Admin: `CurvesPage` and `ReferencePage`. | Admin pages: definition editor, pillar view, diffs, overrides, quarantine, sets, approvals. | — |
 | 7. Library | `SpreadType` (in `convex-core`), `spreads/asw/*`, the curve roles | Each item has its own design note | — |
@@ -963,7 +965,9 @@ Instead:
 - **A retry is safe.** An identical image is accepted, and a different image under the
   same digest cannot exist.
 - **Orphans are harmless and prunable.** An image whose master commit failed is pinned
-  by nothing.
+  by nothing. Pruning deletes only an unpinned image older than a grace period longer
+  than the freeze request's deadline, so it never deletes an image whose master commit
+  is still in flight.
 
 **4. Who approves a control-set override: a role in Convex, or an external sign-off
 recorded by reference?**
@@ -1009,8 +1013,10 @@ review. That review amended five of them and made one definite. Each change is m
      - One command per mark request would hit the lifetime cap of 100,000 commits.
      - The idempotency window for those commands shrinks to the retention period.
    - **Amended: a mark's required expiry comes from configuration, not the request.**
-     A mark expires at the end of its DeskClose set's business date, from the set's
-     cutoff rule. The POST body is unchanged and carries none.
+     A mark expires at the end of its business date, from the cutoff rule of the
+     desk's DeskClose set definition. The POST body is unchanged and carries none. The
+     `MarketDataSetDefinition` template therefore arrives in Phase 3, ahead of the
+     dated sets in Phase 4 (§5.3).
    - **Four-eyes is off by default for marks.** Turning it on for the desk-mark scope
      makes `POST /market/levels` answer 202 with the open proposal instead of applying
      it.
