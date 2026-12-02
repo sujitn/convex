@@ -14,3 +14,5 @@ If you are using Convex rather than working on it, start with the
 - [CVX-063-REMAINING.md](CVX-063-REMAINING.md): the work still open on the library API.
 - [ROUTE-MIGRATION.md](ROUTE-MIGRATION.md): removed convenience functions and their replacements.
 - [JAVA-QUALIFICATION.md](JAVA-QUALIFICATION.md): running the Java binding checks.
+- [MARKET-DATA-MANAGEMENT-AUDIT.md](MARKET-DATA-MANAGEMENT-AUDIT.md): the audit and
+  proposal for versioned curve definitions, market data keys, overrides and sets.
