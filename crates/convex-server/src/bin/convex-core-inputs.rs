@@ -73,7 +73,6 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     }
     for r in &input.references {
         r.command.validate()?;
-        convex_engine::perpetual_valuation::admit_perpetuals(&r.command)?;
     }
     for c in &input.curves {
         c.validate()?;
@@ -86,6 +85,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     }
     let (storage, _, fixings) = convex_ext_redb::create_redb_storage_with_core(&args[0])?;
     for r in &input.references {
+        convex_engine::admit_reference_command(&r.command, storage.bonds.as_ref()).await?;
         storage.bonds.commit(&r.command, r.recorded_at).await?;
     }
     for c in &input.curves {
