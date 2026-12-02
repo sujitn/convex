@@ -1631,3 +1631,110 @@ async fn configuration_writes_need_the_operator_role_and_the_configuration_grant
     .await;
     assert_eq!(status, StatusCode::FORBIDDEN);
 }
+
+#[tokio::test]
+async fn the_largest_curve_definition_commits_and_lists_under_its_grants() {
+    let issuer = IssuerFixture::start().await;
+    let mut document = policy();
+    let writer = &mut document.grants[1];
+    writer.roles.push(Role::ReferenceWriter);
+    for kind in [
+        ResourceKind::Instrument,
+        ResourceKind::Observable,
+        ResourceKind::Curve,
+    ] {
+        writer.resources.insert(kind, vec!["*".into()]);
+    }
+    let access = AccessControl::new(issuer.verifier.clone(), document).unwrap();
+    let s = support::setup().await;
+    let engine = support::make_engine(
+        &s,
+        support::archive(&s),
+        s.plan.clone(),
+        s.store.clone(),
+        convex_engine::RuntimeInput::Captured,
+    );
+    let router = convex_server::routes::create_router_with_access(engine, true, access);
+    let effective = json!({"from": "2026-01-01T00:00:00Z", "until": null});
+    let provenance = json!({"source": "fixture", "evidence_reference": "access-test"});
+    let create = |kind: &str, definition: serde_json::Value| json!({"expected_version": null, "definition": {"kind": kind, "definition": definition}});
+    // Eighths of a year, within the 150-year model horizon.
+    let years: Vec<String> = (0..1_024)
+        .map(|n: u32| {
+            let eighth = ["", ".125", ".25", ".375", ".5", ".625", ".75", ".875"][n as usize % 8];
+            format!("{}{eighth}", n / 8)
+        })
+        .collect();
+    let key = |years: &str| format!("curve_value:D.WIDE/zero_rate:t{years}");
+    let post = |command: serde_json::Value| {
+        let router = router.clone();
+        async move {
+            request(
+                router,
+                "POST",
+                "/api/v1/reference/transactions",
+                Some(SERVICE_TOKEN),
+                Some(command),
+            )
+            .await
+        }
+    };
+    for (batch, chunk) in years.chunks(256).enumerate() {
+        let changes: Vec<_> = chunk
+            .iter()
+            .map(|years| {
+                create(
+                    "observable",
+                    json!({
+                    "market_data_key": key(years),
+                    "kind": {"kind": "curve_value", "curve_id": "D.WIDE", "measure": "zero_rate"},
+                    "schedule": {"kind": "model_time", "years": years},
+                    "unit": "decimal_rate", "sides": "mid",
+                    "effective": effective, "provenance": provenance}),
+                )
+            })
+            .collect();
+        let (status, _, body) = post(json!({"idempotency_key": format!("wide-keys-{batch}"),
+            "changes": [], "master_changes": changes}))
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+    }
+    let nodes: Vec<_> = years
+        .iter()
+        .enumerate()
+        .map(|(n, years)| {
+            json!({"label": format!("N{n}"), "market_data_key": key(years),
+            "side": "mid", "date_rule": {"kind": "model_time"}, "required": true})
+        })
+        .collect();
+    let definition = create(
+        "curve_definition",
+        json!({
+        "curve_id": "D.WIDE", "currency": "USD",
+        "construction": {"role": {"kind": "Discount", "collateral_currency": "USD"},
+            "time_basis": "Act365Fixed", "representation": {"ZeroRates": {"compounding": "Continuous"}},
+            "interpolation": "Linear", "extrapolation": "None", "calibration": "Direct"},
+        "form": {"kind": "nodes"}, "nodes": nodes, "depends_on": [],
+        "effective": effective, "provenance": provenance}),
+    );
+    let (status, _, body) = post(json!({"idempotency_key": "wide-curve", "changes": [],
+        "master_changes": [definition]}))
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, _, body) = request(
+        router.clone(),
+        "GET",
+        "/api/v1/reference/masters/curve_definition",
+        Some(SERVICE_TOKEN),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        body["items"][0]["definition"]["definition"]["nodes"]
+            .as_array()
+            .map(Vec::len),
+        Some(1_024),
+        "{body}"
+    );
+}
