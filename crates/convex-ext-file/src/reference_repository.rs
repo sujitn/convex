@@ -101,6 +101,7 @@ impl ReferenceRepository for MemoryReferenceRepository {
             &result,
             |id| Ok(state.current.get(id.as_str()).cloned()),
             |key, version| Ok(state.master_history.get(&(key.clone(), version)).cloned()),
+            |key| Ok(state.master_current.get(key).cloned()),
             |id, version| {
                 Ok(state
                     .history

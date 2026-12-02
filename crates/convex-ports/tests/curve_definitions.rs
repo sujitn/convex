@@ -1,0 +1,260 @@
+//! Curve definitions validate their nodes, forms and dependencies on their own, and keep
+//! their wire form.
+use convex_core::contracts::*;
+use convex_ports::curve_definition::*;
+use convex_ports::market_data_keys::{MarketDataKey, ObservationSide};
+use convex_ports::reference_master::*;
+use convex_ports::reference_repository::ReferenceError;
+use serde_json::json;
+
+fn time(value: &str) -> UtcTimestamp {
+    UtcTimestamp::parse(value).unwrap()
+}
+
+fn node(label: &str, key: &str) -> NodeDefinition {
+    NodeDefinition {
+        label: ReferenceDataId::new(label).unwrap(),
+        market_data_key: MarketDataKey::new(key).unwrap(),
+        side: ObservationSide::Mid,
+        date_rule: NodeDateRule::ModelTime,
+        clash: None,
+        declared_spread: None,
+        tolerance: None,
+        required: true,
+    }
+}
+
+fn discount_curve() -> CurveDefinition {
+    CurveDefinition {
+        curve_id: CurveId::new("D.OIS").unwrap(),
+        currency: convex_core::Currency::USD,
+        construction: json!({
+            "role": {"kind": "Discount", "collateral_currency": "USD"},
+            "time_basis": "Act365Fixed", "representation": "DiscountFactors",
+            "interpolation": "LogLinear", "extrapolation": "None", "calibration": "Direct"}),
+        form: CurveForm::Nodes,
+        origin: Some(CurveOrigin {
+            value: ExactDecimal::parse("1").unwrap(),
+            pillar: OriginPillar::ModelTime,
+        }),
+        nodes: vec![node("50Y", "curve_value:D.OIS/discount_factor:t50")],
+        depends_on: vec![],
+        effective: EffectiveInterval {
+            from: time("2026-01-01T00:00:00Z"),
+            until: None,
+        },
+        provenance: ReferenceProvenance {
+            source: SourceId::new("desk").unwrap(),
+            evidence_reference: "curves".into(),
+        },
+    }
+}
+
+fn refused(definition: &CurveDefinition) -> &'static str {
+    match definition.validate() {
+        Err(ReferenceError::InvalidInput(reason)) => reason,
+        other => panic!("expected a refusal, got {other:?}"),
+    }
+}
+
+#[test]
+fn a_definition_keeps_its_wire_form() {
+    let definition = discount_curve();
+    let wire = serde_json::to_value(MasterDefinition::CurveDefinition(Box::new(
+        definition.clone(),
+    )))
+    .unwrap();
+    assert_eq!(
+        wire,
+        json!({"kind": "curve_definition", "definition": {
+            "curve_id": "D.OIS", "currency": "USD",
+            "construction": {
+                "role": {"kind": "Discount", "collateral_currency": "USD"},
+                "time_basis": "Act365Fixed", "representation": "DiscountFactors",
+                "interpolation": "LogLinear", "extrapolation": "None", "calibration": "Direct"},
+            "form": {"kind": "nodes"},
+            "origin": {"value": "1", "pillar": "model_time"},
+            "nodes": [{"label": "50Y", "market_data_key": "curve_value:D.OIS/discount_factor:t50",
+                       "side": "mid", "date_rule": {"kind": "model_time"}, "required": true}],
+            "depends_on": [],
+            "effective": {"from": "2026-01-01T00:00:00Z", "until": null},
+            "provenance": {"source": "desk", "evidence_reference": "curves"}}})
+    );
+    let back: MasterDefinition = serde_json::from_value(wire).unwrap();
+    assert_eq!(
+        back,
+        MasterDefinition::CurveDefinition(Box::new(definition))
+    );
+    assert_eq!(
+        back.key().storage_key(),
+        "curve_definition/D.OIS",
+        "a definition is keyed by its curve"
+    );
+    assert_eq!(
+        MasterKind::CurveDefinition.version_selection(),
+        VersionSelection::NewestStarted
+    );
+    assert_eq!(
+        MasterKind::CurveGroup.version_selection(),
+        VersionSelection::NewestStarted
+    );
+    // An unknown field or form is refused, never defaulted.
+    let mut unknown = serde_json::to_value(&discount_curve()).unwrap();
+    unknown["nodes"][0]["weight"] = json!(1);
+    assert!(serde_json::from_value::<CurveDefinition>(unknown).is_err());
+    let mut form = serde_json::to_value(&discount_curve()).unwrap();
+    form["form"] = json!({"kind": "parametric"});
+    assert!(serde_json::from_value::<CurveDefinition>(form).is_err());
+}
+
+#[test]
+fn nodes_forms_and_dependencies_are_checked_on_their_own() {
+    discount_curve().validate().unwrap();
+
+    let mut many = discount_curve();
+    many.nodes = (0..=MAX_CURVE_NODES)
+        .map(|n| {
+            node(
+                &format!("N{n}"),
+                &format!("curve_value:D.OIS/discount_factor:t{n}"),
+            )
+        })
+        .collect();
+    assert_eq!(refused(&many), "a curve holds 1 to 1,024 nodes");
+    many.nodes.pop();
+    many.validate().unwrap();
+
+    let mut empty = discount_curve();
+    empty.nodes.clear();
+    assert_eq!(refused(&empty), "a curve holds 1 to 1,024 nodes");
+
+    let mut twice = discount_curve();
+    twice.nodes.push(twice.nodes[0].clone());
+    assert_eq!(refused(&twice), "a node's label is unique within its curve");
+
+    // A repriced node declares its tolerance; a supplied value takes none.
+    let mut calibrated = discount_curve();
+    calibrated.origin = None;
+    calibrated.form = CurveForm::Calibrated;
+    assert_eq!(
+        refused(&calibrated),
+        "a repriced node declares its tolerance"
+    );
+    calibrated.nodes[0].tolerance = Some(ExactDecimal::parse("0").unwrap());
+    assert_eq!(refused(&calibrated), "a node's tolerance is above 0");
+    calibrated.nodes[0].tolerance = Some(ExactDecimal::parse("0.000000000001").unwrap());
+    calibrated.validate().unwrap();
+    calibrated.nodes = (0..=MAX_CALIBRATED_NODES)
+        .map(|n| NodeDefinition {
+            tolerance: Some(ExactDecimal::parse("0.000000000001").unwrap()),
+            ..node(&format!("N{n}"), "ois:USD.SOFR:5Y")
+        })
+        .collect();
+    assert_eq!(
+        refused(&calibrated),
+        "a calibrated curve holds 1 to 128 nodes"
+    );
+    let mut supplied = discount_curve();
+    supplied.nodes[0].tolerance = Some(ExactDecimal::parse("0.1").unwrap());
+    assert_eq!(
+        refused(&supplied),
+        "a supplied value takes no repricing tolerance"
+    );
+
+    let mut clash = discount_curve();
+    clash.nodes[0].clash = Some(ClashPolicy {
+        min_gap_days: 0,
+        drop: ClashDrop::ThisNode,
+    });
+    assert_eq!(refused(&clash), "a clash gap is 1 to 3,660 days");
+
+    // Only supplied nodes declare an origin.
+    let mut origin = discount_curve();
+    origin.form = CurveForm::FlatForward;
+    assert_eq!(
+        refused(&origin),
+        "only a curve of supplied nodes declares its origin"
+    );
+
+    // A curve taken whole from another holds no nodes and names its base.
+    let base = CurveId::new("P.SOFR").unwrap();
+    let mut view = discount_curve();
+    view.origin = None;
+    view.form = CurveForm::DiscountEquivalent { base: base.clone() };
+    assert_eq!(
+        refused(&view),
+        "a curve taken whole from another holds no nodes"
+    );
+    view.nodes.clear();
+    assert_eq!(
+        refused(&view),
+        "a curve built from another names it in depends_on"
+    );
+    view.depends_on = vec![base.clone()];
+    view.validate().unwrap();
+    view.depends_on = vec![base.clone(), base];
+    assert_eq!(
+        refused(&view),
+        "a curve depends on other curves, each named once"
+    );
+    view.depends_on = vec![view.curve_id.clone()];
+    assert_eq!(
+        refused(&view),
+        "a curve depends on other curves, each named once"
+    );
+
+    // A node at an explicit date ends the definition by the end of that date.
+    let mut dated = discount_curve();
+    dated.nodes[0].date_rule = NodeDateRule::Explicit {
+        date: BusinessDate::parse("2027-10-02").unwrap(),
+    };
+    assert_eq!(
+        refused(&dated),
+        "a definition with a node at an explicit date ends by the end of that date"
+    );
+    dated.effective.until = Some(time("2027-10-03T00:00:01Z"));
+    assert!(dated.validate().is_err());
+    dated.effective.until = Some(time("2027-10-03T00:00:00Z"));
+    dated.validate().unwrap();
+
+    let mut construction = discount_curve();
+    construction.construction = json!(["Direct"]);
+    assert_eq!(
+        refused(&construction),
+        "a curve's construction is a JSON object"
+    );
+    let mut deep = json!(1);
+    for _ in 0..16 {
+        deep = json!({ "a": deep });
+    }
+    construction.construction = deep;
+    assert_eq!(
+        refused(&construction),
+        "a curve's construction is at most 64 KiB and 16 levels deep"
+    );
+}
+
+#[test]
+fn a_group_names_one_to_sixty_four_curves_once() {
+    let group = |count: usize| CurveGroupDefinition {
+        group_id: ReferenceDataId::new("USD").unwrap(),
+        curves: (0..count)
+            .map(|n| CurveId::new(format!("C{n}")).unwrap())
+            .collect(),
+        effective: EffectiveInterval {
+            from: time("2026-01-01T00:00:00Z"),
+            until: None,
+        },
+        provenance: ReferenceProvenance {
+            source: SourceId::new("desk").unwrap(),
+            evidence_reference: "groups".into(),
+        },
+    };
+    group(1).validate().unwrap();
+    group(MAX_GROUP_CURVES).validate().unwrap();
+    assert!(group(0).validate().is_err());
+    assert!(group(MAX_GROUP_CURVES + 1).validate().is_err());
+    let mut twice = group(2);
+    twice.curves[1] = twice.curves[0].clone();
+    assert!(twice.validate().is_err());
+}

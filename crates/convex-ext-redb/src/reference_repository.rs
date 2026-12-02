@@ -263,6 +263,13 @@ impl ReferenceRepository for RedbReferenceRepository {
                         .map(|v| decode(v.value()))
                         .transpose()
                 },
+                |key| {
+                    master_current
+                        .get(key.storage_key().as_str())
+                        .map_err(|_| ReferenceError::Unavailable)?
+                        .map(|v| decode(v.value()))
+                        .transpose()
+                },
                 |id, version| {
                     history
                         .get((id.as_str(), version.get()))

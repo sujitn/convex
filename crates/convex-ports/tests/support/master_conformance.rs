@@ -1909,3 +1909,317 @@ pub async fn an_observable_keeps_its_listed_contract(repository: Arc<dyn Referen
         .await
         .unwrap();
 }
+
+use convex_ports::curve_definition::*;
+
+/// A curve value observable on `curve` at `years` of model time.
+fn curve_value(curve: &str, measure: CurveValueMeasure, years: &str) -> MasterChange {
+    let token = match measure {
+        CurveValueMeasure::ZeroRate => "zero_rate",
+        CurveValueMeasure::DiscountFactor => "discount_factor",
+        CurveValueMeasure::SurvivalProbability => "survival_probability",
+        CurveValueMeasure::ZeroSpread => "zero_spread",
+    };
+    MasterChange {
+        expected_version: None,
+        definition: MasterDefinition::Observable(Box::new(ObservableDefinition {
+            market_data_key: MarketDataKey::new(format!(
+                "curve_value:{curve}/{token}:t{}",
+                ExactDecimal::parse(years).unwrap().decimal().normalize()
+            ))
+            .unwrap(),
+            kind: ObservableKind::CurveValue {
+                curve_id: CurveId::new(curve).unwrap(),
+                measure,
+            },
+            schedule: Some(ObservableSchedule::ModelTime {
+                years: ExactDecimal::parse(years).unwrap(),
+            }),
+            convention: None,
+            qualifier: None,
+            unit: match measure {
+                CurveValueMeasure::DiscountFactor => {
+                    convex_ports::quote_event::QuoteUnit::DiscountFactor
+                }
+                CurveValueMeasure::SurvivalProbability => {
+                    convex_ports::quote_event::QuoteUnit::SurvivalProbability
+                }
+                _ => convex_ports::quote_event::QuoteUnit::DecimalRate,
+            },
+            sides: SuppliedSides::Mid,
+            effective: EffectiveInterval {
+                from: time("2026-01-01T00:00:00Z"),
+                until: None,
+            },
+            provenance: ReferenceProvenance {
+                source: SourceId::new("fixture").unwrap(),
+                evidence_reference: "fixture".into(),
+            },
+        })),
+    }
+}
+
+/// A zero-rate curve of supplied nodes on `keys`, depending on `depends_on`.
+fn zero_curve(id: &str, keys: &[&str], depends_on: &[&str]) -> CurveDefinition {
+    CurveDefinition {
+        curve_id: CurveId::new(id).unwrap(),
+        currency: convex_core::Currency::USD,
+        construction: serde_json::json!({
+            "role": {"kind": "Projection", "index_id": "USD.SOFR"},
+            "time_basis": "Act365Fixed", "representation": {"ZeroRates": {"compounding": "Continuous"}},
+            "interpolation": "Linear", "extrapolation": "None", "calibration": "Direct"}),
+        form: CurveForm::Nodes,
+        origin: None,
+        nodes: keys
+            .iter()
+            .enumerate()
+            .map(|(n, key)| NodeDefinition {
+                label: ReferenceDataId::new(format!("N{n}")).unwrap(),
+                market_data_key: MarketDataKey::new(*key).unwrap(),
+                side: ObservationSide::Mid,
+                date_rule: NodeDateRule::ModelTime,
+                clash: None,
+                declared_spread: None,
+                tolerance: None,
+                required: true,
+            })
+            .collect(),
+        depends_on: depends_on
+            .iter()
+            .map(|id| CurveId::new(*id).unwrap())
+            .collect(),
+        effective: EffectiveInterval {
+            from: time("2026-01-01T00:00:00Z"),
+            until: None,
+        },
+        provenance: ReferenceProvenance {
+            source: SourceId::new("fixture").unwrap(),
+            evidence_reference: "fixture".into(),
+        },
+    }
+}
+
+fn define(expected: Option<u64>, definition: CurveDefinition) -> MasterChange {
+    MasterChange {
+        expected_version: expected.map(version),
+        definition: MasterDefinition::CurveDefinition(Box::new(definition)),
+    }
+}
+
+fn group(id: &str, curves: &[&str]) -> MasterChange {
+    MasterChange {
+        expected_version: None,
+        definition: MasterDefinition::CurveGroup(Box::new(CurveGroupDefinition {
+            group_id: ReferenceDataId::new(id).unwrap(),
+            curves: curves.iter().map(|id| CurveId::new(*id).unwrap()).collect(),
+            effective: EffectiveInterval {
+                from: time("2026-01-01T00:00:00Z"),
+                until: None,
+            },
+            provenance: ReferenceProvenance {
+                source: SourceId::new("fixture").unwrap(),
+                evidence_reference: "fixture".into(),
+            },
+        })),
+    }
+}
+
+/// Curve definitions commit only on keys their form reads, at dates their rules fit, and
+/// on defined curves that never lead back to them; a group holds defined curves whose
+/// dependencies are members.
+pub async fn curve_definitions_link_to_keys_and_dependencies(
+    repository: Arc<dyn ReferenceRepository>,
+) {
+    let at = time("2026-12-01T00:00:00Z");
+    let refused = |key: &'static str, changes: Vec<MasterChange>, reason: &'static str| {
+        let repository = repository.clone();
+        async move {
+            let outcome = repository.commit(&command(key, vec![], changes), at).await;
+            assert!(
+                matches!(outcome, Err(ReferenceError::InvalidInput(r)) if r == reason),
+                "{key}: {outcome:?}"
+            );
+        }
+    };
+    let effective = EffectiveInterval {
+        from: time("2026-01-01T00:00:00Z"),
+        until: None,
+    };
+    let mut keys = vec![
+        curve_value("D.OIS", CurveValueMeasure::ZeroRate, "0"),
+        curve_value("D.OIS", CurveValueMeasure::ZeroRate, "50"),
+        curve_value("B.ACME", CurveValueMeasure::ZeroSpread, "50"),
+    ];
+    keys.extend(rates_resources(effective));
+    repository
+        .commit(&command("curve-keys", vec![], keys), at)
+        .await
+        .unwrap();
+    let discount = || {
+        zero_curve(
+            "D.OIS",
+            &[
+                "curve_value:D.OIS/zero_rate:t0",
+                "curve_value:D.OIS/zero_rate:t50",
+            ],
+            &[],
+        )
+    };
+    // A node's key must be defined, of a kind the form reads, at a date its rule fits.
+    refused(
+        "unknown-key",
+        vec![define(
+            None,
+            zero_curve("D.OIS", &["curve_value:D.OIS/zero_rate:t1"], &[]),
+        )],
+        "missing pinned reference resource",
+    )
+    .await;
+    refused(
+        "wrong-kind",
+        vec![define(None, zero_curve("D.OIS", &["ois:USD.SOFR:5Y"], &[]))],
+        "a node's observable is a kind its curve's form reads",
+    )
+    .await;
+    let mut end_date = discount();
+    end_date.nodes[0].date_rule = NodeDateRule::EndDate;
+    refused(
+        "wrong-rule",
+        vec![define(None, end_date)],
+        "a node's date rule fits its observable: model time for a curve value, an end date for a scheduled instrument, a last fixing for an FRA or a future",
+    )
+    .await;
+    let mut bid = discount();
+    bid.nodes[0].side = ObservationSide::Bid;
+    refused(
+        "wrong-side",
+        vec![define(None, bid)],
+        "a node takes a side its observable consumes",
+    )
+    .await;
+    let mut spread = zero_curve(
+        "S.ACME",
+        &["curve_value:B.ACME/zero_spread:t50"],
+        &["D.OIS"],
+    );
+    spread.form = CurveForm::ZeroSpread {
+        base: CurveId::new("D.OIS").unwrap(),
+    };
+    // A dependency must be defined, in this command or before it.
+    refused(
+        "undefined-dependency",
+        vec![define(None, spread.clone())],
+        "a curve depends on defined curves",
+    )
+    .await;
+    // Two curves that depend on each other are refused in one command.
+    refused(
+        "cycle-in-command",
+        vec![
+            define(
+                None,
+                zero_curve("D.OIS", &["curve_value:D.OIS/zero_rate:t0"], &["S.ACME"]),
+            ),
+            define(None, spread.clone()),
+        ],
+        "a curve's dependencies never lead back to it",
+    )
+    .await;
+    repository
+        .commit(
+            &command(
+                "curves",
+                vec![],
+                vec![define(None, discount()), define(None, spread.clone())],
+            ),
+            at,
+        )
+        .await
+        .unwrap();
+    // A later version that closes a cycle through a stored definition is refused.
+    refused(
+        "cycle-through-stored",
+        vec![define(
+            Some(1),
+            zero_curve("D.OIS", &["curve_value:D.OIS/zero_rate:t0"], &["S.ACME"]),
+        )],
+        "a curve's dependencies never lead back to it",
+    )
+    .await;
+    // A group holds defined curves, and its curves depend only on members.
+    refused(
+        "undefined-member",
+        vec![group("USD", &["D.OIS", "P.NONE"])],
+        "a curve group holds defined curves",
+    )
+    .await;
+    refused(
+        "outside-dependency",
+        vec![group("USD", &["S.ACME"])],
+        "a group's curves depend only on its members",
+    )
+    .await;
+    repository
+        .commit(
+            &command("group", vec![], vec![group("USD", &["D.OIS", "S.ACME"])]),
+            at,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        repository
+            .list_masters(MasterKind::CurveDefinition, None, 10)
+            .await
+            .unwrap()
+            .len(),
+        2
+    );
+    let in_force = lookup("2026-12-02T00:00:00Z", "2026-12-02T00:00:00Z");
+    let read = repository
+        .get_master_at(
+            &MasterKey::CurveGroup(ReferenceDataId::new("USD").unwrap()),
+            in_force,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(matches!(read.definition, MasterDefinition::CurveGroup(ref g) if g.curves.len() == 2));
+}
+
+/// A definition of 1,024 nodes, each on its own key, commits.
+pub async fn the_largest_curve_definition_commits(repository: Arc<dyn ReferenceRepository>) {
+    let at = time("2026-12-01T00:00:00Z");
+    // Eighths of a year, so every node sits within the 150-year model horizon.
+    let years: Vec<String> = (0..MAX_CURVE_NODES)
+        .map(|n| format!("{}.{:03}", n / 8, n % 8 * 125))
+        .collect();
+    for (batch, chunk) in years.chunks(256).enumerate() {
+        let keys = chunk
+            .iter()
+            .map(|years| curve_value("D.WIDE", CurveValueMeasure::ZeroRate, years))
+            .collect();
+        repository
+            .commit(&command(&format!("wide-keys-{batch}"), vec![], keys), at)
+            .await
+            .unwrap();
+    }
+    let keys: Vec<String> = years
+        .iter()
+        .map(|years| {
+            let years = ExactDecimal::parse(years).unwrap().decimal().normalize();
+            format!("curve_value:D.WIDE/zero_rate:t{years}")
+        })
+        .collect();
+    let keys: Vec<&str> = keys.iter().map(String::as_str).collect();
+    repository
+        .commit(
+            &command(
+                "wide-curve",
+                vec![],
+                vec![define(None, zero_curve("D.WIDE", &keys, &[]))],
+            ),
+            at,
+        )
+        .await
+        .unwrap();
+}

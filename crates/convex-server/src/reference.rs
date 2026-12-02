@@ -61,7 +61,9 @@ impl OwnRoute {
             | MasterKind::PricingRule
             | MasterKind::BenchmarkSet
             | MasterKind::Observable
-            | MasterKind::SourceBinding => None,
+            | MasterKind::SourceBinding
+            | MasterKind::CurveDefinition
+            | MasterKind::CurveGroup => None,
         }
     }
 
