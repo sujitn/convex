@@ -65,9 +65,12 @@ pub enum CurveInstanceError {
         /// Why.
         reason: &'static str,
     },
-    /// The library refused the built recipe or capture.
+    /// The library refused the built recipe.
     #[error(transparent)]
     Native(#[from] CurveContractError),
+    /// The library refused the calibrated curves' fit.
+    #[error(transparent)]
+    Calibration(Box<crate::calibration_replay::CalibrationReplayError>),
     /// A built record failed its own bounds.
     #[error(transparent)]
     Record(#[from] TraitError),
