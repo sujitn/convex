@@ -85,32 +85,11 @@ fn key(axis: &str) -> QuoteRiskKey {
         )
         .unwrap();
     }
-    QuoteRiskKey::new(QuoteRiskDefinition {
-        factor: RiskFactorKey::new(FactorDefinition {
-            family: FactorFamily::InterestRate,
-            target: FactorTarget::CurvePair {
-                discount_curve_id: CurveId::new("discount").unwrap(),
-                discount_curve_version: "v1".into(),
-                projection_curve_id: CurveId::new("projection").unwrap(),
-                projection_curve_version: "v1".into(),
-            },
-            currency: Currency::USD,
-            tenor: FactorTenor::new("parallel").unwrap(),
-            quote_type: QuoteType::JointZeroRate,
-            basis: RiskBasis::ZeroNode,
-            convention_version: Version::new(1).unwrap(),
-            model_version: ModelId::new("supplied.normal.full.coupon").unwrap(),
-        })
-        .unwrap(),
-        coordinate: RiskCoordinate::Raw {
-            input_id: "joint_zero".into(),
-            version: Version::new(1).unwrap(),
-        },
-        native_unit: QuoteUnit::DecimalRate,
-        response: RiskResponse::FrozenCurves,
-        unit: QuoteRiskUnit::CurrencyPerBp,
-    })
-    .unwrap()
+    let key = |id: &str| CurveKey {
+        id: id.into(),
+        version: "v1".into(),
+    };
+    support::joint_key(&key("discount"), &key("projection")).unwrap()
 }
 #[test]
 fn full_coupon_graph_prices_and_signed_h_half_h_risk_match_independent_dates_and_law() {

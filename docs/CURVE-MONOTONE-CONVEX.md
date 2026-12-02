@@ -118,6 +118,12 @@ tails, and three date bases. Freshly captured outputs validate transport only;
 they are not the financial reference. No external MonotoneConvex engine is
 compared, and the numerics have not had an independent review.
 
-Not yet covered: product and helper calibration, quote-risk rebuilding,
+A zero-node move, or the joint zero move of a note's discount and projection
+curves, rebuilds the model on its moved pillars. Moving every pillar moves the
+curve by exactly the shift wherever the nonnegative forward bound does not bind;
+where it binds, the curve moves by the shift at the pillars only. A move that
+makes an interval's forward negative is refused.
+
+Not yet covered: product and helper calibration, so quote risk that refits it,
 product-calibration snapshot graphs, other models, host support, and library,
 production and latency certification. This work is partial.

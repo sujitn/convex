@@ -113,6 +113,34 @@ pub fn key(
         unit,
     })?)
 }
+/// The joint zero rate key of `discount` and `projection`: both curves' continuous zeros
+/// moved together.
+pub fn joint_key(discount: &CurveKey, projection: &CurveKey) -> Result<QuoteRiskKey, Error> {
+    Ok(QuoteRiskKey::new(QuoteRiskDefinition {
+        factor: RiskFactorKey::new(FactorDefinition {
+            family: FactorFamily::InterestRate,
+            target: FactorTarget::CurvePair {
+                discount_curve_id: CurveId::new(discount.id.clone())?,
+                discount_curve_version: discount.version.clone(),
+                projection_curve_id: CurveId::new(projection.id.clone())?,
+                projection_curve_version: projection.version.clone(),
+            },
+            currency: Currency::USD,
+            tenor: FactorTenor::new("parallel")?,
+            quote_type: QuoteType::JointZeroRate,
+            basis: RiskBasis::ZeroNode,
+            convention_version: Version::new(1)?,
+            model_version: ModelId::new("synthetic.CVX024.original.risk.v1")?,
+        })?,
+        coordinate: RiskCoordinate::Raw {
+            input_id: "joint_zero".into(),
+            version: Version::new(1)?,
+        },
+        native_unit: QuoteUnit::DecimalRate,
+        response: RiskResponse::FrozenCurves,
+        unit: QuoteRiskUnit::CurrencyPerBp,
+    })?)
+}
 pub struct Fixture {
     pub data: Value,
     pub helper: CashBondHelper,
