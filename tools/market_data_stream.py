@@ -129,7 +129,7 @@ def decode(raw, stream_id, universe):
             raise ValueError('frame envelope')
         text_id(frame['session'])
         messages, curves, fixings, books = [], set(), set(), []
-        for record in frame['records']:
+        for position, record in enumerate(frame['records'], 1):
             if isinstance(record, dict) and record.get('kind') == 'book':
                 if len(universe) < 3:
                     raise ValueError('unsubscribed book')
@@ -137,7 +137,8 @@ def decode(raw, stream_id, universe):
                 if len(books) > 1:
                     raise ValueError('duplicate book release')
                 continue
-            messages.append(adapter.encode_record(record))
+            # A book issues no write; a message keeps its place in the frame for reports.
+            messages.append(adapter.encode_record(record, position))
             if record['kind'] == 'curve':
                 p = record['payload']
                 curves.add((text_id(p['curve_id']), text_id(p['source'])))

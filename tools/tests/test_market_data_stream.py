@@ -118,17 +118,20 @@ class MarketDataStreamTests(unittest.TestCase):
 
     def test_an_unapplied_observation_is_reported_and_its_frame_confirmed(self):
         events = []
-        image = frame(records=[observation(1), curve()])
+        book = dict(schema_version=1, kind='book', payload=dict(
+            id='BOOK-A', version=1, reference_commit='commit-1', workflow={}, position_step=0))
+        image = frame(records=[observation(1), book, observation(2), curve()])
         with receiver('crossed') as (sink, saved), feed([[image]]) as (source, requests):
-            stream.consume(source, sink, 'test.stream', OBSERVED, retry_delay=0.01, timeout=1,
-                           emit=events.append, max_frames=1)
+            stream.consume(source, sink, 'test.stream', (*OBSERVED, 'BOOK-A'), retry_delay=0.01,
+                           timeout=1, emit=events.append, max_frames=1)
             # The curve after the crossed observation is still delivered, on one connection.
             self.assertEqual([path for path, _, _ in saved['calls']],
                              ['/api/v1/market/observations', '/api/v1/analytics/curves'])
             self.assertEqual(len(requests['requests']), 1)
         confirmed = next(e for e in events if e['state'] == 'streaming')
-        self.assertEqual(confirmed['unapplied'], [dict(line=1, outcome='invalid')])
-        self.assertEqual(confirmed['acknowledged_records'], 1)
+        # The book issues no write, yet the observation is named by its place in the frame.
+        self.assertEqual(confirmed['unapplied'], [dict(line=3, outcome='invalid')])
+        self.assertEqual(confirmed['acknowledged_records'], 2)
 
     def test_session_change_cannot_apply_delta_before_new_image(self):
         events = []

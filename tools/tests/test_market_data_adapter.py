@@ -25,7 +25,7 @@ def curve(value='0.0312500000000000000000000000'):
 
 
 @contextlib.contextmanager
-def receiver(mode=None):
+def receiver(mode=None, then=None):
     state = dict(calls=[], saved={}, mode=mode)
 
     class Handler(http.server.BaseHTTPRequestHandler):
@@ -52,7 +52,7 @@ def receiver(mode=None):
                     return
                 outcomes = [dict(outcome='applied', state='live') for _ in body['events']]
                 if state['mode'] == 'crossed':
-                    state['mode'] = None
+                    state['mode'] = then
                     outcomes[-1] = dict(outcome='invalid', state='invalid')
                 reply = json.dumps(dict(accepted=len(outcomes), receive_time_ms=1,
                                         outcomes=outcomes)).encode()
@@ -248,7 +248,7 @@ class ObservationRecordTests(unittest.TestCase):
         self.assertEqual(state['calls'][0][1]['events'][0], records[0]['payload'])
 
     def test_a_batch_holds_at_most_256_observations(self):
-        messages = [adapter.encode_record(observation(n)) for n in range(1, 301)]
+        messages = [adapter.encode_record(observation(n), n) for n in range(1, 301)]
         with receiver() as (url, state):
             adapter.publish_messages(messages, url)
         self.assertEqual([len(body['events']) for _, body, _ in state['calls']], [256, 44])
@@ -256,10 +256,11 @@ class ObservationRecordTests(unittest.TestCase):
     def test_a_request_body_with_its_envelope_stays_within_one_mebibyte(self):
         route, largest = adapter.PATHS['observation'], adapter.MAX_OBSERVATION_BYTES
         # Two events and their comma, inside the envelope, fill one request exactly.
-        fits = [(route, b'x' * ((largest - 1) // 2))] * 2
+        fits = [(line, route, b'x' * ((largest - 1) // 2)) for line in (1, 2)]
         self.assertEqual([len(body) for *_, body in adapter.batches(fits)],
                          [adapter.MAX_OBSERVATION_BATCH_BYTES])
-        self.assertEqual([count for _, count, _, _ in adapter.batches(fits + [(route, b'y')])], [2, 1])
+        self.assertEqual([lines for lines, _, _ in adapter.batches(fits + [(3, route, b'y')])],
+                         [[1, 2], [3]])
 
         def sized(size):
             record = observation()
@@ -267,10 +268,10 @@ class ObservationRecordTests(unittest.TestCase):
             base = len(adapter.payload_bytes(record['payload']))
             record['payload']['evidence_reference'] = 'e' * (size - base)
             return record
-        adapter.encode_record(sized(largest))
+        adapter.encode_record(sized(largest), 1)
         # One that cannot fit a request alone is refused before anything is sent.
         with self.assertRaises(adapter.IngestionError):
-            adapter.encode_record(sized(largest + 1))
+            adapter.encode_record(sized(largest + 1), 1)
 
     def test_an_unapplied_observation_is_reported_and_the_load_goes_on(self):
         records = [observation(1), observation(2), observation(3), curve()]
@@ -282,8 +283,17 @@ class ObservationRecordTests(unittest.TestCase):
         self.assertEqual(result['unapplied'], [dict(line=3, outcome='invalid')])
         self.assertEqual((result['records'], result['acknowledged'], result['unapplied_count']), (4, 3, 1))
 
+    def test_a_later_failure_leaves_an_unapplied_observation_out_of_acknowledged(self):
+        records = [observation(1), observation(2), curve()]
+        messages = [adapter.encode_record(r, n) for n, r in enumerate(records, 1)]
+        with receiver('crossed', then='deny') as (url, _):
+            with self.assertRaises(adapter.IngestionError) as failed:
+                adapter.publish_messages(messages, url)
+        self.assertEqual((failed.exception.line, failed.exception.http_status,
+                          failed.exception.acknowledged), (3, 403, 1))
+
     def test_an_observation_is_admitted_with_202_only(self):
-        messages = [adapter.encode_record(observation())]
+        messages = [adapter.encode_record(observation(), 1)]
         with receiver('wrong_status') as (url, _):
             with self.assertRaisesRegex(adapter.IngestionError, 'Unexpected publication acknowledgement'):
                 adapter.publish_messages(messages, url)
@@ -297,7 +307,7 @@ class ObservationRecordTests(unittest.TestCase):
             record = observation()
             change(record['payload'])
             with self.subTest(record=record), self.assertRaises(adapter.IngestionError):
-                adapter.encode_record(record)
+                adapter.encode_record(record, 1)
 
 
 if __name__ == '__main__':

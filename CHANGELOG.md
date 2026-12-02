@@ -464,9 +464,10 @@ the changes that matter when you upgrade.
   acknowledged with 202. An observation too large for a request alone is refused before
   anything is sent. An event the 202 reports `invalid`, `recovery_required` or
   `capacity_exceeded` is listed by line in the result's `unapplied` and left out of
-  `acknowledged`; the load goes on, its status is `not_applied` and the command exits 1.
-  The stream adapter lists them on the frame's `streaming` event. A stream subscription
-  may list `observations`; an image must cover each.
+  `acknowledged`, in a failure's count too; the load goes on, its status is `not_applied`
+  and the command exits 1. The stream adapter lists them on the frame's `streaming` event
+  by their place in the frame. A stream subscription may list `observations`; an image
+  must cover each.
 - **The showcase and desk demo seeds hold their curves' market data keys:** a
   `curve_value` observable for each supplied node, bound to the curves' synthetic source.
 - **Callables on their workouts, perpetuals and floating rate notes now explain on `/pnl`.**
