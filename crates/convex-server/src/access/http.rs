@@ -5,7 +5,7 @@ use super::{
 };
 use axum::{
     body::{to_bytes, Body},
-    extract::{FromRequestParts, MatchedPath, RawPathParams, Request, State},
+    extract::{FromRequestParts, MatchedPath, Query, RawPathParams, Request, State},
     http::{header, HeaderMap, HeaderValue, Method, StatusCode},
     middleware::Next,
     response::{IntoResponse, Response},
@@ -225,10 +225,13 @@ struct Requirement {
     body_required: bool,
     inspect_output_resources: bool,
 }
+/// `params` are the matched route's path parameters; `query` its query parameters, which
+/// only a route that names its resource there reads.
 fn requirement(
     path: &str,
     method: &Method,
     params: &BTreeMap<String, String>,
+    query: &BTreeMap<String, String>,
 ) -> Result<Requirement, AccessError> {
     use {Action::*, DataScope as D, ResourceKind as R};
     let read = method == Method::GET || method == Method::HEAD;
@@ -348,6 +351,23 @@ fn requirement(
         "/api/v1/market/quotes" => {
             req.action = CurveWrite;
             req.data = vec![D::Market];
+        }
+        // Rates-family observations, scoped by each event's key and source. A read is
+        // scoped by the key it names, and the source when it names one; each source it
+        // returns is checked against the reply.
+        "/api/v1/market/observations" => {
+            req.data = vec![D::Market];
+            if read {
+                req.action = MarketRead;
+                req.body_required = false;
+                let key = query.get("market_data_key").ok_or(AccessError::Forbidden)?;
+                req.resources.push(Resource::new(R::Observable, key));
+                if let Some(source) = query.get("source") {
+                    req.resources.push(Resource::new(R::Source, source));
+                }
+            } else {
+                req.action = CurveWrite;
+            }
         }
         // The desk's marks, scoped by each bond and the desk's source the body names, as a
         // feed's are. Reading them back lists every desk-quoted bond, so it needs wildcard
@@ -652,6 +672,7 @@ fn resources_bounded(value: &serde_json::Value, book: bool) -> Result<Vec<Resour
                         | "forward_curve_id" => Some(ResourceKind::Curve),
                         "etf_id" => Some(ResourceKind::Etf),
                         "source" => Some(ResourceKind::Source),
+                        "market_data_key" => Some(ResourceKind::Observable),
                         _ => None,
                     };
                     if let Some(kind) = match key.as_str() {
@@ -870,7 +891,10 @@ async fn enforce_inner(
         })
         .unwrap_or_default();
     *request = Request::from_parts(parts, body);
-    let mut req = requirement(path, request.method(), &params)?;
+    let query = Query::<BTreeMap<String, String>>::try_from_uri(request.uri())
+        .map(|Query(query)| query)
+        .unwrap_or_default();
+    let mut req = requirement(path, request.method(), &params, &query)?;
     access.authorize(&ctx, req.action, &req.data, &req.resources)?;
     let admission = Arc::new(access.admit(&ctx, websocket, permit)?);
     if req.body_required && !access.is_local_development() {

@@ -54,20 +54,36 @@ Each JSONL line has exactly these keys:
 ```json
 {"schema_version":1,"kind":"curve","payload":{}}
 {"schema_version":1,"kind":"fixings","payload":[]}
+{"schema_version":1,"kind":"observation","payload":{}}
 ```
 
 These lines illustrate the envelope only. Supply a complete
-[`SnapshotCurveRecipe`](../crates/convex-ports/src/snapshot.rs) for `curve`, or a
+[`SnapshotCurveRecipe`](../crates/convex-ports/src/snapshot.rs) for `curve`, a
 nonempty array of full [`PublishedFixing`](../crates/convex-ports/src/fixing.rs)
-revisions for `fixings`. Empty payloads are not usable market data. The runnable
+revisions for `fixings`, or one complete schema 2
+[observation event](../docs/MARKET-DATA-KEYS.md#observations) for `observation`. Empty payloads are not usable market data. The runnable
 example generates valid complete records from the existing synthetic book.
 
-The adapter forwards those payloads to `POST /api/v1/analytics/curves` and
-`POST /api/v1/analytics/fixings`. Those handlers already call the existing
-`CurveStore` and `FixingRepository`; all server validation, permissions, immutable
-conflicts and durable acknowledgements apply. Snapshot assembly and calculations
-continue through the existing core workflow endpoints. No new server route,
-database schema, queue, cursor store or pricing dependency is introduced.
+The adapter forwards those payloads to `POST /api/v1/analytics/curves`,
+`POST /api/v1/analytics/fixings` and `POST /api/v1/market/observations`.
+
+- **Curves and fixings** are acknowledged with 204. Those handlers call the existing
+  `CurveStore` and `FixingRepository`, so all server validation, permissions,
+  immutable conflicts and durable acknowledgements apply.
+- **Observations** go as one request of up to 256 consecutive events and 1 MiB, the
+  `{"events":[…]}` envelope included; an observation that cannot fit a request alone is
+  refused before anything is sent. The server admits them with 202 into in-memory Live
+  state, not a store: a restart starts empty, and the connector's next image, or a replay
+  of the file, restores each key. The 202 lists each event's outcome. The load goes on
+  past an event reported `invalid`, `recovery_required` or `capacity_exceeded`, which
+  leaves its key blocked until an image. The result then has status `not_applied`, lists
+  the first 64 such lines with their outcomes in `unapplied`, leaves them out of
+  `acknowledged`, and the command exits 1. An observation names the binding version the connector applied;
+  the adapter allocates no session, sequence or binding.
+
+Snapshot assembly and calculations continue through the existing core workflow
+endpoints. The adapter adds no database schema, queue, cursor store or pricing
+dependency.
 
 Provider-specific connectors normalize their feed outside analytics. They must
 resolve internal instrument/index/curve identities and retain exact native curve
@@ -95,7 +111,8 @@ records, 2 MiB per record/payload and 65,536 values/depth 64 per payload. The
 server's existing native/request limits still apply. It does not tail a growing
 file or run a hidden background producer.
 
-Publication is ordered and stops at the first rejected or unconfirmed record.
+Publication is ordered and stops at the first rejected or unconfirmed record; an
+observation the server admits but leaves unapplied is reported, not a stop.
 Earlier acknowledged records remain committed. The failure reports its line,
 HTTP status when known and the count acknowledged before the failure. A lost
 response can follow a real commit; that record is deliberately unconfirmed.

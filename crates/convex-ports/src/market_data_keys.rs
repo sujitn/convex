@@ -1,0 +1,1043 @@
+//! Market data keys, observable definitions and source bindings.
+//!
+//! Convex owns one key per observable. A key names what is observed (its kind, subject and
+//! schedule), never who supplies it: a provider's identifier, field names and scale live
+//! only in a [`SourceBinding`] for one source. A key is the canonical rendering of its
+//! definition's identity, so two definitions of the same observable cannot coexist under
+//! two names. Roll, stub and business-day rules come from the convention master and are
+//! never inferred. A definition holds no value and no date of observation: values arrive
+//! as schema 2 quote events naming the binding version they were normalized with.
+#![forbid(unsafe_code)]
+
+use convex_core::contracts::{
+    BusinessDate, CurveId, EntityId, ExactDecimal, IndexId, InstrumentId, ReferenceDataId, SourceId,
+};
+use convex_core::ids::{CurrencyPair, Tenor, YearMonth};
+use convex_core::types::SpreadType;
+use convex_core::Currency;
+use rust_decimal::Decimal;
+use serde::{Deserialize, Serialize};
+use std::fmt;
+
+use crate::quote_event::QuoteUnit;
+use crate::reference_master::{
+    EffectiveInterval, ExternalIdentifier, ReferencePin, ReferenceProvenance,
+};
+use crate::reference_repository::ReferenceError;
+
+/// Longest market data key, in bytes; the reference token grammar's own bound.
+pub const MAX_MARKET_DATA_KEY_BYTES: usize = 128;
+/// Longest provider field name, in bytes.
+pub const MAX_PROVIDER_FIELD_BYTES: usize = 64;
+/// Longest tenor, schedule or model time an observable may name, in years.
+pub const MAX_OBSERVABLE_YEARS: u32 = 150;
+/// Largest scale a binding may apply to a provider value.
+const MAX_BINDING_SCALE: Decimal = Decimal::from_parts(1_000_000, 0, 0, false, 0);
+
+/// Convex's identity of one observable, such as `ois:USD.SOFR:5Y`.
+///
+/// It is the canonical rendering of the definition it names
+/// ([`ObservableDefinition::canonical_key`]): `kind:subject[:schedule][:qualifier]`,
+/// whose subject parts are separated by `/`.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct MarketDataKey(ReferenceDataId);
+
+impl MarketDataKey {
+    /// Validate a key's token grammar (1–128 ASCII characters, `[A-Za-z0-9_.:/-]`).
+    pub fn new(value: impl Into<String>) -> Result<Self, ReferenceError> {
+        ReferenceDataId::new(value)
+            .map(Self)
+            .map_err(|_| ReferenceError::InvalidInput("invalid market data key"))
+    }
+
+    /// The exact key text.
+    pub fn as_str(&self) -> &str {
+        self.0.as_str()
+    }
+}
+
+impl fmt::Display for MarketDataKey {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(self.as_str())
+    }
+}
+
+/// One source's quotes of one observable: the identity of its binding, and of its events.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ObservationKey {
+    /// The observable.
+    pub market_data_key: MarketDataKey,
+    /// The source supplying it; sources are never composited.
+    pub source: SourceId,
+}
+
+/// A bond level's measure: what the quoted number is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LevelMeasure {
+    /// Clean price per 100 face.
+    Price,
+    /// Yield to the bond's own workout, as a decimal.
+    Yield,
+    /// A spread of the named type, in basis points.
+    Spread(LevelSpread),
+}
+
+/// A quoted spread type. The library's types, plus those a desk can already name but
+/// the library cannot yet compute. A pending type is written as the library variant will
+/// be, so it moves into [`SpreadType`] with no change to stored definitions, and until
+/// then it is accepted as configuration and refused when built.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum LevelSpread {
+    /// A spread type the library computes.
+    Library(SpreadType),
+    /// A spread type the library does not compute yet.
+    Pending(PendingSpreadType),
+}
+
+/// Spread types a definition may name before the library computes them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PendingSpreadType {
+    /// Bond yield less the par swap rate at the bond's maturity, from named curves.
+    AssetSwapYieldYield,
+    /// Foreign-currency bond yield less the foreign swap rate plus cross-currency basis.
+    CrossCurrencyAssetSwapYieldYield,
+}
+
+/// A curve value an upstream curve system publishes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CurveValueMeasure {
+    /// A zero rate.
+    ZeroRate,
+    /// A discount factor.
+    DiscountFactor,
+    /// A survival probability.
+    SurvivalProbability,
+    /// A zero spread over a base curve.
+    ZeroSpread,
+}
+
+/// What an observable is, with the identities its key renders.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum ObservableKind {
+    /// A deposit rate on a rate index.
+    Deposit {
+        /// The rate index resource.
+        rate_index_id: ReferenceDataId,
+    },
+    /// An overnight indexed swap rate.
+    Ois {
+        /// The overnight index resource.
+        rate_index_id: ReferenceDataId,
+    },
+    /// An overnight index future's price.
+    OisFuture {
+        /// The overnight index resource.
+        rate_index_id: ReferenceDataId,
+        /// The listed contract.
+        futures_id: InstrumentId,
+    },
+    /// An interest rate swap's par rate.
+    Swap {
+        /// The floating leg's rate index resource.
+        rate_index_id: ReferenceDataId,
+    },
+    /// A forward rate agreement's rate.
+    Fra {
+        /// The rate index resource.
+        rate_index_id: ReferenceDataId,
+    },
+    /// A term rate future's price.
+    RateFuture {
+        /// The rate index resource.
+        rate_index_id: ReferenceDataId,
+        /// The listed contract.
+        futures_id: InstrumentId,
+    },
+    /// A same-currency tenor basis spread, paid on the basis index.
+    TenorBasis {
+        /// The reference leg's rate index resource.
+        rate_index_id: ReferenceDataId,
+        /// The leg that pays the spread.
+        basis_rate_index_id: ReferenceDataId,
+    },
+    /// A cross-currency basis spread on one leg's index.
+    CrossCurrencyBasis {
+        /// The currency pair.
+        pair: CurrencyPair,
+        /// The rate index resource of the leg that pays the spread.
+        rate_index_id: ReferenceDataId,
+    },
+    /// A repo rate for one collateral class.
+    RepoRate {
+        /// The collateral class.
+        collateral_id: ReferenceDataId,
+        /// The cash currency.
+        currency: Currency,
+    },
+    /// An FX spot rate, in quote currency per unit of base.
+    FxSpot {
+        /// The currency pair.
+        pair: CurrencyPair,
+    },
+    /// FX swap points over spot.
+    FxSwapPoints {
+        /// The currency pair.
+        pair: CurrencyPair,
+    },
+    /// A single-name CDS par spread.
+    CdsParSpread {
+        /// The reference entity.
+        entity_id: EntityId,
+        /// The seniority label, as a credit curve role names it.
+        seniority: ReferenceDataId,
+        /// The premium currency.
+        currency: Currency,
+    },
+    /// A single-name CDS upfront over a standard running coupon.
+    CdsUpfront {
+        /// The reference entity.
+        entity_id: EntityId,
+        /// The seniority label, as a credit curve role names it.
+        seniority: ReferenceDataId,
+        /// The premium currency.
+        currency: Currency,
+        /// The standard running coupon, in basis points.
+        running_coupon_bps: u32,
+    },
+    /// A zero-coupon inflation swap rate.
+    InflationZeroCoupon {
+        /// The inflation index.
+        index_id: IndexId,
+    },
+    /// A year-on-year inflation swap rate.
+    InflationYearOnYear {
+        /// The inflation index.
+        index_id: IndexId,
+    },
+    /// A bond's quoted level. Its values are the bond's own quotes; none arrive as
+    /// observations.
+    BondLevel {
+        /// The bond.
+        instrument_id: InstrumentId,
+        /// What the level is.
+        measure: LevelMeasure,
+    },
+    /// A rate or index fixing. Its values are published fixings; none arrive as
+    /// observations.
+    Fixing {
+        /// The fixing index.
+        index_id: IndexId,
+    },
+    /// A value an upstream curve system publishes for one curve.
+    CurveValue {
+        /// The curve.
+        curve_id: CurveId,
+        /// What the value is.
+        measure: CurveValueMeasure,
+    },
+}
+
+/// When an observable's instrument starts and ends. Dates come from the convention
+/// master's rules at build; a key never infers them.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum ObservableSchedule {
+    /// Starting at spot, for a tenor.
+    Spot {
+        /// Tenor from spot.
+        tenor: Tenor,
+    },
+    /// Starting a tenor after spot, for a tenor: 1Y1Y.
+    ForwardStart {
+        /// Start, after spot.
+        start: Tenor,
+        /// Tenor from the start.
+        tenor: Tenor,
+    },
+    /// A listed contract month.
+    Imm {
+        /// Contract year and month.
+        contract: YearMonth,
+    },
+    /// From a policy meeting's effective date to the next.
+    MeetingDated {
+        /// The meeting date.
+        meeting: BusinessDate,
+    },
+    /// Explicit dates, for broken-dated swaps, stubs and one-off marks. A key with these
+    /// ends at maturity: its definition's interval does.
+    Explicit {
+        /// Start date.
+        start: BusinessDate,
+        /// End date, after the start.
+        end: BusinessDate,
+    },
+    /// A model time on the curve's own time basis, for a curve value.
+    ModelTime {
+        /// Years, from 0 to 150.
+        years: ExactDecimal,
+    },
+}
+
+/// The sides a definition consumes, or a binding supplies.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SuppliedSides {
+    /// A mid only.
+    Mid,
+    /// A bid and an ask.
+    BidAsk,
+    /// A bid, an ask and a mid.
+    BidAskMid,
+}
+
+impl SuppliedSides {
+    /// Whether a side is among these.
+    pub fn has(self, side: ObservationSide) -> bool {
+        match side {
+            ObservationSide::Mid => matches!(self, Self::Mid | Self::BidAskMid),
+            ObservationSide::Bid | ObservationSide::Ask => {
+                matches!(self, Self::BidAsk | Self::BidAskMid)
+            }
+        }
+    }
+}
+
+/// One side of an observation's quote.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ObservationSide {
+    /// Bid.
+    Bid,
+    /// Ask.
+    Ask,
+    /// Mid.
+    Mid,
+}
+
+/// Convex's definition of one observable: its key, what it is, when its instrument runs,
+/// its convention, its unit and the sides it consumes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ObservableDefinition {
+    /// The key, which must render from this definition's own fields.
+    pub market_data_key: MarketDataKey,
+    /// What is observed. A key's kind never changes from one version to the next.
+    pub kind: ObservableKind,
+    /// When its instrument runs; absent for a spot rate, a bond level or a fixing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub schedule: Option<ObservableSchedule>,
+    /// Rates convention resource, required by every swap- or deposit-like kind.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub convention: Option<ReferencePin>,
+    /// Distinguishes a non-standard convention on the same subject and schedule.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub qualifier: Option<ReferenceDataId>,
+    /// Unit of every value, which a binding's scale produces.
+    pub unit: QuoteUnit,
+    /// Sides consumed.
+    pub sides: SuppliedSides,
+    /// Economic validity; an explicit-dated key's ends at its maturity.
+    pub effective: EffectiveInterval,
+    /// Source evidence.
+    pub provenance: ReferenceProvenance,
+}
+
+/// The schedule forms a kind accepts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ScheduleForm {
+    None,
+    Spot,
+    ForwardStart,
+    Imm,
+    MeetingDated,
+    Explicit,
+    ModelTime,
+}
+
+impl ObservableSchedule {
+    fn form(&self) -> ScheduleForm {
+        match self {
+            Self::Spot { .. } => ScheduleForm::Spot,
+            Self::ForwardStart { .. } => ScheduleForm::ForwardStart,
+            Self::Imm { .. } => ScheduleForm::Imm,
+            Self::MeetingDated { .. } => ScheduleForm::MeetingDated,
+            Self::Explicit { .. } => ScheduleForm::Explicit,
+            Self::ModelTime { .. } => ScheduleForm::ModelTime,
+        }
+    }
+
+    /// Bounds: positive tenors within 150 years, a real contract month, ordered dates.
+    pub fn validate(&self) -> Result<(), ReferenceError> {
+        match self {
+            Self::Spot { tenor } => validate_tenor(tenor),
+            Self::ForwardStart { start, tenor } => {
+                validate_tenor(start)?;
+                validate_tenor(tenor)
+            }
+            Self::Imm { contract } => {
+                if !(1..=12).contains(&contract.month) || !(1900..=2200).contains(&contract.year) {
+                    return Err(invalid("an IMM contract is a month of 1900 to 2200"));
+                }
+                Ok(())
+            }
+            Self::MeetingDated { .. } => Ok(()),
+            Self::Explicit { start, end } => {
+                if end.date() <= start.date()
+                    || start.date().days_between(&end.date())
+                        > i64::from(MAX_OBSERVABLE_YEARS) * 366
+                {
+                    return Err(invalid(
+                        "explicit dates end after they start, within 150 years",
+                    ));
+                }
+                Ok(())
+            }
+            Self::ModelTime { years } => {
+                let years = years.decimal();
+                if years.is_sign_negative() || years > Decimal::from(MAX_OBSERVABLE_YEARS) {
+                    return Err(invalid("a model time is 0 to 150 years"));
+                }
+                Ok(())
+            }
+        }
+    }
+
+    /// The schedule's part of a key.
+    fn render(&self) -> String {
+        match self {
+            Self::Spot { tenor } => tenor.to_string(),
+            Self::ForwardStart { start, tenor } => format!("{start}{tenor}"),
+            Self::Imm { contract } => format!("imm.{contract}"),
+            Self::MeetingDated { meeting } => format!("mtg.{}", String::from(*meeting)),
+            Self::Explicit { start, end } => {
+                format!("{}.{}", String::from(*start), String::from(*end))
+            }
+            Self::ModelTime { years } => format!("t{}", years.decimal().normalize()),
+        }
+    }
+}
+
+fn validate_tenor(tenor: &Tenor) -> Result<(), ReferenceError> {
+    let (count, most) = match tenor {
+        Tenor::Days(n) => (*n, MAX_OBSERVABLE_YEARS * 366),
+        Tenor::Weeks(n) => (*n, MAX_OBSERVABLE_YEARS * 53),
+        Tenor::Months(n) => (*n, MAX_OBSERVABLE_YEARS * 12),
+        Tenor::Years(n) => (*n, MAX_OBSERVABLE_YEARS),
+    };
+    if count == 0 || count > most {
+        return Err(invalid("a tenor is positive and at most 150 years"));
+    }
+    Ok(())
+}
+
+impl ObservableKind {
+    /// The kind's part of a key.
+    fn token(&self) -> &'static str {
+        match self {
+            Self::Deposit { .. } => "deposit",
+            Self::Ois { .. } => "ois",
+            Self::OisFuture { .. } => "ois_future",
+            Self::Swap { .. } => "swap",
+            Self::Fra { .. } => "fra",
+            Self::RateFuture { .. } => "rate_future",
+            Self::TenorBasis { .. } => "tenor_basis",
+            Self::CrossCurrencyBasis { .. } => "xccy_basis",
+            Self::RepoRate { .. } => "repo",
+            Self::FxSpot { .. } => "fx_spot",
+            Self::FxSwapPoints { .. } => "fx_points",
+            Self::CdsParSpread { .. } => "cds_spread",
+            Self::CdsUpfront { .. } => "cds_upfront",
+            Self::InflationZeroCoupon { .. } => "inflation_zc",
+            Self::InflationYearOnYear { .. } => "inflation_yoy",
+            Self::BondLevel { .. } => "bond",
+            Self::Fixing { .. } => "fixing",
+            Self::CurveValue { .. } => "curve_value",
+        }
+    }
+
+    /// The subject's parts of a key, in order.
+    fn subject(&self) -> Vec<String> {
+        fn pair(pair: &CurrencyPair) -> String {
+            format!("{}{}", pair.base, pair.quote)
+        }
+        match self {
+            Self::Deposit { rate_index_id }
+            | Self::Ois { rate_index_id }
+            | Self::OisFuture { rate_index_id, .. }
+            | Self::Swap { rate_index_id }
+            | Self::Fra { rate_index_id }
+            | Self::RateFuture { rate_index_id, .. } => vec![rate_index_id.to_string()],
+            Self::TenorBasis {
+                rate_index_id,
+                basis_rate_index_id,
+            } => vec![rate_index_id.to_string(), basis_rate_index_id.to_string()],
+            Self::CrossCurrencyBasis {
+                pair: currencies,
+                rate_index_id,
+            } => vec![pair(currencies), rate_index_id.to_string()],
+            Self::RepoRate {
+                collateral_id,
+                currency,
+            } => vec![collateral_id.to_string(), currency.to_string()],
+            Self::FxSpot { pair: currencies } | Self::FxSwapPoints { pair: currencies } => {
+                vec![pair(currencies)]
+            }
+            Self::CdsParSpread {
+                entity_id,
+                seniority,
+                currency,
+            } => vec![
+                entity_id.to_string(),
+                seniority.to_string(),
+                currency.to_string(),
+            ],
+            Self::CdsUpfront {
+                entity_id,
+                seniority,
+                currency,
+                running_coupon_bps,
+            } => vec![
+                entity_id.to_string(),
+                seniority.to_string(),
+                currency.to_string(),
+                format!("{running_coupon_bps}bp"),
+            ],
+            Self::InflationZeroCoupon { index_id }
+            | Self::InflationYearOnYear { index_id }
+            | Self::Fixing { index_id } => vec![index_id.to_string()],
+            Self::BondLevel {
+                instrument_id,
+                measure,
+            } => vec![instrument_id.to_string(), measure.token().into()],
+            Self::CurveValue { curve_id, measure } => {
+                vec![curve_id.to_string(), measure.token().into()]
+            }
+        }
+    }
+
+    /// The schedule forms this kind accepts.
+    fn schedules(&self) -> &'static [ScheduleForm] {
+        use ScheduleForm as S;
+        match self {
+            Self::Deposit { .. }
+            | Self::RepoRate { .. }
+            | Self::FxSwapPoints { .. }
+            | Self::CdsParSpread { .. }
+            | Self::CdsUpfront { .. }
+            | Self::InflationZeroCoupon { .. }
+            | Self::InflationYearOnYear { .. } => &[S::Spot, S::Explicit],
+            Self::Ois { .. } => &[S::Spot, S::ForwardStart, S::MeetingDated, S::Explicit],
+            Self::OisFuture { .. } | Self::RateFuture { .. } => &[S::Imm],
+            Self::Swap { .. } | Self::TenorBasis { .. } | Self::CrossCurrencyBasis { .. } => {
+                &[S::Spot, S::ForwardStart, S::Explicit]
+            }
+            Self::Fra { .. } => &[S::ForwardStart, S::Explicit],
+            Self::FxSpot { .. } | Self::BondLevel { .. } | Self::Fixing { .. } => &[S::None],
+            Self::CurveValue { .. } => &[S::ModelTime],
+        }
+    }
+
+    /// The units this kind's values may take.
+    fn units(&self) -> &'static [QuoteUnit] {
+        use QuoteUnit as U;
+        const RATE: &[QuoteUnit] = &[U::DecimalRate, U::PercentRate];
+        match self {
+            Self::Deposit { .. }
+            | Self::Ois { .. }
+            | Self::Swap { .. }
+            | Self::Fra { .. }
+            | Self::RepoRate { .. }
+            | Self::InflationZeroCoupon { .. }
+            | Self::InflationYearOnYear { .. } => RATE,
+            Self::OisFuture { .. } | Self::RateFuture { .. } => &[U::FuturePrice100MinusRate],
+            Self::TenorBasis { .. }
+            | Self::CrossCurrencyBasis { .. }
+            | Self::CdsParSpread { .. } => &[U::SpreadBasisPoints],
+            Self::CdsUpfront { .. } => &[U::UpfrontFraction],
+            Self::FxSpot { .. } => &[U::ExchangeRate],
+            Self::FxSwapPoints { .. } => &[U::ForwardPoints],
+            Self::Fixing { .. } => &[U::DecimalRate, U::PercentRate, U::IndexLevel],
+            Self::BondLevel { measure, .. } => match measure {
+                LevelMeasure::Price => &[U::PricePer100],
+                LevelMeasure::Yield => &[U::YieldDecimal],
+                LevelMeasure::Spread(_) => &[U::SpreadBasisPoints],
+            },
+            Self::CurveValue { measure, .. } => match measure {
+                CurveValueMeasure::ZeroRate => RATE,
+                CurveValueMeasure::DiscountFactor => &[U::DiscountFactor],
+                CurveValueMeasure::SurvivalProbability => &[U::SurvivalProbability],
+                CurveValueMeasure::ZeroSpread => {
+                    &[U::DecimalRate, U::PercentRate, U::SpreadBasisPoints]
+                }
+            },
+        }
+    }
+
+    /// The sides this kind's values may be supplied on: a curve value or a fixing is a mid.
+    fn sides(&self) -> &'static [SuppliedSides] {
+        use SuppliedSides as S;
+        match self {
+            Self::CurveValue { .. } | Self::Fixing { .. } => &[S::Mid],
+            Self::Deposit { .. }
+            | Self::Ois { .. }
+            | Self::OisFuture { .. }
+            | Self::Swap { .. }
+            | Self::Fra { .. }
+            | Self::RateFuture { .. }
+            | Self::TenorBasis { .. }
+            | Self::CrossCurrencyBasis { .. }
+            | Self::RepoRate { .. }
+            | Self::FxSpot { .. }
+            | Self::FxSwapPoints { .. }
+            | Self::CdsParSpread { .. }
+            | Self::CdsUpfront { .. }
+            | Self::InflationZeroCoupon { .. }
+            | Self::InflationYearOnYear { .. }
+            | Self::BondLevel { .. } => &[S::Mid, S::BidAsk, S::BidAskMid],
+        }
+    }
+
+    /// How many legs this kind's rates convention has: one for a deposit, FRA or repo,
+    /// two for the other swapped kinds, and `None` for a kind that takes no convention.
+    fn convention_legs(&self) -> Option<usize> {
+        match self {
+            Self::Deposit { .. } | Self::Fra { .. } | Self::RepoRate { .. } => Some(1),
+            Self::Ois { .. }
+            | Self::Swap { .. }
+            | Self::TenorBasis { .. }
+            | Self::CrossCurrencyBasis { .. }
+            | Self::InflationZeroCoupon { .. }
+            | Self::InflationYearOnYear { .. } => Some(2),
+            Self::OisFuture { .. }
+            | Self::RateFuture { .. }
+            | Self::FxSpot { .. }
+            | Self::FxSwapPoints { .. }
+            | Self::CdsParSpread { .. }
+            | Self::CdsUpfront { .. }
+            | Self::BondLevel { .. }
+            | Self::Fixing { .. }
+            | Self::CurveValue { .. } => None,
+        }
+    }
+
+    /// The rate index resources this kind names.
+    fn rate_indices(&self) -> Vec<&ReferenceDataId> {
+        match self {
+            Self::Deposit { rate_index_id }
+            | Self::Ois { rate_index_id }
+            | Self::OisFuture { rate_index_id, .. }
+            | Self::Swap { rate_index_id }
+            | Self::Fra { rate_index_id }
+            | Self::RateFuture { rate_index_id, .. }
+            | Self::CrossCurrencyBasis { rate_index_id, .. } => vec![rate_index_id],
+            Self::TenorBasis {
+                rate_index_id,
+                basis_rate_index_id,
+            } => vec![rate_index_id, basis_rate_index_id],
+            Self::RepoRate { .. }
+            | Self::FxSpot { .. }
+            | Self::FxSwapPoints { .. }
+            | Self::CdsParSpread { .. }
+            | Self::CdsUpfront { .. }
+            | Self::InflationZeroCoupon { .. }
+            | Self::InflationYearOnYear { .. }
+            | Self::BondLevel { .. }
+            | Self::Fixing { .. }
+            | Self::CurveValue { .. } => Vec::new(),
+        }
+    }
+
+    /// Whether this kind's values arrive as observation events. A bond level's are the
+    /// bond's own quotes and a fixing's are published fixings.
+    pub fn is_observed(&self) -> bool {
+        !matches!(self, Self::BondLevel { .. } | Self::Fixing { .. })
+    }
+
+    fn validate(&self) -> Result<(), ReferenceError> {
+        match self {
+            Self::CrossCurrencyBasis { pair, .. }
+            | Self::FxSpot { pair }
+            | Self::FxSwapPoints { pair }
+                if pair.base == pair.quote =>
+            {
+                Err(invalid("a currency pair names two currencies"))
+            }
+            Self::CdsUpfront {
+                running_coupon_bps, ..
+            } if *running_coupon_bps == 0 || *running_coupon_bps > 10_000 => {
+                Err(invalid("a running coupon is 1 to 10,000 basis points"))
+            }
+            Self::TenorBasis {
+                rate_index_id,
+                basis_rate_index_id,
+            } if rate_index_id == basis_rate_index_id => {
+                Err(invalid("a tenor basis names two rate indices"))
+            }
+            _ => Ok(()),
+        }
+    }
+}
+
+impl LevelMeasure {
+    fn token(self) -> &'static str {
+        match self {
+            Self::Price => "price",
+            Self::Yield => "yield",
+            Self::Spread(LevelSpread::Library(spread)) => match spread {
+                SpreadType::ZSpread => "z_spread",
+                SpreadType::GSpread => "g_spread",
+                SpreadType::ISpread => "i_spread",
+                SpreadType::AssetSwapPar => "asw_par",
+                SpreadType::AssetSwapProceeds => "asw_proceeds",
+                SpreadType::OAS => "oas",
+                SpreadType::Credit => "credit",
+                SpreadType::DiscountMargin => "discount_margin",
+            },
+            Self::Spread(LevelSpread::Pending(spread)) => match spread {
+                PendingSpreadType::AssetSwapYieldYield => "asw_yield_yield",
+                PendingSpreadType::CrossCurrencyAssetSwapYieldYield => "xccy_asw_yield_yield",
+            },
+        }
+    }
+}
+
+impl CurveValueMeasure {
+    fn token(self) -> &'static str {
+        match self {
+            Self::ZeroRate => "zero_rate",
+            Self::DiscountFactor => "discount_factor",
+            Self::SurvivalProbability => "survival_probability",
+            Self::ZeroSpread => "zero_spread",
+        }
+    }
+}
+
+impl ObservableDefinition {
+    /// The key this definition's own fields render: `kind:subject[:schedule][:qualifier]`.
+    /// An identity in it may hold neither `:` nor `/`, which separate its parts.
+    pub fn canonical_key(&self) -> Result<String, ReferenceError> {
+        let subject = self.kind.subject();
+        let qualifier = self.qualifier.as_ref().map(ReferenceDataId::as_str);
+        if subject
+            .iter()
+            .map(String::as_str)
+            .chain(qualifier)
+            .any(|part| part.contains([':', '/']))
+        {
+            return Err(invalid(
+                "an identity in a market data key holds neither ':' nor '/'",
+            ));
+        }
+        let mut parts = vec![self.kind.token().to_owned(), subject.join("/")];
+        if let Some(schedule) = &self.schedule {
+            parts.push(schedule.render());
+        }
+        parts.extend(qualifier.map(str::to_owned));
+        let key = parts.join(":");
+        if key.len() > MAX_MARKET_DATA_KEY_BYTES {
+            return Err(invalid("a market data key is at most 128 bytes"));
+        }
+        Ok(key)
+    }
+
+    /// Validate the definition on its own: the key renders from it, and its kind accepts
+    /// its schedule, unit, sides and convention.
+    pub fn validate(&self) -> Result<(), ReferenceError> {
+        self.kind.validate()?;
+        let form = self
+            .schedule
+            .as_ref()
+            .map_or(ScheduleForm::None, ObservableSchedule::form);
+        if !self.kind.schedules().contains(&form) {
+            return Err(invalid("the observable's kind does not take this schedule"));
+        }
+        if let Some(schedule) = &self.schedule {
+            schedule.validate()?;
+        }
+        if let Some(ObservableSchedule::Explicit { end, .. }) = &self.schedule {
+            let maturity = end
+                .date()
+                .as_naive_date()
+                .and_time(Default::default())
+                .and_utc();
+            if !self
+                .effective
+                .until
+                .is_some_and(|until| until.datetime() <= maturity)
+            {
+                return Err(invalid(
+                    "an explicit-dated key's interval ends by the start of its end date",
+                ));
+            }
+        }
+        if self.canonical_key()? != self.market_data_key.as_str() {
+            return Err(invalid(
+                "a market data key is the canonical rendering of its definition",
+            ));
+        }
+        if !self.kind.units().contains(&self.unit) {
+            return Err(invalid("the observable's kind does not take this unit"));
+        }
+        if !self.kind.sides().contains(&self.sides) {
+            return Err(invalid("a curve value or a fixing is a mid"));
+        }
+        match (self.kind.convention_legs(), &self.convention) {
+            (Some(_), None) => Err(invalid("the observable's kind requires a rates convention")),
+            (None, Some(_)) => Err(invalid("the observable's kind takes no rates convention")),
+            _ => Ok(()),
+        }
+    }
+}
+
+/// A provider's field name, such as one side's column in its feed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct ProviderField(String);
+
+impl ProviderField {
+    /// Validate a field name: 1 to 64 visible ASCII characters, without spaces.
+    pub fn new(value: impl Into<String>) -> Result<Self, ReferenceError> {
+        let field = Self(value.into());
+        field.validate()?;
+        Ok(field)
+    }
+
+    /// The exact field name.
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    fn validate(&self) -> Result<(), ReferenceError> {
+        if self.0.is_empty()
+            || self.0.len() > MAX_PROVIDER_FIELD_BYTES
+            || !self.0.bytes().all(|b| b.is_ascii_graphic())
+        {
+            return Err(invalid(
+                "a provider field is 1 to 64 visible ASCII characters",
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// The provider's field for each side it supplies.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProviderFields {
+    /// The bid's field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bid: Option<ProviderField>,
+    /// The ask's field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ask: Option<ProviderField>,
+    /// The mid's field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mid: Option<ProviderField>,
+}
+
+impl ProviderFields {
+    /// Whether the provider supplies a side.
+    pub fn has(&self, side: ObservationSide) -> bool {
+        match side {
+            ObservationSide::Bid => self.bid.is_some(),
+            ObservationSide::Ask => self.ask.is_some(),
+            ObservationSide::Mid => self.mid.is_some(),
+        }
+    }
+}
+
+/// How one source's quotes of one observable are read: the provider's identifier, its
+/// field for each side, and the exact scale that turns its value into the definition's
+/// unit. The connector applies it; each event names the version it applied.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SourceBinding {
+    /// The observable.
+    pub market_data_key: MarketDataKey,
+    /// The source.
+    pub source: SourceId,
+    /// The provider's identifier of the instrument.
+    pub external: ExternalIdentifier,
+    /// The provider's field for each side.
+    pub fields: ProviderFields,
+    /// Exact multiplier from the provider's value to the definition's unit, such as 0.01
+    /// for a percent quoted as a decimal rate.
+    pub scale: ExactDecimal,
+    /// Economic validity.
+    pub effective: EffectiveInterval,
+    /// Source evidence.
+    pub provenance: ReferenceProvenance,
+}
+
+impl SourceBinding {
+    /// The (key, source) pair this binding reads.
+    pub fn observation_key(&self) -> ObservationKey {
+        ObservationKey {
+            market_data_key: self.market_data_key.clone(),
+            source: self.source.clone(),
+        }
+    }
+
+    /// Validate the binding on its own: a field for some side, a positive bounded scale.
+    pub fn validate(&self) -> Result<(), ReferenceError> {
+        self.external.validate()?;
+        let fields: Vec<_> = [&self.fields.bid, &self.fields.ask, &self.fields.mid]
+            .into_iter()
+            .flatten()
+            .collect();
+        if fields.is_empty() {
+            return Err(invalid("a binding names a provider field for some side"));
+        }
+        for field in fields {
+            field.validate()?;
+        }
+        let scale = self.scale.decimal();
+        if scale <= Decimal::ZERO || scale > MAX_BINDING_SCALE {
+            return Err(invalid(
+                "a binding's scale is above 0 and at most 1,000,000",
+            ));
+        }
+        Ok(())
+    }
+}
+
+fn invalid(reason: &'static str) -> ReferenceError {
+    ReferenceError::InvalidInput(reason)
+}
+
+/// Check market data definitions against the resources they name, at commit:
+/// - an observable's rate indices, listed contract, entity and bond exist;
+/// - its rates convention is a rates convention of the kind's leg count, whose floating
+///   legs pay one of the kind's rate indices;
+/// - a rates convention's calendars carry their declared codes, and its indices exist;
+/// - a binding's observable exists.
+pub(crate) fn validate_market_data_links(
+    commit: &crate::reference_repository::ReferenceCommit,
+    resource: &mut impl FnMut(
+        &crate::reference_master::MasterKey,
+        convex_core::contracts::Version,
+    ) -> Result<crate::reference_master::MasterRecord, ReferenceError>,
+    bond_current: &mut impl FnMut(
+        &convex_core::ids::InstrumentId,
+    ) -> Result<
+        Option<crate::reference_repository::ReferenceRecord>,
+        ReferenceError,
+    >,
+) -> Result<(), ReferenceError> {
+    use crate::reference_master::{
+        bond_at_commit, ensure_master_exists, ensure_rate_index, ConventionSettings, LegRate,
+        MasterDefinition, MasterKey,
+    };
+    for record in &commit.master_records {
+        match &record.definition {
+            MasterDefinition::Observable(observable) => {
+                let indices = observable.kind.rate_indices();
+                for index in &indices {
+                    ensure_master_exists(
+                        commit,
+                        &MasterKey::RateIndex((*index).clone()),
+                        resource,
+                    )?;
+                }
+                match &observable.kind {
+                    ObservableKind::OisFuture { futures_id, .. }
+                    | ObservableKind::RateFuture { futures_id, .. } => {
+                        ensure_master_exists(
+                            commit,
+                            &MasterKey::Futures(futures_id.clone()),
+                            resource,
+                        )?;
+                    }
+                    ObservableKind::CdsParSpread { entity_id, .. }
+                    | ObservableKind::CdsUpfront { entity_id, .. } => {
+                        ensure_master_exists(
+                            commit,
+                            &MasterKey::Entity(entity_id.clone()),
+                            resource,
+                        )?;
+                    }
+                    ObservableKind::BondLevel { instrument_id, .. } => {
+                        let id: convex_core::ids::InstrumentId = instrument_id.clone().into();
+                        if bond_at_commit(commit, &id, bond_current)?.is_none() {
+                            return Err(invalid("a bond level names a stored bond"));
+                        }
+                    }
+                    ObservableKind::Deposit { .. }
+                    | ObservableKind::Ois { .. }
+                    | ObservableKind::Swap { .. }
+                    | ObservableKind::Fra { .. }
+                    | ObservableKind::TenorBasis { .. }
+                    | ObservableKind::CrossCurrencyBasis { .. }
+                    | ObservableKind::RepoRate { .. }
+                    | ObservableKind::FxSpot { .. }
+                    | ObservableKind::FxSwapPoints { .. }
+                    | ObservableKind::InflationZeroCoupon { .. }
+                    | ObservableKind::InflationYearOnYear { .. }
+                    | ObservableKind::Fixing { .. }
+                    | ObservableKind::CurveValue { .. } => {}
+                }
+                if let Some(pin) = &observable.convention {
+                    let convention = resource(&MasterKey::Convention(pin.id.clone()), pin.version)?;
+                    let MasterDefinition::Convention(convention) = convention.definition else {
+                        return Err(invalid(
+                            "an observable's convention is a convention resource",
+                        ));
+                    };
+                    let ConventionSettings::Rates(rates) = &convention.settings else {
+                        return Err(invalid("an observable's convention is a rates convention"));
+                    };
+                    if Some(rates.legs.len()) != observable.kind.convention_legs() {
+                        return Err(invalid(
+                            "a deposit, FRA or repo convention has one leg, and every other two",
+                        ));
+                    }
+                    if rates.legs.iter().any(|leg| {
+                        matches!(&leg.rate, LegRate::Floating { rate_index } if !indices.contains(&&rate_index.id))
+                    }) {
+                        return Err(invalid(
+                            "a floating leg pays one of the observable's rate indices",
+                        ));
+                    }
+                }
+            }
+            MasterDefinition::Convention(convention) => {
+                let ConventionSettings::Rates(rates) = &convention.settings else {
+                    continue;
+                };
+                for leg in &rates.legs {
+                    let calendar = resource(
+                        &MasterKey::Calendar(leg.calendar.id.clone()),
+                        leg.calendar.version,
+                    )?;
+                    if !matches!(calendar.definition, MasterDefinition::Calendar(ref c) if c.code == leg.calendar_code)
+                    {
+                        return Err(invalid("a leg's calendar carries its declared code"));
+                    }
+                    if let LegRate::Floating { rate_index } = &leg.rate {
+                        ensure_rate_index(
+                            rate_index,
+                            resource,
+                            "a floating leg pins a rate index resource",
+                        )?;
+                    }
+                }
+            }
+            MasterDefinition::SourceBinding(binding) => {
+                ensure_master_exists(
+                    commit,
+                    &MasterKey::Observable(binding.market_data_key.clone()),
+                    resource,
+                )?;
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}

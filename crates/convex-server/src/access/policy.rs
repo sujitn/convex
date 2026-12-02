@@ -130,6 +130,8 @@ pub enum ResourceKind {
     Source,
     /// Application configuration.
     Configuration,
+    /// Market data key: one observable, whatever its source.
+    Observable,
 }
 /// Independent entitlement classes; roles alone never grant data.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -315,7 +317,6 @@ impl PolicyDocument {
                 || grant.data.len() > 6
                 || grant.token_scopes.is_empty()
                 || grant.token_scopes.len() > 32
-                || grant.resources.len() > 6
             {
                 return Err(AccessError::InvalidPolicy);
             }

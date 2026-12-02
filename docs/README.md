@@ -58,6 +58,7 @@ repository root after `python3 tools/fixtures.py materialize` (see
 - [Nelson-Siegel and Svensson calibration to product prices](PRODUCT-PARAMETRIC-CALIBRATION.md)
 - [Exponential UFR calibration to product prices](PRODUCT-UFR-CALIBRATION.md)
 - [Curve recipes in immutable snapshots](CURVE-SNAPSHOT-REPLAY.md)
+- [Market data keys and source bindings](MARKET-DATA-KEYS.md): one key per observable, how each source is read, and rates observations
 - [Calibration snapshots and replay](CALIBRATION-SNAPSHOT-REPLAY.md)
 
 ## Swaps

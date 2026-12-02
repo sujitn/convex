@@ -284,3 +284,62 @@ fn schema_unit_time_and_sequence_limits_fail_closed() {
         u64::MAX
     );
 }
+
+#[test]
+fn an_observation_never_holds_sides_in_two_units() {
+    use convex_ports::market_data_keys::ObservationSide;
+    use convex_ports::quote_event::ObservationEvent;
+    let event = |sequence: u64, kind: &str, sides: &[(&str, &str, &str)]| -> ObservationEvent {
+        let fields: Vec<_> = sides
+            .iter()
+            .map(|(field, value, unit)| {
+                serde_json::json!({"field": field, "update": {"action": "set",
+                    "value": {"value": value, "unit": unit}}})
+            })
+            .collect();
+        serde_json::from_value(serde_json::json!({
+            "schema_version": 2,
+            "key": {"market_data_key": "ois:USD.SOFR:5Y", "source": "rates-feed"},
+            "binding_version": 1, "session": "A", "sequence": sequence,
+            "source_time_ms": sequence * 100, "receive_time_ms": sequence * 100,
+            "quality": "live", "entitled": true, "entitlement_tags": [],
+            "evidence_reference": null,
+            "event": {"kind": kind, "fields": fields}
+        }))
+        .unwrap()
+    };
+    let mut assembler = MarketDataAssembler::default();
+    let image = event(
+        1,
+        "image",
+        &[
+            ("bid", "0.0342", "decimal_rate"),
+            ("ask", "0.0343", "decimal_rate"),
+        ],
+    );
+    let key = image.key.clone();
+    assert_eq!(assembler.ingest(image, 100).state, DataState::Live);
+    // The definition moved to percent. A percent ask beside the retained decimal bid does not
+    // cross, yet the two cannot be read together.
+    let delta = event(2, "delta", &[("ask", "3.43", "percent_rate")]);
+    assert_eq!(
+        assembler.ingest(delta, 200).outcome,
+        IngestionOutcome::Invalid
+    );
+    let retained = assembler.snapshot(&key, 200).unwrap();
+    assert_eq!(retained.state, DataState::Invalid);
+    assert_eq!(
+        retained.fields[&ObservationSide::Ask].value.value,
+        Decimal::new(343, 4)
+    );
+    // A whole image in the new unit repairs the key.
+    let repaired = event(
+        3,
+        "image",
+        &[
+            ("bid", "3.42", "percent_rate"),
+            ("ask", "3.43", "percent_rate"),
+        ],
+    );
+    assert_eq!(assembler.ingest(repaired, 300).state, DataState::Live);
+}

@@ -276,6 +276,7 @@ fn request_mark(
 ) -> QuoteEvent {
     let at = known_at.datetime().timestamp_millis();
     QuoteEvent {
+        binding_version: None,
         schema_version: 1,
         key,
         session: REQUEST_SOURCE.into(),

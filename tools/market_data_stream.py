@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Pull sequenced NDJSON market images/updates into existing curve/fixing ports.
+"""Pull sequenced NDJSON market images/updates into existing curve, fixing and observation ports.
 
 Every connection, including process restart, requires a complete subscription
 image. Gaps discard the offending update and reconnect. Immutable port writes
@@ -50,6 +50,9 @@ def subscription(path):
         if not isinstance(value, dict):
             raise ValueError('subscription object required')
         follow = value.pop('follow_fixing_dates', False)
+        observations = value.pop('observations', [])
+        if not isinstance(observations, list) or len(observations) > 4096:
+            raise ValueError('observation subscription')
         if type(follow) is not bool or follow and 'book' not in value:
             raise ValueError('dated fixing subscription requires a book')
         if (set(value) not in ({'schema_version', 'curves', 'fixings'}, {'schema_version', 'curves', 'fixings', 'book'}) or type(value['schema_version']) is not int
@@ -62,8 +65,15 @@ def subscription(path):
             if not isinstance(c, dict) or set(c) != {'curve_id', 'source'}:
                 raise ValueError('curve key')
             curves.add((text_id(c['curve_id']), text_id(c['source'])))
+        # Subscribed observations share the curves' set, tagged so the two never collide:
+        # an image covers both exactly, and older callers read curve pairs unchanged.
+        curve_count = len(curves)
+        for o in observations:
+            curves.add(observation_key(o))
+        if len(curves) != curve_count + len(observations):
+            raise ValueError('duplicate observation subscription')
         fixings = {fixing_key(k) for k in value['fixings']}
-        if (len(curves) != len(value['curves']) or len(fixings) != len(value['fixings'])
+        if (curve_count != len(value['curves']) or len(fixings) != len(value['fixings'])
                 or not (curves or fixings)):
             raise ValueError('empty/duplicate subscription')
         if 'book' in value:
@@ -73,6 +83,13 @@ def subscription(path):
         return curves, fixings
     except (OSError, ValueError, TypeError, KeyError, UnicodeError, RecursionError):
         raise adapter.IngestionError('Invalid bounded stream subscription') from None
+
+
+def observation_key(value):
+    """A subscribed (market data key, source) pair, tagged apart from curve pairs."""
+    if not isinstance(value, dict) or set(value) != {'market_data_key', 'source'}:
+        raise ValueError('observation key')
+    return ('observation', text_id(value['market_data_key']), text_id(value['source']))
 
 
 def subscribed_fixings(keys, universe):
@@ -124,6 +141,8 @@ def decode(raw, stream_id, universe):
             if record['kind'] == 'curve':
                 p = record['payload']
                 curves.add((text_id(p['curve_id']), text_id(p['source'])))
+            elif record['kind'] == 'observation':
+                curves.add(observation_key(record['payload']['key']))
             else:
                 for p in record['payload']:
                     fixings.add(fixing_key(p['key']))
@@ -206,7 +225,10 @@ def consume(feed_url, server_url, stream_id, universe, *, feed_token=None, serve
                             raise Recover('sequence_gap')
                         emit(dict(state='publishing', image_confirmed=False, accepted_frames=accepted))
                         try:
-                            adapter.publish_messages(messages, server_url, token=server_token, timeout=timeout)
+                            # An observation the server leaves unapplied is reported, not retried:
+                            # its key waits for the connector's next image.
+                            published = adapter.publish_messages(messages, server_url, token=server_token,
+                                                                 timeout=timeout)
                         except adapter.IngestionError as error:
                             if error.http_status is None or error.http_status in (408, 429, 500, 502, 503, 504):
                                 raise Recover('publication_unconfirmed') from None
@@ -216,7 +238,8 @@ def consume(feed_url, server_url, stream_id, universe, *, feed_token=None, serve
                         if on_frame is not None:
                             on_frame(frame)
                         emit(dict(state='streaming', image_confirmed=True, accepted_frames=accepted,
-                                  sequence=sequence, kind=kind, acknowledged_records=len(messages)))
+                                  sequence=sequence, kind=kind, acknowledged_records=published['acknowledged'],
+                                  unapplied=published['unapplied']))
                         if max_frames is not None and accepted >= max_frames:
                             return dict(state='stopped', image_confirmed=False, accepted_frames=accepted)
                     raise adapter.IngestionError('Stream frame budget exhausted')

@@ -24,6 +24,10 @@ const KINDS = [
   'futures',
   'basket',
   'cash_universe',
+  'pricing_rule',
+  'benchmark_set',
+  'observable',
+  'source_binding',
 ] as const
 
 export function ReferencePage() {

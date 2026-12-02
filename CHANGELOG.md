@@ -101,6 +101,9 @@ the changes that matter when you upgrade.
 
 ### Web apps
 
+- **The admin reference screen lists observables and source bindings,** and the pricing
+  rules and benchmark sets it had left out. A market data key labels its observable, and
+  the key with its source labels a binding.
 - **The book screen's duration column is "Duration"** (was "Mod dur"), and a duration
   limit reads "Duration": the book's DV01 times 10,000 over its net value, which counts
   its floating rate notes.
@@ -445,6 +448,27 @@ the changes that matter when you upgrade.
 
 ### convex-server
 
+- **Rates-family observations.** `POST /api/v1/market/observations` admits a batch of 1 to
+  256 schema 2 quote events, whole or not at all, when each event's key has an observable
+  definition in force at its source time, its source has a binding at the version it
+  names, and its sides and units are the definition's (422 `OBSERVATIONS_REJECTED` with
+  row codes otherwise). 202 returns each event's assembly outcome, so a repeat reads
+  `duplicate` and an older sequence `out_of_order`. `GET /api/v1/market/observations`
+  reads each source's last value of a key. At most 4,096 (key, source) pairs and 8 sources
+  a key are held, in memory only. See [MARKET-DATA-KEYS.md](docs/MARKET-DATA-KEYS.md).
+- **Access: an `observable` resource kind.** A body's `market_data_key` is scoped like an
+  instrument, and a read of observations by the key and source its query names; a grant
+  may name each of the seven resource kinds.
+- **The market data adapter and stream adapter carry an `observation` record kind** (one
+  schema 2 event), sent in batches of up to 256 events and 1 MiB, envelope included, and
+  acknowledged with 202. An observation too large for a request alone is refused before
+  anything is sent. An event the 202 reports `invalid`, `recovery_required` or
+  `capacity_exceeded` is listed by line in the result's `unapplied` and left out of
+  `acknowledged`; the load goes on, its status is `not_applied` and the command exits 1.
+  The stream adapter lists them on the frame's `streaming` event. A stream subscription
+  may list `observations`; an image must cover each.
+- **The showcase and desk demo seeds hold their curves' market data keys:** a
+  `curve_value` observable for each supplied node, bound to the curves' synthetic source.
 - **Callables on their workouts, perpetuals and floating rate notes now explain on `/pnl`.**
   A close records each position's risk in the level it is quoted on: `risk` is
   `{"kind": "yield", "yield_type": "to_maturity" | "to_worst", "yield_mid", …}`,
@@ -863,6 +887,11 @@ the changes that matter when you upgrade.
 
 ### convex-engine
 
+- **`MarketDataAssembler` is generic over its key**, defaulting to bond quotes, so
+  observations are assembled with the same sequencing, duplicate and staleness rules.
+  `source_count` reports how many sources supply one subject. Fields whose schema fixes
+  no unit, an observation's sides, must share one: a delta that would mix two is
+  `invalid` and blocks the key until its next image.
 - **A floating rate note publishes its rate risk.** `dv01_mid` is the loss per 100 for a
   basis point up in its discount and projection continuous zeros together, at its
   unchanged margin, with every rate not yet published projected again; a note has no
@@ -1102,6 +1131,25 @@ the changes that matter when you upgrade.
 
 ### convex-ports
 
+- **Market data keys** (`market_data_keys`): `MarketDataKey`, `ObservableDefinition`
+  (kind, schedule, rates convention, qualifier, unit, sides) and `SourceBinding` (provider
+  identifier, a field per side, exact scale), as the `observable` and `source_binding`
+  master kinds, read `NewestStarted`. A key must be its definition's canonical rendering,
+  `kind:subject[:schedule][:qualifier]`. Commit checks a definition's rate indices,
+  listed contract, entity, bond and rates convention, and a binding's observable. A later
+  version keeps its kind, a future's listed contract included, and an explicit-dated key's
+  interval ends by the start of its end date.
+- **Breaking: `ConventionDefinition::settings` is a `ConventionSettings`:** `Bond`,
+  written bare as before, or `Rates` (one or two legs with calendar and rate-index pins,
+  and a spot lag), written under `rates`. Stored bond conventions read unchanged.
+- **Breaking: `QuoteEvent` is generic over its key** (`QuoteSubject`), defaulting to the
+  bond `QuoteKey`, and gains `binding_version`, omitted when absent. Schema 2
+  (`ObservationEvent`) is keyed by `ObservationKey` with `bid`, `ask` and `mid` sides and
+  names its binding version; schema 1 bytes and snapshot digests are unchanged.
+  `QuoteUnit` gains rate, futures, upfront, forward-points, exchange-rate, index-level,
+  discount-factor and survival-probability units.
+- **A floating rate note's rate-index pin is checked at commit** to name a stored rate
+  index version; before, only valuation read it.
 - **Breaking: `book_close::PositionRisk`** is `Yield { yield_type: QuotedYield, yield_mid,
   spread, dv01_mid, cs01_mid, convexity_mid }`, `DiscountMargin { discount_margin_mid,
   cs01_mid }` or `Unpublished {}`, tagged `kind`; `QuotedYield` is `ToMaturity` or

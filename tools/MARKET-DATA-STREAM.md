@@ -38,8 +38,14 @@ The bounded local subscription selects exact source-separated resource keys:
 ```
 
 At most 256 unique curve/source pairs and 1,024 unique fixing keys fit in a
-256 KiB subscription file. The producer's configured feed URL/stream ID selects
-that same universe. Every connection uses an HTTP GET with
+256 KiB subscription file. An optional `observations` list names up to 4,096 unique
+`{"market_data_key", "source"}` pairs, and an image must then cover each with an
+`observation` record. At a stream session's start the connector sends each pair a
+`reset` and then an `image` event, since an observation's sequencing is per key; the
+adapter forwards both unchanged. An observation the server leaves unapplied is listed,
+by record and outcome, in the frame's `streaming` event's `unapplied`; the frame is still
+confirmed, and the key waits for the connector's next image. The producer's
+configured feed URL/stream ID selects that same universe. Every connection uses an HTTP GET with
 `Accept: application/x-ndjson`, `X-Convex-Stream: <stream-id>` and
 `X-Convex-Require-Image: true`. HTTP200 and the NDJSON content type are mandatory.
 The first accepted data frame must be a complete image for the subscription.

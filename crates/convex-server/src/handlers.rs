@@ -93,6 +93,8 @@ pub struct AppState {
     /// book retirements and revivals, so the watched-books bound is counted and committed
     /// as one step.
     pub(crate) limit_writes: tokio::sync::Mutex<()>,
+    /// Each source's last rates-family observation, kept in memory.
+    pub(crate) observations: crate::observations::ObservationBoard,
 }
 
 type PortfolioHandlerError = (StatusCode, Json<serde_json::Value>);

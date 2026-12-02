@@ -1,13 +1,21 @@
-//! Schema 1 normalized bond quote events. Sequences are per source/instrument/session.
-//! Times are UTC Unix milliseconds; decimals are lossless strings on this wire.
+//! Normalized quote events. Schema 1 carries a bond's quote, keyed by instrument and
+//! source; schema 2 carries a rates-family observation, keyed by market data key and
+//! source and naming the binding version it was normalized with. Sequences are per key
+//! and session. Times are UTC Unix milliseconds; decimals are lossless strings on this
+//! wire.
 
 #![forbid(unsafe_code)]
 
+use std::fmt::Debug;
+use std::hash::Hash;
+
 use async_trait::async_trait;
+use convex_core::contracts::Version;
 use convex_core::ids::InstrumentId;
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 
+use crate::market_data_keys::{MarketDataKey, ObservationKey, ObservationSide};
 use crate::{market_data::StreamError, TraitError};
 
 /// Maximum fields in one image or delta.
@@ -37,7 +45,7 @@ pub enum QuoteQuality {
     Manual,
 }
 
-/// Explicit field units; no implicit price/yield/spread conversion.
+/// Explicit field units; no implicit price/yield/spread/rate conversion.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum QuoteUnit {
@@ -49,6 +57,24 @@ pub enum QuoteUnit {
     SpreadBasisPoints,
     /// Size in face amount, not lots.
     FaceAmount,
+    /// Rate as a decimal, e.g. 0.0341.
+    DecimalRate,
+    /// Rate in percent, e.g. 3.41.
+    PercentRate,
+    /// A rate future's price, 100 less its rate in percent.
+    FuturePrice100MinusRate,
+    /// A CDS upfront as a fraction of notional.
+    UpfrontFraction,
+    /// FX swap points, in the pair's quoted pip scale.
+    ForwardPoints,
+    /// Units of quote currency per unit of base.
+    ExchangeRate,
+    /// An index level, such as an inflation index.
+    IndexLevel,
+    /// A discount factor.
+    DiscountFactor,
+    /// A survival probability.
+    SurvivalProbability,
 }
 
 /// Supported bond quote fields.
@@ -126,9 +152,9 @@ pub enum FieldUpdate {
 /// One field instruction. Duplicate fields in an event are invalid.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct QuoteChange {
+pub struct QuoteChange<F = QuoteField> {
     /// Field to change.
-    pub field: QuoteField,
+    pub field: F,
     /// Explicit operation.
     pub update: FieldUpdate,
 }
@@ -136,16 +162,16 @@ pub struct QuoteChange {
 /// Observable vendor-neutral control and data messages.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
-pub enum QuoteEventKind {
+pub enum QuoteEventKind<F = QuoteField> {
     /// Complete image; omitted fields are absent. Only Set instructions are allowed.
     Image {
         /// Image fields.
-        fields: Vec<QuoteChange>,
+        fields: Vec<QuoteChange<F>>,
     },
     /// Delta; omitted and Unchanged fields retain their original observations.
     Delta {
         /// Field instructions.
-        fields: Vec<QuoteChange>,
+        fields: Vec<QuoteChange<F>>,
     },
     /// Explicit session change; requires a new image before any fresh output.
     Reset,
@@ -162,14 +188,106 @@ pub enum QuoteEventKind {
     },
 }
 
-/// Normalized schema 1 envelope. Data sequence starts at 1; reset uses 0.
+/// What a quote event is keyed by, and the fields and schema that key carries.
+pub trait QuoteSubject: Clone + PartialEq + Eq + Hash + Debug {
+    /// The field family of this key's events.
+    type Field: Copy + Ord + Eq + Debug;
+    /// What one source's quotes are of; a key adds the source.
+    type Subject: Clone + Eq + Hash;
+    /// The only schema version that carries this key.
+    const SCHEMA_VERSION: u32;
+    /// Whether this key's events name the binding version they were normalized with.
+    const NAMES_BINDING: bool;
+    /// Validate the key's text.
+    fn validate(&self) -> Result<(), TraitError>;
+    /// What this key quotes.
+    fn subject(&self) -> &Self::Subject;
+    /// The only unit a field admits, when the schema fixes one. An observation's unit is
+    /// its definition's, checked where the definition is read.
+    fn fixed_unit(field: Self::Field) -> Option<QuoteUnit>;
+    /// Whether a field holds a size rather than a usable level.
+    fn is_size(field: Self::Field) -> bool;
+    /// The bid and ask a quote must not cross.
+    fn bid_ask() -> (Self::Field, Self::Field);
+}
+
+impl QuoteSubject for QuoteKey {
+    type Field = QuoteField;
+    type Subject = InstrumentId;
+    const SCHEMA_VERSION: u32 = 1;
+    const NAMES_BINDING: bool = false;
+
+    fn validate(&self) -> Result<(), TraitError> {
+        validate_text(self.instrument_id.as_str(), 128)?;
+        validate_text(&self.source, 128)
+    }
+
+    fn subject(&self) -> &InstrumentId {
+        &self.instrument_id
+    }
+
+    fn fixed_unit(field: QuoteField) -> Option<QuoteUnit> {
+        Some(field.unit())
+    }
+
+    fn is_size(field: QuoteField) -> bool {
+        matches!(field, QuoteField::BidSize | QuoteField::AskSize)
+    }
+
+    fn bid_ask() -> (QuoteField, QuoteField) {
+        (QuoteField::BidPrice, QuoteField::AskPrice)
+    }
+}
+
+impl QuoteSubject for ObservationKey {
+    type Field = ObservationSide;
+    type Subject = MarketDataKey;
+    const SCHEMA_VERSION: u32 = 2;
+    const NAMES_BINDING: bool = true;
+
+    /// The key's identities validate as they are read.
+    fn validate(&self) -> Result<(), TraitError> {
+        Ok(())
+    }
+
+    fn subject(&self) -> &MarketDataKey {
+        &self.market_data_key
+    }
+
+    fn fixed_unit(_: ObservationSide) -> Option<QuoteUnit> {
+        None
+    }
+
+    fn is_size(_: ObservationSide) -> bool {
+        false
+    }
+
+    fn bid_ask() -> (ObservationSide, ObservationSide) {
+        (ObservationSide::Bid, ObservationSide::Ask)
+    }
+}
+
+/// A rates-family observation: a schema 2 event keyed by market data key and source.
+pub type ObservationEvent = QuoteEvent<ObservationKey>;
+
+/// Normalized envelope: schema 1 for a bond's quote, schema 2 for an observation. Data
+/// sequence starts at 1; reset uses 0.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct QuoteEvent {
-    /// Contract version, currently 1.
+#[serde(
+    deny_unknown_fields,
+    bound(
+        serialize = "K: Serialize, K::Field: Serialize",
+        deserialize = "K: Deserialize<'de>, K::Field: Deserialize<'de>"
+    )
+)]
+pub struct QuoteEvent<K: QuoteSubject = QuoteKey> {
+    /// Contract version: 1 for a bond's quote, 2 for an observation.
     pub schema_version: u32,
     /// Ordering/source key.
-    pub key: QuoteKey,
+    pub key: K,
+    /// The source binding version an observation was normalized with; absent on schema 1.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub binding_version: Option<Version>,
     /// Source connection/session identity.
     pub session: String,
     /// Per-key data sequence; controls carry the last observed sequence.
@@ -187,22 +305,22 @@ pub struct QuoteEvent {
     /// Optional permitted hash/reference to raw evidence, never raw licensed payload.
     pub evidence_reference: Option<String>,
     /// Data/control content.
-    pub event: QuoteEventKind,
+    pub event: QuoteEventKind<K::Field>,
 }
 
-impl QuoteEvent {
+impl<K: QuoteSubject> QuoteEvent<K> {
     /// Validate structure, resource bounds and field units. Temporal policy is applied by the assembler.
     pub fn validate(&self) -> Result<(), TraitError> {
-        if self.schema_version != 1 {
+        if self.schema_version != K::SCHEMA_VERSION {
             return Err(TraitError::InvalidInput("unsupported quote event schema"));
         }
-        for value in [
-            self.key.instrument_id.as_str(),
-            &self.key.source,
-            &self.session,
-        ] {
-            validate_text(value, 128)?;
+        if self.binding_version.is_some() != K::NAMES_BINDING {
+            return Err(TraitError::InvalidInput(
+                "an observation names its binding version, and a bond quote none",
+            ));
         }
+        self.key.validate()?;
+        validate_text(&self.session, 128)?;
         if self.source_time_ms < 0 || self.receive_time_ms < 0 {
             return Err(TraitError::InvalidInput("negative market timestamp"));
         }
@@ -233,7 +351,7 @@ impl QuoteEvent {
                         return Err(TraitError::InvalidInput("image requires Set fields"));
                     }
                     if let FieldUpdate::Set(value) = &change.update {
-                        if value.unit != change.field.unit()
+                        if K::fixed_unit(change.field).is_some_and(|unit| unit != value.unit)
                             || (value.unit == QuoteUnit::FaceAmount && value.value < Decimal::ZERO)
                         {
                             return Err(TraitError::InvalidInput(
@@ -340,23 +458,29 @@ pub struct QuoteInput {
 
 /// Last retained quote with explicit status. Only Live is admitted to the current graph.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct QuoteSnapshot {
+#[serde(
+    deny_unknown_fields,
+    bound(
+        serialize = "K: Serialize, K::Field: Serialize",
+        deserialize = "K: Deserialize<'de>, K::Field: Deserialize<'de>"
+    )
+)]
+pub struct QuoteSnapshot<K: QuoteSubject = QuoteKey> {
     /// Complete source/session/version/entitlement provenance of the last accepted data event.
-    pub watermark: QuoteEvent,
+    pub watermark: QuoteEvent<K>,
     /// Assembled fields with their individual ages.
     #[serde(deserialize_with = "deserialize_observations")]
-    pub fields: std::collections::BTreeMap<QuoteField, FieldObservation>,
+    pub fields: std::collections::BTreeMap<K::Field, FieldObservation>,
     /// Current recovery/freshness status.
     pub state: DataState,
 }
 
-fn deserialize_observations<'de, D: serde::Deserializer<'de>>(
+fn deserialize_observations<'de, D: serde::Deserializer<'de>, F: Deserialize<'de> + Ord>(
     deserializer: D,
-) -> Result<std::collections::BTreeMap<QuoteField, FieldObservation>, D::Error> {
-    struct Visitor;
-    impl<'de> serde::de::Visitor<'de> for Visitor {
-        type Value = std::collections::BTreeMap<QuoteField, FieldObservation>;
+) -> Result<std::collections::BTreeMap<F, FieldObservation>, D::Error> {
+    struct Visitor<F>(std::marker::PhantomData<F>);
+    impl<'de, F: Deserialize<'de> + Ord> serde::de::Visitor<'de> for Visitor<F> {
+        type Value = std::collections::BTreeMap<F, FieldObservation>;
         fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
             formatter.write_str("at most 12 unique field observations")
         }
@@ -375,5 +499,5 @@ fn deserialize_observations<'de, D: serde::Deserializer<'de>>(
             Ok(fields)
         }
     }
-    deserializer.deserialize_map(Visitor)
+    deserializer.deserialize_map(Visitor(std::marker::PhantomData))
 }

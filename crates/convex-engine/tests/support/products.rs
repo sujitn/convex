@@ -222,7 +222,9 @@ pub fn convention(bond: &BondReferenceData) -> MasterChange {
         expected_version: None,
         definition: MasterDefinition::Convention(Box::new(ConventionDefinition {
             convention_id: terms.convention.id.clone(),
-            settings: terms.settings.clone(),
+            settings: convex_ports::reference_master::ConventionSettings::Bond(
+                terms.settings.clone(),
+            ),
             effective: terms.effective,
             provenance: terms.provenance.clone(),
         })),

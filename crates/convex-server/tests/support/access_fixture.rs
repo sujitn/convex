@@ -198,10 +198,17 @@ pub async fn request(
         .method(method)
         .uri(path)
         .header("content-type", "application/json");
+    // A command that names its idempotency key sends the same key as its header.
     if method != "GET" && method != "HEAD" {
         static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-        let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        req = req.header("idempotency-key", format!("access-fixture-{n}"));
+        let key = match payload.as_ref().and_then(|v| v["idempotency_key"].as_str()) {
+            Some(key) => key.to_owned(),
+            None => format!(
+                "access-fixture-{}",
+                NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            ),
+        };
+        req = req.header("idempotency-key", key);
     }
     if let Some(token) = token {
         req = req.header("authorization", format!("Bearer {token}"));

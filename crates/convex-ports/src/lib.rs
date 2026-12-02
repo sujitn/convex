@@ -39,6 +39,7 @@ pub mod issuer_reference;
 pub mod level_pricing;
 pub mod limits;
 pub mod market_data;
+pub mod market_data_keys;
 pub mod output;
 pub mod quote_event;
 pub mod reference_data;

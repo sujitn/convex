@@ -2324,6 +2324,7 @@ mod tests {
 
     fn image(instrument: &str, sequence: u64, at_ms: i64) -> QuoteEvent {
         QuoteEvent {
+            binding_version: None,
             schema_version: 1,
             key: key(instrument),
             session: "session-1".into(),

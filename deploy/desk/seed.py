@@ -542,8 +542,9 @@ LIMITS = {
 # The files
 # ---------------------------------------------------------------------------------------
 
-def references(universe: Universe, recorded: str) -> list:
-    """The reference commands: masters, bonds, rules with the benchmark set, and books."""
+def references(universe: Universe, recorded: str, market_data_keys: list) -> list:
+    """The reference commands: masters, bonds, rules with the benchmark set, books, and the
+    curves' market data keys."""
     held = {position.instrument_id for _, positions in BOOKS.values() for position in positions}
     unheld = {b['instrument_id'] for b in universe.bonds} - held - set(universe.benchmark_ids)
     assert not unheld, f'every bond is held or a benchmark: {unheld}'
@@ -572,14 +573,16 @@ def references(universe: Universe, recorded: str) -> list:
         ('demo-bonds', [{'kind': 'create', 'bond': b} for b in universe.bonds], []),
         ('demo-rules', [], universe.rules + [universe.benchmark_set]),
         ('demo-books', [], books),
+        ('demo-market-data-keys', [], market_data_keys),
     ]
     return [{'recorded_at': recorded, 'command': {'idempotency_key': key, 'changes': changes, 'master_changes': masters}}
             for key, changes, masters in commands]
 
 
-def showcase_inputs(recorded: datetime) -> tuple[list, dict]:
-    """The showcase's discount and SOFR projection recipes, recorded fresh, and its pricing
-    configuration as `DESK-USD`, which also projects floaters on SOFR."""
+def showcase_inputs(recorded: datetime) -> tuple[list, dict, list]:
+    """The showcase's discount and SOFR projection recipes, recorded fresh, its pricing
+    configuration as `DESK-USD`, which also projects floaters on SOFR, and the market data
+    keys and bindings of those two curves' nodes, in force from the same time."""
     showcase = json.loads((ROOT / 'deploy/showcase/seed.json').read_text())
     curves = []
     for curve in showcase['curves']:
@@ -587,12 +590,24 @@ def showcase_inputs(recorded: datetime) -> tuple[list, dict]:
             fresh = copy.deepcopy(curve)
             fresh['source_time'] = fresh['recorded_at'] = stamp(recorded)
             curves.append(fresh)
+    curve_ids = {curve['curve_id'] for curve in curves}
+    command, = (r['command'] for r in showcase['references']
+                if r['command']['idempotency_key'] == 'showcase-market-data-keys')
+    selected = {change['definition']['definition']['market_data_key'] for change in command['master_changes']
+                if change['definition']['kind'] == 'observable'
+                and change['definition']['definition']['kind']['curve_id'] in curve_ids}
+    keys = []
+    for change in command['master_changes']:
+        if change['definition']['definition']['market_data_key'] in selected:
+            fresh = copy.deepcopy(change)
+            fresh['definition']['definition']['effective'] = {'from': stamp(recorded), 'until': None}
+            keys.append(fresh)
     assert INDEX_ID in {c['recipe']['role'].get('index_id') for c in curves}, 'the projection recipe names the index'
     recorded_ms = int(recorded.timestamp() * 1000)
     pricing = copy.deepcopy(showcase['pricing_configs'][0])
     pricing.update(config_id=CONFIG_ID, description='Desk demo: synthetic USD bonds', created_at=recorded_ms, updated_at=recorded_ms)
     pricing['analytics_curves']['frn_reference_curve'] = 'P.SOFR'
-    return curves, pricing
+    return curves, pricing, keys
 
 
 def sofr_fixings(settlement: date, recorded: str) -> list:
@@ -648,9 +663,9 @@ def generate(work: Path, now: datetime | None = None) -> Launch:
     recorded = stamp(recorded_at)
     settlement = business_day_on_or_after(now.date())
     universe = build(settlement)
-    curves, pricing = showcase_inputs(recorded_at)
+    curves, pricing, keys = showcase_inputs(recorded_at)
     fixings = sofr_fixings(settlement, recorded)
-    seed = {'schema_version': 1, 'references': references(universe, recorded), 'curves': curves,
+    seed = {'schema_version': 1, 'references': references(universe, recorded, keys), 'curves': curves,
             'fixings': fixings, 'pricing_configs': [pricing]}
     cutoff = stamp(now)
     selection = {
