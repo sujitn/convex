@@ -1,0 +1,252 @@
+# Market data keys and source bindings
+
+Convex owns one key for each thing a desk observes, such as the 5-year SOFR OIS rate.
+The key says what is observed, never who supplies it. A source binding says how one
+source's quotes of that key are read: the provider's identifier, the provider's field
+for each side, and the exact scale that turns its number into Convex's unit. Both are
+versioned reference master records, so a desk can add a key or move a source to a new
+ticker without a release. No provider, transport or field name appears in code.
+
+Values arrive separately, as schema 2 quote events that name the binding version they
+were normalized with. A definition holds no value and no observation date, so one
+definition serves every day.
+
+This is the first phase of market data management. Curve definitions built from keys,
+overrides, signed-off sets, rules and live rebuilds come later; the
+[audit and plan](internal/MARKET-DATA-MANAGEMENT-AUDIT.md) lists them.
+
+## Keys
+
+A key is the canonical rendering of its definition's own fields:
+
+```text
+kind:subject[:schedule][:qualifier]
+```
+
+The subject's parts are separated by `/`. A key is at most 128 bytes of the reference
+token grammar (`[A-Za-z0-9_.:/-]`, starting with a letter or digit). An identity inside
+a key, such as a rate index id, may hold neither `:` nor `/`.
+
+| Kind | Subject | Example |
+|---|---|---|
+| `deposit`, `ois`, `swap`, `fra` | rate index resource | `ois:USD.SOFR:5Y` |
+| `ois_future`, `rate_future` | rate index resource (the listed contract is a field) | `rate_future:USD.SOFR:imm.2027-03` |
+| `tenor_basis` | reference index / basis index | `tenor_basis:USD.SOFR/USD.TERM3M:5Y` |
+| `xccy_basis` | currency pair / spread leg's index | `xccy_basis:EURUSD/EUR.ESTR:5Y` |
+| `repo` | collateral / currency | `repo:UST-GC/USD:1W` |
+| `fx_spot`, `fx_points` | currency pair | `fx_spot:EURUSD`, `fx_points:EURUSD:3M` |
+| `cds_spread` | entity / seniority / currency | `cds_spread:ACME/senior_unsecured/USD:5Y` |
+| `cds_upfront` | entity / seniority / currency / running coupon | `cds_upfront:ACME/senior_unsecured/USD/100bp:5Y` |
+| `inflation_zc`, `inflation_yoy` | inflation index | `inflation_zc:US.CPI:10Y` |
+| `bond` | instrument / measure | `bond:UST-10Y/yield`, `bond:CORP-1/asw_par` |
+| `fixing` | fixing index | `fixing:USD.SOFR` |
+| `curve_value` | curve / measure | `curve_value:D.OIS/discount_factor:t50` |
+
+Schedules render as:
+
+| Schedule | Meaning | Rendering |
+|---|---|---|
+| `spot { tenor }` | from spot, for a tenor | `5Y` |
+| `forward_start { start, tenor }` | a tenor after spot, for a tenor | `1Y1Y` |
+| `imm { contract }` | a listed contract month | `imm.2027-03` |
+| `meeting_dated { meeting }` | from a policy meeting to the next | `mtg.2027-01-28` |
+| `explicit { start, end }` | broken dates, stubs and one-off marks | `2027-03-17.2032-03-17` |
+| `model_time { years }` | a model time on the curve's own basis | `t50` |
+
+The commit refuses a key that is not its definition's rendering. That makes the key the
+observable's identity: two definitions of one observable cannot coexist under two names,
+and a key's kind cannot change between versions. A non-standard convention on the same
+subject and schedule needs a declared `qualifier`, which the key carries last.
+
+## Observable definitions
+
+An `observable` master record holds the key, the kind, the schedule, the rates
+convention, an optional qualifier, the unit, the sides consumed, the effective interval
+and provenance. A dated read takes the newest version started by the instant
+(`NewestStarted`), so a version with an end retires the key from that end: an
+explicit-dated key's interval ends at its maturity.
+
+Each kind takes only its own schedules, units and sides:
+
+| Kind | Schedules | Units | Convention |
+|---|---|---|---|
+| `deposit`, `repo` | spot, explicit | decimal or percent rate | rates, one leg |
+| `ois` | spot, forward start, meeting-dated, explicit | decimal or percent rate | rates, two legs |
+| `swap` | spot, forward start, explicit | decimal or percent rate | rates, two legs |
+| `fra` | forward start, explicit | decimal or percent rate | rates, one leg |
+| `ois_future`, `rate_future` | IMM month | 100 minus rate | none |
+| `tenor_basis`, `xccy_basis` | spot, forward start, explicit | basis points | rates, two legs |
+| `fx_spot` | none | exchange rate | none |
+| `fx_points` | spot, explicit | forward points | none |
+| `cds_spread` | spot, explicit | basis points | none |
+| `cds_upfront` | spot, explicit | upfront fraction | none |
+| `inflation_zc`, `inflation_yoy` | spot, explicit | decimal or percent rate | rates, two legs |
+| `bond` | none | price per 100, yield decimal, or basis points for a spread | none |
+| `fixing` | none | decimal or percent rate, or index level | none |
+| `curve_value` | model time | the measure's: a rate, a discount factor or a survival probability | none |
+
+A curve value and a fixing are a mid. A `bond` level's spread names a library spread
+type (`ZSpread`, `GSpread`, `ISpread`, `AssetSwapPar`, `AssetSwapProceeds`, `OAS`,
+`Credit`, `DiscountMargin`), or one the library does not compute yet:
+`AssetSwapYieldYield` and `CrossCurrencyAssetSwapYieldYield`. A pending type is written as
+the library variant will be, so stored definitions do not change when the library adds
+it, and it is refused only when something is built from it.
+
+At commit, the definition's resources must exist: its rate indices, its listed contract,
+its CDS reference entity and its bond. Its convention must be a rates convention with
+the kind's leg count, whose floating legs pay one of the kind's rate indices.
+
+A `bond` level's values are the bond's own quotes, and a `fixing`'s are published
+fixings. Neither arrives as an observation, so they are refused at the observation route.
+Phase 2 reads them where they already live.
+
+## Rates conventions
+
+A convention pack's settings are either a bond's, written bare as they always were, or
+a rates instrument's, under `rates`:
+
+```json
+{"convention_id": "USD-SOFR-OIS",
+ "settings": {"rates": {"spot_lag_business_days": 2, "legs": [
+   {"rate": {"kind": "fixed"}, "frequency": "Annual", "day_count": "Act360",
+    "business_day_convention": "ModifiedFollowing", "calendar": {"id": "USNY", "version": 1},
+    "calendar_code": "sifma", "payment_lag_business_days": 2, "end_of_month": false,
+    "stub": "short_first"},
+   {"rate": {"kind": "floating", "rate_index": {"id": "USD.SOFR", "version": 1}},
+    "frequency": "Annual", "day_count": "Act360", "business_day_convention": "ModifiedFollowing",
+    "calendar": {"id": "USNY", "version": 1}, "calendar_code": "sifma",
+    "payment_lag_business_days": 2, "end_of_month": false, "stub": "short_first"}]}},
+ "effective": {"from": "2026-01-01T00:00:00Z", "until": null},
+ "provenance": {"source": "desk", "evidence_reference": "conventions"}}
+```
+
+A rates convention has one or two legs, a spot lag of at most 5 business days and a
+payment lag of at most 10. Each leg pins its calendar, whose code must match, and a
+floating leg pins its rate index, whose own conventions (lookback, shift, lockout, fixing
+offset) apply. Dates come from these rules and the observable's schedule; none is
+inferred from a currency or an index name.
+
+## Source bindings
+
+A `source_binding` master record is keyed by the (key, source) pair:
+
+```json
+{"market_data_key": "ois:USD.SOFR:5Y", "source": "rates-feed",
+ "external": {"kind": "provider", "namespace": "rates-feed", "value": "SOFR-OIS-5Y"},
+ "fields": {"bid": "BID", "ask": "ASK"},
+ "scale": "0.01",
+ "effective": {"from": "2026-01-01T00:00:00Z", "until": null},
+ "provenance": {"source": "desk", "evidence_reference": "bindings"}}
+```
+
+`fields` names the provider's field for each side it supplies, at least one. `scale` is
+an exact decimal above 0 and at most 1,000,000: the provider's number times the scale is
+the value in the definition's unit, here a percent read as a decimal rate. The binding's
+observable must exist at commit.
+
+The connector that reads the provider applies the binding, outside Convex, and each
+event names the binding version it applied. A source is never composited with another:
+a key has one value per source.
+
+## Observations
+
+An observation is a schema 2 quote event. It has the bond quote's envelope, keyed by
+market data key and source, naming its binding version, with `bid`, `ask` and `mid`
+sides:
+
+```json
+{"schema_version": 2,
+ "key": {"market_data_key": "ois:USD.SOFR:5Y", "source": "rates-feed"},
+ "binding_version": 1,
+ "session": "rates-feed/A", "sequence": 1,
+ "source_time_ms": 1790000000000, "receive_time_ms": 0,
+ "quality": "live", "entitled": true, "entitlement_tags": [], "evidence_reference": null,
+ "event": {"kind": "image", "fields": [
+   {"field": "bid", "update": {"action": "set", "value": {"value": "0.0341", "unit": "decimal_rate"}}},
+   {"field": "ask", "update": {"action": "set", "value": {"value": "0.0343", "unit": "decimal_rate"}}}]}}
+```
+
+Schema 1 is unchanged: a bond quote names no binding, its twelve fields keep their fixed
+units, and every schema 1 event, requirement and snapshot keeps its exact bytes and
+digest. A schema 1 consumer refuses a schema 2 event at its version check, and a bond
+field on a schema 2 event fails to parse.
+
+`POST /api/v1/market/observations` takes `{"events": [...]}`, 1 to 256 events, and admits
+the batch whole or not at all. Each event must:
+
+- pass the event contract (`INVALID_EVENT`);
+- name a key with a definition in force at its source time (`UNKNOWN_KEY`) whose values
+  arrive as observations, not a bond level or a fixing (`NOT_OBSERVED`);
+- name a binding of its key and source at its version, recorded by receipt and in force
+  at its source time (`UNBOUND_SOURCE`);
+- touch only sides the definition consumes and the binding supplies (`UNSUPPLIED_SIDE`),
+  each value in the definition's unit (`WRONG_UNIT`);
+- carry a source time no later than the server's receipt time (`FUTURE_SOURCE_TIME`);
+- fit within 4,096 (key, source) pairs held (`TOO_MANY_OBSERVATIONS`) and 8 sources a key
+  (`TOO_MANY_SOURCES`).
+
+Any refusal answers 422 `OBSERVATIONS_REJECTED` with the first 64 rows, and nothing is
+assembled. An admitted batch answers 202 with the receipt time stamped on every event
+and each event's outcome:
+
+```json
+{"accepted": 2, "receive_time_ms": 1790000000250,
+ "outcomes": [{"outcome": "applied", "state": "live"}, {"outcome": "duplicate", "state": "live"}]}
+```
+
+Events are assembled with the bond quotes' own rules: a reset adopts a session, a delta
+needs the next sequence, an image is taken at any higher sequence, an exact repeat is
+`duplicate` and a lower sequence is `out_of_order`, neither changing anything. A crossed
+bid and ask is `invalid` and blocks the key until its next image.
+
+`GET /api/v1/market/observations?market_data_key=…[&source=…]` returns each source's last
+observation of the key, ordered by source, with every field's value, unit, source and
+receipt time and sequence, and the key's state. Observations are kept in memory only, as
+Live quotes are: a restart starts empty and waits for images.
+
+Access: posting needs `CurveWrite` (the `reference_writer` role) on market data, scoped
+to each event's key (`observable` resources) and source. Reading back needs `MarketRead`
+with wildcard observable and source grants.
+
+## Adapters
+
+The [market data adapter](../tools/MARKET-DATA-ADAPTER.md) and the
+[stream adapter](../tools/MARKET-DATA-STREAM.md) carry an `observation` record kind, whose
+payload is one complete schema 2 event. The adapter sends consecutive observations as one
+request of up to 256 events and 1 MiB, expects 202, and converts nothing. A stream
+subscription may list `observations` as (key, source) pairs, at most 4,096, and an image
+frame must cover each. At a stream session's start the connector sends each pair a
+`reset` and then an `image`; the adapter forwards them as given.
+
+## Fixtures
+
+The showcase and desk demo seeds hold the first keys: one `curve_value` key for each
+supplied node of their synthetic curves, bound to the curves' synthetic source. A
+discount factor or survival probability of 1 at time 0 is a curve's definitional origin
+and has no key. No public-data fixture is read by any tested path, so none was moved.
+
+## Bounds
+
+| Bound | Value |
+|---|---|
+| Key | 1–128 bytes |
+| Tenor | positive, at most 150 years |
+| IMM month | 1900–2200 |
+| Explicit dates | ordered, within 150 × 366 days |
+| Model time | 0–150 years |
+| CDS running coupon | 1–10,000 bp |
+| Provider field | 1–64 visible ASCII bytes |
+| Binding scale | above 0, at most 1,000,000 |
+| Rates convention | 1–2 legs; spot lag ≤ 5, payment lag ≤ 10 business days |
+| Observation batch | 1–256 events |
+| Observations held | 4,096 (key, source) pairs; 8 sources a key |
+
+The reference master's own bounds apply to every definition and binding: 256 changes a
+command, with its record, commit and version ceilings.
+
+## Not covered yet
+
+Curve definitions that name keys, and instances built from a definition and a set, are
+the next phase. Until then no curve reads an observation, and the Live runtime prices
+from stored curves as before. Overrides, market data sets, validation rules, fallback and
+calendars as data follow.

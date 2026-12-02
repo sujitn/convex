@@ -932,6 +932,21 @@ so they must name the same source.
   desk-quoted bond, so it needs `MarketRead` with wildcard grants on instruments and
   sources, as runtime results do.
 
+### Market data observations
+
+`POST /api/v1/market/observations` admits rates-family observations: schema 2 quote
+events keyed by [market data key](../../docs/MARKET-DATA-KEYS.md) and source, each naming
+the binding version it was normalized with. A batch of 1 to 256 is admitted whole only
+when every event's key has a definition in force at its source time, its source has a
+binding at that version, and its sides and units are the definition's; otherwise 422
+`OBSERVATIONS_REJECTED` lists the first 64 rows. 202 returns each event's outcome
+(`applied`, `duplicate`, `out_of_order`, `recovery_required`, `invalid`, `control`).
+`GET /api/v1/market/observations?market_data_key=…[&source=…]` reads each source's last
+value. Observations are kept in memory only, like Live quotes, and nothing prices from
+them yet. Posting needs `CurveWrite` on market data, scoped to each event's key
+(`observable`) and source; reading needs `MarketRead` on the key it names, and on the
+source when it names one; each source in the reply is checked as well.
+
 ### The bond calculator
 
 `POST /api/v1/bonds/:instrument_id/calculate` answers "given this level, what are the

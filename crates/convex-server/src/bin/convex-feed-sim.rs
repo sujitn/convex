@@ -291,6 +291,7 @@ async fn post_prices(
         .iter()
         .map(|bond| {
             Ok(QuoteEvent {
+                binding_version: None,
                 schema_version: 1,
                 key: QuoteKey {
                     instrument_id: InstrumentId::new(&bond.instrument_id),

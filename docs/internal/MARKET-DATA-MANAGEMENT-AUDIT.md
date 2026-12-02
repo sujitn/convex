@@ -684,7 +684,7 @@ Phase 4 wires the set in.
 
 | Phase | Extends | New | Docs |
 |---|---|---|---|
-| 1. Keys and bindings | `reference_master.rs`: kinds, links, the FRN index pin, the convention rates family. `quote_event.rs`: §5.4. `market_ingestion.rs`: observable keys, crossed-rate check. `market.rs`: binding-checked admission of observable keys, `UNBOUND_SOURCE`. `reference.rs`: `OwnRoute` arms. `access/policy.rs` and `access/http.rs`: `ResourceKind::Observable` and the `market_data_key` scan. `engine/lib.rs`: observable admission. `tools/market_data_adapter.py`, `tools/market_data_stream.py` and their tests: the `observation` kind and `observations` subscription. `deploy/showcase/seed.json`, `deploy/desk/seed.py`: first keys and bindings. `master_conformance.rs` and the two adapter wrappers. | `convex-ports/src/market_data_keys.rs`: `MarketDataKey`, `ObservableDefinition`, `ObservableKind`, `ObservableSchedule`, `SourceBinding`, `QuoteSides`. A read route `GET /api/v1/market/observations/:key` for the last value. | `docs/MARKET-DATA-KEYS.md` |
+| 1. Keys and bindings | `reference_master.rs`: kinds, links, the FRN index pin, the convention rates family. `quote_event.rs`: §5.4. `market_ingestion.rs`: observable keys, crossed-rate check. `market.rs`: the receipt clock, shared with the new observations route. `reference.rs`: `OwnRoute` arms. `access/policy.rs` and `access/http.rs`: `ResourceKind::Observable` and the `market_data_key` scan. `engine/lib.rs`: observable admission. `tools/market_data_adapter.py`, `tools/market_data_stream.py` and their tests: the `observation` kind and `observations` subscription. `deploy/showcase/seed.json`, `deploy/desk/seed.py`: first keys and bindings. `master_conformance.rs` and the two adapter wrappers. | `convex-ports/src/market_data_keys.rs`: `MarketDataKey`, `ObservableDefinition`, `ObservableKind`, `ObservableSchedule`, `SourceBinding`, `QuoteSides`. `convex-server/src/observations.rs`: binding-checked `POST /api/v1/market/observations` and `GET /api/v1/market/observations?market_data_key=…`. | `docs/MARKET-DATA-KEYS.md` |
 | 2. Curve definitions and instances | `reference_master.rs`: kinds and link checks. `engine/lib.rs`: curve admission. `configuration/compile.rs` and `curve_resolution.rs`: `required_curves` becomes the closure (§4.9). `admin/src/pages/CurvesPage.tsx`: definitions, read-only. | `convex-ports/src/curve_definition.rs`: `CurveDefinition`, `CurveGroupDefinition`, `NodeDefinition`, `NodeDateRule`, `ClashPolicy`, `NodeSide`. `convex-engine/src/curve_instances.rs`. `convex-engine/tests/curve_instances.rs` (golden). | `docs/CURVE-DEFINITIONS.md` |
 | 3. Overrides and approval | `convex-ports/src/limits.rs`: `LimitProposal` is kept, and its two-subject rule becomes the limits row of `ApprovalPolicy`. `convex-server/src/limits.rs`: handlers call the generic flow over the existing `LimitProposal` record, routes unchanged. `desk_levels.rs` and `market.rs`: a mark is a `BondLevel` override, and the in-memory `desk_marks` map goes. `quote_event.rs`: `QuoteInput` gains `source`, `quality`, `override_id`. `engine/snapshot.rs`: overrides applied at assembly. `access/policy.rs`: `Role` moves to ports, plus new actions. | `convex-ports/src/market_override.rs`: `MarketOverride`, `OverrideTarget`, `OverrideReason`. `convex-ports/src/approval.rs`: `ApprovalPolicyDefinition`, `ApprovalScope`, `ProposalDefinition`, `ProposalClosure`. `convex-ports/src/access.rs`: `Role`. `convex-server/src/approvals.rs`: generic propose, approve, withdraw. `convex-ports/src/market_data_set.rs`: the `MarketDataSetDefinition` template (`SetPurpose`, `CutoffRule`, `KeySelector`), whose DeskClose cutoff sets a mark's expiry. | `docs/MARKET-OVERRIDES.md` |
 | 4. Market data sets | `convex-ports/src/book_close.rs`: `BookCloseDefinition` gains `market_data_set: SetPin` (no second close record). `convex-server/src/book_close.rs`: pins the close set. `storage.rs`: the image store trait. | `convex-ports/src/market_data_set.rs`: `MarketDataSet`, `SetState`, `FrozenValue`. `convex-ext-redb/src/market_data_set_store.rs`: table `market_data_set_images_v1`. `convex-engine/src/market_data_sets.rs`: freeze and resolve. `convex-server/src/market_data_sets.rs`: routes. | `docs/MARKET-DATA-SETS.md` |
@@ -713,8 +713,10 @@ There is no approve tool, and the server enforces the rule even without one:
 **Envelope.** The adapter record envelope stays `schema_version` 1 and gains the kind
 `observation`. Its payload is one complete `QuoteEvent` with `schema_version` 2.
 
-- The adapter forwards the event unchanged to `POST /api/v1/market/quotes`, in batches
-  of up to 256.
+- The adapter forwards the event unchanged to `POST /api/v1/market/observations`, in
+  batches of up to 256. Phase 1 gave observations their own route rather than sharing
+  `/market/quotes`, which feeds only the Live runtime's plan keys and needs a Live
+  runtime.
 - It converts no unit or date and allocates no sequence. That keeps the existing
   adapter rules.
 
@@ -791,7 +793,7 @@ There is no approve tool, and the server enforces the rule even without one:
                                          "required": ["value", "unit"],
                                          "properties": { "value": { "$ref": "#/$defs/decimal" },
                                                          "unit": { "enum": [
-                                                           "decimal_rate", "spread_basis_points",
+                                                           "decimal_rate", "percent_rate", "spread_basis_points",
                                                            "future_price100_minus_rate", "upfront_fraction",
                                                            "forward_points", "exchange_rate", "index_level",
                                                            "discount_factor", "survival_probability",
@@ -809,7 +811,7 @@ There is no approve tool, and the server enforces the rule even without one:
 1. **The schema version decides the key family.** Schema 1 requires an instrument key and the bond fields. Schema 2 requires a `market_data_key` key, `binding_version`, and the side fields `bid`, `ask` and `mid`. `binding_version` is an `Option` that is never serialized when absent, so schema-1 bytes are unchanged.
 2. **The unit is checked against the definition.** A value's unit must equal the `ObservableDefinition.unit` at the source time.
 3. **Crossed sides are refused.** Bid above ask is `Invalid`.
-4. **`QuoteKey` becomes an enum with untagged serde:** `Instrument { instrument_id, source }` or `Observable { market_data_key, source }`. The instrument variant serializes exactly as today, and a test pins the schema-1 snapshot digests.
+4. **`QuoteEvent` becomes generic over its key** (`QuoteSubject`), defaulting to the bond `QuoteKey`, with the field family as the key's associated type. Schema 2 is `QuoteEvent<ObservationKey>` with `bid`, `ask` and `mid` sides. Phase 1 chose this over an enum `QuoteKey`, which would have touched 97 call sites on the bond path; schema-1 bytes are unchanged and a test pins them.
 5. **Sequencing is unchanged.**
    - Frame duplicates and gaps are handled by the stream adapter, as documented.
    - Per-key duplicates and out-of-order events are handled by the assembler: `Duplicate` and `OutOfOrder` leave state unchanged.
@@ -843,7 +845,7 @@ sequence 0. An image on an unknown session is a gap
 - Later image frames carry one `image` per pair.
 - The connector writes those events. The adapter forwards them and creates none.
 
-**Acknowledgement.** `/market/quotes` acknowledges with 202, not the 204 that the
+**Acknowledgement.** `/market/observations` acknowledges with 202, not the 204 that the
 curve and fixing routes return. The adapter treats 202 as confirmed for observation
 records only.
 

@@ -95,6 +95,7 @@ impl DeskLevels {
     /// The mark `level` as the desk's quote, numbered `sequence` and observed `at`.
     pub(crate) fn quote(&self, level: &DeskLevel, sequence: u64, at_ms: i64) -> QuoteEvent {
         QuoteEvent {
+            binding_version: None,
             schema_version: 1,
             key: QuoteKey {
                 instrument_id: level.instrument_id.clone(),

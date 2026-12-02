@@ -50,9 +50,7 @@ pub struct QuoteIngress {
 
 struct Queue {
     sender: broadcast::Sender<QuoteEvent>,
-    last_receive_ms: i64,
-    /// The clock is behind the last stamp; the step has been logged.
-    stepped: bool,
+    clock: ReceiptClock,
     /// The last sequence of a desk mark. An image is taken at any higher sequence, so one
     /// counter numbers every desk bond's quotes.
     desk_sequence: u64,
@@ -60,10 +58,19 @@ struct Queue {
     desk_marks: HashMap<InstrumentId, DeskMark>,
 }
 
-impl Queue {
+/// Server receipt times that never step back. While the wall clock is behind the last
+/// stamp by at most [`MAX_CLOCK_STEP_MS`], a batch is stamped with the last stamp.
+#[derive(Debug, Default)]
+pub(crate) struct ReceiptClock {
+    last_receive_ms: i64,
+    /// The clock is behind the last stamp; the step has been logged.
+    stepped: bool,
+}
+
+impl ReceiptClock {
     /// Receipt time for a batch read at `clock_ms`: the clock, or the last stamp while
     /// the clock is behind it by at most [`MAX_CLOCK_STEP_MS`].
-    fn stamp(&mut self, clock_ms: i64) -> Result<i64, IngressError> {
+    pub(crate) fn stamp(&mut self, clock_ms: i64) -> Result<i64, IngressError> {
         let behind = self.last_receive_ms.saturating_sub(clock_ms);
         if behind <= 0 {
             self.stepped = false;
@@ -85,6 +92,13 @@ impl Queue {
         Ok(self.last_receive_ms)
     }
 
+    /// Record `now` as the last stamp of a batch that was taken.
+    pub(crate) fn taken(&mut self, now: i64) {
+        self.last_receive_ms = now;
+    }
+}
+
+impl Queue {
     /// Queue `events`, stamped `now`, as one batch, or none of them when the runtime's
     /// queue cannot take them all.
     fn send(&mut self, events: Vec<QuoteEvent>, now: i64) -> Result<Receipt, IngressError> {
@@ -97,7 +111,7 @@ impl Queue {
                 .send(event)
                 .map_err(|_| IngressError::Unavailable("live runtime stopped"))?;
         }
-        self.last_receive_ms = now;
+        self.clock.taken(now);
         Ok(Receipt {
             accepted,
             receive_time_ms: now,
@@ -105,8 +119,13 @@ impl Queue {
     }
 }
 
-fn wall_clock_ms() -> i64 {
+pub(crate) fn wall_clock_ms() -> i64 {
     chrono::Utc::now().timestamp_millis()
+}
+
+/// `ms` since the epoch as a timestamp, when it is one.
+pub(crate) fn timestamp(ms: i64) -> Option<UtcTimestamp> {
+    chrono::DateTime::from_timestamp_millis(ms).and_then(|at| UtcTimestamp::from_datetime(at).ok())
 }
 
 /// Queued events and the server receipt time stamped on all of them.
@@ -156,8 +175,7 @@ impl QuoteIngress {
             desk: None,
             queue: Mutex::new(Queue {
                 sender,
-                last_receive_ms: 0,
-                stepped: false,
+                clock: ReceiptClock::default(),
                 desk_sequence: 0,
                 desk_marks: HashMap::new(),
             }),
@@ -205,7 +223,7 @@ impl QuoteIngress {
         }
         let mut queue = self.admit()?;
         // The runtime refuses receipt times out of order; its cutoffs never fall below one.
-        let now = queue.stamp(clock())?;
+        let now = queue.clock.stamp(clock())?;
         let desk_source = self.desk.as_ref().map(DeskLevels::source);
         let mut rows = Vec::new();
         for (index, event) in events.iter_mut().enumerate() {
@@ -251,10 +269,9 @@ impl QuoteIngress {
             return Err(IngressError::Batch);
         }
         let mut queue = self.admit()?;
-        let now = queue.stamp(wall_clock_ms())?;
-        let marked_at = chrono::DateTime::from_timestamp_millis(now)
-            .and_then(|at| UtcTimestamp::from_datetime(at).ok())
-            .ok_or(IngressError::Unavailable("server clock is out of range"))?;
+        let now = queue.clock.stamp(wall_clock_ms())?;
+        let marked_at =
+            timestamp(now).ok_or(IngressError::Unavailable("server clock is out of range"))?;
         let first = queue.desk_sequence + 1;
         let quotes = levels
             .iter()
@@ -381,24 +398,37 @@ pub(crate) fn ingress_error(error: IngressError) -> Response {
             ApiError::overloaded("the live runtime's queue is full").into_response()
         }
         IngressError::Unavailable(reason) => ApiError::unavailable(reason).into_response(),
-        IngressError::Rejected { rows, truncated } => {
-            let rows: Vec<_> = rows
-                .iter()
-                .map(|e| serde_json::json!({"index":e.index, "code":e.code, "reason":e.reason}))
-                .collect();
-            (
-                StatusCode::UNPROCESSABLE_ENTITY,
-                Json(serde_json::json!({
-                    "error": "batch rejected; nothing was queued",
-                    "code": "QUOTES_REJECTED",
-                    "retryable": false,
-                    "rows": rows,
-                    "truncated": truncated,
-                })),
-            )
-                .into_response()
-        }
+        IngressError::Rejected { rows, truncated } => rows_rejected(
+            "batch rejected; nothing was queued",
+            "QUOTES_REJECTED",
+            &rows,
+            truncated,
+        ),
     }
+}
+
+/// 422 with `code` and the first refused rows of a batch that took nothing.
+pub(crate) fn rows_rejected(
+    error: &'static str,
+    code: &'static str,
+    rows: &[RowError],
+    truncated: bool,
+) -> Response {
+    let rows: Vec<_> = rows
+        .iter()
+        .map(|e| serde_json::json!({"index":e.index, "code":e.code, "reason":e.reason}))
+        .collect();
+    (
+        StatusCode::UNPROCESSABLE_ENTITY,
+        Json(serde_json::json!({
+            "error": error,
+            "code": code,
+            "retryable": false,
+            "rows": rows,
+            "truncated": truncated,
+        })),
+    )
+        .into_response()
 }
 
 #[cfg(test)]
@@ -416,6 +446,7 @@ mod tests {
 
     fn event(sequence: u64, source_time_ms: i64) -> QuoteEvent {
         QuoteEvent {
+            binding_version: None,
             schema_version: 1,
             key: key("feed-a"),
             session: "session-1".into(),
@@ -543,19 +574,15 @@ mod tests {
 
     #[test]
     fn a_clock_step_is_logged_once_until_the_clock_catches_up() {
-        let (sender, _) = broadcast::channel(1);
-        let mut queue = Queue {
-            sender,
+        let mut clock = ReceiptClock {
             last_receive_ms: 1_000,
             stepped: false,
-            desk_sequence: 0,
-            desk_marks: HashMap::new(),
         };
-        assert_eq!(queue.stamp(900), Ok(1_000));
-        assert!(queue.stepped);
-        assert_eq!(queue.stamp(950), Ok(1_000));
-        assert!(queue.stepped);
-        assert_eq!(queue.stamp(1_000), Ok(1_000));
-        assert!(!queue.stepped);
+        assert_eq!(clock.stamp(900), Ok(1_000));
+        assert!(clock.stepped);
+        assert_eq!(clock.stamp(950), Ok(1_000));
+        assert!(clock.stepped);
+        assert_eq!(clock.stamp(1_000), Ok(1_000));
+        assert!(!clock.stepped);
     }
 }

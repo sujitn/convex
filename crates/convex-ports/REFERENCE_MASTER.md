@@ -132,8 +132,8 @@ kind. Conformance: `books_page_in_order_and_version_with_compare_and_set` and
 README, "Books and portfolios".
 
 Each kind declares how a dated read selects among its versions
-(`MasterKind::version_selection`). Books, pricing rules and benchmark sets take the
-newest version started by the instant (`NewestStarted`): a version replaces every
+(`MasterKind::version_selection`). Books, pricing rules, benchmark sets, observables and
+source bindings take the newest version started by the instant (`NewestStarted`): a version replaces every
 earlier one from its start, so one with an end date retires the resource from that end,
 and one recorded later for a past interval ends every version after it, so a correction
 of history restates the current version after it. A rule's or set's end may be later
@@ -145,6 +145,13 @@ mapping is the newest assertion known at the cutoff, whatever its interval
 (`NewestKnown`); other kinds take the newest version whose interval holds the instant
 (`NewestHolding`). Conformance: `a_bounded_pricing_rule_or_benchmark_set_version_ends_it`
 and `a_pricing_rule_can_be_ended_after_its_bond_is_deleted`.
+
+The `observable` and `source_binding` kinds define market data keys and how each source's
+quotes of one are read; a convention pack's settings are a bond's, written bare, or a rates
+instrument's under `rates`. Their commit checks and wire are in
+[MARKET-DATA-KEYS.md](../../docs/MARKET-DATA-KEYS.md). A floating rate note's rate-index
+pin is checked at commit to name a stored rate index version. Older binaries reject the
+new kinds. Conformance: `observables_and_bindings_link_to_their_resources`.
 
 The master also defines closed `futures`, `basket` and `cash_universe` master definitions
 and a futures mapping target. Exact reciprocal contract/basket revisions,

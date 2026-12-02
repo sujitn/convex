@@ -42,6 +42,7 @@ mod limit_acknowledgements;
 pub mod limit_monitor;
 mod limits;
 pub mod market;
+pub mod observations;
 mod reference;
 pub mod rfq_desk;
 mod rfqs;

@@ -91,3 +91,11 @@ async fn pricing_rules_and_benchmark_sets_link_to_stored_bonds() {
     ))
     .await;
 }
+
+#[tokio::test]
+async fn observables_and_bindings_link_to_their_resources() {
+    conformance::observables_and_bindings_link_to_their_resources(Arc::new(
+        MemoryReferenceRepository::default(),
+    ))
+    .await;
+}

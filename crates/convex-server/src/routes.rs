@@ -51,6 +51,7 @@ pub(crate) fn app_state(
         engine,
         ws_state: WebSocketState::new(),
         limit_writes: tokio::sync::Mutex::new(()),
+        observations: crate::observations::ObservationBoard::default(),
     })
 }
 
@@ -68,6 +69,10 @@ pub(crate) fn router_over(state: Arc<AppState>, websocket_enabled: bool) -> Rout
         .route("/api/v1/runtime/results", get(handlers::runtime_results))
         .route("/api/v1/runtime/valuation", post(handlers::runtime_value))
         .route("/api/v1/market/quotes", post(crate::market::post_quotes))
+        .route(
+            "/api/v1/market/observations",
+            get(crate::observations::get_observations).post(crate::observations::post_observations),
+        )
         .route(
             "/api/v1/market/levels",
             get(crate::desk_levels::get_levels).post(crate::desk_levels::post_levels),

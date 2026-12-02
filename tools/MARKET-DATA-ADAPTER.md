@@ -54,16 +54,21 @@ Each JSONL line has exactly these keys:
 ```json
 {"schema_version":1,"kind":"curve","payload":{}}
 {"schema_version":1,"kind":"fixings","payload":[]}
+{"schema_version":1,"kind":"observation","payload":{}}
 ```
 
 These lines illustrate the envelope only. Supply a complete
-[`SnapshotCurveRecipe`](../crates/convex-ports/src/snapshot.rs) for `curve`, or a
+[`SnapshotCurveRecipe`](../crates/convex-ports/src/snapshot.rs) for `curve`, a
 nonempty array of full [`PublishedFixing`](../crates/convex-ports/src/fixing.rs)
-revisions for `fixings`. Empty payloads are not usable market data. The runnable
+revisions for `fixings`, or one complete schema 2
+[observation event](../docs/MARKET-DATA-KEYS.md#observations) for `observation`. Empty payloads are not usable market data. The runnable
 example generates valid complete records from the existing synthetic book.
 
-The adapter forwards those payloads to `POST /api/v1/analytics/curves` and
-`POST /api/v1/analytics/fixings`. Those handlers already call the existing
+The adapter forwards those payloads to `POST /api/v1/analytics/curves`,
+`POST /api/v1/analytics/fixings` and `POST /api/v1/market/observations`. Consecutive
+observations go as one request of up to 256 events and 1 MiB, acknowledged with 202;
+curves and fixings are acknowledged with 204. An observation names the binding version
+the connector applied; the adapter allocates no session, sequence or binding. Those handlers already call the existing
 `CurveStore` and `FixingRepository`; all server validation, permissions, immutable
 conflicts and durable acknowledgements apply. Snapshot assembly and calculations
 continue through the existing core workflow endpoints. No new server route,

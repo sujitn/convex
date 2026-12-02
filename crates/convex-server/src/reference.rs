@@ -59,7 +59,9 @@ impl OwnRoute {
             | MasterKind::CashUniverse
             | MasterKind::RateIndex
             | MasterKind::PricingRule
-            | MasterKind::BenchmarkSet => None,
+            | MasterKind::BenchmarkSet
+            | MasterKind::Observable
+            | MasterKind::SourceBinding => None,
         }
     }
 

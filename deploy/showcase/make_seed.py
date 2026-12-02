@@ -8,6 +8,9 @@ Sources, nothing invented:
     (synthetic, quality "Demo")
   * pricing_configs: one USD configuration naming those curves' roles
     (discount D.OIS, swap benchmark P.SOFR), recorded with the curves
+  * market data keys: one curve-value observable for each of those curves' nodes,
+    and its binding to the curves' synthetic source. A discount factor or survival
+    probability of 1 at time 0 is the curve's definitional origin, not market data.
 
 It also writes boot.template.json: what the live showcase records at each boot,
 with @NOW@ replaced by the boot time. That is one book holding the seeded bond, and
@@ -50,9 +53,49 @@ pricing = dict(
     created_at=recorded_ms,
     updated_at=recorded_ms,
 )
+# A node's quote unit, as the key's unit; a discount factor or survival probability is
+# also the curve value's measure.
+UNITS = {'DiscountFactor': 'discount_factor', 'SurvivalProbability': 'survival_probability',
+         'DecimalRate': 'decimal_rate', 'PercentRate': 'percent_rate'}
+MEASURED = ('DiscountFactor', 'SurvivalProbability')
+
+
+def curve_value_keys(curve):
+    """The observable and binding of each of `curve`'s supplied nodes."""
+    recipe = curve['recipe']
+    changes = []
+    for node in recipe['source']['Nodes']:
+        unit = node['quote']['unit']
+        years = str(node['pillar']['Tenor'])
+        if unit in MEASURED and float(years) == 0 and node['quote']['value'] == 1:
+            continue  # the definitional origin
+        if unit in MEASURED:
+            measure = UNITS[unit]
+        else:
+            measure = 'zero_spread' if recipe['role']['kind'] == 'IssuerSpread' else 'zero_rate'
+        rendered = years[:-2] if years.endswith('.0') else years
+        key = f"curve_value:{curve['curve_id']}/{measure}:t{rendered}"
+        effective = {'from': curve['recorded_at'], 'until': None}
+        provenance = dict(source=curve['source'], evidence_reference=f"showcase:{key}")
+        changes.append(dict(expected_version=None, definition=dict(kind='observable', definition=dict(
+            market_data_key=key,
+            kind=dict(kind='curve_value', curve_id=curve['curve_id'], measure=measure),
+            schedule=dict(kind='model_time', years=years),
+            unit=UNITS[unit], sides='mid', effective=effective, provenance=provenance))))
+        changes.append(dict(expected_version=None, definition=dict(kind='source_binding', definition=dict(
+            market_data_key=key, source=curve['source'],
+            external=dict(kind='provider', namespace=curve['source'], value=key),
+            fields=dict(mid='value'), scale='1', effective=effective, provenance=provenance))))
+    return changes
+
+
+market_data_keys = dict(
+    idempotency_key='showcase-market-data-keys', changes=[],
+    master_changes=[change for curve in curves for change in curve_value_keys(curve)])
 seed = dict(
     schema_version=1,
-    references=[dict(recorded_at=recorded_at, command=master['command'])],
+    references=[dict(recorded_at=recorded_at, command=master['command']),
+                dict(recorded_at=recorded_at, command=market_data_keys)],
     curves=curves,
     fixings=[],
     pricing_configs=[pricing],

@@ -14,6 +14,7 @@ use convex_core::contracts::{
 use convex_core::daycounts::DayCountConvention;
 use serde::{Deserialize, Serialize};
 
+use crate::market_data_keys::{MarketDataKey, ObservableDefinition, ObservationKey, SourceBinding};
 use crate::reference_data::{BondReferenceData, BondType};
 use crate::reference_repository::{ReferenceError, ReferenceRecord, MAX_REFERENCE_VERSIONS};
 
@@ -402,11 +403,129 @@ pub struct ConventionDefinition {
     /// Internal convention identity.
     pub convention_id: ReferenceDataId,
     /// Complete supported settings.
-    pub settings: BondConvention,
+    pub settings: ConventionSettings,
     /// Economic validity.
     pub effective: EffectiveInterval,
     /// Source evidence.
     pub provenance: ReferenceProvenance,
+}
+
+/// A convention pack's settings: a bond's, or a rates instrument's. A bond's are written
+/// bare, as they always were; a rates instrument's under `rates`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ConventionSettings {
+    /// Rates instrument legs and spot lag.
+    Rates(RatesConvention),
+    /// Bond schedule and settlement settings.
+    #[serde(untagged)]
+    Bond(BondConvention),
+}
+
+impl ConventionSettings {
+    /// Validate supported resource bounds; convention certification is separate.
+    pub fn validate(&self) -> Result<(), ReferenceError> {
+        match self {
+            Self::Bond(settings) => settings.validate(),
+            Self::Rates(settings) => settings.validate(),
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RatesSettings {
+    rates: RatesConvention,
+}
+
+impl<'de> Deserialize<'de> for ConventionSettings {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        use serde::de::Error;
+        let value = serde_json::Value::deserialize(deserializer)?;
+        let rates = value
+            .as_object()
+            .is_some_and(|object| object.len() == 1 && object.contains_key("rates"));
+        if rates {
+            serde_json::from_value::<RatesSettings>(value)
+                .map(|settings| Self::Rates(settings.rates))
+        } else {
+            serde_json::from_value(value).map(Self::Bond)
+        }
+        .map_err(D::Error::custom)
+    }
+}
+
+/// The most legs a rates convention has: two, for a swap or a basis swap.
+pub const MAX_CONVENTION_LEGS: usize = 2;
+
+/// A rates instrument's conventions: its legs and its spot lag. An observable's dates come
+/// from these rules and its own schedule; none is inferred from its currency or index.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RatesConvention {
+    /// Business days from trade date to start, on the first leg's calendar; at most 5.
+    pub spot_lag_business_days: u32,
+    /// One leg for a deposit, FRA or repo; two for a swap or a basis swap.
+    pub legs: Vec<LegConvention>,
+}
+
+impl RatesConvention {
+    /// One or two legs, a spot lag of at most 5 and a payment lag of at most 10 days.
+    pub fn validate(&self) -> Result<(), ReferenceError> {
+        if self.legs.is_empty() || self.legs.len() > MAX_CONVENTION_LEGS {
+            return Err(ReferenceError::InvalidInput(
+                "a rates convention has one or two legs",
+            ));
+        }
+        if self.spot_lag_business_days > 5
+            || self
+                .legs
+                .iter()
+                .any(|leg| leg.payment_lag_business_days > 10)
+        {
+            return Err(ReferenceError::InvalidInput(
+                "a spot lag is at most 5 business days, and a payment lag at most 10",
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// What a leg pays.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum LegRate {
+    /// The quoted fixed rate.
+    Fixed,
+    /// A rate index's fixings, under the index's declared conventions.
+    Floating {
+        /// Exact rate-index resource version.
+        rate_index: ReferencePin,
+    },
+}
+
+/// One leg's schedule, accrual and payment rules.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LegConvention {
+    /// What the leg pays.
+    pub rate: LegRate,
+    /// Coupon frequency.
+    pub frequency: convex_core::types::Frequency,
+    /// Accrual day count.
+    pub day_count: DayCountConvention,
+    /// Accrual and payment date adjustment.
+    pub business_day_convention: BusinessDayConvention,
+    /// Exact calendar resource version.
+    pub calendar: ReferencePin,
+    /// Explicit calendar dispatch, verified against the pinned resource.
+    pub calendar_code: BondCalendar,
+    /// Business days from accrual end to payment, at most 10.
+    pub payment_lag_business_days: u32,
+    /// End-of-month roll policy.
+    pub end_of_month: bool,
+    /// Irregular-period policy.
+    pub stub: BondStub,
 }
 
 /// External identity namespace. Provider identifiers retain an explicit namespace.
@@ -658,6 +777,10 @@ pub enum MasterKey {
     PricingRule(InstrumentId),
     /// Government securities that spreads are quoted to.
     BenchmarkSet(ReferenceDataId),
+    /// One observable's definition.
+    Observable(MarketDataKey),
+    /// How one source's quotes of one observable are read.
+    SourceBinding(ObservationKey),
 }
 
 /// The kind of a master resource, named as its storage-key prefix.
@@ -698,6 +821,10 @@ pub enum MasterKind {
     PricingRule,
     /// Benchmark sets.
     BenchmarkSet,
+    /// Observable definitions.
+    Observable,
+    /// Source bindings.
+    SourceBinding,
 }
 
 /// How a dated read chooses among one resource's versions known at the cutoff. The version
@@ -719,7 +846,11 @@ impl MasterKind {
     pub fn version_selection(self) -> VersionSelection {
         match self {
             Self::Identifier => VersionSelection::NewestKnown,
-            Self::Book | Self::PricingRule | Self::BenchmarkSet => VersionSelection::NewestStarted,
+            Self::Book
+            | Self::PricingRule
+            | Self::BenchmarkSet
+            | Self::Observable
+            | Self::SourceBinding => VersionSelection::NewestStarted,
             Self::IssuerScope
             | Self::Calculation
             | Self::Entity
@@ -756,6 +887,8 @@ impl MasterKind {
             Self::BookClose => "book_close",
             Self::PricingRule => "pricing_rule",
             Self::BenchmarkSet => "benchmark_set",
+            Self::Observable => "observable",
+            Self::SourceBinding => "source_binding",
         }
     }
 }
@@ -781,6 +914,8 @@ impl MasterKey {
             Self::BookClose(_) => MasterKind::BookClose,
             Self::PricingRule(_) => MasterKind::PricingRule,
             Self::BenchmarkSet(_) => MasterKind::BenchmarkSet,
+            Self::Observable(_) => MasterKind::Observable,
+            Self::SourceBinding(_) => MasterKind::SourceBinding,
         }
     }
 
@@ -806,6 +941,13 @@ impl MasterKey {
             Self::BookClose(id) => format!("book_close/{}", id.as_str()),
             Self::PricingRule(id) => format!("pricing_rule/{}", id.as_str()),
             Self::BenchmarkSet(id) => format!("benchmark_set/{}", id.as_str()),
+            Self::Observable(key) => format!("observable/{}", key.as_str()),
+            // `|` is outside the token grammar, so the pair's two parts cannot run together.
+            Self::SourceBinding(key) => format!(
+                "source_binding/{}|{}",
+                key.market_data_key.as_str(),
+                key.source.as_str()
+            ),
         }
     }
 }
@@ -853,6 +995,10 @@ pub enum MasterDefinition {
     PricingRule(Box<crate::level_pricing::PricingRuleDefinition>),
     /// Government securities that spreads are quoted to.
     BenchmarkSet(Box<crate::level_pricing::BenchmarkSetDefinition>),
+    /// One observable's definition.
+    Observable(Box<ObservableDefinition>),
+    /// How one source's quotes of one observable are read.
+    SourceBinding(Box<SourceBinding>),
 }
 
 impl MasterDefinition {
@@ -876,6 +1022,8 @@ impl MasterDefinition {
             Self::BookClose(_) => MasterKind::BookClose,
             Self::PricingRule(_) => MasterKind::PricingRule,
             Self::BenchmarkSet(_) => MasterKind::BenchmarkSet,
+            Self::Observable(_) => MasterKind::Observable,
+            Self::SourceBinding(_) => MasterKind::SourceBinding,
         }
     }
     /// Typed internal identity.
@@ -898,6 +1046,8 @@ impl MasterDefinition {
             Self::BookClose(v) => MasterKey::BookClose(v.book_id.clone()),
             Self::PricingRule(v) => MasterKey::PricingRule(v.instrument_id.clone()),
             Self::BenchmarkSet(v) => MasterKey::BenchmarkSet(v.benchmark_set_id.clone()),
+            Self::Observable(v) => MasterKey::Observable(v.market_data_key.clone()),
+            Self::SourceBinding(v) => MasterKey::SourceBinding(v.observation_key()),
         }
     }
     /// Economic validity.
@@ -920,6 +1070,8 @@ impl MasterDefinition {
             Self::BookClose(v) => v.effective,
             Self::PricingRule(v) => v.effective,
             Self::BenchmarkSet(v) => v.effective,
+            Self::Observable(v) => v.effective,
+            Self::SourceBinding(v) => v.effective,
         }
     }
     /// Validate complete bounded fields, independently of backend state.
@@ -1011,6 +1163,14 @@ impl MasterDefinition {
                 &v.provenance
             }
             Self::BenchmarkSet(v) => {
+                v.validate()?;
+                &v.provenance
+            }
+            Self::Observable(v) => {
+                v.validate()?;
+                &v.provenance
+            }
+            Self::SourceBinding(v) => {
                 v.validate()?;
                 &v.provenance
             }
@@ -1815,6 +1975,13 @@ pub fn validate_reference_links(
         // Admission supports storage of expanded bond terms, while service valuation
         // has the stricter product/model gate in validate_resolved_bond.
         validate_resource_pins(bond, &issuer, &calendar, &convention)?;
+        if let Some(floating) = &terms.floating_mechanics {
+            ensure_rate_index(
+                &floating.index,
+                &mut resource,
+                "a floating rate note pins a rate index resource",
+            )?;
+        }
     }
     for record in &commit.master_records {
         match &record.definition {
@@ -1923,6 +2090,7 @@ pub fn validate_reference_links(
             _ => {}
         }
     }
+    crate::market_data_keys::validate_market_data_links(commit, &mut resource, &mut bond_current)?;
     crate::futures_reference::validate_futures_links(commit, &mut resource, &mut bond_version)?;
     crate::level_pricing::validate_level_pricing_links(
         commit,
@@ -1969,6 +2137,20 @@ pub(crate) fn ensure_master_exists(
     resource(key, first).map(|_| ())
 }
 
+/// Refuse a pin that does not resolve to a rate index, with `reason`.
+pub(crate) fn ensure_rate_index(
+    pin: &ReferencePin,
+    resource: &mut impl FnMut(&MasterKey, Version) -> Result<MasterRecord, ReferenceError>,
+    reason: &'static str,
+) -> Result<(), ReferenceError> {
+    let index = resource(&MasterKey::RateIndex(pin.id.clone()), pin.version)?;
+    if matches!(index.definition, MasterDefinition::RateIndex(_)) {
+        Ok(())
+    } else {
+        Err(ReferenceError::InvalidInput(reason))
+    }
+}
+
 fn validate_resource_pins(
     bond: &BondReferenceData,
     issuer: &MasterRecord,
@@ -1999,7 +2181,7 @@ fn validate_resource_pins(
                 .is_some_and(|end| cal.coverage_until.date() >= end)
             && conv.convention_id == terms.convention.id
             && convention.version == terms.convention.version
-            && conv.settings == terms.settings =>
+            && matches!(&conv.settings, ConventionSettings::Bond(settings) if *settings == terms.settings) =>
         {
             Ok(())
         }

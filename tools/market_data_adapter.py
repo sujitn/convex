@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
-"""Publish a normalized JSONL capture through the existing curve and fixing ports.
+"""Publish a normalized JSONL capture through the existing curve, fixing and observation ports.
 
-Each line is {"schema_version":1,"kind":"curve"|"fixings","payload":...}.
-Payloads are the existing SnapshotCurveRecipe or a PublishedFixing array. This
-adapter performs no financial conversion and never invents source metadata.
-Recovery replays the same file; immutable server publications are idempotent.
+Each line is {"schema_version":1,"kind":"curve"|"fixings"|"observation","payload":...}.
+Payloads are the existing SnapshotCurveRecipe, a PublishedFixing array, or one schema 2
+quote event keyed by market data key and source. This adapter performs no financial
+conversion and never invents source metadata, sequences or bindings. Recovery replays the
+same file; immutable server publications are idempotent, and a repeated observation is a
+duplicate the server ignores.
 """
 import argparse
 import http.client
@@ -20,7 +22,11 @@ import urllib.request
 MAX_FILE_BYTES = 32 * 1024 * 1024
 MAX_RECORD_BYTES = 2 * 1024 * 1024
 MAX_RECORDS = 10_000
-PATHS = {'curve': '/analytics/curves', 'fixings': '/analytics/fixings'}
+PATHS = {'curve': '/analytics/curves', 'fixings': '/analytics/fixings',
+         'observation': '/market/observations'}
+# Observations are admitted in batches of up to 256 events; each batch is one request.
+MAX_OBSERVATION_BATCH = 256
+MAX_OBSERVATION_BATCH_BYTES = 1024 * 1024
 
 
 class IngestionError(Exception):
@@ -78,11 +84,44 @@ def encode_record(record, line=None):
             raise ValueError('record envelope')
         payload = record['payload']
         if ((record['kind'] == 'curve' and not isinstance(payload, dict))
-                or (record['kind'] == 'fixings' and (not isinstance(payload, list) or not payload))):
+                or (record['kind'] == 'fixings' and (not isinstance(payload, list) or not payload))
+                or (record['kind'] == 'observation' and not observation_event(payload))):
             raise ValueError('payload shape')
         return PATHS[record['kind']], payload_bytes(payload)
     except (ValueError, TypeError, UnicodeError, RecursionError, OverflowError):
         raise IngestionError('Invalid normalized market-data record', line=line) from None
+
+
+def observation_event(payload):
+    """A schema 2 event keyed by market data key and source; the server checks the rest."""
+    return (isinstance(payload, dict) and type(payload.get('schema_version')) is int
+            and payload['schema_version'] == 2 and isinstance(payload.get('key'), dict)
+            and set(payload['key']) == {'market_data_key', 'source'}
+            and all(isinstance(v, str) for v in payload['key'].values()))
+
+
+def batches(messages):
+    """Group consecutive observations into one request of up to 256 events and 1 MiB;
+    every other record is its own request. Yields (first line, count, route, body)."""
+    pending = []
+    size = 0  # the pending events' bytes, each with its separator
+    def flush():
+        nonlocal size
+        if pending:
+            body = b'{"events":[' + b','.join(b for _, b in pending) + b']}'
+            yield pending[0][0], len(pending), PATHS['observation'], body
+            pending.clear()
+            size = 0
+    for line, (route, body) in enumerate(messages, 1):
+        if route == PATHS['observation']:
+            if len(pending) == MAX_OBSERVATION_BATCH or size + len(body) > MAX_OBSERVATION_BATCH_BYTES:
+                yield from flush()
+            pending.append((line, body))
+            size += len(body) + 1
+            continue
+        yield from flush()
+        yield line, 1, route, body
+    yield from flush()
 
 
 def load_messages(path):
@@ -160,11 +199,13 @@ def publish_messages(messages, url, *, token=None, timeout=10):
     if token is not None:
         headers['Authorization'] = 'Bearer ' + token
     acknowledged = 0
-    for line, (route, body) in enumerate(messages, 1):
+    for line, count, route, body in batches(messages):
         request = urllib.request.Request(base + route, body, headers, method='POST')
+        # Stores acknowledge a commit with 204; observations are admitted with 202.
+        expected = 202 if route == PATHS['observation'] else 204
         try:
             with opener.open(request, timeout=timeout) as response:
-                if response.status != 204:
+                if response.status != expected:
                     raise IngestionError('Unexpected publication acknowledgement', line=line,
                                          acknowledged=acknowledged, http_status=response.status)
         except urllib.error.HTTPError as error:
@@ -175,7 +216,7 @@ def publish_messages(messages, url, *, token=None, timeout=10):
         except (OSError, urllib.error.URLError, http.client.HTTPException):
             raise IngestionError('Market-data delivery unconfirmed', line=line,
                                  acknowledged=acknowledged) from None
-        acknowledged += 1
+        acknowledged += count
     return dict(status='passed', records=len(messages), acknowledged=acknowledged,
                 delivery='at_least_once', recovery='replay_identical_file')
 

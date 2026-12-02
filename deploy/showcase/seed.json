@@ -198,6 +198,565 @@
      }
     ]
    }
+  },
+  {
+   "recorded_at": "2026-10-07T12:00:00Z",
+   "command": {
+    "idempotency_key": "showcase-market-data-keys",
+    "changes": [],
+    "master_changes": [
+     {
+      "expected_version": null,
+      "definition": {
+       "kind": "observable",
+       "definition": {
+        "market_data_key": "curve_value:D.OIS/discount_factor:t50",
+        "kind": {
+         "kind": "curve_value",
+         "curve_id": "D.OIS",
+         "measure": "discount_factor"
+        },
+        "schedule": {
+         "kind": "model_time",
+         "years": "50"
+        },
+        "unit": "discount_factor",
+        "sides": "mid",
+        "effective": {
+         "from": "2026-10-07T12:00:00Z",
+         "until": null
+        },
+        "provenance": {
+         "source": "core.synthetic.curves",
+         "evidence_reference": "showcase:curve_value:D.OIS/discount_factor:t50"
+        }
+       }
+      }
+     },
+     {
+      "expected_version": null,
+      "definition": {
+       "kind": "source_binding",
+       "definition": {
+        "market_data_key": "curve_value:D.OIS/discount_factor:t50",
+        "source": "core.synthetic.curves",
+        "external": {
+         "kind": "provider",
+         "namespace": "core.synthetic.curves",
+         "value": "curve_value:D.OIS/discount_factor:t50"
+        },
+        "fields": {
+         "mid": "value"
+        },
+        "scale": "1",
+        "effective": {
+         "from": "2026-10-07T12:00:00Z",
+         "until": null
+        },
+        "provenance": {
+         "source": "core.synthetic.curves",
+         "evidence_reference": "showcase:curve_value:D.OIS/discount_factor:t50"
+        }
+       }
+      }
+     },
+     {
+      "expected_version": null,
+      "definition": {
+       "kind": "observable",
+       "definition": {
+        "market_data_key": "curve_value:P.3M/zero_rate:t0",
+        "kind": {
+         "kind": "curve_value",
+         "curve_id": "P.3M",
+         "measure": "zero_rate"
+        },
+        "schedule": {
+         "kind": "model_time",
+         "years": "0"
+        },
+        "unit": "decimal_rate",
+        "sides": "mid",
+        "effective": {
+         "from": "2026-10-07T12:00:00Z",
+         "until": null
+        },
+        "provenance": {
+         "source": "core.synthetic.curves",
+         "evidence_reference": "showcase:curve_value:P.3M/zero_rate:t0"
+        }
+       }
+      }
+     },
+     {
+      "expected_version": null,
+      "definition": {
+       "kind": "source_binding",
+       "definition": {
+        "market_data_key": "curve_value:P.3M/zero_rate:t0",
+        "source": "core.synthetic.curves",
+        "external": {
+         "kind": "provider",
+         "namespace": "core.synthetic.curves",
+         "value": "curve_value:P.3M/zero_rate:t0"
+        },
+        "fields": {
+         "mid": "value"
+        },
+        "scale": "1",
+        "effective": {
+         "from": "2026-10-07T12:00:00Z",
+         "until": null
+        },
+        "provenance": {
+         "source": "core.synthetic.curves",
+         "evidence_reference": "showcase:curve_value:P.3M/zero_rate:t0"
+        }
+       }
+      }
+     },
+     {
+      "expected_version": null,
+      "definition": {
+       "kind": "observable",
+       "definition": {
+        "market_data_key": "curve_value:P.3M/zero_rate:t50",
+        "kind": {
+         "kind": "curve_value",
+         "curve_id": "P.3M",
+         "measure": "zero_rate"
+        },
+        "schedule": {
+         "kind": "model_time",
+         "years": "50"
+        },
+        "unit": "decimal_rate",
+        "sides": "mid",
+        "effective": {
+         "from": "2026-10-07T12:00:00Z",
+         "until": null
+        },
+        "provenance": {
+         "source": "core.synthetic.curves",
+         "evidence_reference": "showcase:curve_value:P.3M/zero_rate:t50"
+        }
+       }
+      }
+     },
+     {
+      "expected_version": null,
+      "definition": {
+       "kind": "source_binding",
+       "definition": {
+        "market_data_key": "curve_value:P.3M/zero_rate:t50",
+        "source": "core.synthetic.curves",
+        "external": {
+         "kind": "provider",
+         "namespace": "core.synthetic.curves",
+         "value": "curve_value:P.3M/zero_rate:t50"
+        },
+        "fields": {
+         "mid": "value"
+        },
+        "scale": "1",
+        "effective": {
+         "from": "2026-10-07T12:00:00Z",
+         "until": null
+        },
+        "provenance": {
+         "source": "core.synthetic.curves",
+         "evidence_reference": "showcase:curve_value:P.3M/zero_rate:t50"
+        }
+       }
+      }
+     },
+     {
+      "expected_version": null,
+      "definition": {
+       "kind": "observable",
+       "definition": {
+        "market_data_key": "curve_value:P.SOFR/zero_rate:t0",
+        "kind": {
+         "kind": "curve_value",
+         "curve_id": "P.SOFR",
+         "measure": "zero_rate"
+        },
+        "schedule": {
+         "kind": "model_time",
+         "years": "0"
+        },
+        "unit": "decimal_rate",
+        "sides": "mid",
+        "effective": {
+         "from": "2026-10-07T12:00:00Z",
+         "until": null
+        },
+        "provenance": {
+         "source": "core.synthetic.curves",
+         "evidence_reference": "showcase:curve_value:P.SOFR/zero_rate:t0"
+        }
+       }
+      }
+     },
+     {
+      "expected_version": null,
+      "definition": {
+       "kind": "source_binding",
+       "definition": {
+        "market_data_key": "curve_value:P.SOFR/zero_rate:t0",
+        "source": "core.synthetic.curves",
+        "external": {
+         "kind": "provider",
+         "namespace": "core.synthetic.curves",
+         "value": "curve_value:P.SOFR/zero_rate:t0"
+        },
+        "fields": {
+         "mid": "value"
+        },
+        "scale": "1",
+        "effective": {
+         "from": "2026-10-07T12:00:00Z",
+         "until": null
+        },
+        "provenance": {
+         "source": "core.synthetic.curves",
+         "evidence_reference": "showcase:curve_value:P.SOFR/zero_rate:t0"
+        }
+       }
+      }
+     },
+     {
+      "expected_version": null,
+      "definition": {
+       "kind": "observable",
+       "definition": {
+        "market_data_key": "curve_value:P.SOFR/zero_rate:t50",
+        "kind": {
+         "kind": "curve_value",
+         "curve_id": "P.SOFR",
+         "measure": "zero_rate"
+        },
+        "schedule": {
+         "kind": "model_time",
+         "years": "50"
+        },
+        "unit": "decimal_rate",
+        "sides": "mid",
+        "effective": {
+         "from": "2026-10-07T12:00:00Z",
+         "until": null
+        },
+        "provenance": {
+         "source": "core.synthetic.curves",
+         "evidence_reference": "showcase:curve_value:P.SOFR/zero_rate:t50"
+        }
+       }
+      }
+     },
+     {
+      "expected_version": null,
+      "definition": {
+       "kind": "source_binding",
+       "definition": {
+        "market_data_key": "curve_value:P.SOFR/zero_rate:t50",
+        "source": "core.synthetic.curves",
+        "external": {
+         "kind": "provider",
+         "namespace": "core.synthetic.curves",
+         "value": "curve_value:P.SOFR/zero_rate:t50"
+        },
+        "fields": {
+         "mid": "value"
+        },
+        "scale": "1",
+        "effective": {
+         "from": "2026-10-07T12:00:00Z",
+         "until": null
+        },
+        "provenance": {
+         "source": "core.synthetic.curves",
+         "evidence_reference": "showcase:curve_value:P.SOFR/zero_rate:t50"
+        }
+       }
+      }
+     },
+     {
+      "expected_version": null,
+      "definition": {
+       "kind": "observable",
+       "definition": {
+        "market_data_key": "curve_value:H.ACME/survival_probability:t50",
+        "kind": {
+         "kind": "curve_value",
+         "curve_id": "H.ACME",
+         "measure": "survival_probability"
+        },
+        "schedule": {
+         "kind": "model_time",
+         "years": "50"
+        },
+        "unit": "survival_probability",
+        "sides": "mid",
+        "effective": {
+         "from": "2026-10-07T12:00:00Z",
+         "until": null
+        },
+        "provenance": {
+         "source": "core.synthetic.curves",
+         "evidence_reference": "showcase:curve_value:H.ACME/survival_probability:t50"
+        }
+       }
+      }
+     },
+     {
+      "expected_version": null,
+      "definition": {
+       "kind": "source_binding",
+       "definition": {
+        "market_data_key": "curve_value:H.ACME/survival_probability:t50",
+        "source": "core.synthetic.curves",
+        "external": {
+         "kind": "provider",
+         "namespace": "core.synthetic.curves",
+         "value": "curve_value:H.ACME/survival_probability:t50"
+        },
+        "fields": {
+         "mid": "value"
+        },
+        "scale": "1",
+        "effective": {
+         "from": "2026-10-07T12:00:00Z",
+         "until": null
+        },
+        "provenance": {
+         "source": "core.synthetic.curves",
+         "evidence_reference": "showcase:curve_value:H.ACME/survival_probability:t50"
+        }
+       }
+      }
+     },
+     {
+      "expected_version": null,
+      "definition": {
+       "kind": "observable",
+       "definition": {
+        "market_data_key": "curve_value:B.ACME/zero_spread:t0",
+        "kind": {
+         "kind": "curve_value",
+         "curve_id": "B.ACME",
+         "measure": "zero_spread"
+        },
+        "schedule": {
+         "kind": "model_time",
+         "years": "0"
+        },
+        "unit": "decimal_rate",
+        "sides": "mid",
+        "effective": {
+         "from": "2026-10-07T12:00:00Z",
+         "until": null
+        },
+        "provenance": {
+         "source": "core.synthetic.curves",
+         "evidence_reference": "showcase:curve_value:B.ACME/zero_spread:t0"
+        }
+       }
+      }
+     },
+     {
+      "expected_version": null,
+      "definition": {
+       "kind": "source_binding",
+       "definition": {
+        "market_data_key": "curve_value:B.ACME/zero_spread:t0",
+        "source": "core.synthetic.curves",
+        "external": {
+         "kind": "provider",
+         "namespace": "core.synthetic.curves",
+         "value": "curve_value:B.ACME/zero_spread:t0"
+        },
+        "fields": {
+         "mid": "value"
+        },
+        "scale": "1",
+        "effective": {
+         "from": "2026-10-07T12:00:00Z",
+         "until": null
+        },
+        "provenance": {
+         "source": "core.synthetic.curves",
+         "evidence_reference": "showcase:curve_value:B.ACME/zero_spread:t0"
+        }
+       }
+      }
+     },
+     {
+      "expected_version": null,
+      "definition": {
+       "kind": "observable",
+       "definition": {
+        "market_data_key": "curve_value:B.ACME/zero_spread:t50",
+        "kind": {
+         "kind": "curve_value",
+         "curve_id": "B.ACME",
+         "measure": "zero_spread"
+        },
+        "schedule": {
+         "kind": "model_time",
+         "years": "50"
+        },
+        "unit": "decimal_rate",
+        "sides": "mid",
+        "effective": {
+         "from": "2026-10-07T12:00:00Z",
+         "until": null
+        },
+        "provenance": {
+         "source": "core.synthetic.curves",
+         "evidence_reference": "showcase:curve_value:B.ACME/zero_spread:t50"
+        }
+       }
+      }
+     },
+     {
+      "expected_version": null,
+      "definition": {
+       "kind": "source_binding",
+       "definition": {
+        "market_data_key": "curve_value:B.ACME/zero_spread:t50",
+        "source": "core.synthetic.curves",
+        "external": {
+         "kind": "provider",
+         "namespace": "core.synthetic.curves",
+         "value": "curve_value:B.ACME/zero_spread:t50"
+        },
+        "fields": {
+         "mid": "value"
+        },
+        "scale": "1",
+        "effective": {
+         "from": "2026-10-07T12:00:00Z",
+         "until": null
+        },
+        "provenance": {
+         "source": "core.synthetic.curves",
+         "evidence_reference": "showcase:curve_value:B.ACME/zero_spread:t50"
+        }
+       }
+      }
+     },
+     {
+      "expected_version": null,
+      "definition": {
+       "kind": "observable",
+       "definition": {
+        "market_data_key": "curve_value:P.OPTIONAL/zero_rate:t0",
+        "kind": {
+         "kind": "curve_value",
+         "curve_id": "P.OPTIONAL",
+         "measure": "zero_rate"
+        },
+        "schedule": {
+         "kind": "model_time",
+         "years": "0.0"
+        },
+        "unit": "decimal_rate",
+        "sides": "mid",
+        "effective": {
+         "from": "2026-10-07T12:00:00Z",
+         "until": null
+        },
+        "provenance": {
+         "source": "core.synthetic.curves",
+         "evidence_reference": "showcase:curve_value:P.OPTIONAL/zero_rate:t0"
+        }
+       }
+      }
+     },
+     {
+      "expected_version": null,
+      "definition": {
+       "kind": "source_binding",
+       "definition": {
+        "market_data_key": "curve_value:P.OPTIONAL/zero_rate:t0",
+        "source": "core.synthetic.curves",
+        "external": {
+         "kind": "provider",
+         "namespace": "core.synthetic.curves",
+         "value": "curve_value:P.OPTIONAL/zero_rate:t0"
+        },
+        "fields": {
+         "mid": "value"
+        },
+        "scale": "1",
+        "effective": {
+         "from": "2026-10-07T12:00:00Z",
+         "until": null
+        },
+        "provenance": {
+         "source": "core.synthetic.curves",
+         "evidence_reference": "showcase:curve_value:P.OPTIONAL/zero_rate:t0"
+        }
+       }
+      }
+     },
+     {
+      "expected_version": null,
+      "definition": {
+       "kind": "observable",
+       "definition": {
+        "market_data_key": "curve_value:P.OPTIONAL/zero_rate:t50",
+        "kind": {
+         "kind": "curve_value",
+         "curve_id": "P.OPTIONAL",
+         "measure": "zero_rate"
+        },
+        "schedule": {
+         "kind": "model_time",
+         "years": "50.0"
+        },
+        "unit": "decimal_rate",
+        "sides": "mid",
+        "effective": {
+         "from": "2026-10-07T12:00:00Z",
+         "until": null
+        },
+        "provenance": {
+         "source": "core.synthetic.curves",
+         "evidence_reference": "showcase:curve_value:P.OPTIONAL/zero_rate:t50"
+        }
+       }
+      }
+     },
+     {
+      "expected_version": null,
+      "definition": {
+       "kind": "source_binding",
+       "definition": {
+        "market_data_key": "curve_value:P.OPTIONAL/zero_rate:t50",
+        "source": "core.synthetic.curves",
+        "external": {
+         "kind": "provider",
+         "namespace": "core.synthetic.curves",
+         "value": "curve_value:P.OPTIONAL/zero_rate:t50"
+        },
+        "fields": {
+         "mid": "value"
+        },
+        "scale": "1",
+        "effective": {
+         "from": "2026-10-07T12:00:00Z",
+         "until": null
+        },
+        "provenance": {
+         "source": "core.synthetic.curves",
+         "evidence_reference": "showcase:curve_value:P.OPTIONAL/zero_rate:t50"
+        }
+       }
+      }
+     }
+    ]
+   }
   }
  ],
  "curves": [

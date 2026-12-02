@@ -350,7 +350,8 @@ struct QuoteCommand {
     reply: oneshot::Sender<Result<AcceptedUpdate, RuntimeError>>,
 }
 enum Command {
-    Quote(QuoteCommand),
+    /// Boxed: a Captured update already allocates its reply and checkpoints durably.
+    Quote(Box<QuoteCommand>),
     RefreshConfiguration {
         at: UtcTimestamp,
         reply: oneshot::Sender<Result<AcceptedUpdate, RuntimeError>>,
@@ -654,12 +655,12 @@ impl RuntimeController {
                 .commands
                 .as_ref()
                 .ok_or(RuntimeError::State("input admission is closed"))?;
-            tx.try_send(Command::Quote(QuoteCommand {
+            tx.try_send(Command::Quote(Box::new(QuoteCommand {
                 event,
                 as_of,
                 known_at,
                 reply,
-            }))
+            })))
             .map_err(|e| match e {
                 mpsc::error::TrySendError::Full(_) => RuntimeError::CapacityExceeded,
                 mpsc::error::TrySendError::Closed(_) => {

@@ -1645,3 +1645,202 @@ pub async fn pricing_rules_and_benchmark_sets_link_to_stored_bonds(
             .is_none());
     }
 }
+
+/// A SOFR calendar, rate index and two-leg OIS convention, then a 5Y OIS observable on
+/// them and its binding to one source.
+fn rates_resources(effective: EffectiveInterval) -> Vec<MasterChange> {
+    use convex_core::calendars::BusinessDayConvention;
+    use convex_core::daycounts::DayCountConvention;
+    use convex_core::types::Frequency;
+    let provenance = || ReferenceProvenance {
+        source: SourceId::new("fixture").unwrap(),
+        evidence_reference: "fixture".into(),
+    };
+    let pin = |id: &str| ReferencePin {
+        id: ReferenceDataId::new(id).unwrap(),
+        version: version(1),
+    };
+    let leg = |rate: LegRate| LegConvention {
+        rate,
+        frequency: Frequency::Annual,
+        day_count: DayCountConvention::Act360,
+        business_day_convention: BusinessDayConvention::ModifiedFollowing,
+        calendar: pin("USNY"),
+        calendar_code: BondCalendar::Sifma,
+        payment_lag_business_days: 2,
+        end_of_month: false,
+        stub: BondStub::ShortFirst,
+    };
+    let create = |definition: MasterDefinition| MasterChange {
+        expected_version: None,
+        definition,
+    };
+    vec![
+        create(MasterDefinition::Calendar(Box::new(CalendarDefinition {
+            calendar_id: ReferenceDataId::new("USNY").unwrap(),
+            code: BondCalendar::Sifma,
+            rule_version: ModelId::new(SUPPORTED_BOND_CALENDAR_RULES).unwrap(),
+            coverage_from: BusinessDate::parse("1900-01-01").unwrap(),
+            coverage_until: BusinessDate::parse("2100-12-31").unwrap(),
+            effective,
+            provenance: provenance(),
+        }))),
+        create(MasterDefinition::RateIndex(Box::new(RateIndexDefinition {
+            rate_index_id: ReferenceDataId::new("USD.SOFR").unwrap(),
+            index_id: IndexId::new("USD.SOFR").unwrap(),
+            currency: convex_core::Currency::USD,
+            kind: RateIndexKind::Overnight,
+            fixing_source: SourceId::new("official-fixings").unwrap(),
+            calendar: pin("USNY"),
+            calendar_code: BondCalendar::Sifma,
+            publication_lag_business_days: 1,
+            publication_utc_seconds: 0,
+            conventions: FloatingConventions::default(),
+            effective,
+            provenance: provenance(),
+        }))),
+        create(MasterDefinition::Convention(Box::new(
+            ConventionDefinition {
+                convention_id: ReferenceDataId::new("USD-SOFR-OIS").unwrap(),
+                settings: ConventionSettings::Rates(RatesConvention {
+                    spot_lag_business_days: 2,
+                    legs: vec![
+                        leg(LegRate::Fixed),
+                        leg(LegRate::Floating {
+                            rate_index: pin("USD.SOFR"),
+                        }),
+                    ],
+                }),
+                effective,
+                provenance: provenance(),
+            },
+        ))),
+        create(MasterDefinition::Observable(Box::new(ois_5y(effective)))),
+        create(MasterDefinition::SourceBinding(Box::new(SourceBinding {
+            market_data_key: MarketDataKey::new("ois:USD.SOFR:5Y").unwrap(),
+            source: SourceId::new("rates-feed").unwrap(),
+            external: ExternalIdentifier::Provider {
+                namespace: SourceId::new("rates-feed").unwrap(),
+                value: "SOFR-OIS-5Y".into(),
+            },
+            fields: ProviderFields {
+                bid: Some(ProviderField::new("BID").unwrap()),
+                ask: Some(ProviderField::new("ASK").unwrap()),
+                mid: None,
+            },
+            scale: ExactDecimal::parse("0.01").unwrap(),
+            effective,
+            provenance: provenance(),
+        }))),
+    ]
+}
+
+use convex_ports::market_data_keys::*;
+
+fn ois_5y(effective: EffectiveInterval) -> ObservableDefinition {
+    ObservableDefinition {
+        market_data_key: MarketDataKey::new("ois:USD.SOFR:5Y").unwrap(),
+        kind: ObservableKind::Ois {
+            rate_index_id: ReferenceDataId::new("USD.SOFR").unwrap(),
+        },
+        schedule: Some(ObservableSchedule::Spot {
+            tenor: convex_core::ids::Tenor::Years(5),
+        }),
+        convention: Some(ReferencePin {
+            id: ReferenceDataId::new("USD-SOFR-OIS").unwrap(),
+            version: version(1),
+        }),
+        qualifier: None,
+        unit: convex_ports::quote_event::QuoteUnit::DecimalRate,
+        sides: SuppliedSides::BidAsk,
+        effective,
+        provenance: ReferenceProvenance {
+            source: SourceId::new("fixture").unwrap(),
+            evidence_reference: "fixture".into(),
+        },
+    }
+}
+
+/// Observables and bindings commit with the resources they name, list by kind, and end
+/// from a bounded version; a missing or wrong resource refuses the whole command.
+pub async fn observables_and_bindings_link_to_their_resources(
+    repository: Arc<dyn ReferenceRepository>,
+) {
+    let at = time("2026-12-01T00:00:00Z");
+    let effective = EffectiveInterval {
+        from: time("2026-01-01T00:00:00Z"),
+        until: None,
+    };
+    let refused = |key: &'static str, changes: Vec<MasterChange>| {
+        let repository = repository.clone();
+        async move {
+            let outcome = repository.commit(&command(key, vec![], changes), at).await;
+            assert!(
+                matches!(outcome, Err(ReferenceError::InvalidInput(_))),
+                "{key}: {outcome:?}"
+            );
+        }
+    };
+    let mut all = rates_resources(effective);
+    // A binding needs its observable.
+    refused("binding-alone", vec![all[4].clone()]).await;
+    // An observable needs its rate index and its rates convention.
+    refused("observable-alone", vec![all[3].clone()]).await;
+    // A key that is not its definition's rendering.
+    let mut misnamed = ois_5y(effective);
+    misnamed.market_data_key = MarketDataKey::new("ois:USD.SOFR:10Y").unwrap();
+    let mut changes = all[..3].to_vec();
+    changes.push(MasterChange {
+        expected_version: None,
+        definition: MasterDefinition::Observable(Box::new(misnamed)),
+    });
+    refused("misnamed", changes).await;
+    // A one-leg convention on a two-leg kind.
+    let mut one_leg = all.clone();
+    let MasterDefinition::Convention(convention) = &mut one_leg[2].definition else {
+        unreachable!()
+    };
+    let ConventionSettings::Rates(rates) = &mut convention.settings else {
+        unreachable!()
+    };
+    rates.legs.truncate(1);
+    refused("one-leg", one_leg).await;
+    // The whole set commits in one command.
+    repository
+        .commit(&command("rates-resources", vec![], all.clone()), at)
+        .await
+        .unwrap();
+    let observables = repository
+        .list_masters(MasterKind::Observable, None, 10)
+        .await
+        .unwrap();
+    assert_eq!(observables.len(), 1);
+    let key = MasterKey::SourceBinding(ObservationKey {
+        market_data_key: MarketDataKey::new("ois:USD.SOFR:5Y").unwrap(),
+        source: SourceId::new("rates-feed").unwrap(),
+    });
+    let in_force = lookup("2026-12-02T00:00:00Z", "2026-12-02T00:00:00Z");
+    assert!(repository
+        .get_master_at(&key, in_force)
+        .await
+        .unwrap()
+        .is_some());
+    // A bounded version ends the binding from its end.
+    let MasterDefinition::SourceBinding(binding) = &mut all[4].definition else {
+        unreachable!()
+    };
+    binding.effective.until = Some(time("2026-12-01T12:00:00Z"));
+    let ended = MasterChange {
+        expected_version: Some(version(1)),
+        definition: all[4].definition.clone(),
+    };
+    repository
+        .commit(&command("binding-ends", vec![], vec![ended]), at)
+        .await
+        .unwrap();
+    assert!(repository
+        .get_master_at(&key, in_force)
+        .await
+        .unwrap()
+        .is_none());
+}

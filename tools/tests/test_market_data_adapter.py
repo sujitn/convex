@@ -45,6 +45,10 @@ def receiver(mode=None):
                 self.send_header('Location', state['mode'])
                 self.end_headers()
                 return
+            if self.path.endswith('/market/observations'):
+                self.send_response(204 if state['mode'] == 'wrong_status' else 202)
+                self.end_headers()
+                return
             identity = (body['curve_id'], body['version']) if isinstance(body, dict) else 'fixings'
             if identity in state['saved'] and state['saved'][identity] != body:
                 self.send_response(409)
@@ -70,6 +74,16 @@ def receiver(mode=None):
         thread.join(timeout=3)
         if thread.is_alive():
             raise RuntimeError('Owned HTTP test server did not stop')
+
+
+def observation(sequence=1, key='ois:USD.SOFR:5Y'):
+    return dict(schema_version=1, kind='observation', payload=dict(
+        schema_version=2, key=dict(market_data_key=key, source='rates-feed'),
+        binding_version=1, session='rates-feed/A', sequence=sequence,
+        source_time_ms=1_790_000_000_000, receive_time_ms=0, quality='live', entitled=True,
+        entitlement_tags=[], evidence_reference=None,
+        event=dict(kind='image', fields=[dict(field='mid', update=dict(
+            action='set', value=dict(value='0.0341', unit='decimal_rate')))])))
 
 
 class MarketDataAdapterTests(unittest.TestCase):
@@ -204,6 +218,45 @@ class MarketDataAdapterTests(unittest.TestCase):
         self.path.write_text('{"schema_version":1,"kind":"curve","payload":{"x":' + '[' * 65 + '0' + ']' * 65 + '}}\n')
         with self.assertRaises(adapter.IngestionError):
             adapter.load_messages(self.path)
+
+
+class ObservationRecordTests(unittest.TestCase):
+    def test_consecutive_observations_share_one_request_and_others_keep_their_own(self):
+        records = [observation(1), observation(2), observation(3), curve(),
+                   observation(4), observation(5)]
+        messages = [adapter.encode_record(r, n) for n, r in enumerate(records, 1)]
+        with receiver() as (url, state):
+            result = adapter.publish_messages(messages, url)
+        self.assertEqual(result['acknowledged'], 6)
+        paths = [(path, len(body['events']) if 'events' in body else None)
+                 for path, body, _ in state['calls']]
+        self.assertEqual(paths, [('/api/v1/market/observations', 3),
+                                 ('/api/v1/analytics/curves', None),
+                                 ('/api/v1/market/observations', 2)])
+        self.assertEqual(state['calls'][0][1]['events'][0], records[0]['payload'])
+
+    def test_a_batch_holds_at_most_256_observations(self):
+        messages = [adapter.encode_record(observation(n)) for n in range(1, 301)]
+        with receiver() as (url, state):
+            adapter.publish_messages(messages, url)
+        self.assertEqual([len(body['events']) for _, body, _ in state['calls']], [256, 44])
+
+    def test_an_observation_is_admitted_with_202_only(self):
+        messages = [adapter.encode_record(observation())]
+        with receiver('wrong_status') as (url, _):
+            with self.assertRaisesRegex(adapter.IngestionError, 'Unexpected publication acknowledgement'):
+                adapter.publish_messages(messages, url)
+
+    def test_an_observation_record_is_a_schema_two_event_on_a_key_and_source(self):
+        for change in [lambda p: p.update(schema_version=1),
+                       lambda p: p.update(schema_version=True),
+                       lambda p: p['key'].pop('source'),
+                       lambda p: p['key'].update(instrument_id='BOND'),
+                       lambda p: p.update(key='ois:USD.SOFR:5Y')]:
+            record = observation()
+            change(record['payload'])
+            with self.subTest(record=record), self.assertRaises(adapter.IngestionError):
+                adapter.encode_record(record)
 
 
 if __name__ == '__main__':

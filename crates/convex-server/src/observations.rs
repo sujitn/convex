@@ -1,0 +1,389 @@
+//! Rates-family observations: `POST /api/v1/market/observations` admits schema 2 quote
+//! events, and `GET /api/v1/market/observations` reads each source's last value.
+//!
+//! An event is admitted only when its key has an observable definition in force at its
+//! source time, whose values arrive as observations, and its source has a binding at the
+//! version the event names, in force at that time and supplying each side the event sets in
+//! the definition's unit. A batch is admitted whole or not at all. Admitted events are
+//! assembled with the bond quotes' own sequencing rules, so a duplicate or an older
+//! sequence changes nothing, and each event's outcome is returned. Like Live quotes, the
+//! observations are kept in memory only: a restart starts empty and waits for images.
+#![forbid(unsafe_code)]
+#![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+use std::collections::hash_map::Entry;
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, Mutex};
+
+use axum::extract::rejection::{JsonRejection, QueryRejection};
+use axum::extract::{Query, State};
+use axum::http::StatusCode;
+use axum::response::{IntoResponse, Response};
+use axum::Json;
+use convex_core::contracts::{SourceId, UtcTimestamp, Version};
+use convex_engine::market_ingestion::{
+    IngestionOutcome, IngestionPolicy, IngestionResult, MarketDataAssembler,
+};
+use convex_engine::ports::market_data_keys::{
+    MarketDataKey, ObservableDefinition, ObservationKey, SourceBinding,
+};
+use convex_engine::ports::quote_event::{
+    FieldUpdate, ObservationEvent, QuoteEventKind, QuoteSnapshot,
+};
+use convex_engine::ports::reference_master::{MasterDefinition, MasterKey, ReferenceLookup};
+use convex_engine::ports::reference_repository::ReferenceRepository;
+use serde::{Deserialize, Serialize};
+
+use crate::error::ApiError;
+use crate::handlers::AppState;
+use crate::market::{
+    ingress_error, rejected, rows_rejected, timestamp, wall_clock_ms, IngressError, ReceiptClock,
+    RowError, MAX_BATCH,
+};
+
+/// Distinct (key, source) pairs held.
+pub const MAX_OBSERVATION_KEYS: usize = 4_096;
+/// Sources held for one observable, as a fallback chain holds at most eight.
+pub const MAX_SOURCES_PER_OBSERVABLE: usize = 8;
+
+/// The assembly policy: the Live runtime's day-long staleness bound, and no source time
+/// after receipt, which admission refuses first.
+const POLICY: IngestionPolicy = IngestionPolicy {
+    max_keys: MAX_OBSERVATION_KEYS,
+    stale_after_ms: 86_400_000,
+    future_tolerance_ms: 0,
+};
+
+/// Each source's last observation of each observable, kept in memory.
+#[derive(Default)]
+pub struct ObservationBoard {
+    board: Mutex<Board>,
+}
+
+#[derive(Default)]
+struct Board {
+    clock: ReceiptClock,
+    /// Built at the first admitted batch, from [`POLICY`].
+    assembler: Option<MarketDataAssembler<ObservationKey>>,
+}
+
+impl Board {
+    fn assembler(&mut self) -> Result<&mut MarketDataAssembler<ObservationKey>, IngressError> {
+        let assembler = match self.assembler.take() {
+            Some(assembler) => assembler,
+            None => MarketDataAssembler::new(POLICY)
+                .map_err(|_| IngressError::Unavailable("observation bounds are invalid"))?,
+        };
+        Ok(self.assembler.insert(assembler))
+    }
+}
+
+/// One admitted event's outcome, in batch order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct EventOutcome {
+    /// What assembly did with it.
+    pub outcome: IngestionOutcome,
+    /// Its key's state afterwards.
+    pub state: convex_engine::ports::quote_event::DataState,
+}
+
+/// An admitted batch: its count, the receipt time stamped on every event, and each
+/// event's outcome.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ObservationReceipt {
+    /// Events admitted.
+    pub accepted: usize,
+    /// Receipt time that replaced each event's supplied `receive_time_ms`.
+    pub receive_time_ms: i64,
+    /// Each event's outcome, in batch order.
+    pub outcomes: Vec<EventOutcome>,
+}
+
+/// A refused event's code and reason.
+type Refusal = (&'static str, &'static str);
+
+/// Why an event is refused, from its key's definition and its source's binding.
+fn refusal(
+    event: &ObservationEvent,
+    definition: &ObservableDefinition,
+    binding: &SourceBinding,
+) -> Option<Refusal> {
+    if !definition.kind.is_observed() {
+        return Some((
+            "NOT_OBSERVED",
+            "a bond level arrives as a bond quote, and a fixing as a published fixing",
+        ));
+    }
+    let (QuoteEventKind::Image { fields } | QuoteEventKind::Delta { fields }) = &event.event else {
+        return None;
+    };
+    for change in fields {
+        if !definition.sides.has(change.field) || !binding.fields.has(change.field) {
+            return Some((
+                "UNSUPPLIED_SIDE",
+                "the definition consumes, and the binding supplies, only its own sides",
+            ));
+        }
+        if let FieldUpdate::Set(value) = &change.update {
+            if value.unit != definition.unit {
+                return Some(("WRONG_UNIT", "a value is in its definition's unit"));
+            }
+        }
+    }
+    None
+}
+
+/// Check each event against its definition at its source time and its binding at its
+/// version, both as known at `known_at`; `Err` only when the repository cannot be read.
+async fn admissions(
+    repository: &dyn ReferenceRepository,
+    events: &[ObservationEvent],
+    known_at: UtcTimestamp,
+) -> Result<Vec<Option<Refusal>>, IngressError> {
+    let unavailable = |_| IngressError::Unavailable("reference data cannot be read");
+    let mut definitions: HashMap<(&MarketDataKey, i64), Option<ObservableDefinition>> =
+        HashMap::new();
+    let mut bindings: HashMap<(&ObservationKey, Version), Option<SourceBinding>> = HashMap::new();
+    let mut refusals = Vec::with_capacity(events.len());
+    for event in events {
+        let (Ok(()), Some(as_of), Some(version)) = (
+            event.validate(),
+            timestamp(event.source_time_ms),
+            event.binding_version,
+        ) else {
+            refusals.push(Some((
+                "INVALID_EVENT",
+                "event fails the observation contract",
+            )));
+            continue;
+        };
+        let definition = match definitions.entry((&event.key.market_data_key, event.source_time_ms))
+        {
+            Entry::Occupied(slot) => slot.into_mut(),
+            Entry::Vacant(slot) => {
+                let key = MasterKey::Observable(event.key.market_data_key.clone());
+                let lookup = ReferenceLookup { as_of, known_at };
+                let record = repository
+                    .get_master_at(&key, lookup)
+                    .await
+                    .map_err(unavailable)?;
+                slot.insert(match record.map(|record| record.definition) {
+                    Some(MasterDefinition::Observable(definition)) => Some(*definition),
+                    _ => None,
+                })
+            }
+        };
+        let binding = match bindings.entry((&event.key, version)) {
+            Entry::Occupied(slot) => slot.into_mut(),
+            Entry::Vacant(slot) => {
+                let key = MasterKey::SourceBinding(event.key.clone());
+                let record = repository
+                    .get_master_version(&key, version)
+                    .await
+                    .map_err(unavailable)?;
+                slot.insert(match record {
+                    Some(record) if record.recorded_at <= known_at => match record.definition {
+                        MasterDefinition::SourceBinding(binding) => Some(*binding),
+                        _ => None,
+                    },
+                    _ => None,
+                })
+            }
+        };
+        let definition = definition.as_ref();
+        let binding = binding
+            .as_ref()
+            .filter(|binding| binding.effective.contains(as_of));
+        refusals.push(match (definition, binding) {
+            (None, _) => Some((
+                "UNKNOWN_KEY",
+                "no observable definition is in force at the source time",
+            )),
+            (Some(_), None) => Some((
+                "UNBOUND_SOURCE",
+                "the source has no binding at this version in force at the source time",
+            )),
+            (Some(definition), Some(binding)) => refusal(event, definition, binding),
+        });
+    }
+    Ok(refusals)
+}
+
+impl ObservationBoard {
+    /// Admit a whole batch, stamping server receipt time on every event, or refuse it.
+    pub async fn submit(
+        &self,
+        repository: &dyn ReferenceRepository,
+        events: Vec<ObservationEvent>,
+    ) -> Result<ObservationReceipt, IngressError> {
+        if events.is_empty() || events.len() > MAX_BATCH {
+            return Err(IngressError::Batch);
+        }
+        let known_at = timestamp(wall_clock_ms())
+            .ok_or(IngressError::Unavailable("server clock is out of range"))?;
+        let refusals = admissions(repository, &events, known_at).await?;
+        let mut board = self
+            .board
+            .lock()
+            .map_err(|_| IngressError::Unavailable("observations are unavailable"))?;
+        let now = board.clock.stamp(wall_clock_ms())?;
+        let assembler = board.assembler()?;
+        let mut new_keys = HashSet::new();
+        let mut new_sources: HashMap<&MarketDataKey, usize> = HashMap::new();
+        let mut rows = Vec::new();
+        for (index, (event, refused)) in events.iter().zip(refusals).enumerate() {
+            let refused = refused.or_else(|| {
+                if event.source_time_ms > now {
+                    return Some(("FUTURE_SOURCE_TIME", "source time is after server receipt"));
+                }
+                if assembler.state(&event.key, now).is_some() || !new_keys.insert(&event.key) {
+                    return None;
+                }
+                if assembler.len() + new_keys.len() > MAX_OBSERVATION_KEYS {
+                    return Some((
+                        "TOO_MANY_OBSERVATIONS",
+                        "the server holds at most 4,096 pairs",
+                    ));
+                }
+                let sources = new_sources.entry(&event.key.market_data_key).or_default();
+                *sources += 1;
+                (assembler.source_count(&event.key.market_data_key) + *sources
+                    > MAX_SOURCES_PER_OBSERVABLE)
+                    .then_some(("TOO_MANY_SOURCES", "an observable has at most 8 sources"))
+            });
+            if let Some((code, reason)) = refused {
+                rows.push(RowError {
+                    index,
+                    code,
+                    reason,
+                });
+            }
+        }
+        rejected(rows)?;
+        let accepted = events.len();
+        let outcomes = events
+            .into_iter()
+            .map(|mut event| {
+                event.receive_time_ms = now;
+                let IngestionResult { outcome, state, .. } = assembler.ingest(event, now);
+                EventOutcome { outcome, state }
+            })
+            .collect();
+        board.clock.taken(now);
+        Ok(ObservationReceipt {
+            accepted,
+            receive_time_ms: now,
+            outcomes,
+        })
+    }
+
+    /// The last observation of `key` from each source, or only `source`'s, at `now_ms`,
+    /// ordered by source.
+    pub fn read(
+        &self,
+        key: &MarketDataKey,
+        source: Option<&SourceId>,
+        now_ms: i64,
+    ) -> Result<Vec<QuoteSnapshot<ObservationKey>>, IngressError> {
+        let board = self
+            .board
+            .lock()
+            .map_err(|_| IngressError::Unavailable("observations are unavailable"))?;
+        let Some(assembler) = &board.assembler else {
+            return Ok(Vec::new());
+        };
+        if let Some(source) = source {
+            let held = ObservationKey {
+                market_data_key: key.clone(),
+                source: source.clone(),
+            };
+            return Ok(assembler.snapshot(&held, now_ms).into_iter().collect());
+        }
+        let mut keys: Vec<_> = assembler
+            .keys()
+            .filter(|held| held.market_data_key == *key)
+            .collect();
+        keys.sort();
+        Ok(keys
+            .into_iter()
+            .filter_map(|held| assembler.snapshot(held, now_ms))
+            .collect())
+    }
+}
+
+/// `POST /api/v1/market/observations` body. Each event's `receive_time_ms` is replaced
+/// by the server's receipt time; any value, such as 0, may be sent.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ObservationBatch {
+    /// Schema 2 events, 1 through [`MAX_BATCH`].
+    pub events: Vec<ObservationEvent>,
+}
+
+/// Admit a batch of observations. 202 means each event was assembled; its outcome says
+/// whether it changed anything. 422 `OBSERVATIONS_REJECTED` refuses the whole batch,
+/// with the first refused rows.
+pub(crate) async fn post_observations(
+    State(state): State<Arc<AppState>>,
+    payload: Result<Json<ObservationBatch>, JsonRejection>,
+) -> Response {
+    let batch = match payload {
+        Ok(Json(batch)) => batch,
+        Err(rejection) => return ApiError::invalid(rejection.body_text()).into_response(),
+    };
+    let repository = state.engine.reference_repository();
+    match state
+        .observations
+        .submit(repository.as_ref(), batch.events)
+        .await
+    {
+        Ok(receipt) => (StatusCode::ACCEPTED, Json(receipt)).into_response(),
+        Err(IngressError::Rejected { rows, truncated }) => rows_rejected(
+            "batch rejected; nothing was admitted",
+            "OBSERVATIONS_REJECTED",
+            &rows,
+            truncated,
+        ),
+        Err(error) => ingress_error(error),
+    }
+}
+
+/// `GET /api/v1/market/observations` query.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ObservationQuery {
+    /// The observable.
+    pub market_data_key: MarketDataKey,
+    /// One source only; every source when absent.
+    pub source: Option<SourceId>,
+}
+
+#[derive(Serialize)]
+struct ObservationsReply<'a> {
+    market_data_key: &'a MarketDataKey,
+    observations: Vec<QuoteSnapshot<ObservationKey>>,
+}
+
+/// `GET /api/v1/market/observations?market_data_key=…[&source=…]`: each source's last
+/// observation of the key, ordered by source; none before its first.
+pub(crate) async fn get_observations(
+    State(state): State<Arc<AppState>>,
+    query: Result<Query<ObservationQuery>, QueryRejection>,
+) -> Response {
+    let query = match query {
+        Ok(Query(query)) => query,
+        Err(rejection) => return ApiError::invalid(rejection.body_text()).into_response(),
+    };
+    match state.observations.read(
+        &query.market_data_key,
+        query.source.as_ref(),
+        wall_clock_ms(),
+    ) {
+        Ok(observations) => Json(ObservationsReply {
+            market_data_key: &query.market_data_key,
+            observations,
+        })
+        .into_response(),
+        Err(error) => ingress_error(error),
+    }
+}

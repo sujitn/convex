@@ -25,6 +25,7 @@ pub fn config() -> BondPricingConfig {
 }
 pub fn event(sequence: u64, source_ms: i64, receive_ms: i64, mid: &str) -> QuoteEvent {
     QuoteEvent {
+        binding_version: None,
         schema_version: 1,
         key: QuoteKey {
             instrument_id: bond().instrument_id,

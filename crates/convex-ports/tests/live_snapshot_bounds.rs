@@ -126,6 +126,7 @@ fn largest_quote(n: usize, at_ms: i64, quality: QuoteQuality) -> SharedQuote {
         source: id('f', 0),
     };
     let event = QuoteEvent {
+        binding_version: None,
         schema_version: 1,
         key: key.clone(),
         session: id('q', 0),

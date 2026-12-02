@@ -1169,6 +1169,90 @@ async fn live_quote_ingress_needs_writer_market_and_each_event_scope() {
 }
 
 #[tokio::test]
+async fn observations_need_the_writer_market_and_each_key_and_source_scope() {
+    let issuer = IssuerFixture::start().await;
+    let mut document = policy();
+    document.grants[0]
+        .resources
+        .insert(ResourceKind::Source, vec!["rates-feed".into()]);
+    document.grants[0]
+        .resources
+        .insert(ResourceKind::Observable, vec!["ois:USD.SOFR:5Y".into()]);
+    let access = AccessControl::new(issuer.verifier.clone(), document).unwrap();
+    let s = support::setup().await;
+    let engine = support::make_engine(
+        &s,
+        support::archive(&s),
+        s.plan.clone(),
+        s.store.clone(),
+        convex_engine::RuntimeInput::Captured,
+    );
+    let router = convex_server::routes::create_router_with_access(engine, true, access);
+    let event = |key: &str, source: &str| {
+        json!({"events": [{
+            "schema_version": 2,
+            "key": {"market_data_key": key, "source": source},
+            "binding_version": 1, "session": "A", "sequence": 1,
+            "source_time_ms": chrono::Utc::now().timestamp_millis() - 1_000,
+            "receive_time_ms": 0, "quality": "live", "entitled": true,
+            "entitlement_tags": [], "evidence_reference": null,
+            "event": {"kind": "image", "fields": [{"field": "mid", "update": {"action": "set",
+                "value": {"value": "0.0341", "unit": "decimal_rate"}}}]}
+        }]})
+    };
+    // Admitted by access: the handler finds no definition of the key.
+    let (status, _, body) = request(
+        router.clone(),
+        "POST",
+        "/api/v1/market/observations",
+        Some(HUMAN_TOKEN),
+        Some(event("ois:USD.SOFR:5Y", "rates-feed")),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    assert_eq!(body["rows"][0]["code"], "UNKNOWN_KEY", "{body}");
+    for (token, body) in [
+        (HUMAN_TOKEN, event("ois:USD.SOFR:7Y", "rates-feed")),
+        (HUMAN_TOKEN, event("ois:USD.SOFR:5Y", "other-feed")),
+        (SERVICE_TOKEN, event("ois:USD.SOFR:5Y", "rates-feed")),
+    ] {
+        let (status, _, body) = request(
+            router.clone(),
+            "POST",
+            "/api/v1/market/observations",
+            Some(token),
+            Some(body),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    }
+    // A read is scoped by the key it names, and the source when it names one.
+    for (uri, expected) in [
+        ("?market_data_key=ois:USD.SOFR:5Y", StatusCode::OK),
+        (
+            "?market_data_key=ois:USD.SOFR:5Y&source=rates-feed",
+            StatusCode::OK,
+        ),
+        ("?market_data_key=ois:USD.SOFR:7Y", StatusCode::FORBIDDEN),
+        (
+            "?market_data_key=ois:USD.SOFR:5Y&source=other-feed",
+            StatusCode::FORBIDDEN,
+        ),
+        ("", StatusCode::FORBIDDEN),
+    ] {
+        let (status, _, body) = request(
+            router.clone(),
+            "GET",
+            &format!("/api/v1/market/observations{uri}"),
+            Some(HUMAN_TOKEN),
+            None,
+        )
+        .await;
+        assert_eq!(status, expected, "{uri}: {body}");
+    }
+}
+
+#[tokio::test]
 async fn desk_levels_need_the_trader_market_and_each_bond_and_source_scope() {
     let issuer = IssuerFixture::start().await;
     let router = |document: PolicyDocument| async {

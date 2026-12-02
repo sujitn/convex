@@ -36,6 +36,19 @@ describe('edit commands', () => {
       master_changes: [{ expected_version: 3, definition: calendar.definition }],
     })
     expect(masterLabel(calendar)).toBe('calendar-example')
+    const observable = {
+      ...calendar,
+      definition: { kind: 'observable', definition: { market_data_key: 'ois:USD.SOFR:5Y', kind: { kind: 'ois' } } },
+    }
+    expect(masterLabel(observable)).toBe('ois:USD.SOFR:5Y')
+    const binding = {
+      ...calendar,
+      definition: {
+        kind: 'source_binding',
+        definition: { market_data_key: 'ois:USD.SOFR:5Y', source: 'rates-feed' },
+      },
+    }
+    expect(masterLabel(binding)).toBe('ois:USD.SOFR:5Y · rates-feed')
   })
   it('update a bond at the version its ETag names', () => {
     expect(etagVersion('"7"')).toBe(7)

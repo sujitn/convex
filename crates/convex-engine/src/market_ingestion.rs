@@ -3,9 +3,8 @@
 
 use std::collections::{BTreeMap, HashMap};
 
-use convex_ports::market_data::{
-    FieldUpdate, QuoteEvent, QuoteEventKind, QuoteField, QuoteKey, QuoteQuality,
-};
+use convex_ports::market_data::{FieldUpdate, QuoteEvent, QuoteEventKind, QuoteKey, QuoteQuality};
+use convex_ports::quote_event::QuoteSubject;
 use convex_ports::TraitError;
 use serde::{Deserialize, Serialize};
 
@@ -33,9 +32,9 @@ pub enum IngestionOutcome {
 
 /// Per-event trace; callers choose retention. The assembler does not accumulate traces.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct IngestionResult {
+pub struct IngestionResult<K = QuoteKey> {
     /// Ordering key.
-    pub key: QuoteKey,
+    pub key: K,
     /// Supplied session.
     pub session: String,
     /// Supplied sequence.
@@ -67,16 +66,16 @@ impl Default for IngestionPolicy {
     }
 }
 
-struct QuoteState {
+struct QuoteState<K: QuoteSubject> {
     session: String,
     sequence: u64,
     recovery_floor: u64,
     state: DataState,
-    fields: BTreeMap<QuoteField, FieldObservation>,
-    last_data: Option<QuoteEvent>,
+    fields: BTreeMap<K::Field, FieldObservation>,
+    last_data: Option<QuoteEvent<K>>,
 }
 
-impl QuoteState {
+impl<K: QuoteSubject> QuoteState<K> {
     fn new(session: String) -> Self {
         Self {
             session,
@@ -106,14 +105,24 @@ impl QuoteState {
 }
 
 /// One writer owns this bounded state. There is no queue, catch-up buffer or unbounded quarantine.
-#[derive(Default)]
-pub struct MarketDataAssembler {
+/// It assembles a bond's quotes by default, or a rates-family observation's.
+pub struct MarketDataAssembler<K: QuoteSubject = QuoteKey> {
     policy: IngestionPolicy,
-    quotes: HashMap<QuoteKey, QuoteState>,
-    source_counts: HashMap<convex_core::ids::InstrumentId, usize>,
+    quotes: HashMap<K, QuoteState<K>>,
+    source_counts: HashMap<K::Subject, usize>,
 }
 
-impl MarketDataAssembler {
+impl<K: QuoteSubject> Default for MarketDataAssembler<K> {
+    fn default() -> Self {
+        Self {
+            policy: IngestionPolicy::default(),
+            quotes: HashMap::new(),
+            source_counts: HashMap::new(),
+        }
+    }
+}
+
+impl<K: QuoteSubject> MarketDataAssembler<K> {
     /// Validate policy and create empty state.
     pub fn new(policy: IngestionPolicy) -> Result<Self, TraitError> {
         if policy.max_keys == 0
@@ -143,28 +152,29 @@ impl MarketDataAssembler {
     }
 
     /// Iterate retained keys without allocating another collection.
-    pub fn keys(&self) -> impl Iterator<Item = &QuoteKey> {
+    pub fn keys(&self) -> impl Iterator<Item = &K> {
         self.quotes.keys()
     }
 
     /// Whether a different source supplies the same instrument. No composite policy is assumed.
-    pub fn has_other_source(&self, key: &QuoteKey) -> bool {
-        self.source_counts
-            .get(&key.instrument_id)
-            .copied()
-            .unwrap_or(0)
-            > 1
+    pub fn has_other_source(&self, key: &K) -> bool {
+        self.source_count(key.subject()) > 1
+    }
+
+    /// How many sources supply `subject`.
+    pub fn source_count(&self, subject: &K::Subject) -> usize {
+        self.source_counts.get(subject).copied().unwrap_or(0)
     }
 
     /// Inspect quality without cloning retained fields or envelopes.
-    pub fn state(&self, key: &QuoteKey, now_ms: i64) -> Option<DataState> {
+    pub fn state(&self, key: &K, now_ms: i64) -> Option<DataState> {
         self.quotes
             .get(key)
             .map(|state| effective_state(state, now_ms, self.policy))
     }
 
     /// Remaining freshness budget for an admitted Live quote, calculated from every original field time.
-    pub fn fresh_for_ms(&self, key: &QuoteKey, now_ms: i64) -> Option<i64> {
+    pub fn fresh_for_ms(&self, key: &K, now_ms: i64) -> Option<i64> {
         let state = self.quotes.get(key)?;
         if effective_state(state, now_ms, self.policy) != DataState::Live {
             return None;
@@ -183,12 +193,12 @@ impl MarketDataAssembler {
     }
 
     /// Forget an explicitly unsubscribed key. Reintroduction requires an image.
-    pub fn remove(&mut self, key: &QuoteKey) {
+    pub fn remove(&mut self, key: &K) {
         if self.quotes.remove(key).is_some() {
-            if let Some(count) = self.source_counts.get_mut(&key.instrument_id) {
+            if let Some(count) = self.source_counts.get_mut(key.subject()) {
                 *count = count.saturating_sub(1);
                 if *count == 0 {
-                    self.source_counts.remove(&key.instrument_id);
+                    self.source_counts.remove(key.subject());
                 }
             }
         }
@@ -209,7 +219,7 @@ impl MarketDataAssembler {
     }
 
     /// Inspect retained values at supplied time. Heartbeats cannot refresh age.
-    pub fn snapshot(&self, key: &QuoteKey, now_ms: i64) -> Option<QuoteSnapshot> {
+    pub fn snapshot(&self, key: &K, now_ms: i64) -> Option<QuoteSnapshot<K>> {
         let state = self.quotes.get(key)?;
         Some(QuoteSnapshot {
             watermark: state.last_data.clone()?,
@@ -219,7 +229,7 @@ impl MarketDataAssembler {
     }
 
     /// Admit one bounded event, returning its exact disposition. Invalid content is never applied.
-    pub fn ingest(&mut self, event: QuoteEvent, now_ms: i64) -> IngestionResult {
+    pub fn ingest(&mut self, event: QuoteEvent<K>, now_ms: i64) -> IngestionResult<K> {
         // Validate before retaining identifiers, vectors or payloads.
         let valid = event.validate().is_ok()
             && event.receive_time_ms <= now_ms
@@ -240,7 +250,7 @@ impl MarketDataAssembler {
         if !self.quotes.contains_key(&event.key) {
             *self
                 .source_counts
-                .entry(event.key.instrument_id.clone())
+                .entry(event.key.subject().clone())
                 .or_default() += 1;
         }
         let state = self
@@ -252,7 +262,11 @@ impl MarketDataAssembler {
     }
 }
 
-fn result(event: &QuoteEvent, outcome: IngestionOutcome, state: DataState) -> IngestionResult {
+fn result<K: QuoteSubject>(
+    event: &QuoteEvent<K>,
+    outcome: IngestionOutcome,
+    state: DataState,
+) -> IngestionResult<K> {
     IngestionResult {
         key: event.key.clone(),
         session: event.session.clone(),
@@ -262,7 +276,11 @@ fn result(event: &QuoteEvent, outcome: IngestionOutcome, state: DataState) -> In
     }
 }
 
-fn effective_state(state: &QuoteState, now_ms: i64, policy: IngestionPolicy) -> DataState {
+fn effective_state<K: QuoteSubject>(
+    state: &QuoteState<K>,
+    now_ms: i64,
+    policy: IngestionPolicy,
+) -> DataState {
     if state.needs_image() {
         return state.state;
     }
@@ -276,7 +294,7 @@ fn effective_state(state: &QuoteState, now_ms: i64, policy: IngestionPolicy) -> 
     state.state
 }
 
-fn apply(state: &mut QuoteState, event: &QuoteEvent) -> IngestionOutcome {
+fn apply<K: QuoteSubject>(state: &mut QuoteState<K>, event: &QuoteEvent<K>) -> IngestionOutcome {
     if matches!(event.event, QuoteEventKind::Reset) {
         state.session = event.session.clone();
         state.sequence = 0;
@@ -324,10 +342,10 @@ fn apply(state: &mut QuoteState, event: &QuoteEvent) -> IngestionOutcome {
     }
 }
 
-fn apply_data(
-    state: &mut QuoteState,
-    event: &QuoteEvent,
-    changes: &[convex_ports::quote_event::QuoteChange],
+fn apply_data<K: QuoteSubject>(
+    state: &mut QuoteState<K>,
+    event: &QuoteEvent<K>,
+    changes: &[convex_ports::quote_event::QuoteChange<K::Field>],
     image: bool,
 ) -> IngestionOutcome {
     if event.sequence < state.sequence {
@@ -387,19 +405,14 @@ fn apply_data(
             }
         }
     }
-    if let (Some(bid), Some(ask)) = (
-        fields.get(&QuoteField::BidPrice),
-        fields.get(&QuoteField::AskPrice),
-    ) {
+    let (bid, ask) = K::bid_ask();
+    if let (Some(bid), Some(ask)) = (fields.get(&bid), fields.get(&ask)) {
         if bid.value.value > ask.value.value {
             state.block(DataState::Invalid, event.sequence);
             return IngestionOutcome::Invalid;
         }
     }
-    state.state = if fields
-        .keys()
-        .all(|field| matches!(field, QuoteField::BidSize | QuoteField::AskSize))
-    {
+    state.state = if fields.keys().all(|field| K::is_size(*field)) {
         DataState::Incomplete
     } else {
         match event.quality {
@@ -416,7 +429,7 @@ fn apply_data(
     IngestionOutcome::Applied
 }
 
-fn same_data(last: &QuoteEvent, event: &QuoteEvent) -> bool {
+fn same_data<K: QuoteSubject>(last: &QuoteEvent<K>, event: &QuoteEvent<K>) -> bool {
     // A network retry has a new receipt time. It cannot refresh the retained observation.
     let mut previous = last.clone();
     previous.receive_time_ms = event.receive_time_ms;
