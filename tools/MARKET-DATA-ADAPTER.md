@@ -114,8 +114,9 @@ file or run a hidden background producer.
 Publication is ordered and stops at the first rejected or unconfirmed record; an
 observation the server admits but leaves unapplied is reported, not a stop.
 Earlier acknowledged records remain committed. The failure reports its line,
-HTTP status when known and the count acknowledged before the failure. A lost
-response can follow a real commit; that record is deliberately unconfirmed.
+HTTP status when known and the count acknowledged before the failure, which leaves out
+any observation the server left unapplied. A lost response can follow a real commit;
+that record is deliberately unconfirmed.
 Resolve the cause and replay the identical capture from the beginning. Existing
 immutable identities make exact retries idempotent and conflicting retries fail.
 There is no local checkpoint to lose or get ahead of the server. Corrections
