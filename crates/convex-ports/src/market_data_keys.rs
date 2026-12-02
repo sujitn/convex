@@ -761,6 +761,22 @@ impl ObservableDefinition {
         if let Some(schedule) = &self.schedule {
             schedule.validate()?;
         }
+        if let Some(ObservableSchedule::Explicit { end, .. }) = &self.schedule {
+            let maturity = end
+                .date()
+                .as_naive_date()
+                .and_time(Default::default())
+                .and_utc();
+            if !self
+                .effective
+                .until
+                .is_some_and(|until| until.datetime() <= maturity)
+            {
+                return Err(invalid(
+                    "an explicit-dated key's interval ends by the start of its end date",
+                ));
+            }
+        }
         if self.canonical_key()? != self.market_data_key.as_str() {
             return Err(invalid(
                 "a market data key is the canonical rendering of its definition",
@@ -902,8 +918,6 @@ fn invalid(reason: &'static str) -> ReferenceError {
 ///   legs pay one of the kind's rate indices;
 /// - a rates convention's calendars carry their declared codes, and its indices exist;
 /// - a binding's observable exists.
-///
-/// An observable's kind cannot change between versions: its key renders it.
 pub(crate) fn validate_market_data_links(
     commit: &crate::reference_repository::ReferenceCommit,
     resource: &mut impl FnMut(

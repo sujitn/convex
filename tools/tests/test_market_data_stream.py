@@ -12,9 +12,10 @@ import unittest
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import market_data_adapter as adapter
 import market_data_stream as stream
-from test_market_data_adapter import curve, receiver
+from test_market_data_adapter import curve, observation, receiver
 
 UNIVERSE = ({('CURVE-A', 'provider-neutral')}, set())
+OBSERVED = (UNIVERSE[0] | {('observation', 'ois:USD.SOFR:5Y', 'rates-feed')}, set())
 
 
 def frame(sequence=1, kind='image', records=None, session='A'):
@@ -100,14 +101,12 @@ class MarketDataStreamTests(unittest.TestCase):
         self.assertEqual([e['accepted_frames'] for e in events if e['state'] in ('heartbeat', 'duplicate')], [1, 1])
 
     def test_observations_publish_once_and_a_gap_reimages_before_any_write(self):
-        from test_market_data_adapter import observation
-        universe = (UNIVERSE[0] | {('observation', 'ois:USD.SOFR:5Y', 'rates-feed')}, set())
         events = []
         image = frame(records=[curve(), observation(1)])
         with receiver() as (sink, saved), feed([
                 [image, image, frame(3, 'update', [observation(3)])],
                 [frame(5, records=[curve(), observation(5)], session='B')]]) as (source, requests):
-            stream.consume(source, sink, 'test.stream', universe, retry_delay=0.01, timeout=1,
+            stream.consume(source, sink, 'test.stream', OBSERVED, retry_delay=0.01, timeout=1,
                            emit=events.append, max_frames=2)
             observed = [body['events'] for path, body, _ in saved['calls']
                         if path.endswith('/market/observations')]
@@ -116,6 +115,20 @@ class MarketDataStreamTests(unittest.TestCase):
             self.assertEqual(len(requests['requests']), 2)
         self.assertEqual([e['accepted_frames'] for e in events if e['state'] == 'duplicate'], [1])
         self.assertEqual(len([e for e in events if e.get('reason') == 'sequence_gap']), 1)
+
+    def test_an_unapplied_observation_is_reported_and_its_frame_confirmed(self):
+        events = []
+        image = frame(records=[observation(1), curve()])
+        with receiver('crossed') as (sink, saved), feed([[image]]) as (source, requests):
+            stream.consume(source, sink, 'test.stream', OBSERVED, retry_delay=0.01, timeout=1,
+                           emit=events.append, max_frames=1)
+            # The curve after the crossed observation is still delivered, on one connection.
+            self.assertEqual([path for path, _, _ in saved['calls']],
+                             ['/api/v1/market/observations', '/api/v1/analytics/curves'])
+            self.assertEqual(len(requests['requests']), 1)
+        confirmed = next(e for e in events if e['state'] == 'streaming')
+        self.assertEqual(confirmed['unapplied'], [dict(line=1, outcome='invalid')])
+        self.assertEqual(confirmed['acknowledged_records'], 1)
 
     def test_session_change_cannot_apply_delta_before_new_image(self):
         events = []
@@ -219,7 +232,6 @@ class MarketDataStreamTests(unittest.TestCase):
                 stream.consume('http://127.0.0.1/feed', 'http://127.0.0.1/api/v1', 'test.stream', UNIVERSE, **setting)
 
     def test_an_image_covers_each_subscribed_observation_exactly(self):
-        from test_market_data_adapter import observation
         value = dict(schema_version=1, curves=[dict(curve_id='CURVE-A', source='provider-neutral')],
                      fixings=[], observations=[dict(market_data_key='ois:USD.SOFR:5Y', source='rates-feed')])
         with tempfile.TemporaryDirectory() as folder:

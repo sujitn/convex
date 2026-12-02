@@ -46,8 +46,20 @@ def receiver(mode=None):
                 self.end_headers()
                 return
             if self.path.endswith('/market/observations'):
-                self.send_response(204 if state['mode'] == 'wrong_status' else 202)
+                if state['mode'] == 'wrong_status':
+                    self.send_response(204)
+                    self.end_headers()
+                    return
+                outcomes = [dict(outcome='applied', state='live') for _ in body['events']]
+                if state['mode'] == 'crossed':
+                    state['mode'] = None
+                    outcomes[-1] = dict(outcome='invalid', state='invalid')
+                reply = json.dumps(dict(accepted=len(outcomes), receive_time_ms=1,
+                                        outcomes=outcomes)).encode()
+                self.send_response(202)
+                self.send_header('Content-Length', str(len(reply)))
                 self.end_headers()
+                self.wfile.write(reply)
                 return
             identity = (body['curve_id'], body['version']) if isinstance(body, dict) else 'fixings'
             if identity in state['saved'] and state['saved'][identity] != body:
@@ -240,6 +252,35 @@ class ObservationRecordTests(unittest.TestCase):
         with receiver() as (url, state):
             adapter.publish_messages(messages, url)
         self.assertEqual([len(body['events']) for _, body, _ in state['calls']], [256, 44])
+
+    def test_a_request_body_with_its_envelope_stays_within_one_mebibyte(self):
+        route, largest = adapter.PATHS['observation'], adapter.MAX_OBSERVATION_BYTES
+        # Two events and their comma, inside the envelope, fill one request exactly.
+        fits = [(route, b'x' * ((largest - 1) // 2))] * 2
+        self.assertEqual([len(body) for *_, body in adapter.batches(fits)],
+                         [adapter.MAX_OBSERVATION_BATCH_BYTES])
+        self.assertEqual([count for _, count, _, _ in adapter.batches(fits + [(route, b'y')])], [2, 1])
+
+        def sized(size):
+            record = observation()
+            record['payload']['evidence_reference'] = ''
+            base = len(adapter.payload_bytes(record['payload']))
+            record['payload']['evidence_reference'] = 'e' * (size - base)
+            return record
+        adapter.encode_record(sized(largest))
+        # One that cannot fit a request alone is refused before anything is sent.
+        with self.assertRaises(adapter.IngestionError):
+            adapter.encode_record(sized(largest + 1))
+
+    def test_an_unapplied_observation_is_reported_and_the_load_goes_on(self):
+        records = [observation(1), observation(2), observation(3), curve()]
+        messages = [adapter.encode_record(r, n) for n, r in enumerate(records, 1)]
+        with receiver('crossed') as (url, state):
+            result = adapter.publish_messages(messages, url)
+            self.assertEqual(state['calls'][-1][0], '/api/v1/analytics/curves')
+        self.assertEqual(result['status'], 'not_applied')
+        self.assertEqual(result['unapplied'], [dict(line=3, outcome='invalid')])
+        self.assertEqual((result['records'], result['acknowledged'], result['unapplied_count']), (4, 3, 1))
 
     def test_an_observation_is_admitted_with_202_only(self):
         messages = [adapter.encode_record(observation())]

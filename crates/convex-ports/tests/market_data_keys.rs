@@ -21,6 +21,13 @@ fn definition(
     schedule: Option<ObservableSchedule>,
     unit: QuoteUnit,
 ) -> ObservableDefinition {
+    // An explicit-dated key ends at maturity.
+    let until = match &schedule {
+        Some(ObservableSchedule::Explicit { end, .. }) => {
+            Some(time(&format!("{}T00:00:00Z", String::from(*end))))
+        }
+        _ => None,
+    };
     ObservableDefinition {
         market_data_key: MarketDataKey::new(key).unwrap(),
         convention: matches!(
@@ -46,7 +53,7 @@ fn definition(
         sides: SuppliedSides::Mid,
         effective: EffectiveInterval {
             from: time("2026-01-01T00:00:00Z"),
-            until: None,
+            until,
         },
         provenance: ReferenceProvenance {
             source: SourceId::new("fixture").unwrap(),
@@ -243,6 +250,28 @@ fn a_definition_refuses_what_its_kind_does_not_take() {
     refused(reversed.clone());
     reversed.market_data_key = MarketDataKey::new("swap:USD.SOFR:2027-03-17.2032-03-17").unwrap();
     refused(reversed);
+    let explicit = || {
+        definition(
+            "swap:USD.SOFR:2027-03-17.2032-03-17",
+            ObservableKind::Swap {
+                rate_index_id: index("USD.SOFR"),
+            },
+            Some(ObservableSchedule::Explicit {
+                start: date("2027-03-17"),
+                end: date("2032-03-17"),
+            }),
+            QuoteUnit::DecimalRate,
+        )
+    };
+    let mut retired_early = explicit();
+    retired_early.effective.until = Some(time("2030-01-01T00:00:00Z"));
+    retired_early.validate().unwrap();
+    let mut open_ended = explicit();
+    open_ended.effective.until = None;
+    refused(open_ended);
+    let mut past_maturity = explicit();
+    past_maturity.effective.until = Some(time("2032-03-17T00:00:01Z"));
+    refused(past_maturity);
     let mut two_sided_value = definition(
         "curve_value:D.OIS/discount_factor:t50",
         ObservableKind::CurveValue {

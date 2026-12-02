@@ -24,9 +24,17 @@ MAX_RECORD_BYTES = 2 * 1024 * 1024
 MAX_RECORDS = 10_000
 PATHS = {'curve': '/analytics/curves', 'fixings': '/analytics/fixings',
          'observation': '/market/observations'}
-# Observations are admitted in batches of up to 256 events; each batch is one request.
+# Observations are admitted in batches of up to 256 events; each batch is one request
+# whose whole body, envelope included, is at most 1 MiB.
 MAX_OBSERVATION_BATCH = 256
 MAX_OBSERVATION_BATCH_BYTES = 1024 * 1024
+BATCH_HEAD, BATCH_TAIL = b'{"events":[', b']}'
+# The largest observation a request holds on its own.
+MAX_OBSERVATION_BYTES = MAX_OBSERVATION_BATCH_BYTES - len(BATCH_HEAD) - len(BATCH_TAIL)
+# A 202 lists each event's outcome; these left its key unchanged and blocked until an image.
+NOT_APPLIED = frozenset({'invalid', 'recovery_required', 'capacity_exceeded'})
+MAX_RECEIPT_BYTES = 64 * 1024
+MAX_REPORTED_UNAPPLIED = 64
 
 
 class IngestionError(Exception):
@@ -87,7 +95,10 @@ def encode_record(record, line=None):
                 or (record['kind'] == 'fixings' and (not isinstance(payload, list) or not payload))
                 or (record['kind'] == 'observation' and not observation_event(payload))):
             raise ValueError('payload shape')
-        return PATHS[record['kind']], payload_bytes(payload)
+        body = payload_bytes(payload)
+        if record['kind'] == 'observation' and len(body) > MAX_OBSERVATION_BYTES:
+            raise ValueError('payload size')
+        return PATHS[record['kind']], body
     except (ValueError, TypeError, UnicodeError, RecursionError, OverflowError):
         raise IngestionError('Invalid normalized market-data record', line=line) from None
 
@@ -101,20 +112,21 @@ def observation_event(payload):
 
 
 def batches(messages):
-    """Group consecutive observations into one request of up to 256 events and 1 MiB;
-    every other record is its own request. Yields (first line, count, route, body)."""
+    """Group consecutive observations into one request of up to 256 events and 1 MiB,
+    envelope included; every other record is its own request. Yields (first line, count,
+    route, body)."""
     pending = []
     size = 0  # the pending events' bytes, each with its separator
     def flush():
         nonlocal size
         if pending:
-            body = b'{"events":[' + b','.join(b for _, b in pending) + b']}'
+            body = BATCH_HEAD + b','.join(b for _, b in pending) + BATCH_TAIL
             yield pending[0][0], len(pending), PATHS['observation'], body
             pending.clear()
             size = 0
     for line, (route, body) in enumerate(messages, 1):
         if route == PATHS['observation']:
-            if len(pending) == MAX_OBSERVATION_BATCH or size + len(body) > MAX_OBSERVATION_BATCH_BYTES:
+            if len(pending) == MAX_OBSERVATION_BATCH or size + len(body) > MAX_OBSERVATION_BYTES:
                 yield from flush()
             pending.append((line, body))
             size += len(body) + 1
@@ -179,13 +191,29 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
         return None
 
 
+def receipt_outcomes(raw, count):
+    """Each event's outcome from a 202 body, or None when the body is not one for `count`."""
+    if len(raw) > MAX_RECEIPT_BYTES:
+        return None
+    try:
+        receipt = json.loads(raw, object_pairs_hook=unique_object, parse_constant=reject_constant)
+        outcomes = [entry['outcome'] for entry in receipt['outcomes']]
+    except (ValueError, TypeError, KeyError, UnicodeError, RecursionError, OverflowError):
+        return None
+    if len(outcomes) != count or not all(isinstance(o, str) for o in outcomes):
+        return None
+    return outcomes
+
+
 def publish_file(path, url, *, token=None, timeout=10):
     """Publish in order; stop at the first unacknowledged line, without skipping."""
     return publish_messages(load_messages(path), url, token=token, timeout=timeout)
 
 
 def publish_messages(messages, url, *, token=None, timeout=10):
-    """Publish an already validated bounded image/update through existing ports."""
+    """Publish an already validated bounded image/update through existing ports. Every
+    record is delivered; an observation the server left unapplied is reported by line, the
+    first 64 of them, and is not counted as acknowledged."""
     base = endpoint(url)
     if token is not None and (not token or len(token) > 8192
                               or any(ord(c) < 33 or ord(c) > 126 for c in token)):
@@ -198,27 +226,37 @@ def publish_messages(messages, url, *, token=None, timeout=10):
     headers = {'Content-Type': 'application/json'}
     if token is not None:
         headers['Authorization'] = 'Bearer ' + token
-    acknowledged = 0
+    delivered, unapplied, unapplied_count = 0, [], 0
     for line, count, route, body in batches(messages):
         request = urllib.request.Request(base + route, body, headers, method='POST')
         # Stores acknowledge a commit with 204; observations are admitted with 202.
         expected = 202 if route == PATHS['observation'] else 204
+        outcomes = []
         try:
             with opener.open(request, timeout=timeout) as response:
-                if response.status != expected:
+                if response.status == expected and route == PATHS['observation']:
+                    outcomes = receipt_outcomes(response.read(MAX_RECEIPT_BYTES + 1), count)
+                if response.status != expected or outcomes is None:
                     raise IngestionError('Unexpected publication acknowledgement', line=line,
-                                         acknowledged=acknowledged, http_status=response.status)
+                                         acknowledged=delivered, http_status=response.status)
         except urllib.error.HTTPError as error:
             status = error.code
             error.close()
             raise IngestionError('Market-data publication rejected', line=line,
-                                 acknowledged=acknowledged, http_status=status) from None
+                                 acknowledged=delivered, http_status=status) from None
         except (OSError, urllib.error.URLError, http.client.HTTPException):
             raise IngestionError('Market-data delivery unconfirmed', line=line,
-                                 acknowledged=acknowledged) from None
-        acknowledged += count
-    return dict(status='passed', records=len(messages), acknowledged=acknowledged,
-                delivery='at_least_once', recovery='replay_identical_file')
+                                 acknowledged=delivered) from None
+        delivered += count
+        for index, outcome in enumerate(outcomes):
+            if outcome in NOT_APPLIED:
+                unapplied_count += 1
+                if len(unapplied) < MAX_REPORTED_UNAPPLIED:
+                    unapplied.append(dict(line=line + index, outcome=outcome))
+    return dict(status='not_applied' if unapplied_count else 'passed', records=len(messages),
+                acknowledged=delivered - unapplied_count, unapplied=unapplied,
+                unapplied_count=unapplied_count, delivery='at_least_once',
+                recovery='replay_identical_file')
 
 
 def main():
@@ -234,11 +272,12 @@ def main():
             token = os.environ.get(args.token_env)
             if token is None:
                 raise IngestionError('Bearer-token environment variable is unset')
-        print(json.dumps(publish_file(args.capture, args.url, token=token, timeout=args.timeout)))
+        result = publish_file(args.capture, args.url, token=token, timeout=args.timeout)
+        print(json.dumps(result))
     except IngestionError as error:
         print(json.dumps(error.diagnostic()), file=sys.stderr)
         return 1
-    return 0
+    return 0 if result['status'] == 'passed' else 1
 
 
 if __name__ == '__main__':

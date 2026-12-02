@@ -225,7 +225,10 @@ def consume(feed_url, server_url, stream_id, universe, *, feed_token=None, serve
                             raise Recover('sequence_gap')
                         emit(dict(state='publishing', image_confirmed=False, accepted_frames=accepted))
                         try:
-                            adapter.publish_messages(messages, server_url, token=server_token, timeout=timeout)
+                            # An observation the server leaves unapplied is reported, not retried:
+                            # its key waits for the connector's next image.
+                            published = adapter.publish_messages(messages, server_url, token=server_token,
+                                                                 timeout=timeout)
                         except adapter.IngestionError as error:
                             if error.http_status is None or error.http_status in (408, 429, 500, 502, 503, 504):
                                 raise Recover('publication_unconfirmed') from None
@@ -235,7 +238,8 @@ def consume(feed_url, server_url, stream_id, universe, *, feed_token=None, serve
                         if on_frame is not None:
                             on_frame(frame)
                         emit(dict(state='streaming', image_confirmed=True, accepted_frames=accepted,
-                                  sequence=sequence, kind=kind, acknowledged_records=len(messages)))
+                                  sequence=sequence, kind=kind, acknowledged_records=published['acknowledged'],
+                                  unapplied=published['unapplied']))
                         if max_frames is not None and accepted >= max_frames:
                             return dict(state='stopped', image_confirmed=False, accepted_frames=accepted)
                     raise adapter.IngestionError('Stream frame budget exhausted')

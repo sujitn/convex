@@ -251,3 +251,9 @@ async fn observables_and_bindings_link_to_their_resources() {
     let (_dir, repo) = repository();
     conformance::observables_and_bindings_link_to_their_resources(repo).await;
 }
+
+#[tokio::test]
+async fn an_observable_keeps_its_listed_contract() {
+    let (_dir, repo) = repository();
+    conformance::an_observable_keeps_its_listed_contract(repo).await;
+}

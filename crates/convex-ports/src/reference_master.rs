@@ -1891,6 +1891,17 @@ pub fn plan_master_changes(
                         "recording time cannot move backwards",
                     ));
                 }
+                // The key renders all of an observable's kind but a future's listed contract,
+                // so a later version keeps the kind whole.
+                if let (MasterDefinition::Observable(next), MasterDefinition::Observable(held)) =
+                    (&change.definition, &previous.definition)
+                {
+                    if next.kind != held.kind {
+                        return Err(ReferenceError::InvalidInput(
+                            "an observable keeps its kind and listed contract across versions",
+                        ));
+                    }
+                }
                 previous
                     .version
                     .get()

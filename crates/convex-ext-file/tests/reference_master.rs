@@ -99,3 +99,11 @@ async fn observables_and_bindings_link_to_their_resources() {
     ))
     .await;
 }
+
+#[tokio::test]
+async fn an_observable_keeps_its_listed_contract() {
+    conformance::an_observable_keeps_its_listed_contract(Arc::new(
+        MemoryReferenceRepository::default(),
+    ))
+    .await;
+}

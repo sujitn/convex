@@ -460,8 +460,13 @@ the changes that matter when you upgrade.
   instrument, and a read of observations by the key and source its query names; a grant
   may name each of the seven resource kinds.
 - **The market data adapter and stream adapter carry an `observation` record kind** (one
-  schema 2 event), sent in batches of up to 256 and acknowledged with 202. A stream
-  subscription may list `observations`; an image must cover each.
+  schema 2 event), sent in batches of up to 256 events and 1 MiB, envelope included, and
+  acknowledged with 202. An observation too large for a request alone is refused before
+  anything is sent. An event the 202 reports `invalid`, `recovery_required` or
+  `capacity_exceeded` is listed by line in the result's `unapplied` and left out of
+  `acknowledged`; the load goes on, its status is `not_applied` and the command exits 1.
+  The stream adapter lists them on the frame's `streaming` event. A stream subscription
+  may list `observations`; an image must cover each.
 - **The showcase and desk demo seeds hold their curves' market data keys:** a
   `curve_value` observable for each supplied node, bound to the curves' synthetic source.
 - **Callables on their workouts, perpetuals and floating rate notes now explain on `/pnl`.**
@@ -884,7 +889,9 @@ the changes that matter when you upgrade.
 
 - **`MarketDataAssembler` is generic over its key**, defaulting to bond quotes, so
   observations are assembled with the same sequencing, duplicate and staleness rules.
-  `source_count` reports how many sources supply one subject.
+  `source_count` reports how many sources supply one subject. Fields whose schema fixes
+  no unit, an observation's sides, must share one: a delta that would mix two is
+  `invalid` and blocks the key until its next image.
 - **A floating rate note publishes its rate risk.** `dv01_mid` is the loss per 100 for a
   basis point up in its discount and projection continuous zeros together, at its
   unchanged margin, with every rate not yet published projected again; a note has no
@@ -1129,7 +1136,9 @@ the changes that matter when you upgrade.
   identifier, a field per side, exact scale), as the `observable` and `source_binding`
   master kinds, read `NewestStarted`. A key must be its definition's canonical rendering,
   `kind:subject[:schedule][:qualifier]`. Commit checks a definition's rate indices,
-  listed contract, entity, bond and rates convention, and a binding's observable.
+  listed contract, entity, bond and rates convention, and a binding's observable. A later
+  version keeps its kind, a future's listed contract included, and an explicit-dated key's
+  interval ends by the start of its end date.
 - **Breaking: `ConventionDefinition::settings` is a `ConventionSettings`:** `Bond`,
   written bare as before, or `Rates` (one or two legs with calendar and rate-index pins,
   and a spot lag), written under `rates`. Stored bond conventions read unchanged.

@@ -55,16 +55,19 @@ Schedules render as:
 
 The commit refuses a key that is not its definition's rendering. That makes the key the
 observable's identity: two definitions of one observable cannot coexist under two names,
-and a key's kind cannot change between versions. A non-standard convention on the same
-subject and schedule needs a declared `qualifier`, which the key carries last.
+and a key's kind cannot change between versions. A future's key does not render its
+listed contract, so a later version keeps that contract too. A non-standard convention on
+the same subject and schedule, or a second listed contract on the same index and month,
+needs a declared `qualifier`, which the key carries last.
 
 ## Observable definitions
 
 An `observable` master record holds the key, the kind, the schedule, the rates
 convention, an optional qualifier, the unit, the sides consumed, the effective interval
 and provenance. A dated read takes the newest version started by the instant
-(`NewestStarted`), so a version with an end retires the key from that end: an
-explicit-dated key's interval ends at its maturity.
+(`NewestStarted`), so a version with an end retires the key from that end. An
+explicit-dated key's interval must end, no later than the start of its end date; a
+definition without that end is refused.
 
 Each kind takes only its own schedules, units and sides:
 
@@ -197,7 +200,9 @@ and each event's outcome:
 Events are assembled with the bond quotes' own rules: a reset adopts a session, a delta
 needs the next sequence, an image is taken at any higher sequence, an exact repeat is
 `duplicate` and a lower sequence is `out_of_order`, neither changing anything. A crossed
-bid and ask is `invalid` and blocks the key until its next image.
+bid and ask is `invalid` and blocks the key until its next image. So is a delta that would
+leave the key's sides in two units, as after its definition's unit changes: a new unit
+takes a whole image.
 
 `GET /api/v1/market/observations?market_data_key=…[&source=…]` returns each source's last
 observation of the key, ordered by source, with every field's value, unit, source and
@@ -206,7 +211,8 @@ Live quotes are: a restart starts empty and waits for images.
 
 Access: posting needs `CurveWrite` (the `reference_writer` role) on market data, scoped
 to each event's key (`observable` resources) and source. Reading back needs `MarketRead`
-with wildcard observable and source grants.
+with a grant for the key and for each source the reply holds; a read that names no
+`source` is refused unless every source of the key is granted.
 
 ## Adapters
 

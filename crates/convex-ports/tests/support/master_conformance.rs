@@ -8,6 +8,9 @@ use std::sync::Arc;
 #[path = "reference_terms.rs"]
 pub mod reference_terms;
 
+#[path = "futures_conformance.rs"]
+mod futures;
+
 pub fn time(value: &str) -> UtcTimestamp {
     UtcTimestamp::parse(value).unwrap()
 }
@@ -1843,4 +1846,66 @@ pub async fn observables_and_bindings_link_to_their_resources(
         .await
         .unwrap()
         .is_none());
+}
+
+/// A SOFR future's key renders its index and IMM month but not its listed contract, so a
+/// later version keeps the contract; a second contract on that month takes a qualifier.
+pub async fn an_observable_keeps_its_listed_contract(repository: Arc<dyn ReferenceRepository>) {
+    let at = time("2026-12-01T00:00:00Z");
+    repository.commit(&futures::command(), at).await.unwrap();
+    let effective = EffectiveInterval {
+        from: time("2026-01-01T00:00:00Z"),
+        until: None,
+    };
+    let future = |futures_id: &str| {
+        MasterDefinition::Observable(Box::new(ObservableDefinition {
+            market_data_key: MarketDataKey::new("ois_future:USD.SOFR:imm.2026-09").unwrap(),
+            kind: ObservableKind::OisFuture {
+                rate_index_id: ReferenceDataId::new("USD.SOFR").unwrap(),
+                futures_id: InstrumentId::new(futures_id).unwrap(),
+            },
+            schedule: Some(ObservableSchedule::Imm {
+                contract: convex_core::ids::YearMonth::new(2026, 9),
+            }),
+            convention: None,
+            qualifier: None,
+            unit: convex_ports::quote_event::QuoteUnit::FuturePrice100MinusRate,
+            sides: SuppliedSides::Mid,
+            effective,
+            provenance: ReferenceProvenance {
+                source: SourceId::new("fixture").unwrap(),
+                evidence_reference: "fixture".into(),
+            },
+        }))
+    };
+    let mut changes = rates_resources(effective)[..2].to_vec();
+    changes.push(MasterChange {
+        expected_version: None,
+        definition: future("CME-SR3U6"),
+    });
+    repository
+        .commit(&command("sofr-future", vec![], changes), at)
+        .await
+        .unwrap();
+    let next = |futures_id: &str| MasterChange {
+        expected_version: Some(version(1)),
+        definition: future(futures_id),
+    };
+    let outcome = repository
+        .commit(
+            &command("other-contract", vec![], vec![next("CME-ZNZ6")]),
+            at,
+        )
+        .await;
+    assert!(
+        matches!(outcome, Err(ReferenceError::InvalidInput(_))),
+        "{outcome:?}"
+    );
+    repository
+        .commit(
+            &command("same-contract", vec![], vec![next("CME-SR3U6")]),
+            at,
+        )
+        .await
+        .unwrap();
 }

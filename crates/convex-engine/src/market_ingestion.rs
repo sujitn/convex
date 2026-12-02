@@ -405,6 +405,18 @@ fn apply_data<K: QuoteSubject>(
             }
         }
     }
+    // Fields whose schema fixes no unit, an observation's sides, hold one unit together:
+    // a delta in a new definition's unit cannot sit beside a retained side in the old one.
+    let mut free_units = fields
+        .iter()
+        .filter(|(field, _)| K::fixed_unit(**field).is_none())
+        .map(|(_, held)| held.value.unit);
+    if let Some(unit) = free_units.next() {
+        if free_units.any(|other| other != unit) {
+            state.block(DataState::Invalid, event.sequence);
+            return IngestionOutcome::Invalid;
+        }
+    }
     let (bid, ask) = K::bid_ask();
     if let (Some(bid), Some(ask)) = (fields.get(&bid), fields.get(&ask)) {
         if bid.value.value > ask.value.value {
