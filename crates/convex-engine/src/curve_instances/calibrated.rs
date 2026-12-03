@@ -383,7 +383,7 @@ pub(super) fn build(
             FitSettings::Cash(fit) => &fit.controls,
         };
         if controls
-            .replace(fit_controls.clone())
+            .replace(*fit_controls)
             .is_some_and(|held| &held != fit_controls)
         {
             return Err(CurveInstanceError::Invalid(

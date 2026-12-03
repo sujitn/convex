@@ -1,7 +1,7 @@
 //! Local configuration control use cases. Numerical fixtures reuse the actual snapshot/router path.
 #![forbid(unsafe_code)]
 use crate::{
-    curve_resolution::{read_live_curves, reads_stored_curves},
+    curve_resolution::{live_curve_records, reads_stored_curves, snapshot_required_curves},
     snapshot::{SnapshotAssembler, SnapshotValuator},
     RuntimePlan,
 };
@@ -301,7 +301,12 @@ impl ConfigurationUseCases {
             let mut assembly =
                 document.effective_assembly(fixture.as_of, fixture.known_at, version_one()?)?;
             if reads_stored_curves(document.runtime.mode, &assembly) {
-                io(read_live_curves(self.curves.as_ref(), &mut assembly)).await?;
+                assembly.curve_recipes = io(live_curve_records(
+                    self.curves.as_ref(),
+                    &assembly.required_curves,
+                    fixture.known_at,
+                ))
+                .await?;
             }
             let snapshot = match io(self.assembler.resolve_with_configuration(
                 &assembly,
@@ -743,7 +748,12 @@ impl ConfigurationUseCases {
         let mut expected = selected.capture(content.as_of, content.known_at, content.generation)?;
         if reads_stored_curves(selected.staged.document.runtime.mode, &expected) {
             // Revisions are immutable, so the store gives the same records at that cutoff.
-            io(read_live_curves(self.curves.as_ref(), &mut expected)).await?;
+            expected.curve_recipes = io(live_curve_records(
+                self.curves.as_ref(),
+                &expected.required_curves,
+                content.known_at,
+            ))
+            .await?;
         }
         // Compare the retained selection in the same canonical order as immutable manifests.
         expected
@@ -773,6 +783,7 @@ impl ConfigurationUseCases {
         if let Some(calibration) = &mut expected.calibration {
             calibration.normalize();
         }
+        expected.required_curves = snapshot_required_curves(&expected);
         expected.required_curves.sort();
         expected.fixings.sort();
         if selected.staged.document.pricing != content.configuration

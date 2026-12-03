@@ -207,3 +207,87 @@ async fn unpinned_live_documents_resolve_stored_curves_at_each_cutoff() {
         Err(ConfigurationError::Conflict)
     ));
 }
+
+/// A Live document whose configured curve is built from another stored curve: each read
+/// brings the base curve, at the revision the configured curve names, and the snapshot
+/// requires it, so the snapshot assembles and verifies.
+#[tokio::test]
+async fn a_stored_dependency_joins_every_live_snapshot_of_its_curve() {
+    use convex_ports::configuration::{ProviderCapability, RuntimeMode};
+    let setup = setup().await;
+    let mut staged = configuration::fixture::staged(1);
+    staged.document.runtime.mode = RuntimeMode::Live;
+    staged.document.providers[0]
+        .capabilities
+        .push(ProviderCapability::LiveImages);
+    staged.document.assembly.curves.clear();
+    let base = configuration::cases(&setup);
+    let mut capabilities = base.capabilities().clone();
+    capabilities.providers = staged.document.providers.clone();
+    let service = base.with_capabilities(capabilities);
+    let fixtures = configuration::fixtures(&setup);
+    let mut base_recipe = recipes::recipe();
+    base_recipe["key"]["id"] = "base".into();
+    let mut view = recipes::recipe();
+    view["dependencies"] = serde_json::json!([base_recipe["key"]]);
+    view["source"] = serde_json::json!({"DiscountEquivalent": {"base": base_recipe["key"]}});
+    for recipe in [base_recipe, view] {
+        setup
+            .storage
+            .curves
+            .save_recipe(&recipes::record(recipe))
+            .await
+            .unwrap();
+    }
+    service.stage(&staged, &fixtures).await.unwrap();
+    service
+        .activate(
+            &configuration::fixture::activate(1, 0, "live-stored-dependency"),
+            &fixtures,
+        )
+        .await
+        .unwrap();
+    let selected = service
+        .active(&SourceId::new("CONFIG-RESTORE").unwrap())
+        .await
+        .unwrap()
+        .unwrap();
+    let mut request = selected
+        .capture(time(0), time(0), Version::new(1).unwrap())
+        .unwrap();
+    let configured: Vec<_> = request
+        .required_curves
+        .iter()
+        .map(|id| id.as_str().to_owned())
+        .collect();
+    request.curve_recipes = convex_engine::curve_resolution::live_curve_records(
+        setup.storage.curves.as_ref(),
+        &request.required_curves,
+        request.known_at,
+    )
+    .await
+    .unwrap();
+    assert_eq!(request.curve_recipes.len(), 2);
+    let assembler = SnapshotAssembler::new(
+        setup.storage.bonds.clone(),
+        setup.storage.configs.clone(),
+        Arc::new(convex_ext_file::JsonFixingRepository::empty()),
+        setup.snapshots.clone(),
+    );
+    let snapshot = assembler
+        .resolve(&request, &setup.plan.seed_events)
+        .await
+        .unwrap();
+    let mut required: Vec<_> = snapshot
+        .content()
+        .required_curves
+        .iter()
+        .map(|id| id.as_str().to_owned())
+        .collect();
+    required.sort();
+    let mut expected = configured;
+    expected.push("base".into());
+    expected.sort();
+    assert_eq!(required, expected);
+    service.verify_snapshot_selection(&snapshot).await.unwrap();
+}
