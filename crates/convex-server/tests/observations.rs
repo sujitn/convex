@@ -298,3 +298,136 @@ async fn a_batch_with_any_unadmitted_event_admits_nothing() {
     .await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
 }
+
+/// A curve definition over the keys commits through the reference route; one whose
+/// construction the library cannot read, or whose node its form cannot read, commits
+/// nothing.
+#[tokio::test]
+async fn a_curve_definition_commits_only_when_admitted() {
+    let (_setup, router) = router().await;
+    let curve_value = |years: &str| {
+        create(
+            "observable",
+            json!({
+                "market_data_key": format!("curve_value:D.OIS/zero_rate:t{years}"),
+                "kind": {"kind": "curve_value", "curve_id": "D.OIS", "measure": "zero_rate"},
+                "schedule": {"kind": "model_time", "years": years},
+                "unit": "decimal_rate", "sides": "mid",
+                "effective": effective(), "provenance": provenance()
+            }),
+        )
+    };
+    let node = |label: &str, key: &str, side: &str, tolerance: Option<&str>| {
+        let mut node = json!({"label": label, "market_data_key": key, "side": side,
+            "date_rule": {"kind": if key.starts_with("curve_value") { "model_time" } else { "end_date" }},
+            "required": true});
+        if let Some(tolerance) = tolerance {
+            node["tolerance"] = json!(tolerance);
+        }
+        node
+    };
+    let definition = |id: &str, construction: Value, form: &str, nodes: Vec<Value>| {
+        create(
+            "curve_definition",
+            json!({
+                "curve_id": id, "currency": "USD", "construction": construction,
+                "form": {"kind": form}, "nodes": nodes, "depends_on": [],
+                "effective": effective(), "provenance": provenance()
+            }),
+        )
+    };
+    let direct = json!({"role": {"kind": "Discount", "collateral_currency": "USD"},
+        "time_basis": "Act365Fixed", "representation": {"ZeroRates": {"compounding": "Continuous"}},
+        "interpolation": "Linear", "extrapolation": "None", "calibration": "Direct"});
+    let commit = |key: &'static str, changes: Vec<Value>| {
+        let router = router.clone();
+        async move {
+            call(
+                &router,
+                "POST",
+                "/api/v1/reference/transactions",
+                Some(json!({"idempotency_key": key, "changes": [], "master_changes": changes})),
+            )
+            .await
+        }
+    };
+    let supplied = vec![
+        node("0Y", "curve_value:D.OIS/zero_rate:t0", "mid", None),
+        node("50Y", "curve_value:D.OIS/zero_rate:t50", "mid", None),
+    ];
+    let (status, body) = commit(
+        "curve-keys",
+        vec![
+            curve_value("0"),
+            curve_value("50"),
+            definition("D.OIS", direct.clone(), "nodes", supplied.clone()),
+        ],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    // Engine admission: an unknown construction field is refused, not ignored.
+    let mut unknown = direct.clone();
+    unknown["weights"] = json!([1]);
+    let (status, body) = commit(
+        "unknown-construction",
+        vec![definition("D.OTHER", unknown, "nodes", supplied)],
+    )
+    .await;
+    assert!(status.is_client_error(), "{status}: {body}");
+    // Reference master: a supplied-value form cannot read an OIS rate.
+    let (status, body) = commit(
+        "wrong-kind",
+        vec![definition(
+            "D.OTHER",
+            direct.clone(),
+            "nodes",
+            vec![node("5Y", KEY, "bid", None)],
+        )],
+    )
+    .await;
+    assert!(status.is_client_error(), "{status}: {body}");
+
+    // A calibrated OIS curve with its fit is admitted.
+    let mut calibrated = direct;
+    calibrated["calibration"] = json!("Piecewise");
+    calibrated["fit"] = json!({"family": "rates",
+        "bootstrap": {"lower_zero": -0.08, "upper_zero": 0.15, "max_iterations": 100},
+        "overlap_policy": "Reject",
+        "swaps": {"notional": "1000000", "side": "PayFixed", "rounding": "Unrounded",
+            "negative_coupons": "Allow",
+            "fixing_policy": {"unpublished": "Forecast", "final_only": true},
+            "collateral_agreement": {"id": "CSA-USD", "version": 1}},
+        "history": {"unpublished": "Forecast", "final_only": true, "on_payment": "Include"},
+        "controls": {"jacobian_step": 1e-6, "minimum_singular_ratio": 1e-10, "svd_iterations": 1000}});
+    let (status, body) = commit(
+        "calibrated",
+        vec![definition(
+            "D.FIT",
+            calibrated,
+            "calibrated",
+            vec![node("5Y", KEY, "bid", Some("0.0000001"))],
+        )],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, body) = call(
+        &router,
+        "GET",
+        "/api/v1/reference/masters/curve_definition",
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let curves: Vec<_> = body["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|item| {
+            item["definition"]["definition"]["curve_id"]
+                .as_str()
+                .unwrap()
+        })
+        .collect();
+    assert_eq!(curves, ["D.FIT", "D.OIS"]);
+}

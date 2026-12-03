@@ -1111,3 +1111,359 @@ fn a_multi_curve_rates_group_calibrates_from_its_definitions() {
     assert_eq!(helpers, 10);
     assert!(replay.curves().len() >= 4);
 }
+
+/// A one-group request over the multi-curve resources.
+fn build_group(
+    rates: &Rates,
+    definitions: Vec<CurveDefinition>,
+) -> Result<CurveInstances, CurveInstanceError> {
+    let definitions: Vec<DefinitionVersion> = definitions
+        .into_iter()
+        .map(|definition| DefinitionVersion {
+            version: Version::new(1).unwrap(),
+            definition,
+        })
+        .collect();
+    let observations = ResolvedObservations {
+        origin: ObservationOrigin::Supplied,
+        values: rates.values.clone(),
+    };
+    let stamp = InstanceStamp {
+        recorded_at: time("2026-10-07T12:00:00Z"),
+        ..stamp("1")
+    };
+    build_curve_instances(InstanceRequest {
+        group: None,
+        definitions: &definitions,
+        observables: &rates.observables,
+        observations: &observations,
+        references: &rates.references,
+        reference_date: Date::parse("2026-10-07").unwrap(),
+        stamp: &stamp,
+    })
+}
+
+#[test]
+fn a_repo_curve_calibrates_from_repo_rates() {
+    let mut rates = Rates::new();
+    rates.references.insert(
+        (
+            MasterKey::Convention(ReferenceDataId::new("USD-GC-REPO").unwrap()),
+            Version::new(1).unwrap(),
+        ),
+        MasterDefinition::Convention(Box::new(ConventionDefinition {
+            convention_id: ReferenceDataId::new("USD-GC-REPO").unwrap(),
+            settings: ConventionSettings::Rates(RatesConvention {
+                spot_lag_business_days: 0,
+                legs: vec![leg(
+                    LegRate::Fixed,
+                    convex_core::types::Frequency::Zero,
+                    convex_core::daycounts::DayCountConvention::Act360,
+                )],
+            }),
+            effective: effective(),
+            provenance: provenance(),
+        })),
+    );
+    let mut nodes = Vec::new();
+    for (tenor, value) in [
+        (convex_core::ids::Tenor::Weeks(1), "0.0351"),
+        (convex_core::ids::Tenor::Months(1), "0.0353"),
+        (convex_core::ids::Tenor::Months(3), "0.0356"),
+    ] {
+        let mut observable = ObservableDefinition {
+            market_data_key: MarketDataKey::new("pending").unwrap(),
+            kind: ObservableKind::RepoRate {
+                collateral_id: ReferenceDataId::new("UST-GC").unwrap(),
+                currency: convex_core::Currency::USD,
+            },
+            schedule: Some(ObservableSchedule::Spot { tenor }),
+            convention: Some(pin("USD-GC-REPO")),
+            qualifier: None,
+            unit: PortsUnit::DecimalRate,
+            sides: SuppliedSides::Mid,
+            effective: effective(),
+            provenance: provenance(),
+        };
+        observable.market_data_key =
+            MarketDataKey::new(observable.canonical_key().unwrap()).unwrap();
+        let key = observable.market_data_key.clone();
+        nodes.push(calibrated_node(
+            key.as_str(),
+            key.as_str().rsplit(':').next().unwrap(),
+        ));
+        rates.values.insert(
+            key.clone(),
+            ResolvedObservation {
+                source: SourceId::new("repo-feed").unwrap(),
+                unit: PortsUnit::DecimalRate,
+                bid: None,
+                ask: None,
+                mid: Some(ExactDecimal::parse(value).unwrap()),
+                quality: DataQuality::Delayed,
+                source_time: time("2026-10-07T12:00:00Z"),
+                revision: Version::new(1).unwrap(),
+            },
+        );
+        rates.observables.insert(key, observable);
+    }
+    let mut repo = rate_curve(
+        "R.UST-GC",
+        json!({"kind": "Repo", "collateral_id": "UST-GC"}),
+        CurveForm::Calibrated,
+        None,
+        nodes,
+        &[],
+    );
+    repo.construction["calibration"] = json!("Piecewise");
+    repo.construction["fit"] = json!({"family": "cash",
+        "bootstrap": {"lower_parameter": -0.05, "upper_parameter": 0.15, "max_iterations": 100},
+        "overlap": "Reject",
+        "controls": {"jacobian_step": 1e-6, "minimum_singular_ratio": 1e-10, "svd_iterations": 1000}});
+    admit_curve_definition(&repo, |key| Ok(rates.observables[key].clone())).unwrap();
+    let capture = build_group(&rates, vec![repo])
+        .unwrap()
+        .calibration
+        .unwrap();
+    assert_eq!(capture.quality, DataQuality::Delayed);
+    let helpers = capture.inputs["calibration"]["cash"][0]["recipe"]["helpers"]
+        .as_array()
+        .unwrap();
+    assert_eq!(helpers.len(), 3);
+    assert_eq!(helpers[0]["kind"], "Repo");
+    assert_eq!(helpers[0]["input"]["collateral_id"], "UST-GC");
+    let at = capture.source_time;
+    convex_engine::calibration_replay::replay_calibration(&capture, at, at).unwrap();
+}
+
+/// The typed refusal of a build, for its kind.
+fn unsupported(result: Result<CurveInstances, CurveInstanceError>) -> &'static str {
+    match result {
+        Err(CurveInstanceError::Unsupported { kind, .. }) => kind,
+        other => panic!("expected an unsupported build, got {other:?}"),
+    }
+}
+
+#[test]
+fn what_the_library_cannot_build_is_refused_with_its_reason() {
+    let rates = Rates::new();
+    // A curve value curve whose role the library cannot name yet.
+    let mut inflation = take(&support::recipe());
+    inflation.definition.construction["role"] = json!({"kind": "Inflation", "index_id": "US.CPI"});
+    admit_curve_definition(&inflation.definition, |key| {
+        Ok(inflation.observables[key].clone())
+    })
+    .unwrap();
+    let observations = ResolvedObservations {
+        origin: ObservationOrigin::Supplied,
+        values: inflation.values.clone(),
+    };
+    let stamp = stamp("1");
+    let built = build_curve_instances(InstanceRequest {
+        group: None,
+        definitions: &[DefinitionVersion {
+            version: Version::new(1).unwrap(),
+            definition: inflation.definition.clone(),
+        }],
+        observables: &inflation.observables,
+        observations: &observations,
+        references: &BTreeMap::new(),
+        reference_date: Date::parse("2026-10-02").unwrap(),
+        stamp: &stamp,
+    });
+    assert_eq!(unsupported(built), "inflation curve");
+
+    // A calibrated credit curve: its CDS nodes have no convention to date them.
+    let mut credit = rate_curve(
+        "H.ACME",
+        json!({"kind": "Credit", "entity_id": "ACME", "seniority": "senior_unsecured", "recovery": 0.4}),
+        CurveForm::Calibrated,
+        None,
+        vec![calibrated_node("ois:USD.SOFR:1Y", "1Y")],
+        &[],
+    );
+    credit.construction["calibration"] = json!("Piecewise");
+    credit.construction["fit"] = json!({"family": "credit",
+        "bootstrap": {"lower_hazard": 0.0, "upper_hazard": 1.0, "max_iterations": 100},
+        "controls": {"jacobian_step": 1e-6, "minimum_singular_ratio": 1e-10, "svd_iterations": 1000}});
+    assert_eq!(unsupported(build_group(&rates, vec![credit])), "CDS node");
+
+    // A native curve over a calibrated one: the calibrated curve exists only in its capture.
+    let mut group = usd_group();
+    group.truncate(1);
+    let mut view = rate_curve(
+        "D.VIEW",
+        json!({"kind": "Discount", "collateral_currency": "USD"}),
+        CurveForm::DiscountEquivalent {
+            base: CurveId::new("D.OIS").unwrap(),
+        },
+        None,
+        vec![],
+        &["D.OIS"],
+    );
+    view.construction["representation"] = json!("DiscountFactors");
+    group.push(view);
+    let mut fit = group[0].clone();
+    fit.construction["fit"]["overnight_projection"] = Value::Null;
+    group[0] = fit;
+    assert_eq!(
+        unsupported(build_group(&rates, group)),
+        "native curve over a calibrated curve"
+    );
+}
+
+/// The replay fixture's dated values as linear supplied nodes.
+fn dated_nodes() -> Value {
+    let mut recipe = support::recipe();
+    recipe["source"] = json!({"Nodes": recipe["source"]["FlatForward"]["nodes"]});
+    recipe["interpolation"] = json!("Linear");
+    recipe["extrapolation"] = json!("None");
+    recipe
+}
+
+fn nodes_of(instances: &CurveInstances) -> Vec<Value> {
+    instances.recipes[0].recipe["source"]["Nodes"]
+        .as_array()
+        .unwrap()
+        .clone()
+}
+
+#[test]
+fn optional_nodes_clashes_spreads_and_qualities_shape_a_native_curve() {
+    let taken = take(&dated_nodes());
+    let stamp = stamp("supplied.recipe.v7");
+    let build = |definition: &CurveDefinition,
+                 values: &BTreeMap<MarketDataKey, ResolvedObservation>| {
+        build_curve_instances(InstanceRequest {
+            group: None,
+            definitions: &[DefinitionVersion {
+                version: Version::new(1).unwrap(),
+                definition: definition.clone(),
+            }],
+            observables: &taken.observables,
+            observations: &ResolvedObservations {
+                origin: ObservationOrigin::Supplied,
+                values: values.clone(),
+            },
+            references: &BTreeMap::new(),
+            reference_date: Date::parse("2026-10-02").unwrap(),
+            stamp: &stamp,
+        })
+    };
+    let key = |n: usize| taken.definition.nodes[n].market_data_key.clone();
+
+    // An optional node without its value is left out; a required one builds nothing.
+    let mut optional = taken.definition.clone();
+    optional.nodes[1].required = false;
+    let mut values = taken.values.clone();
+    values.remove(&key(1));
+    assert_eq!(nodes_of(&build(&optional, &values).unwrap()).len(), 2);
+    assert!(matches!(
+        build(&taken.definition, &values),
+        Err(CurveInstanceError::Missing { label, .. }) if label.as_str() == "N1"
+    ));
+
+    // A declared spread is added in the value's own unit: 2.8 percent and 0.1 is 2.9.
+    let mut spread = taken.definition.clone();
+    spread.nodes[2].declared_spread = Some(ExactDecimal::parse("0.1").unwrap());
+    let nodes = nodes_of(&build(&spread, &taken.values).unwrap());
+    assert_eq!(
+        nodes[2]["quote"],
+        json!({"value": 2.9, "unit": "PercentRate"})
+    );
+
+    // The worst quality among the values is the curve's; an invalid one builds nothing.
+    let mut delayed = taken.values.clone();
+    delayed.get_mut(&key(0)).unwrap().quality = DataQuality::Delayed;
+    assert_eq!(
+        build(&taken.definition, &delayed).unwrap().recipes[0].quality,
+        DataQuality::Delayed
+    );
+    let mut invalid = taken.values.clone();
+    invalid.get_mut(&key(0)).unwrap().quality = DataQuality::Invalid;
+    assert!(matches!(
+        build(&taken.definition, &invalid),
+        Err(CurveInstanceError::Invalid(
+            "an invalid value builds no curve"
+        ))
+    ));
+
+    // A node within another's clash gap drops itself, or the other.
+    let mut clash = taken.definition.clone();
+    clash.nodes[2].date_rule = NodeDateRule::Explicit {
+        date: BusinessDate::parse("2027-10-05").unwrap(),
+    };
+    for (drop, kept) in [
+        (ClashDrop::ThisNode, "2027-10-02"),
+        (ClashDrop::OtherNode, "2027-10-05"),
+    ] {
+        clash.nodes[2].clash = Some(ClashPolicy {
+            min_gap_days: 7,
+            drop,
+        });
+        let nodes = nodes_of(&build(&clash, &taken.values).unwrap());
+        assert_eq!(nodes.len(), 2, "{drop:?}");
+        assert_eq!(nodes[1]["pillar"], json!({"Date": kept}), "{drop:?}");
+    }
+}
+
+#[test]
+fn admission_refuses_a_construction_its_nodes_cannot_build() {
+    let taken = take(&support::recipe());
+    let admit = |definition: &CurveDefinition| -> Result<(), &'static str> {
+        admit_curve_definition(definition, |key| Ok(taken.observables[key].clone())).map_err(
+            |error| match error {
+                convex_ports::reference_repository::ReferenceError::InvalidInput(reason) => reason,
+                other => panic!("{other:?}"),
+            },
+        )
+    };
+    let refused = |change: &dyn Fn(&mut CurveDefinition)| {
+        let mut definition = taken.definition.clone();
+        change(&mut definition);
+        admit(&definition).unwrap_err()
+    };
+    admit(&taken.definition).unwrap();
+    assert_eq!(
+        refused(&|d| d.construction["ignored"] = json!(true)),
+        "a curve's construction is the library's own fields"
+    );
+    assert_eq!(
+        refused(&|d| d.construction["calibration"] = json!("Piecewise")),
+        "a curve of supplied values is direct, a money market curve piecewise, and a calibrated curve fitted"
+    );
+    assert_eq!(
+        refused(&|d| d.construction["representation"] = json!("DiscountFactors")),
+        "a supplied curve value is the measure its curve's representation reads"
+    );
+    assert_eq!(
+        refused(&|d| d.origin = Some(CurveOrigin {
+            value: ExactDecimal::parse("1").unwrap(),
+            pillar: OriginPillar::ReferenceDate,
+        })),
+        "an origin is a discount factor or survival probability of 1"
+    );
+    assert_eq!(
+        refused(&|d| d.construction["fit"] = rate_fit(None)),
+        "only a calibrated curve has fit settings"
+    );
+    let rates = Rates::new();
+    let mut fra = usd_group().remove(2);
+    fra.construction
+        .as_object_mut()
+        .unwrap()
+        .remove("fra_settlement");
+    assert_eq!(
+        admit_curve_definition(&fra, |key| Ok(rates.observables[key].clone())),
+        Err(
+            convex_ports::reference_repository::ReferenceError::InvalidInput(
+                "a curve with an FRA node declares the FRA settlement"
+            )
+        )
+    );
+    let mut wrong_family = usd_group().remove(0);
+    wrong_family.construction["role"] = json!({"kind": "Repo", "collateral_id": "UST-GC"});
+    assert!(
+        admit_curve_definition(&wrong_family, |key| Ok(rates.observables[key].clone())).is_err()
+    );
+}
