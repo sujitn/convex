@@ -179,6 +179,22 @@ pub fn replay_calibration(
     }
     Ok(built)
 }
+/// Refuse more curves or inputs than one snapshot holds.
+pub(crate) fn check_captured_capacity(
+    records: &[SnapshotCurveRecipe],
+    calibration: Option<&SnapshotCalibration>,
+) -> Result<(), TraitError> {
+    let curves = records.len() + calibration.map_or(0, |c| c.curves.len());
+    let inputs = records
+        .iter()
+        .map(SnapshotCurveRecipe::input_count)
+        .sum::<usize>()
+        + calibration.map_or(0, SnapshotCalibration::input_count);
+    if curves > MAX_SNAPSHOT_CURVES || inputs > MAX_SNAPSHOT_PILLARS {
+        return Err(TraitError::CapacityExceeded);
+    }
+    Ok(())
+}
 /// Reconstruct independent complete graphs, refusing identity collisions and
 /// cross-boundary dependency substitution. Each graph owns its full inputs.
 pub fn rebuild_captured_curves(
@@ -187,16 +203,7 @@ pub fn rebuild_captured_curves(
     as_of: UtcTimestamp,
     known_at: UtcTimestamp,
 ) -> Result<CurveBuildOutput, CalibrationReplayError> {
-    if records.len() + calibration.map_or(0, |c| c.curves.len()) > MAX_SNAPSHOT_CURVES
-        || records
-            .iter()
-            .map(SnapshotCurveRecipe::input_count)
-            .sum::<usize>()
-            + calibration.map_or(0, SnapshotCalibration::input_count)
-            > MAX_SNAPSHOT_PILLARS
-    {
-        return Err(TraitError::CapacityExceeded.into());
-    }
+    check_captured_capacity(records, calibration)?;
     let mut direct = crate::curve_replay::rebuild_curve_recipes(records)?;
     if let Some(record) = calibration {
         let built = replay_calibration(record, as_of, known_at)?;

@@ -150,6 +150,18 @@ fn nodes_forms_and_dependencies_are_checked_on_their_own() {
     );
     many.origin = None;
     many.validate().unwrap();
+    // The library adds a deposit and FRA chain's origin, so the chain leaves it a place.
+    many.form = CurveForm::MoneyMarket;
+    for node in &mut many.nodes {
+        node.date_rule = NodeDateRule::EndDate;
+        node.tolerance = Some(ExactDecimal::parse("0.0000001").unwrap());
+    }
+    assert_eq!(
+        refused(&many),
+        "a curve holds 1 to 1,024 nodes, counting its origin"
+    );
+    many.nodes.pop();
+    many.validate().unwrap();
 
     let mut empty = discount_curve();
     empty.nodes.clear();

@@ -1151,7 +1151,7 @@ fn build_group(
         recorded_at: time("2026-10-07T12:00:00Z"),
         ..stamp("1")
     };
-    build_curve_instances(InstanceRequest {
+    let built = build_curve_instances(InstanceRequest {
         group: None,
         definitions: &definitions,
         observables: &rates.observables,
@@ -1159,7 +1159,16 @@ fn build_group(
         references: &rates.references,
         reference_date: Date::parse("2026-10-07").unwrap(),
         stamp: &stamp,
-    })
+    })?;
+    // Whatever builds, a snapshot rebuilds.
+    convex_engine::calibration_replay::rebuild_captured_curves(
+        &built.recipes,
+        built.calibration.as_ref(),
+        built.as_of,
+        stamp.recorded_at,
+    )
+    .unwrap_or_else(|error| panic!("a build replays: {error:?}"));
+    Ok(built)
 }
 
 #[test]
@@ -1220,6 +1229,16 @@ fn a_repo_curve_calibrates_from_repo_rates() {
         "overlap": "Reject",
         "controls": controls()});
     admit_curve_definition(&repo, |key| Ok(&rates.observables[key])).unwrap();
+    // The library fits a loan piecewise only at its maturity.
+    let mut moved = repo.clone();
+    moved.effective.until = Some(time("2026-12-31T00:00:00Z"));
+    moved.nodes[0].date_rule = NodeDateRule::Explicit {
+        date: BusinessDate::parse("2026-12-31").unwrap(),
+    };
+    assert_eq!(
+        invalid(build_group(&rates, vec![moved])),
+        "a piecewise repo curve's node sits at its loan's end date"
+    );
     let capture = build_group(&rates, vec![repo])
         .unwrap()
         .calibration
@@ -1605,14 +1624,23 @@ fn each_unbuilt_instrument_is_admitted_and_refused_at_build_with_its_reason() {
 #[test]
 fn swaps_are_collateralized_on_the_discount_curve_their_curve_depends_on() {
     let mut rates = Rates::new();
-    let other = showcase(0, "D.ALT");
+    for value in rates.values.values_mut() {
+        value.source_time = time("2026-10-07T11:00:00Z");
+    }
+    // Quoted later than the swaps, so the capture's instant is later than its own values.
+    let mut other = showcase(0, "D.ALT");
+    for value in other.values.values_mut() {
+        value.source_time = time("2026-10-07T11:30:00Z");
+    }
     rates.observables.extend(other.observables.clone());
     rates.values.extend(other.values.clone());
     let mut definitions = vec![other.definition];
     definitions.extend(usd_group());
     let built = build_group(&rates, definitions).unwrap();
     assert_eq!(built.recipes.len(), 1);
+    assert_eq!(built.as_of, time("2026-10-07T11:30:00Z"));
     let capture = built.calibration.unwrap();
+    assert_eq!(capture.source_time, time("2026-10-07T11:00:00Z"));
     let projection = capture.inputs["calibration"]["rates"]
         .as_array()
         .unwrap()
@@ -1683,7 +1711,7 @@ fn a_build_refuses_a_malformed_group_and_an_unadmitted_definition() {
     });
     assert_eq!(invalid(built), "a curve group names each curve once");
 
-    // As the offline importer could store it: fit settings on a curve of supplied values.
+    // Fit settings on a curve of supplied values, which no admission accepts.
     let mut rates = Rates::new();
     rates.observables.extend(one.observables);
     rates.values.extend(one.values);
@@ -1752,7 +1780,14 @@ fn a_capture_is_as_late_and_as_poor_as_the_native_curves_it_embeds() {
     }
     rates.observables.extend(native.observables);
     rates.values.extend(native.values);
-    let built = build_group(&rates, vec![native.definition, usd_group().remove(2)]).unwrap();
+    // A native projection on the same discount curve goes into the capture with it.
+    let mut projection = usd_group().remove(1);
+    for method in ["time_basis", "interpolation", "extrapolation"] {
+        projection.construction[method] = native.definition.construction[method].clone();
+    }
+    let group = vec![native.definition, projection, usd_group().remove(2)];
+    let built = build_group(&rates, group).unwrap();
+    assert!(built.recipes.is_empty());
     let capture = built.calibration.unwrap();
     assert_eq!(capture.source_time, time("2026-10-07T11:30:00Z"));
     assert_eq!(capture.quality, DataQuality::Delayed);
@@ -1761,7 +1796,7 @@ fn a_capture_is_as_late_and_as_poor_as_the_native_curves_it_embeds() {
         .iter()
         .map(|i| i.id.as_str())
         .collect();
-    assert_eq!(inputs, ["D.OIS", "P.3M"]);
+    assert_eq!(inputs, ["D.OIS", "P.SOFR", "P.3M"]);
 }
 
 /// A swap's pillar is its last payment, after the leg's adjustment and lag, and the fit's
@@ -1843,14 +1878,8 @@ fn one_index_publishes_by_one_rule_in_a_capture() {
     );
 }
 
-/// A deposit and an FRA from its end build a stored money market curve that reprices both.
-#[test]
-fn a_money_market_curve_builds_from_a_deposit_and_an_fra() {
-    let mut rates = Rates::new();
-    // The chain starts at the reference date, where the library's curve does.
-    for id in ["USD-3M-DEPOSIT", "USD-3M-FRA"] {
-        rates.change(id, |convention| convention.spot_lag_business_days = 0);
-    }
+/// The 3M projection as a native curve of its deposit and its FRA.
+fn money_market_curve() -> CurveDefinition {
     let mut curve = usd_group().remove(2);
     curve.form = CurveForm::MoneyMarket;
     curve.depends_on.clear();
@@ -1859,7 +1888,18 @@ fn a_money_market_curve_builds_from_a_deposit_and_an_fra() {
     curve.construction["representation"] = "DiscountFactors".into();
     curve.construction["interpolation"] = "LogLinear".into();
     curve.construction["extrapolation"] = "None".into();
-    let built = build_group(&rates, vec![curve]).unwrap();
+    curve
+}
+
+/// A deposit and an FRA from its end build a stored money market curve that reprices both.
+#[test]
+fn a_money_market_curve_builds_from_a_deposit_and_an_fra() {
+    let mut rates = Rates::new();
+    // The chain starts at the reference date, where the library's curve does.
+    for id in ["USD-3M-DEPOSIT", "USD-3M-FRA"] {
+        rates.change(id, |convention| convention.spot_lag_business_days = 0);
+    }
+    let built = build_group(&rates, vec![money_market_curve()]).unwrap();
     assert!(built.calibration.is_none());
     let curves = convex_engine::curve_replay::rebuild_curve_recipes(&built.recipes).unwrap();
     let recipe: CurveRecipe = serde_json::from_value(built.recipes[0].recipe.clone()).unwrap();
@@ -1898,4 +1938,162 @@ fn each_fitted_discount_curve_projects_on_its_own_overnight_projection() {
         })
         .collect();
     assert_eq!(projected, ["P.SOFR", "P.CSA"]);
+}
+
+/// A curve of a deposit and an FRA, with no swap on its index, captures the FRA's own
+/// publication decision.
+#[test]
+fn an_fra_captures_its_publication_without_a_swap_on_its_index() {
+    let mut group = usd_group();
+    group.truncate(3);
+    group[2].nodes.truncate(2);
+    group[2].depends_on.clear();
+    let capture = build_group(&Rates::new(), group)
+        .unwrap()
+        .calibration
+        .unwrap();
+    let published: Vec<_> = capture.inputs["publications"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|publication| publication["index_id"].as_str().unwrap())
+        .filter(|index| *index == "USD.TERM3M")
+        .collect();
+    assert_eq!(published, ["USD.TERM3M"]);
+}
+
+/// A fitted discount curve's overnight projection inherits the curve's methods, so a build
+/// refuses one that declares others.
+#[test]
+fn a_fitted_overnight_projection_declares_its_discount_curves_methods() {
+    for (field, other) in [
+        ("time_basis", "Act360"),
+        ("interpolation", "CubicSpline"),
+        ("extrapolation", "None"),
+    ] {
+        let mut group = usd_group();
+        group.truncate(2);
+        group[1].construction[field] = other.into();
+        assert_eq!(
+            invalid(build_group(&Rates::new(), group)),
+            "an overnight projection has its discount curve's currency, time basis, interpolation and extrapolation",
+            "{field}"
+        );
+    }
+}
+
+/// A build reads each convention's pinned index, whatever the index's current version says.
+#[test]
+fn a_build_refuses_a_pinned_index_in_another_currency() {
+    let mut group = usd_group();
+    group.truncate(3);
+    for (id, curves) in [
+        ("USD.SOFR", group.clone()),
+        ("USD.TERM3M", group),
+        ("USD.TERM3M", vec![money_market_curve()]),
+    ] {
+        let mut rates = Rates::new();
+        for definition in rates.references.values_mut() {
+            if let MasterDefinition::RateIndex(index) = definition {
+                if index.rate_index_id.as_str() == id {
+                    index.currency = convex_core::Currency::EUR;
+                }
+            }
+        }
+        assert_eq!(
+            invalid(build_group(&rates, curves)),
+            "a rate index is in its curve's currency",
+            "{id}"
+        );
+    }
+}
+
+/// An optional node whose side has no value is left out, whatever the quality of the sides
+/// the observation does have.
+#[test]
+fn an_optional_node_without_its_side_is_left_out_whatever_the_quality() {
+    let mut rates = Rates::new();
+    let mut group = usd_group();
+    group.truncate(2);
+    let node = group[0].nodes.last_mut().unwrap();
+    node.required = false;
+    node.side = ObservationSide::Bid;
+    let observable = rates.observables.get_mut(&node.market_data_key).unwrap();
+    observable.sides = SuppliedSides::BidAsk;
+    let value = rates.values.get_mut(&node.market_data_key).unwrap();
+    value.ask = value.mid.take();
+    value.quality = DataQuality::Invalid;
+    let capture = build_group(&rates, group).unwrap().calibration.unwrap();
+    let helpers = &capture.inputs["calibration"]["rates"][0]["recipe"]["helpers"];
+    assert_eq!(helpers.as_array().unwrap().len(), 2);
+}
+
+/// A retried command returns its receipt, even once a later observable would refuse it.
+#[tokio::test]
+async fn a_retried_definition_returns_its_receipt_after_its_observable_changes() {
+    use convex_ports::reference_repository::{ReferenceCommand, ReferenceRepository};
+    let repository = convex_ext_file::MemoryReferenceRepository::default();
+    let rates = Rates::new();
+    let mut curve = usd_group().remove(0);
+    for node in &mut curve.nodes {
+        node.side = ObservationSide::Bid;
+    }
+    let command = |key: &str, changes: Vec<MasterChange>| ReferenceCommand {
+        idempotency_key: RequestId::new(key).unwrap(),
+        changes: vec![],
+        master_changes: changes,
+    };
+    let observables = |version: Option<u64>, sides| -> Vec<MasterChange> {
+        curve
+            .nodes
+            .iter()
+            .map(|node| MasterChange {
+                expected_version: version.map(|version| Version::new(version).unwrap()),
+                definition: MasterDefinition::Observable(Box::new(ObservableDefinition {
+                    sides,
+                    ..rates.observables[&node.market_data_key].clone()
+                })),
+            })
+            .collect()
+    };
+    let at = time("2026-10-07T12:00:00Z");
+    let define = command(
+        "define",
+        vec![MasterChange {
+            expected_version: None,
+            definition: MasterDefinition::CurveDefinition(Box::new(curve.clone())),
+        }],
+    );
+    let mut resources = observables(None, SuppliedSides::BidAsk);
+    resources.extend(rates.references.values().map(|definition| MasterChange {
+        expected_version: None,
+        definition: definition.clone(),
+    }));
+    resources.push(MasterChange {
+        expected_version: None,
+        definition: MasterDefinition::Calendar(Box::new(CalendarDefinition {
+            calendar_id: ReferenceDataId::new("USNY").unwrap(),
+            code: BondCalendar::Sifma,
+            rule_version: ModelId::new(SUPPORTED_BOND_CALENDAR_RULES).unwrap(),
+            coverage_from: BusinessDate::parse("1900-01-01").unwrap(),
+            coverage_until: BusinessDate::parse("2100-12-31").unwrap(),
+            effective: effective(),
+            provenance: provenance(),
+        })),
+    });
+    let keys = command("keys", resources);
+    repository.commit(&keys, at).await.unwrap();
+    admit_curve_definitions(&define, &repository).await.unwrap();
+    let receipt = repository.commit(&define, at).await.unwrap();
+
+    let mids = command("mids", observables(Some(1), SuppliedSides::Mid));
+    repository.commit(&mids, at).await.unwrap();
+    admit_curve_definitions(&define, &repository).await.unwrap();
+    assert_eq!(repository.commit(&define, at).await.unwrap(), receipt);
+    // A new command is still refused.
+    let again = ReferenceCommand {
+        idempotency_key: RequestId::new("again").unwrap(),
+        ..define
+    };
+    assert!(admit_curve_definitions(&again, &repository).await.is_err());
 }

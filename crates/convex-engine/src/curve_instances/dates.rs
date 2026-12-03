@@ -5,7 +5,7 @@
 use convex_core::calendars::checked::add_business_days;
 use convex_core::calendars::Calendar;
 use convex_core::ids::Tenor;
-use convex_core::Date;
+use convex_core::{Currency, Date};
 use convex_curves::contracts::{FraSettlement, MarketQuote, MoneyMarketHelper, MoneyMarketTerms};
 use convex_ports::curve_definition::NodeDefinition;
 use convex_ports::market_data_keys::{ObservableDefinition, ObservableKind, ObservableSchedule};
@@ -168,6 +168,20 @@ pub(super) fn instrument_dates(
     Ok(dates)
 }
 
+/// Refuse a rate index in another currency. A commit checks each index's current version,
+/// and a build the version its convention pins.
+pub(super) fn in_currency(
+    index: &RateIndexDefinition,
+    currency: Currency,
+) -> Result<(), CurveInstanceError> {
+    if index.currency != currency {
+        return Err(CurveInstanceError::Invalid(
+            "a rate index is in its curve's currency",
+        ));
+    }
+    Ok(())
+}
+
 /// A deposit or an FRA: its dated terms, the leg they follow and an FRA's index.
 pub(super) struct MoneyMarketInstrument<'a> {
     /// The dated terms.
@@ -183,6 +197,7 @@ pub(super) fn money_market_terms<'a>(
     observable: &ObservableDefinition,
     request: InstanceRequest<'a>,
     fra_settlement: Option<FraSettlement>,
+    currency: Currency,
 ) -> Result<MoneyMarketInstrument<'a>, CurveInstanceError> {
     let convention = convention(observable, request)?;
     let leg = first_leg(convention)?;
@@ -203,6 +218,7 @@ pub(super) fn money_market_terms<'a>(
                 ));
             };
             let index = rate_index(pin, request)?;
+            in_currency(index, currency)?;
             let offset = index.conventions.fixing_offset_business_days.ok_or(
                 CurveInstanceError::Invalid("an FRA's index declares its fixing offset"),
             )?;
@@ -243,10 +259,11 @@ pub(super) fn money_market_helper(
     quote: MarketQuote,
     request: InstanceRequest<'_>,
     fra_settlement: Option<FraSettlement>,
+    currency: Currency,
 ) -> Result<MoneyMarketHelper, CurveInstanceError> {
     Ok(MoneyMarketHelper {
         id: node.label.as_str().to_owned(),
-        terms: money_market_terms(observable, request, fra_settlement)?.terms,
+        terms: money_market_terms(observable, request, fra_settlement, currency)?.terms,
         quote,
         tolerance: tolerance(node)?,
     })

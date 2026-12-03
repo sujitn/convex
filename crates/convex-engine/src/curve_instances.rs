@@ -205,13 +205,17 @@ impl<'a> InstanceRequest<'a> {
     }
 }
 
-/// What one build wrote.
+/// What one build wrote: each curve once, as a recipe or in the capture.
 #[derive(Debug, Clone, PartialEq)]
 pub struct CurveInstances {
     /// Native curves, as curve store records, dependencies first.
     pub recipes: Vec<SnapshotCurveRecipe>,
-    /// The calibrated curves' capture, if the group has any.
+    /// The calibrated curves' capture, if the group has any, with the native curves
+    /// connected to them.
     pub calibration: Option<SnapshotCalibration>,
+    /// The latest source time the build read. A capture of rate curves replays only in a
+    /// snapshot at this instant.
+    pub as_of: UtcTimestamp,
 }
 
 /// One curve of a build: its definition version and its construction, decoded once.
@@ -323,9 +327,25 @@ pub fn build_curve_instances(
     } else {
         Some(calibrated::build(&members, &recipes, request)?)
     };
+    let as_of = recipes
+        .iter()
+        .map(|record| record.source_time)
+        .chain(calibration.iter().map(|capture| capture.source_time))
+        .max()
+        .ok_or(CurveInstanceError::Invalid("a build defines a curve"))?;
+    if let Some(capture) = &calibration {
+        recipes.retain(|record| {
+            capture
+                .curves
+                .iter()
+                .all(|pin| pin.curve_id != record.curve_id)
+        });
+    }
+    crate::calibration_replay::check_captured_capacity(&recipes, calibration.as_ref())?;
     Ok(CurveInstances {
         recipes,
         calibration,
+        as_of,
     })
 }
 
@@ -480,14 +500,18 @@ fn resolve_nodes<'a>(
                 .ok_or(CurveInstanceError::Invalid(
                     "every key a node reads has its definition",
                 ))?;
-        let missing = || CurveInstanceError::Missing {
-            curve: definition.curve_id.clone(),
-            label: node.label.clone(),
-            market_data_key: node.market_data_key.clone(),
-        };
-        let Some(value) = request.observations.values.get(&node.market_data_key) else {
+        let supplied = request
+            .observations
+            .values
+            .get(&node.market_data_key)
+            .and_then(|value| Some((value, value.side(node.side)?)));
+        let Some((value, side)) = supplied else {
             if node.required {
-                return Err(missing());
+                return Err(CurveInstanceError::Missing {
+                    curve: definition.curve_id.clone(),
+                    label: node.label.clone(),
+                    market_data_key: node.market_data_key.clone(),
+                });
             }
             continue;
         };
@@ -501,12 +525,6 @@ fn resolve_nodes<'a>(
                 "an invalid value builds no curve",
             ));
         }
-        let Some(side) = value.side(node.side) else {
-            if node.required {
-                return Err(missing());
-            }
-            continue;
-        };
         let side = match node.declared_spread {
             Some(spread) => side
                 .decimal()
@@ -629,6 +647,7 @@ fn native_source<'a>(
                 node.quote,
                 request,
                 member.construction.fra_settlement,
+                definition.currency,
             )?;
             node.pillar = Some(CurvePoint::Date(helper.terms.period().1));
             helpers.push(helper);
@@ -789,6 +808,15 @@ pub async fn admit_curve_definitions(
     }
     // The command's own bounds come first, so an oversized command reads nothing.
     command.validate()?;
+    // A retained command was admitted when it committed: the repository returns its
+    // receipt, or refuses its key with another payload.
+    if reference
+        .get_commit(&command.idempotency_key)
+        .await?
+        .is_some()
+    {
+        return Ok(());
+    }
     let mut observables: BTreeMap<&MarketDataKey, ObservableDefinition> = command
         .master_changes
         .iter()

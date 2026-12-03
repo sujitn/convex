@@ -104,8 +104,7 @@ Date rules:
 |---|---|
 | `model_time` | A `curve_value`'s model time, on the curve's time basis |
 | `end_date` | The instrument's end: a deposit's maturity, an FRA's accrual end, a swap's last payment, a bond's maturity, an FX spot's settlement |
-| `last_fixing` | An FRA's fixing date |
-| `explicit { date }` | That date. The definition must end by the end of that date, since the pillar is then in the past |
+| `explicit { date }` | That date. The definition must end by the end of that date, since the pillar is then in the past. A piecewise repo curve takes only `end_date`, where the library fits a loan |
 
 A clash policy compares dated pillars. When this node's pillar falls within
 `min_gap_days` of another kept node's, one of the two is dropped, in node order.
@@ -143,18 +142,27 @@ Each family has its own fit settings:
   - A piecewise fit has a `bootstrap` bracket.
   - Swaps take the declared `swaps` terms. A floating leg projects on the curve itself, or
     on the first projection curve for its index that the curve depends on. A fitted
-    discount curve's own index projects on its
-    zero-basis overnight projection: the one group member of the `overnight_projection`
-    form over it, which is fitted with it.
+    discount curve's own index projects on its zero-basis overnight projection: the one
+    group member of the `overnight_projection` form over it, which is fitted with it. That
+    projection has its discount curve's currency, time basis, interpolation and
+    extrapolation.
   - Each swap is collateralized on the curve itself, or on the discount curve it depends on.
 - **`cash`** fits repo curves from repo rates. Government and issuer spread curves are
   accepted too, and their bond-level nodes are refused at build (below).
 - **`credit`** is accepted, and its CDS nodes are refused at build (below).
 
 The curves of one group share their numerical controls and history policy. The capture
-lists each overnight observation's expected publication. The library names the
-observations each swap needs, and the rate index's publication rule (business-day lag
-on its calendar, at its time of day) times each one.
+lists the expected publication of each fixing an FRA or a swap observes. The rate index's
+publication rule (business-day lag on its calendar, at its time of day) times each one.
+
+A build writes each curve once:
+
+- **In the capture:** the calibrated curves, and every native curve connected to one by
+  dependencies. The curve store does not hold these.
+- **As a stored recipe:** every other native curve.
+
+A capture of rate curves replays only in a snapshot whose `as_of` is the build's: the latest
+source time the whole build read.
 
 ## Groups
 
@@ -167,7 +175,8 @@ newest version started:
  "provenance": {"source": "desk", "evidence_reference": "groups"}}
 ```
 
-A group holds 1 to 64 curves, each named once, with at most 4,096 nodes between them.
+A group holds 1 to 64 curves, each named once, with at most 4,096 nodes between them,
+origins included.
 Every member's `depends_on` names members only. Curves are built in dependency order.
 
 ## What a commit refuses
@@ -187,7 +196,7 @@ The reference master refuses, in both repositories and in the file importer:
   construction size.
 
 Each resource is read as the command leaves it: the version it writes, else the current
-one. Two later changes can therefore break a stored definition without a refusal at commit.
+one. A build then checks the rate index version each convention pins. Two later changes can therefore break a stored definition without a refusal at commit.
 Both are refused when the curves are built:
 
 - **A member changed on its own.** Its group is not read again, so the member may now depend
@@ -298,6 +307,7 @@ returns none, and the snapshot reports every configured curve missing.
 | Nodes per group | 4,096 |
 | Construction | 64 KiB, 16 levels deep |
 | Clash gap | 1–3,660 days |
+| Instruments per capture | 128 across all its calibrated curves |
 | Publication decisions per capture | 4,096 |
 
 The reference master's own bounds apply: 256 changes a command, with its record, commit

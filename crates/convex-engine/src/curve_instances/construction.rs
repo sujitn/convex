@@ -4,7 +4,7 @@
 use convex_core::daycounts::DayCountConvention;
 use convex_curves::contracts::{CalibrationMode, CurveRepresentation, CurveRole, FraSettlement};
 use convex_curves::{ExtrapolationMethod, InterpolationMethod};
-use convex_ports::curve_definition::{CurveDefinition, CurveForm};
+use convex_ports::curve_definition::{CurveDefinition, CurveForm, NodeDateRule};
 use convex_ports::market_data_keys::{CurveValueMeasure, ObservableDefinition, ObservableKind};
 use convex_ports::quote_event::QuoteUnit;
 use convex_ports::reference_repository::ReferenceError;
@@ -119,11 +119,12 @@ pub(super) fn measure_of(representation: CurveRepresentation) -> Option<CurveVal
 /// - an overnight projection is a projection curve;
 /// - an origin is a discount factor or survival probability of 1;
 /// - each supplied curve value is the measure its representation reads;
-/// - an FRA curve declares its settlement, and a fit suits its role.
+/// - an FRA curve declares its settlement, and a fit suits its role;
+/// - a piecewise repo curve's node sits at its loan's end date, where the library fits it.
 ///
 /// A role, an instrument or a unit the library cannot build yet is admitted, and refused
 /// when built. Returns the decoded construction, which a build uses: the build admits each
-/// definition again, since one the offline importer stored has not been through this.
+/// definition again, since an observable it reads may have changed since its commit.
 pub fn admit_curve_definition<'o>(
     definition: &CurveDefinition,
     mut observable: impl FnMut(
@@ -180,6 +181,14 @@ pub fn admit_curve_definition<'o>(
                     "a supplied curve value is the measure its curve's representation reads",
                 ));
             }
+        }
+        if matches!(observable.kind, ObservableKind::RepoRate { .. })
+            && matches!(construction.calibration, CalibrationMode::Piecewise)
+            && node.date_rule != NodeDateRule::EndDate
+        {
+            return Err(invalid(
+                "a piecewise repo curve's node sits at its loan's end date",
+            ));
         }
         if matches!(observable.kind, ObservableKind::Fra { .. })
             && construction.fra_settlement.is_none()

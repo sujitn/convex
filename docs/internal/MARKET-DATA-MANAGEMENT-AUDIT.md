@@ -596,8 +596,9 @@ bond quote names none: the bond stream keeps its bytes and its admission, and a
 - `label`, the sensitivity bucket;
 - `market_data_key`;
 - `side`: Bid, Ask or Mid;
-- `date_rule: NodeDateRule`: EndDate, LastFixing, Explicit{date}, or `ModelTime`. The
-  last places the pillar at `CurvePoint::Tenor` from a `CurveValue` observable's
+- `date_rule: NodeDateRule`: EndDate, Explicit{date}, or `ModelTime`. There is no
+  last-fixing rule: the library refuses a pillar before its instrument's end. `ModelTime`
+  places the pillar at `CurvePoint::Tenor` from a `CurveValue` observable's
   `ObservableSchedule::ModelTime { years }`, as every showcase pillar is;
 - `clash: Option<ClashPolicy { min_gap_days, drop: ThisNode | OtherNode }>`;
 - `declared_spread: Option<ExactDecimal>`;

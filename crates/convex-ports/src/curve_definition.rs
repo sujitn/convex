@@ -143,8 +143,6 @@ pub enum NodeDateRule {
     /// At the instrument's end date: from its schedule and convention, a bond's maturity,
     /// or an FX spot's settlement.
     EndDate,
-    /// At the instrument's last fixing date: an FRA's or a future's.
-    LastFixing,
     /// At an explicit date. The definition then serves only while that date is ahead.
     Explicit {
         /// The pillar date.
@@ -273,8 +271,7 @@ impl CurveDefinition {
             ));
         }
         let (least, most) = self.form.node_count();
-        if self.nodes.len() < least || self.nodes.len() + usize::from(self.origin.is_some()) > most
-        {
+        if self.nodes.len() < least || self.recipe_node_count() > most {
             return Err(invalid(match self.form {
                 CurveForm::DiscountEquivalent { .. } | CurveForm::OvernightProjection { .. } => {
                     "a curve taken whole from another holds no nodes"
@@ -325,6 +322,11 @@ impl CurveDefinition {
         Ok(())
     }
 
+    /// The nodes its recipe holds: its own, and an origin.
+    fn recipe_node_count(&self) -> usize {
+        self.nodes.len() + usize::from(self.origin.is_some())
+    }
+
     /// Check one of the curve's nodes against its observable's definition: the form reads
     /// its kind, the node takes a side it consumes, its own currency is the curve's, and
     /// the date rule fits it.
@@ -358,17 +360,11 @@ impl CurveDefinition {
         let fits = match node.date_rule {
             NodeDateRule::ModelTime => !self.form.is_repriced(),
             NodeDateRule::EndDate => self.form.is_repriced(),
-            NodeDateRule::LastFixing => matches!(
-                observable.kind,
-                ObservableKind::Fra { .. }
-                    | ObservableKind::RateFuture { .. }
-                    | ObservableKind::OisFuture { .. }
-            ),
             NodeDateRule::Explicit { .. } => true,
         };
         if !fits {
             return Err(invalid(
-                "a node's date rule fits its observable: model time for a curve value, an end date for an instrument, a last fixing for an FRA or a future",
+                "a node's date rule fits its observable: model time for a curve value, an end date for an instrument",
             ));
         }
         Ok(())
@@ -582,7 +578,7 @@ pub(crate) fn validate_curve_links(
                     if curve.depends_on.iter().any(|id| !group.curves.contains(id)) {
                         return Err(invalid("a group's curves depend only on its members"));
                     }
-                    nodes += curve.nodes.len();
+                    nodes += curve.recipe_node_count();
                 }
                 if nodes > MAX_GROUP_NODES {
                     return Err(invalid("a curve group holds at most 4,096 nodes"));

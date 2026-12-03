@@ -1166,7 +1166,7 @@ the changes that matter when you upgrade.
   the library's construction as its JSON, a `CurveForm`, an optional origin, nodes and
   `depends_on`) and `CurveGroupDefinition`, as the `curve_definition` and `curve_group`
   master kinds, read `NewestStarted`. A `NodeDefinition` names a market data key, a side,
-  a `NodeDateRule` (`end_date`, `last_fixing`, `explicit`, `model_time`), an optional
+  a `NodeDateRule` (`end_date`, `explicit`, `model_time`), an optional
   `ClashPolicy` and declared spread, a repricing tolerance on a repriced node, and whether
   it is required. A commit refuses a node key with no observable, a kind its form cannot
   read, a side or schedule its rule does not fit, an instrument in another currency, an

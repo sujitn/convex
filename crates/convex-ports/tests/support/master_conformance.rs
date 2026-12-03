@@ -2086,7 +2086,7 @@ pub async fn curve_definitions_link_to_keys_and_dependencies(
     refused(
         "wrong-rule",
         vec![define(None, end_date)],
-        "a node's date rule fits its observable: model time for a curve value, an end date for an instrument, a last fixing for an FRA or a future",
+        "a node's date rule fits its observable: model time for a curve value, an end date for an instrument",
     )
     .await;
     let mut bid = discount();
