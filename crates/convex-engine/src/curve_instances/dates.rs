@@ -5,7 +5,7 @@
 use convex_core::calendars::checked::add_business_days;
 use convex_core::calendars::Calendar;
 use convex_core::ids::Tenor;
-use convex_core::{Currency, Date};
+use convex_core::{ConvexError, ConvexResult, Currency, Date};
 use convex_curves::contracts::{FraSettlement, MoneyMarketHelper, MoneyMarketTerms};
 use convex_ports::market_data_keys::{ObservableDefinition, ObservableKind, ObservableSchedule};
 use convex_ports::reference_master::{
@@ -61,11 +61,53 @@ pub(super) fn rate_index<'a>(
     }
 }
 
-/// The native calendar a code dispatches.
-pub(super) fn native_calendar(code: BondCalendar) -> Result<Box<dyn Calendar>, CurveInstanceError> {
-    crate::pricing_router::calendar_id(code)
-        .try_to_calendar()
-        .map_err(|_| CurveInstanceError::Invalid("a calendar is one this build implements"))
+/// A pinned calendar: its native implementation, over the dates its definition covers.
+pub(super) struct PinnedCalendar {
+    native: Box<dyn Calendar>,
+    coverage_from: Date,
+    coverage_until: Date,
+}
+
+impl Calendar for PinnedCalendar {
+    fn name(&self) -> &'static str {
+        self.native.name()
+    }
+
+    fn is_business_day(&self, date: Date) -> bool {
+        self.native.is_business_day(date)
+    }
+
+    fn validate_date(&self, date: Date) -> ConvexResult<()> {
+        if date < self.coverage_from || date > self.coverage_until {
+            return Err(ConvexError::CalendarError {
+                reason: format!("the pinned calendar does not cover {date}"),
+            });
+        }
+        self.native.validate_date(date)
+    }
+}
+
+/// The calendar `pin` names, which carries `code`.
+pub(super) fn pinned_calendar(
+    pin: &ReferencePin,
+    code: BondCalendar,
+    request: InstanceRequest<'_>,
+) -> Result<PinnedCalendar, CurveInstanceError> {
+    let definition = match request.resource(&MasterKey::Calendar(pin.id.clone()), pin)? {
+        MasterDefinition::Calendar(definition) if definition.code == code => definition,
+        _ => {
+            return Err(CurveInstanceError::Invalid(
+                "a pinned calendar carries its declared code",
+            ))
+        }
+    };
+    Ok(PinnedCalendar {
+        native: crate::pricing_router::calendar_id(code)
+            .try_to_calendar()
+            .map_err(|_| CurveInstanceError::Invalid("a calendar is one this build implements"))?,
+        coverage_from: definition.coverage_from.date(),
+        coverage_until: definition.coverage_until.date(),
+    })
 }
 
 /// A rates convention's first leg, whose calendar its spot lag counts on.
@@ -79,7 +121,7 @@ pub(super) fn first_leg(
 }
 
 /// A calendar failure while taking an instrument's dates.
-pub(super) fn calendar_error(_: convex_core::ConvexError) -> CurveInstanceError {
+pub(super) fn calendar_error(_: ConvexError) -> CurveInstanceError {
     CurveInstanceError::Invalid("an instrument date falls outside its calendar")
 }
 
@@ -117,12 +159,12 @@ pub(super) fn instrument_dates(
     request: InstanceRequest<'_>,
 ) -> Result<InstrumentDates, CurveInstanceError> {
     let leg = first_leg(convention)?;
-    let calendar = native_calendar(leg.calendar_code)?;
+    let calendar = pinned_calendar(&leg.calendar, leg.calendar_code, request)?;
     let spot = || {
         add_business_days(
             request.reference_date,
             convention.spot_lag_business_days as i32,
-            calendar.as_ref(),
+            &calendar,
         )
         .map_err(calendar_error)
     };
@@ -131,14 +173,14 @@ pub(super) fn instrument_dates(
             let start = spot()?;
             InstrumentDates {
                 start,
-                end: add_tenor(start, tenor, leg, calendar.as_ref())?,
+                end: add_tenor(start, tenor, leg, &calendar)?,
             }
         }
         Some(ObservableSchedule::ForwardStart { start, tenor }) => {
-            let start = add_tenor(spot()?, start, leg, calendar.as_ref())?;
+            let start = add_tenor(spot()?, start, leg, &calendar)?;
             InstrumentDates {
                 start,
-                end: add_tenor(start, tenor, leg, calendar.as_ref())?,
+                end: add_tenor(start, tenor, leg, &calendar)?,
             }
         }
         Some(ObservableSchedule::Explicit { start, end }) => InstrumentDates {
@@ -220,7 +262,7 @@ pub(super) fn money_market_terms<'a>(
             let offset = index.conventions.fixing_offset_business_days.ok_or(
                 CurveInstanceError::Invalid("an FRA's index declares its fixing offset"),
             )?;
-            let index_calendar = native_calendar(index.calendar_code)?;
+            let index_calendar = pinned_calendar(&index.calendar, index.calendar_code, request)?;
             let settlement =
                 member
                     .construction
@@ -231,7 +273,7 @@ pub(super) fn money_market_terms<'a>(
             (
                 MoneyMarketTerms::Fra {
                     index_id: index.index_id.as_str().to_owned(),
-                    fixing_date: add_business_days(dates.start, offset, index_calendar.as_ref())
+                    fixing_date: add_business_days(dates.start, offset, &index_calendar)
                         .map_err(calendar_error)?,
                     start_date: dates.start,
                     end_date: dates.end,

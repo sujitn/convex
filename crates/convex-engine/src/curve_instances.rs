@@ -240,26 +240,15 @@ pub fn build_curve_instances(
     request: InstanceRequest<'_>,
 ) -> Result<CurveInstances, CurveInstanceError> {
     let members = build_order(request)?;
-    let fitted: BTreeSet<&CurveId> = members
-        .iter()
-        .filter(|member| member.definition().form == CurveForm::Calibrated)
-        .map(Member::curve_id)
-        .collect();
+    let fitted = fitted_curves(&members);
     let mut recipes = Vec::new();
     let mut read: BTreeMap<&CurveId, (UtcTimestamp, DataQuality)> = BTreeMap::new();
     for member in &members {
         let definition = member.definition();
-        match &definition.form {
-            CurveForm::Calibrated => continue,
-            // A calibrated discount curve's overnight projection is fitted with it.
-            CurveForm::OvernightProjection { discount } if fitted.contains(discount) => continue,
-            _ => {}
+        if fitted.contains(&definition.curve_id) {
+            continue;
         }
-        if definition
-            .depends_on
-            .iter()
-            .any(|dependency| fitted.contains(dependency))
-        {
+        if definition.depends_on.iter().any(|id| fitted.contains(id)) {
             return Err(CurveInstanceError::Unsupported {
                 kind: "native curve over a calibrated curve",
                 reason:
@@ -339,14 +328,35 @@ pub fn build_curve_instances(
     })
 }
 
-/// The curves the capture holds: the calibrated ones, and every curve connected to one by
-/// dependencies, since a stored recipe cannot read a captured curve.
-fn captured_curves<'m>(members: &'m [Member<'_>]) -> BTreeSet<&'m CurveId> {
-    let mut captured: BTreeSet<&CurveId> = members
+/// The calibrated curves.
+fn calibrated_curves<'m>(members: &'m [Member<'_>]) -> BTreeSet<&'m CurveId> {
+    members
         .iter()
         .filter(|member| member.definition().form == CurveForm::Calibrated)
         .map(Member::curve_id)
+        .collect()
+}
+
+/// The curves a fit solves: the calibrated ones, and the overnight projection fitted with
+/// each calibrated discount curve.
+fn fitted_curves<'m>(members: &'m [Member<'_>]) -> BTreeSet<&'m CurveId> {
+    let mut fitted = calibrated_curves(members);
+    let projections: Vec<&CurveId> = members
+        .iter()
+        .filter(|member| {
+            matches!(&member.definition().form,
+                CurveForm::OvernightProjection { discount } if fitted.contains(discount))
+        })
+        .map(Member::curve_id)
         .collect();
+    fitted.extend(projections);
+    fitted
+}
+
+/// The curves the capture holds: the calibrated ones, and every curve connected to one by
+/// dependencies, since a stored recipe cannot read a captured curve.
+fn captured_curves<'m>(members: &'m [Member<'_>]) -> BTreeSet<&'m CurveId> {
+    let mut captured = calibrated_curves(members);
     loop {
         let found = captured.len();
         for definition in members.iter().map(Member::definition) {

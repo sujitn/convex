@@ -119,6 +119,10 @@ schedule and its rates convention: the spot lag, adjustment, end-of-month rule, 
 and payment lags, plus the rate index's fixing offset and overnight conventions. Nothing
 is inferred from a currency or an index name.
 
+A build refuses to take a date from a pinned calendar that does not cover it. Each calendar
+in a capture also covers 400 days before the reference date and 400 days after the last
+instrument date.
+
 The terms no rates convention holds are the definition's declared `fit`, by library
 family:
 

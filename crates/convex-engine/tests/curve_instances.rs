@@ -564,13 +564,18 @@ fn a_calibrated_curve_builds_the_inputs_its_capture_replays() {
         .map(|observable| (observable.market_data_key.clone(), observable))
         .collect();
     admit_curve_definition(&definition, |key| Ok(&observables[key])).unwrap();
-    let references = BTreeMap::from([(
+    let references = [
+        (1, deposit_convention()),
+        (17, calendar("actual-calendar", BondCalendar::WeekendsOnly)),
+    ]
+    .into_iter()
+    .map(|(version, definition)| {
         (
-            MasterKey::Convention(ReferenceDataId::new("USD-DEPOSIT").unwrap()),
-            Version::new(1).unwrap(),
-        ),
-        deposit_convention(),
-    )]);
+            (definition.key(), Version::new(version).unwrap()),
+            definition,
+        )
+    })
+    .collect();
     let observations = ResolvedObservations {
         origin: ObservationOrigin::Supplied,
         values: deposit_values(),
@@ -649,6 +654,18 @@ fn effective() -> EffectiveInterval {
     }
 }
 
+fn calendar(id: &str, code: BondCalendar) -> MasterDefinition {
+    MasterDefinition::Calendar(Box::new(CalendarDefinition {
+        calendar_id: ReferenceDataId::new(id).unwrap(),
+        code,
+        rule_version: ModelId::new(SUPPORTED_BOND_CALENDAR_RULES).unwrap(),
+        coverage_from: BusinessDate::parse("1900-01-01").unwrap(),
+        coverage_until: BusinessDate::parse("2100-12-31").unwrap(),
+        effective: effective(),
+        provenance: provenance(),
+    }))
+}
+
 fn leg(
     rate: LegRate,
     frequency: convex_core::types::Frequency,
@@ -681,6 +698,10 @@ impl Rates {
         let mut put = |key: MasterKey, definition: MasterDefinition| {
             references.insert((key, Version::new(1).unwrap()), definition);
         };
+        put(
+            MasterKey::Calendar(ReferenceDataId::new("USNY").unwrap()),
+            calendar("USNY", BondCalendar::Sifma),
+        );
         for (id, kind, conventions) in [
             (
                 "USD.SOFR",
@@ -1302,24 +1323,28 @@ fn what_the_library_cannot_build_is_refused_with_its_reason() {
     assert_eq!(unsupported(built), "inflation curve");
 
     // A native curve over a calibrated one: the calibrated curve exists only in its capture.
+    // So does the overnight projection fitted with it.
     let mut group = usd_group();
-    group.truncate(1);
-    let mut view = rate_curve(
-        "D.VIEW",
-        json!({"kind": "Discount", "collateral_currency": "USD"}),
-        CurveForm::DiscountEquivalent {
-            base: CurveId::new("D.OIS").unwrap(),
-        },
-        None,
-        vec![],
-        &["D.OIS"],
-    );
-    view.construction["representation"] = json!("DiscountFactors");
-    group.push(view);
-    assert_eq!(
-        unsupported(build_group(&rates, group)),
-        "native curve over a calibrated curve"
-    );
+    group.truncate(2);
+    for base in ["D.OIS", "P.SOFR"] {
+        let mut view = rate_curve(
+            "D.VIEW",
+            json!({"kind": "Discount", "collateral_currency": "USD"}),
+            CurveForm::DiscountEquivalent {
+                base: CurveId::new(base).unwrap(),
+            },
+            None,
+            vec![],
+            &[base],
+        );
+        view.construction["representation"] = json!("DiscountFactors");
+        let curves = group.iter().cloned().chain([view]).collect();
+        assert_eq!(
+            unsupported(build_group(&rates, curves)),
+            "native curve over a calibrated curve",
+            "{base}"
+        );
+    }
 }
 
 /// The replay fixture's dated values as linear supplied nodes.
@@ -2013,6 +2038,67 @@ fn a_build_refuses_a_pinned_index_in_another_currency() {
     }
 }
 
+/// A build takes no date from a pinned calendar that the calendar does not cover.
+#[test]
+fn a_build_refuses_dates_its_pinned_calendar_does_not_cover() {
+    const INSTRUMENT: &str = "an instrument date falls outside its calendar";
+    const CAPTURE: &str = "a capture's calendars cover its dates and 400 days either side";
+    let mut group = usd_group();
+    group.truncate(2);
+    // The instruments start on 2026-10-09.
+    for (from, until, curves, refused) in [
+        ("2026-10-09", "2100-12-31", group.clone(), INSTRUMENT),
+        ("2026-10-08", "2100-12-31", group.clone(), CAPTURE),
+        ("1900-01-01", "2026-12-31", group, INSTRUMENT),
+        (
+            "1900-01-01",
+            "2026-12-31",
+            vec![money_market_curve()],
+            INSTRUMENT,
+        ),
+    ] {
+        let mut rates = Rates::new();
+        cover(&mut rates, "USNY", from, until);
+        assert_eq!(
+            invalid(build_group(&rates, curves)),
+            refused,
+            "{from} to {until}"
+        );
+    }
+
+    // An FRA fixes on its index's own calendar.
+    let mut rates = Rates::new();
+    rates.references.insert(
+        (
+            MasterKey::Calendar(ReferenceDataId::new("FIXING").unwrap()),
+            Version::new(1).unwrap(),
+        ),
+        calendar("FIXING", BondCalendar::Sifma),
+    );
+    let key = MasterKey::RateIndex(ReferenceDataId::new("USD.TERM3M").unwrap());
+    let index = rates.references.get_mut(&(key, Version::new(1).unwrap()));
+    let Some(MasterDefinition::RateIndex(index)) = index else {
+        panic!("no rate index");
+    };
+    index.calendar = pin("FIXING");
+    cover(&mut rates, "FIXING", "2027-06-30", "2100-12-31");
+    assert_eq!(
+        invalid(build_group(&rates, vec![money_market_curve()])),
+        INSTRUMENT
+    );
+}
+
+/// Give a supplied calendar other coverage.
+fn cover(rates: &mut Rates, id: &str, from: &str, until: &str) {
+    let key = MasterKey::Calendar(ReferenceDataId::new(id).unwrap());
+    let held = rates.references.get_mut(&(key, Version::new(1).unwrap()));
+    let Some(MasterDefinition::Calendar(held)) = held else {
+        panic!("no calendar {id}");
+    };
+    held.coverage_from = BusinessDate::parse(from).unwrap();
+    held.coverage_until = BusinessDate::parse(until).unwrap();
+}
+
 /// An optional node whose side has no value is left out, whatever the quality of the sides
 /// the observation does have.
 #[test]
@@ -2074,18 +2160,6 @@ async fn a_retried_definition_returns_its_receipt_after_its_observable_changes()
         expected_version: None,
         definition: definition.clone(),
     }));
-    resources.push(MasterChange {
-        expected_version: None,
-        definition: MasterDefinition::Calendar(Box::new(CalendarDefinition {
-            calendar_id: ReferenceDataId::new("USNY").unwrap(),
-            code: BondCalendar::Sifma,
-            rule_version: ModelId::new(SUPPORTED_BOND_CALENDAR_RULES).unwrap(),
-            coverage_from: BusinessDate::parse("1900-01-01").unwrap(),
-            coverage_until: BusinessDate::parse("2100-12-31").unwrap(),
-            effective: effective(),
-            provenance: provenance(),
-        })),
-    });
     let keys = command("keys", resources);
     repository.commit(&keys, at).await.unwrap();
     convex_engine::admit_reference_command(&define, &repository)

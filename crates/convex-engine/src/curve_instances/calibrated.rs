@@ -27,7 +27,7 @@ use convex::rates::{
     FloatingProfiles, LegCalendarPins, LegTerms, OvernightLegTerms, SwapSide, SwapTerms,
     TermLegTerms, TermRatePeriod, TermResetTerms,
 };
-use convex_core::calendars::BusinessDayConvention;
+use convex_core::calendars::{BusinessDayConvention, Calendar};
 use convex_core::cashflows::{
     CashRounding, DateOffset, DateRules, DatedValue, NegativeCouponPolicy, OvernightConvention,
     PaymentDateEntitlement, ScheduleSpec, StubType,
@@ -289,7 +289,11 @@ impl Calendars {
     }
 
     /// The library's holiday table for each pin, over the capture's dates.
-    fn tables(&self, reference_date: Date) -> Result<Vec<CalendarInput>, CurveInstanceError> {
+    fn tables(
+        &self,
+        request: InstanceRequest<'_>,
+    ) -> Result<Vec<CalendarInput>, CurveInstanceError> {
+        let reference_date = request.reference_date;
         let end = self
             .last
             .unwrap_or(reference_date)
@@ -298,12 +302,17 @@ impl Calendars {
         self.codes
             .iter()
             .map(|((id, version), code)| {
-                let calendar = dates::native_calendar(*code)?;
-                let pin = convex::rates::ReferencePin {
+                let pin = ReferencePin {
                     id: id.clone(),
                     version: *version,
                 };
-                crate::optional_valuation::holiday_table(calendar.as_ref(), pin, start, end)
+                let calendar = dates::pinned_calendar(&pin, *code, request)?;
+                if calendar.validate_date(start).is_err() || calendar.validate_date(end).is_err() {
+                    return Err(CurveInstanceError::Invalid(
+                        "a capture's calendars cover its dates and 400 days either side",
+                    ));
+                }
+                crate::optional_valuation::holiday_table(&calendar, rates_pin(&pin), start, end)
                     .map_err(|_| {
                         CurveInstanceError::Invalid("a calendar's weekends are Saturday and Sunday")
                     })
@@ -398,7 +407,7 @@ pub(super) fn build(
         CurveInstanceError::Invalid("a calibrated curve reads a value"),
     )?;
     let known_at = request.stamp.recorded_at;
-    let tables = calendars.tables(request.reference_date)?;
+    let tables = calendars.tables(request)?;
     let context = history.map(|history| CashflowContext {
         fixings: FixingContext {
             valuation_date: request.reference_date,
@@ -772,8 +781,8 @@ fn rate_recipe(
                     }
                 };
                 let instrument = setup.instrument;
-                let last = last_payment(fixed, floating, instrument)?;
-                let fixed = leg_terms(fixed, instrument, setup.swaps, calendars)?;
+                let last = last_payment(fixed, floating, instrument, request)?;
+                let fixed = leg_terms(fixed, instrument, setup.swaps, calendars, request)?;
                 calendars.reach(last);
                 let swap = SwapTerms {
                     schema_version: 1,
@@ -844,7 +853,7 @@ fn rate_recipe(
                 };
                 let pay_leg = leg(pay, BasisQuotedLeg::Pay)?;
                 let receive_leg = leg(receive, BasisQuotedLeg::Receive)?;
-                let last = last_payment(pay, receive, instrument)?;
+                let last = last_payment(pay, receive, instrument, request)?;
                 calendars.reach(last);
                 let basis = BasisSwapTerms {
                     schema_version: 1,
@@ -946,11 +955,12 @@ fn last_payment(
     one: &LegConvention,
     other: &LegConvention,
     instrument: dates::InstrumentDates,
+    request: InstanceRequest<'_>,
 ) -> Result<Date, CurveInstanceError> {
     let paid = |leg: &LegConvention| {
-        let calendar = dates::native_calendar(leg.calendar_code)?;
+        let calendar = dates::pinned_calendar(&leg.calendar, leg.calendar_code, request)?;
         date_rules(leg)
-            .payment_date(instrument.end, calendar.as_ref())
+            .payment_date(instrument.end, &calendar)
             .map_err(|error| CurveInstanceError::Swap(error.into()))
     };
     Ok(paid(one)?.max(paid(other)?))
@@ -980,10 +990,11 @@ fn leg_terms(
     instrument: dates::InstrumentDates,
     swaps: &SwapHelperTerms,
     calendars: &mut Calendars,
+    request: InstanceRequest<'_>,
 ) -> Result<LegTerms, CurveInstanceError> {
     calendars.note(&leg.calendar, leg.calendar_code)?;
     let pin = rates_pin(&leg.calendar);
-    let calendar = dates::native_calendar(leg.calendar_code)?;
+    let calendar = dates::pinned_calendar(&leg.calendar, leg.calendar_code, request)?;
     let adjusted = |date| {
         calendar
             .adjust(date, leg.business_day_convention)
@@ -1033,7 +1044,7 @@ fn floating_terms(
     };
     let index = dates::rate_index(rate_index, request)?;
     calendars.observe(index)?;
-    let terms = leg_terms(leg, instrument, swaps, calendars)?;
+    let terms = leg_terms(leg, instrument, swaps, calendars, request)?;
     let profiles = FloatingProfiles {
         spreads: profile(&terms, spread),
         gearings: profile(&terms, Decimal::ONE),
