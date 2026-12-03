@@ -10,11 +10,11 @@ use convex_curves::contracts::{FraSettlement, MarketQuote, MoneyMarketHelper, Mo
 use convex_ports::curve_definition::NodeDefinition;
 use convex_ports::market_data_keys::{ObservableDefinition, ObservableKind, ObservableSchedule};
 use convex_ports::reference_master::{
-    ConventionSettings, LegConvention, LegRate, MasterDefinition, MasterKey, RateIndexDefinition,
-    RatesConvention, ReferencePin,
+    BondCalendar, ConventionSettings, LegConvention, LegRate, MasterDefinition, MasterKey,
+    RateIndexDefinition, RatesConvention, ReferencePin,
 };
 
-use super::{binary64, CurveInstanceError, InstanceRequest};
+use super::{tolerance, CurveInstanceError, InstanceRequest};
 
 /// A rates instrument's start and end.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -62,21 +62,25 @@ pub(super) fn rate_index<'a>(
     }
 }
 
-/// The native calendar a leg's code dispatches.
-pub(super) fn leg_calendar(leg: &LegConvention) -> Result<Box<dyn Calendar>, CurveInstanceError> {
-    crate::pricing_router::calendar_id(leg.calendar_code)
+/// The native calendar a code dispatches.
+pub(super) fn native_calendar(code: BondCalendar) -> Result<Box<dyn Calendar>, CurveInstanceError> {
+    crate::pricing_router::calendar_id(code)
         .try_to_calendar()
-        .map_err(|_| CurveInstanceError::Invalid("a leg's calendar is one this build implements"))
+        .map_err(|_| CurveInstanceError::Invalid("a calendar is one this build implements"))
 }
 
-fn first_leg(convention: &RatesConvention) -> Result<&LegConvention, CurveInstanceError> {
+/// A rates convention's first leg, whose calendar its spot lag counts on.
+pub(super) fn first_leg(
+    convention: &RatesConvention,
+) -> Result<&LegConvention, CurveInstanceError> {
     convention
         .legs
         .first()
         .ok_or(CurveInstanceError::Invalid("a rates convention has a leg"))
 }
 
-fn calendar_error(_: convex_core::ConvexError) -> CurveInstanceError {
+/// A calendar failure while taking an instrument's dates.
+pub(super) fn calendar_error(_: convex_core::ConvexError) -> CurveInstanceError {
     CurveInstanceError::Invalid("an instrument date falls outside its calendar")
 }
 
@@ -114,7 +118,7 @@ pub(super) fn instrument_dates(
     request: InstanceRequest<'_>,
 ) -> Result<InstrumentDates, CurveInstanceError> {
     let leg = first_leg(convention)?;
-    let calendar = leg_calendar(leg)?;
+    let calendar = native_calendar(leg.calendar_code)?;
     let spot = || {
         add_business_days(
             request.reference_date,
@@ -164,21 +168,34 @@ pub(super) fn instrument_dates(
     Ok(dates)
 }
 
-/// A deposit's or an FRA's dated terms, with the calendar its dates were taken on.
-pub(super) fn money_market_terms(
+/// A deposit or an FRA: its dated terms, the leg they follow and an FRA's index.
+pub(super) struct MoneyMarketInstrument<'a> {
+    /// The dated terms.
+    pub terms: MoneyMarketTerms,
+    /// The convention's one leg.
+    pub leg: &'a LegConvention,
+    /// An FRA's rate index.
+    pub index: Option<&'a RateIndexDefinition>,
+}
+
+/// A deposit's or an FRA's dated terms, from its convention and schedule.
+pub(super) fn money_market_terms<'a>(
     observable: &ObservableDefinition,
-    request: InstanceRequest<'_>,
+    request: InstanceRequest<'a>,
     fra_settlement: Option<FraSettlement>,
-) -> Result<(MoneyMarketTerms, ReferencePin), CurveInstanceError> {
+) -> Result<MoneyMarketInstrument<'a>, CurveInstanceError> {
     let convention = convention(observable, request)?;
     let leg = first_leg(convention)?;
     let dates = instrument_dates(observable, convention, request)?;
-    let terms = match &observable.kind {
-        ObservableKind::Deposit { .. } => MoneyMarketTerms::Deposit {
-            start_date: dates.start,
-            maturity_date: dates.end,
-            day_count: leg.day_count,
-        },
+    let (terms, index) = match &observable.kind {
+        ObservableKind::Deposit { .. } => (
+            MoneyMarketTerms::Deposit {
+                start_date: dates.start,
+                maturity_date: dates.end,
+                day_count: leg.day_count,
+            },
+            None,
+        ),
         ObservableKind::Fra { .. } => {
             let LegRate::Floating { rate_index: pin } = &leg.rate else {
                 return Err(CurveInstanceError::Invalid(
@@ -189,27 +206,26 @@ pub(super) fn money_market_terms(
             let offset = index.conventions.fixing_offset_business_days.ok_or(
                 CurveInstanceError::Invalid("an FRA's index declares its fixing offset"),
             )?;
-            let index_calendar = crate::pricing_router::calendar_id(index.calendar_code)
-                .try_to_calendar()
-                .map_err(|_| {
-                    CurveInstanceError::Invalid("an index's calendar is one this build implements")
-                })?;
+            let index_calendar = native_calendar(index.calendar_code)?;
             let settlement = fra_settlement.ok_or(CurveInstanceError::Invalid(
                 "a curve with an FRA node declares the FRA settlement",
             ))?;
-            MoneyMarketTerms::Fra {
-                index_id: index.index_id.as_str().to_owned(),
-                fixing_date: add_business_days(dates.start, offset, index_calendar.as_ref())
-                    .map_err(calendar_error)?,
-                start_date: dates.start,
-                end_date: dates.end,
-                settlement_date: match settlement {
-                    FraSettlement::AtStart => dates.start,
-                    FraSettlement::AtEnd => dates.end,
+            (
+                MoneyMarketTerms::Fra {
+                    index_id: index.index_id.as_str().to_owned(),
+                    fixing_date: add_business_days(dates.start, offset, index_calendar.as_ref())
+                        .map_err(calendar_error)?,
+                    start_date: dates.start,
+                    end_date: dates.end,
+                    settlement_date: match settlement {
+                        FraSettlement::AtStart => dates.start,
+                        FraSettlement::AtEnd => dates.end,
+                    },
+                    settlement,
+                    day_count: leg.day_count,
                 },
-                settlement,
-                day_count: leg.day_count,
-            }
+                Some(index),
+            )
         }
         _ => {
             return Err(CurveInstanceError::Invalid(
@@ -217,7 +233,7 @@ pub(super) fn money_market_terms(
             ))
         }
     };
-    Ok((terms, leg.calendar.clone()))
+    Ok(MoneyMarketInstrument { terms, leg, index })
 }
 
 /// A money market node's helper: its dated terms, its value and its tolerance.
@@ -228,13 +244,10 @@ pub(super) fn money_market_helper(
     request: InstanceRequest<'_>,
     fra_settlement: Option<FraSettlement>,
 ) -> Result<MoneyMarketHelper, CurveInstanceError> {
-    let (terms, _) = money_market_terms(observable, request, fra_settlement)?;
     Ok(MoneyMarketHelper {
         id: node.label.as_str().to_owned(),
-        terms,
+        terms: money_market_terms(observable, request, fra_settlement)?.terms,
         quote,
-        tolerance: binary64(node.tolerance.ok_or(CurveInstanceError::Invalid(
-            "a repriced node declares its tolerance",
-        ))?)?,
+        tolerance: tolerance(node)?,
     })
 }

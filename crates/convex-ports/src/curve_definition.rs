@@ -251,10 +251,11 @@ impl CurveDefinition {
         if !self.construction.is_object() {
             return Err(invalid("a curve's construction is a JSON object"));
         }
-        let depth_ok = json_depth(&self.construction) <= MAX_CONSTRUCTION_DEPTH;
-        let bytes = serde_json::to_vec(&self.construction)
-            .map_err(|_| invalid("a curve's construction is a JSON object"))?;
-        if !depth_ok || bytes.len() > MAX_CONSTRUCTION_BYTES {
+        // The size is counted as it is written, and writing stops past the bound.
+        let mut size = BoundedSize(0);
+        let within = json_depth(&self.construction) <= MAX_CONSTRUCTION_DEPTH
+            && serde_json::to_writer(&mut size, &self.construction).is_ok();
+        if !within {
             return Err(invalid(
                 "a curve's construction is at most 64 KiB and 16 levels deep",
             ));
@@ -408,6 +409,23 @@ impl CurveGroupDefinition {
     }
 }
 
+/// A writer that counts bytes and refuses any past the construction bound.
+struct BoundedSize(usize);
+
+impl std::io::Write for BoundedSize {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0 += bytes.len();
+        if self.0 > MAX_CONSTRUCTION_BYTES {
+            return Err(std::io::ErrorKind::FileTooLarge.into());
+        }
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
 fn json_depth(value: &serde_json::Value) -> usize {
     let mut deepest = 0;
     let mut pending = vec![(value, 1)];
@@ -441,7 +459,8 @@ fn invalid(reason: &'static str) -> ReferenceError {
 /// - each group's curves exist, depend only on members, and hold at most 4,096 nodes.
 ///
 /// A key's kind and schedule never change between versions, so its first version
-/// answers for all of them.
+/// answers for all of them. Each observable and each current definition is read once a
+/// commit.
 pub(crate) fn validate_curve_links(
     commit: &crate::reference_repository::ReferenceCommit,
     resource: &mut impl FnMut(
@@ -454,47 +473,60 @@ pub(crate) fn validate_curve_links(
         -> Result<Option<crate::reference_master::MasterRecord>, ReferenceError>,
 ) -> Result<(), ReferenceError> {
     use crate::reference_master::{MasterDefinition, MasterKey};
-    let mut definition_now = |id: &CurveId| -> Result<Option<CurveDefinition>, ReferenceError> {
-        let key = MasterKey::CurveDefinition(id.clone());
-        let record = match commit
-            .master_records
-            .iter()
-            .find(|record| record.definition.key() == key)
-        {
-            Some(record) => Some(record.clone()),
-            None => current(&key)?,
-        };
-        Ok(match record.map(|record| record.definition) {
-            Some(MasterDefinition::CurveDefinition(definition)) => Some(*definition),
+    if !commit.master_records.iter().any(|record| {
+        matches!(
+            record.definition,
+            MasterDefinition::CurveDefinition(_) | MasterDefinition::CurveGroup(_)
+        )
+    }) {
+        return Ok(());
+    }
+    let first = convex_core::contracts::Version::new(1).map_err(|_| invalid("invalid version"))?;
+    // A curve's current dependencies and node count: this commit's version, else the
+    // stored current one.
+    let mut graph: std::collections::BTreeMap<CurveId, Option<(Vec<CurveId>, usize)>> = commit
+        .master_records
+        .iter()
+        .filter_map(|record| match &record.definition {
+            MasterDefinition::CurveDefinition(definition) => Some((
+                definition.curve_id.clone(),
+                Some((definition.depends_on.clone(), definition.nodes.len())),
+            )),
             _ => None,
         })
-    };
+        .collect();
+    let mut definition_now =
+        |id: &CurveId| -> Result<Option<(Vec<CurveId>, usize)>, ReferenceError> {
+            if let Some(known) = graph.get(id) {
+                return Ok(known.clone());
+            }
+            let known = match current(&MasterKey::CurveDefinition(id.clone()))?
+                .map(|record| record.definition)
+            {
+                Some(MasterDefinition::CurveDefinition(definition)) => {
+                    Some((definition.depends_on, definition.nodes.len()))
+                }
+                _ => None,
+            };
+            graph.insert(id.clone(), known.clone());
+            Ok(known)
+        };
+    let mut observables: std::collections::BTreeMap<MarketDataKey, ObservableDefinition> =
+        std::collections::BTreeMap::new();
     for record in &commit.master_records {
         match &record.definition {
             MasterDefinition::CurveDefinition(definition) => {
                 for node in &definition.nodes {
-                    let key = MasterKey::Observable(node.market_data_key.clone());
-                    let observable = match commit
-                        .master_records
-                        .iter()
-                        .find(|record| record.definition.key() == key)
-                    {
-                        Some(record) => record.definition.clone(),
-                        None => {
-                            let first = convex_core::contracts::Version::new(1)
-                                .map_err(|_| invalid("invalid version"))?;
+                    if !observables.contains_key(&node.market_data_key) {
+                        let key = MasterKey::Observable(node.market_data_key.clone());
+                        let MasterDefinition::Observable(observable) =
                             resource(&key, first)?.definition
-                        }
-                    };
-                    let MasterDefinition::Observable(observable) = observable else {
-                        return Err(invalid("a node names an observable"));
-                    };
-                    node.check_observable(&definition.form, &observable)?;
-                }
-                for dependency in &definition.depends_on {
-                    if definition_now(dependency)?.is_none() {
-                        return Err(invalid("a curve depends on defined curves"));
+                        else {
+                            return Err(invalid("a node names an observable"));
+                        };
+                        observables.insert(node.market_data_key.clone(), *observable);
                     }
+                    node.check_observable(&definition.form, &observables[&node.market_data_key])?;
                 }
                 // Follow current definitions from this curve; a dependency chain longer
                 // than a group, or one that returns to the curve, is refused.
@@ -510,25 +542,25 @@ pub(crate) fn validate_curve_links(
                     if reached.len() >= MAX_GROUP_CURVES {
                         return Err(invalid("a curve's dependencies fit within one group"));
                     }
-                    if let Some(dependency) = definition_now(&id)? {
-                        pending.extend(dependency.depends_on);
-                    }
+                    let Some((depends_on, _)) = definition_now(&id)? else {
+                        return Err(invalid("a curve depends on defined curves"));
+                    };
+                    pending.extend(depends_on);
                 }
             }
             MasterDefinition::CurveGroup(group) => {
                 let members: BTreeSet<_> = group.curves.iter().collect();
                 let mut nodes = 0;
                 for id in &group.curves {
-                    let definition =
+                    let (depends_on, count) =
                         definition_now(id)?.ok_or(invalid("a curve group holds defined curves"))?;
-                    if definition
-                        .depends_on
+                    if depends_on
                         .iter()
                         .any(|dependency| !members.contains(dependency))
                     {
                         return Err(invalid("a group's curves depend only on its members"));
                     }
-                    nodes += definition.nodes.len();
+                    nodes += count;
                 }
                 if nodes > MAX_GROUP_NODES {
                     return Err(invalid("a curve group holds at most 4,096 nodes"));

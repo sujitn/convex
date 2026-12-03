@@ -623,6 +623,19 @@ fn resources_bounded(value: &serde_json::Value, book: bool) -> Result<Vec<Resour
         result.push(resource);
         Ok(())
     }
+    /// A named identity: a valid id, never the wildcard.
+    fn put_named(
+        result: &mut Vec<Resource>,
+        seen: &mut BTreeSet<(ResourceKind, String)>,
+        kind: ResourceKind,
+        id: &str,
+        book: bool,
+    ) -> Result<(), AccessError> {
+        if !super::policy::valid_id(id) || id == "*" {
+            return Err(AccessError::InvalidRequest);
+        }
+        put(result, seen, Resource::new(kind, id), book)
+    }
     let maximum = if book { 1_048_576 } else { 65536 };
     let mut seen = BTreeSet::new();
     let mut frontier = vec![value];
@@ -643,9 +656,6 @@ fn resources_bounded(value: &serde_json::Value, book: bool) -> Result<Vec<Resour
                         .and_then(|v| v.get("calculations"))
                         .is_some_and(|v| v.is_object())
                 {
-                    if !book && result.len() > 1020 {
-                        return Err(AccessError::InvalidRequest);
-                    }
                     for resource in [
                         Resource::new(ResourceKind::Instrument, "*"),
                         Resource::new(ResourceKind::Curve, "*"),
@@ -666,13 +676,7 @@ fn resources_bounded(value: &serde_json::Value, book: bool) -> Result<Vec<Resour
                         _ => None,
                     };
                     if let Some(kind) = kind {
-                        if (!book && result.len() >= 1024)
-                            || !super::policy::valid_id(id)
-                            || id == "*"
-                        {
-                            return Err(AccessError::InvalidRequest);
-                        }
-                        put(&mut result, &mut seen, Resource::new(kind, id), book)?;
+                        put_named(&mut result, &mut seen, kind, id, book)?;
                     }
                 }
                 for (key, value) in map {
@@ -697,23 +701,11 @@ fn resources_bounded(value: &serde_json::Value, book: bool) -> Result<Vec<Resour
                         let ids = value.as_array().ok_or(AccessError::InvalidRequest)?;
                         for value in ids {
                             let id = value.as_str().ok_or(AccessError::InvalidRequest)?;
-                            if (!book && result.len() >= 1024)
-                                || !super::policy::valid_id(id)
-                                || id == "*"
-                            {
-                                return Err(AccessError::InvalidRequest);
-                            }
-                            put(&mut result, &mut seen, Resource::new(kind, id), book)?;
+                            put_named(&mut result, &mut seen, kind, id, book)?;
                         }
                     }
                     if let (Some(kind), Some(id)) = (kind, value.as_str()) {
-                        if (!book && result.len() >= 1024)
-                            || !super::policy::valid_id(id)
-                            || id == "*"
-                        {
-                            return Err(AccessError::InvalidRequest);
-                        }
-                        put(&mut result, &mut seen, Resource::new(kind, id), book)?;
+                        put_named(&mut result, &mut seen, kind, id, book)?;
                     }
                     frontier.push(value);
                 }

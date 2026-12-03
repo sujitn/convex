@@ -99,10 +99,10 @@ fn a_definition_keeps_its_wire_form() {
         VersionSelection::NewestStarted
     );
     // An unknown field or form is refused, never defaulted.
-    let mut unknown = serde_json::to_value(&discount_curve()).unwrap();
+    let mut unknown = serde_json::to_value(discount_curve()).unwrap();
     unknown["nodes"][0]["weight"] = json!(1);
     assert!(serde_json::from_value::<CurveDefinition>(unknown).is_err());
-    let mut form = serde_json::to_value(&discount_curve()).unwrap();
+    let mut form = serde_json::to_value(discount_curve()).unwrap();
     form["form"] = json!({"kind": "parametric"});
     assert!(serde_json::from_value::<CurveDefinition>(form).is_err());
 }

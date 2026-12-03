@@ -162,10 +162,7 @@ fn take(recipe: &Value) -> Taken {
             qualifier: None,
             unit,
             sides: SuppliedSides::Mid,
-            effective: EffectiveInterval {
-                from: time("2000-01-01T00:00:00Z"),
-                until: None,
-            },
+            effective: effective(),
             provenance: provenance(),
         };
         observable.validate().unwrap();
@@ -218,7 +215,7 @@ fn take(recipe: &Value) -> Taken {
         provenance: provenance(),
     };
     definition.validate().unwrap();
-    admit_curve_definition(&definition, |key| Ok(observables[key].clone())).unwrap();
+    admit_curve_definition(&definition, |key| Ok(&observables[key])).unwrap();
     Taken {
         definition,
         observables,
@@ -471,10 +468,7 @@ fn deposit(years: u32) -> ObservableDefinition {
         qualifier: None,
         unit: PortsUnit::DecimalRate,
         sides: SuppliedSides::Mid,
-        effective: EffectiveInterval {
-            from: time("2000-01-01T00:00:00Z"),
-            until: None,
-        },
+        effective: effective(),
         provenance: provenance(),
     }
 }
@@ -501,10 +495,7 @@ fn deposit_convention() -> MasterDefinition {
                 stub: BondStub::None,
             }],
         }),
-        effective: EffectiveInterval {
-            from: time("2000-01-01T00:00:00Z"),
-            until: None,
-        },
+        effective: effective(),
         provenance: provenance(),
     }))
 }
@@ -532,15 +523,12 @@ fn deposit_curve() -> CurveDefinition {
                 "bootstrap": {"lower_zero": -0.08, "upper_zero": 0.15, "max_iterations": 100},
                 "overlap_policy": "Reject",
                 "history": {"unpublished": "Forecast", "final_only": true, "on_payment": "Include"},
-                "controls": {"jacobian_step": 1e-6, "minimum_singular_ratio": 1e-10, "svd_iterations": 1000}}}),
+                "controls": controls()}}),
         form: CurveForm::Calibrated,
         origin: None,
         nodes: vec![node("deposit.1", 1), node("deposit.2", 2)],
         depends_on: vec![],
-        effective: EffectiveInterval {
-            from: time("2000-01-01T00:00:00Z"),
-            until: None,
-        },
+        effective: effective(),
         provenance: provenance(),
     }
 }
@@ -574,7 +562,7 @@ fn a_calibrated_curve_builds_the_inputs_its_capture_replays() {
         .into_iter()
         .map(|observable| (observable.market_data_key.clone(), observable))
         .collect();
-    admit_curve_definition(&definition, |key| Ok(observables[key].clone())).unwrap();
+    admit_curve_definition(&definition, |key| Ok(&observables[key])).unwrap();
     let references = BTreeMap::from([(
         (
             MasterKey::Convention(ReferenceDataId::new("USD-DEPOSIT").unwrap()),
@@ -638,6 +626,11 @@ struct Rates {
     references: BTreeMap<(MasterKey, Version), MasterDefinition>,
     observables: BTreeMap<MarketDataKey, ObservableDefinition>,
     values: BTreeMap<MarketDataKey, ResolvedObservation>,
+}
+
+/// The fits' shared numerical controls.
+fn controls() -> Value {
+    json!({"jacobian_step": 1e-6, "minimum_singular_ratio": 1e-10, "svd_iterations": 1000})
 }
 
 fn pin(id: &str) -> ReferencePin {
@@ -926,7 +919,7 @@ fn calibrated_node(key: &str, label: &str) -> NodeDefinition {
     }
 }
 
-fn rate_fit(overnight: Option<&str>) -> Value {
+fn rate_fit() -> Value {
     let resets: Vec<Value> = [("USD.TERM3M", 3), ("USD.TERM6M", 6)]
         .into_iter()
         .map(|(index, months)| {
@@ -939,14 +932,13 @@ fn rate_fit(overnight: Option<&str>) -> Value {
     json!({"family": "rates",
         "bootstrap": {"lower_zero": -0.08, "upper_zero": 0.15, "max_iterations": 100},
         "overlap_policy": "Reject",
-        "overnight_projection": overnight,
         "swaps": {"notional": "1000000", "side": "PayFixed", "rounding": "Unrounded",
             "negative_coupons": "Allow",
             "fixing_policy": {"unpublished": "Forecast", "final_only": true},
             "collateral_agreement": {"id": "CSA-USD", "version": 1},
             "term_resets": resets},
         "history": {"unpublished": "Forecast", "final_only": true, "on_payment": "Include"},
-        "controls": {"jacobian_step": 1e-6, "minimum_singular_ratio": 1e-10, "svd_iterations": 1000}})
+        "controls": controls()})
 }
 
 fn rate_curve(
@@ -987,7 +979,7 @@ fn usd_group() -> Vec<CurveDefinition> {
             "D.OIS",
             json!({"kind": "Discount", "collateral_currency": "USD"}),
             CurveForm::Calibrated,
-            Some(rate_fit(Some("P.SOFR"))),
+            Some(rate_fit()),
             vec![
                 calibrated_node("ois:USD.SOFR:1Y", "1Y"),
                 calibrated_node("ois:USD.SOFR:2Y", "2Y"),
@@ -1009,7 +1001,7 @@ fn usd_group() -> Vec<CurveDefinition> {
             "P.3M",
             json!({"kind": "Projection", "index_id": "USD.TERM3M"}),
             CurveForm::Calibrated,
-            Some(rate_fit(None)),
+            Some(rate_fit()),
             vec![
                 calibrated_node("deposit:USD.TERM3M:3M", "3M"),
                 calibrated_node("fra:USD.TERM3M:3M3M", "3Mx6M"),
@@ -1022,7 +1014,7 @@ fn usd_group() -> Vec<CurveDefinition> {
             "P.6M",
             json!({"kind": "Projection", "index_id": "USD.TERM6M"}),
             CurveForm::Calibrated,
-            Some(rate_fit(None)),
+            Some(rate_fit()),
             vec![
                 calibrated_node("deposit:USD.TERM6M:6M", "6M"),
                 calibrated_node("tenor_basis:USD.TERM3M/USD.TERM6M:2Y", "2Y"),
@@ -1040,7 +1032,7 @@ fn a_multi_curve_rates_group_calibrates_from_its_definitions() {
         .into_iter()
         .map(|definition| {
             definition.validate().unwrap();
-            admit_curve_definition(&definition, |key| Ok(rates.observables[key].clone())).unwrap();
+            admit_curve_definition(&definition, |key| Ok(&rates.observables[key])).unwrap();
             DefinitionVersion {
                 version: Version::new(1).unwrap(),
                 definition,
@@ -1219,8 +1211,8 @@ fn a_repo_curve_calibrates_from_repo_rates() {
     repo.construction["fit"] = json!({"family": "cash",
         "bootstrap": {"lower_parameter": -0.05, "upper_parameter": 0.15, "max_iterations": 100},
         "overlap": "Reject",
-        "controls": {"jacobian_step": 1e-6, "minimum_singular_ratio": 1e-10, "svd_iterations": 1000}});
-    admit_curve_definition(&repo, |key| Ok(rates.observables[key].clone())).unwrap();
+        "controls": controls()});
+    admit_curve_definition(&repo, |key| Ok(&rates.observables[key])).unwrap();
     let capture = build_group(&rates, vec![repo])
         .unwrap()
         .calibration
@@ -1250,10 +1242,7 @@ fn what_the_library_cannot_build_is_refused_with_its_reason() {
     // A curve value curve whose role the library cannot name yet.
     let mut inflation = take(&support::recipe());
     inflation.definition.construction["role"] = json!({"kind": "Inflation", "index_id": "US.CPI"});
-    admit_curve_definition(&inflation.definition, |key| {
-        Ok(inflation.observables[key].clone())
-    })
-    .unwrap();
+    admit_curve_definition(&inflation.definition, |key| Ok(&inflation.observables[key])).unwrap();
     let observations = ResolvedObservations {
         origin: ObservationOrigin::Supplied,
         values: inflation.values.clone(),
@@ -1285,7 +1274,7 @@ fn what_the_library_cannot_build_is_refused_with_its_reason() {
     credit.construction["calibration"] = json!("Piecewise");
     credit.construction["fit"] = json!({"family": "credit",
         "bootstrap": {"lower_hazard": 0.0, "upper_hazard": 1.0, "max_iterations": 100},
-        "controls": {"jacobian_step": 1e-6, "minimum_singular_ratio": 1e-10, "svd_iterations": 1000}});
+        "controls": controls()});
     assert_eq!(unsupported(build_group(&rates, vec![credit])), "CDS node");
 
     // A native curve over a calibrated one: the calibrated curve exists only in its capture.
@@ -1303,9 +1292,6 @@ fn what_the_library_cannot_build_is_refused_with_its_reason() {
     );
     view.construction["representation"] = json!("DiscountFactors");
     group.push(view);
-    let mut fit = group[0].clone();
-    fit.construction["fit"]["overnight_projection"] = Value::Null;
-    group[0] = fit;
     assert_eq!(
         unsupported(build_group(&rates, group)),
         "native curve over a calibrated curve"
@@ -1411,12 +1397,12 @@ fn optional_nodes_clashes_spreads_and_qualities_shape_a_native_curve() {
 fn admission_refuses_a_construction_its_nodes_cannot_build() {
     let taken = take(&support::recipe());
     let admit = |definition: &CurveDefinition| -> Result<(), &'static str> {
-        admit_curve_definition(definition, |key| Ok(taken.observables[key].clone())).map_err(
-            |error| match error {
+        admit_curve_definition(definition, |key| Ok(&taken.observables[key])).map_err(|error| {
+            match error {
                 convex_ports::reference_repository::ReferenceError::InvalidInput(reason) => reason,
                 other => panic!("{other:?}"),
-            },
-        )
+            }
+        })
     };
     let refused = |change: &dyn Fn(&mut CurveDefinition)| {
         let mut definition = taken.definition.clone();
@@ -1444,7 +1430,7 @@ fn admission_refuses_a_construction_its_nodes_cannot_build() {
         "an origin is a discount factor or survival probability of 1"
     );
     assert_eq!(
-        refused(&|d| d.construction["fit"] = rate_fit(None)),
+        refused(&|d| d.construction["fit"] = rate_fit()),
         "only a calibrated curve has fit settings"
     );
     let rates = Rates::new();
@@ -1454,7 +1440,7 @@ fn admission_refuses_a_construction_its_nodes_cannot_build() {
         .unwrap()
         .remove("fra_settlement");
     assert_eq!(
-        admit_curve_definition(&fra, |key| Ok(rates.observables[key].clone())),
+        admit_curve_definition(&fra, |key| Ok(&rates.observables[key])),
         Err(
             convex_ports::reference_repository::ReferenceError::InvalidInput(
                 "a curve with an FRA node declares the FRA settlement"
@@ -1463,7 +1449,5 @@ fn admission_refuses_a_construction_its_nodes_cannot_build() {
     );
     let mut wrong_family = usd_group().remove(0);
     wrong_family.construction["role"] = json!({"kind": "Repo", "collateral_id": "UST-GC"});
-    assert!(
-        admit_curve_definition(&wrong_family, |key| Ok(rates.observables[key].clone())).is_err()
-    );
+    assert!(admit_curve_definition(&wrong_family, |key| Ok(&rates.observables[key])).is_err());
 }

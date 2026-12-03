@@ -122,11 +122,11 @@ pub(super) fn measure_of(representation: CurveRepresentation) -> Option<CurveVal
 ///   unit is one a curve takes.
 ///
 /// A role the library cannot build yet is admitted, and refused when built.
-pub fn admit_curve_definition(
+pub fn admit_curve_definition<'o>(
     definition: &CurveDefinition,
     mut observable: impl FnMut(
         &convex_ports::market_data_keys::MarketDataKey,
-    ) -> Result<ObservableDefinition, ReferenceError>,
+    ) -> Result<&'o ObservableDefinition, ReferenceError>,
 ) -> Result<(), ReferenceError> {
     let construction = Construction::decode(definition)?;
     let direct = matches!(construction.calibration, CalibrationMode::Direct);
@@ -165,15 +165,14 @@ pub fn admit_curve_definition(
     let measure = measure_of(construction.representation);
     for node in &definition.nodes {
         let observable = observable(&node.market_data_key)?;
+        // A zero spread curve's one node is a zero spread, as its form already requires.
         if let ObservableKind::CurveValue {
             measure: supplied, ..
         } = &observable.kind
         {
-            let expected = match definition.form {
-                CurveForm::ZeroSpread { .. } => Some(CurveValueMeasure::ZeroSpread),
-                _ => measure,
-            };
-            if Some(*supplied) != expected {
+            if !matches!(definition.form, CurveForm::ZeroSpread { .. })
+                && Some(*supplied) != measure
+            {
                 return Err(invalid(
                     "a supplied curve value is the measure its curve's representation reads",
                 ));
@@ -191,11 +190,11 @@ pub fn admit_curve_definition(
         }
     }
     if let Some(fit) = &construction.fit {
-        fit.admit(definition)?;
+        fit.admit(&construction)?;
     }
     Ok(())
 }
 
-fn invalid(reason: &'static str) -> ReferenceError {
+pub(super) fn invalid(reason: &'static str) -> ReferenceError {
     ReferenceError::InvalidInput(reason)
 }

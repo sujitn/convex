@@ -117,7 +117,6 @@ family:
 "fit": {"family": "rates",
   "bootstrap": {"lower_zero": -0.08, "upper_zero": 0.15, "max_iterations": 100},
   "overlap_policy": "Reject",
-  "overnight_projection": "P.SOFR",
   "swaps": {"notional": "1000000", "side": "PayFixed", "rounding": "Unrounded",
     "negative_coupons": "Allow",
     "fixing_policy": {"unpublished": "Forecast", "final_only": true},
@@ -136,7 +135,9 @@ Each family has its own fit settings:
   tenor basis swaps.
   - A piecewise fit has a `bootstrap` bracket.
   - Swaps take the declared `swaps` terms. A floating leg projects on the group's
-    projection curve for its index, or on the discount curve's `overnight_projection`.
+    projection curve for its index. A fitted discount curve's own index projects on its
+    zero-basis overnight projection: the one group member of the `overnight_projection`
+    form over it, which is fitted with it.
   - Each swap is collateralized on the group's discount curve.
 - **`cash`** fits repo curves from repo rates.
 - **`credit`** is accepted, and its CDS nodes are refused at build (below).
@@ -241,9 +242,10 @@ naming what is missing. Nothing is approximated.
 
 ## Required curves
 
-A configured curve built from another stored curve requires that curve too. Compile,
-request-time valuation and each Live read set `required_curves` to the configured
-curves and every curve they are built from, so a snapshot holds a record for each.
+A configured curve built from another stored curve brings that curve into every snapshot
+of it. A runtime still reads from its configured curves, each dependency at the revision
+its dependant names. The snapshot then requires each curve it holds, so it is no longer
+refused as holding an unrequested recipe.
 
 ## Tests
 

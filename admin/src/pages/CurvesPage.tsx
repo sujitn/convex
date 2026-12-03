@@ -1,7 +1,8 @@
 import { useQuery } from '@tanstack/react-query'
 import { useState } from 'react'
-import { type MasterPage, useSession } from '@convex/api-client'
+import { type MasterRecord, useSession } from '@convex/api-client'
 import { ErrorNotice, JsonBlock, Pager, Panel, Table } from '../components/ui'
+import { useMasterPage } from '../lib/queries'
 import type { CurvePage } from '../lib/types'
 
 const PAGE = 50
@@ -20,6 +21,14 @@ interface NodeDefinition {
   required: boolean
 }
 
+/** The fields of a curve definition this page shows. */
+interface CurveDefinitionView {
+  curve_id: string
+  form: { kind: string }
+  nodes: NodeDefinition[]
+  depends_on: string[]
+}
+
 /** Curve definitions, then stored recipes. */
 export function CurvesPage() {
   return (
@@ -35,20 +44,13 @@ export function CurvesPage() {
  * reference transaction on the Reference screen.
  */
 function CurveDefinitions() {
-  const { call } = useSession()
-  const [after, setAfter] = useState<string | null>(null)
-  const [selected, setSelected] = useState<number | null>(null)
-  const page = useQuery({
-    queryKey: ['curve-definitions', after],
-    queryFn: async () => {
-      const cursor = after ? `&after=${encodeURIComponent(after)}` : ''
-      return (await call<MasterPage>(`/api/v1/reference/masters/curve_definition?limit=${PAGE}${cursor}`)).data
-    },
-  })
-  const items = page.data?.items ?? []
-  const chosen = selected === null ? undefined : items[selected]
-  const definition = chosen?.definition.definition
-  const nodes = (definition?.nodes as NodeDefinition[] | undefined) ?? []
+  const { page, items, selected, setSelected, chosen, first, next } = useMasterPage(
+    'curve_definition',
+    PAGE,
+    ['curve-definitions'],
+  )
+  const definitionOf = (item: MasterRecord) => item.definition.definition as unknown as CurveDefinitionView
+  const nodes = chosen ? definitionOf(chosen).nodes : []
   return (
     <Panel title="Curve definitions">
       <div className="flex flex-col gap-3">
@@ -58,28 +60,11 @@ function CurveDefinitions() {
           selected={selected}
           onSelect={setSelected}
           rows={items.map((item) => {
-            const d = item.definition.definition
-            return [
-              String(d.curve_id),
-              String((d.form as { kind?: string } | undefined)?.kind ?? ''),
-              ((d.nodes as unknown[] | undefined) ?? []).length,
-              ((d.depends_on as string[] | undefined) ?? []).join(', '),
-              item.version,
-              item.recorded_at,
-            ]
+            const d = definitionOf(item)
+            return [d.curve_id, d.form.kind, d.nodes.length, d.depends_on.join(', '), item.version, item.recorded_at]
           })}
         />
-        <Pager
-          onFirst={() => {
-            setAfter(null)
-            setSelected(null)
-          }}
-          onNext={() => {
-            setAfter(page.data?.next ?? null)
-            setSelected(null)
-          }}
-          hasNext={Boolean(page.data?.next)}
-        />
+        <Pager onFirst={first} onNext={next} hasNext={Boolean(page.data?.next)} />
         {chosen && (
           <div className="grid gap-4 lg:grid-cols-2">
             <Table

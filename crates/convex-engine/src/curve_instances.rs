@@ -208,34 +208,43 @@ pub struct CurveInstances {
     pub calibration: Option<SnapshotCalibration>,
 }
 
+/// One curve of a build: its definition version and its construction, decoded once.
+struct Member<'a> {
+    version: &'a DefinitionVersion,
+    construction: Construction,
+}
+
+impl Member<'_> {
+    fn definition(&self) -> &CurveDefinition {
+        &self.version.definition
+    }
+
+    fn curve_id(&self) -> &CurveId {
+        &self.version.definition.curve_id
+    }
+}
+
 /// Build every curve the request defines, dependencies first.
 pub fn build_curve_instances(
     request: InstanceRequest<'_>,
 ) -> Result<CurveInstances, CurveInstanceError> {
-    let order = build_order(request)?;
-    // A calibrated discount curve's overnight projection is fitted with it.
-    let fitted: BTreeSet<&CurveId> = order
+    let members = build_order(request)?;
+    let fitted: BTreeSet<&CurveId> = members
         .iter()
-        .filter(|definition| definition.definition.form == CurveForm::Calibrated)
-        .map(|definition| &definition.definition.curve_id)
+        .filter(|member| member.definition().form == CurveForm::Calibrated)
+        .map(Member::curve_id)
         .collect();
     let mut recipes = Vec::new();
-    let mut calibrated = Vec::new();
     let mut read: BTreeMap<&CurveId, (UtcTimestamp, DataQuality)> = BTreeMap::new();
-    for definition in order {
-        let construction = Construction::decode(&definition.definition)
-            .map_err(|_| CurveInstanceError::Invalid("a curve's construction does not decode"))?;
-        let role = construction.library_role()?.clone();
-        match &definition.definition.form {
-            CurveForm::Calibrated => {
-                calibrated.push(definition);
-                continue;
-            }
+    for member in &members {
+        let definition = member.definition();
+        match &definition.form {
+            CurveForm::Calibrated => continue,
+            // A calibrated discount curve's overnight projection is fitted with it.
             CurveForm::OvernightProjection { discount } if fitted.contains(discount) => continue,
             _ => {}
         }
         if definition
-            .definition
             .depends_on
             .iter()
             .any(|dependency| fitted.contains(dependency))
@@ -246,62 +255,45 @@ pub fn build_curve_instances(
                     "a calibrated curve exists only in its capture, which no stored recipe reads",
             });
         }
-        let mut nodes = resolve_nodes(&definition.definition, request)?;
-        if definition.definition.form == CurveForm::MoneyMarket {
-            for node in &mut nodes {
-                let (terms, _) = dates::money_market_terms(
-                    node.observable,
-                    request,
-                    construction.fra_settlement,
-                )?;
-                node.pillar = Some(CurvePoint::Date(dated_pillar(node.node, &terms)?));
-            }
-        }
-        let nodes = drop_clashes(nodes);
-        let (source_time, quality) = read_of(&nodes, &definition.definition.depends_on, &read)
-            .ok_or(CurveInstanceError::Invalid(
-                "a curve reads at least one value, itself or through its dependencies",
-            ))?;
-        read.insert(&definition.definition.curve_id, (source_time, quality));
-        let recipe = CurveRecipe {
-            key: key(&definition.definition.curve_id, request.stamp),
-            role,
-            currency: definition.definition.currency,
-            reference_date: request.reference_date,
-            time_basis: construction.time_basis,
-            representation: construction.representation,
-            interpolation: construction.interpolation,
-            extrapolation: construction.extrapolation,
-            dependencies: definition
-                .definition
-                .depends_on
+        let role = member.construction.library_role()?.clone();
+        let nodes = resolve_nodes(definition, request)?;
+        let (source, nodes) = native_source(member, &role, nodes, request)?;
+        let (source_time, quality) = latest_and_worst(
+            nodes
                 .iter()
-                .map(|id| key(id, request.stamp))
-                .collect(),
-            calibration: construction.calibration.clone(),
-            source: native_source(&definition.definition, &construction, nodes, request)?,
-        };
-        recipes.push(SnapshotCurveRecipe {
+                .map(|node| (node.source_time, node.quality))
+                .chain(
+                    definition
+                        .depends_on
+                        .iter()
+                        .filter_map(|id| read.get(id).copied()),
+                ),
+        )
+        .ok_or(CurveInstanceError::Invalid(
+            "a curve reads at least one value, itself or through its dependencies",
+        ))?;
+        read.insert(member.curve_id(), (source_time, quality));
+        let recipe = library_recipe(member, role, source, request);
+        let record = SnapshotCurveRecipe {
             schema_version: 1,
-            curve_id: definition.definition.curve_id.clone(),
+            curve_id: definition.curve_id.clone(),
             version: request.stamp.version,
             source_time,
             recorded_at: request.stamp.recorded_at,
             source: request.stamp.source.clone(),
             model_id: request.stamp.model_id.clone(),
-            input_versions: input_versions(definition, request)?,
+            input_versions: input_versions(member.version, request)?,
             quality,
             max_age_ms: request.stamp.max_age_ms,
             recipe: serde_json::to_value(&recipe)?,
-        });
-    }
-    for record in &recipes {
+        };
         record.validate()?;
         if record.source_time > record.recorded_at {
             return Err(CurveInstanceError::Invalid(
                 "an instance is recorded no earlier than the values it reads",
             ));
         }
+        recipes.push(record);
     }
     // The library builds the native graph whole, or refuses it.
     if !recipes.is_empty() {
@@ -320,10 +312,10 @@ pub fn build_curve_instances(
             }
         })?;
     }
-    let calibration = if calibrated.is_empty() {
+    let calibration = if fitted.is_empty() {
         None
     } else {
-        Some(calibrated::build(&calibrated, &recipes, request)?)
+        Some(calibrated::build(&members, &recipes, request)?)
     };
     Ok(CurveInstances {
         recipes,
@@ -339,11 +331,38 @@ fn key(curve: &CurveId, stamp: &InstanceStamp) -> CurveKey {
     }
 }
 
-/// The definitions in dependency order: each after every curve it depends on. A
-/// dependency must be one of the request's curves, and a group must hold them all.
-fn build_order<'a>(
-    request: InstanceRequest<'a>,
-) -> Result<Vec<&'a DefinitionVersion>, CurveInstanceError> {
+/// The library recipe of one member: its construction over the build's key, reference
+/// date and dependencies, with `source`.
+fn library_recipe(
+    member: &Member<'_>,
+    role: convex_curves::contracts::CurveRole,
+    source: CurveSource,
+    request: InstanceRequest<'_>,
+) -> CurveRecipe {
+    let definition = member.definition();
+    CurveRecipe {
+        key: key(&definition.curve_id, request.stamp),
+        role,
+        currency: definition.currency,
+        reference_date: request.reference_date,
+        time_basis: member.construction.time_basis,
+        representation: member.construction.representation,
+        interpolation: member.construction.interpolation,
+        extrapolation: member.construction.extrapolation,
+        dependencies: definition
+            .depends_on
+            .iter()
+            .map(|id| key(id, request.stamp))
+            .collect(),
+        calibration: member.construction.calibration.clone(),
+        source,
+    }
+}
+
+/// The request's curves, each decoded once, in dependency order: each after every curve
+/// it depends on. A dependency must be one of the request's curves, and a group must hold
+/// them all.
+fn build_order(request: InstanceRequest<'_>) -> Result<Vec<Member<'_>>, CurveInstanceError> {
     let by_id: BTreeMap<&CurveId, &DefinitionVersion> = request
         .definitions
         .iter()
@@ -396,7 +415,17 @@ fn build_order<'a>(
     for definition in request.definitions {
         visit(definition, &by_id, &mut placed, &mut visiting, &mut order)?;
     }
-    Ok(order)
+    order
+        .into_iter()
+        .map(|version| {
+            Ok(Member {
+                construction: Construction::decode(&version.definition).map_err(|_| {
+                    CurveInstanceError::Invalid("a curve's construction does not decode")
+                })?,
+                version,
+            })
+        })
+        .collect()
 }
 
 /// A node with its pillar, its value in the observable's own unit, and when the value
@@ -518,30 +547,24 @@ fn dated_pillar(
     })
 }
 
-/// The latest source time and worst quality among a curve's values and its
-/// dependencies', or none if it reads nothing.
-fn read_of(
-    nodes: &[ResolvedNode<'_>],
-    depends_on: &[CurveId],
-    read: &BTreeMap<&CurveId, (UtcTimestamp, DataQuality)>,
+/// The latest source time and worst quality of `read`, or none if it is empty.
+fn latest_and_worst(
+    read: impl Iterator<Item = (UtcTimestamp, DataQuality)>,
 ) -> Option<(UtcTimestamp, DataQuality)> {
-    nodes
-        .iter()
-        .map(|node| (node.source_time, node.quality))
-        .chain(depends_on.iter().filter_map(|id| read.get(id).copied()))
-        .reduce(|(time, quality), (other_time, other_quality)| {
-            (time.max(other_time), worse(quality, other_quality))
-        })
+    read.reduce(|(time, quality), (other_time, other_quality)| {
+        (time.max(other_time), worse(quality, other_quality))
+    })
 }
 
-/// The worse of two qualities.
+/// The worse of two qualities, in the order a snapshot ranks its own: invalid, demo,
+/// stale, delayed, indicative, then valid.
 fn worse(one: DataQuality, other: DataQuality) -> DataQuality {
     let rank = |quality: DataQuality| match quality {
         DataQuality::Valid => 0,
-        DataQuality::Delayed => 1,
-        DataQuality::Indicative => 2,
-        DataQuality::Demo => 3,
-        DataQuality::Stale => 4,
+        DataQuality::Indicative => 1,
+        DataQuality::Delayed => 2,
+        DataQuality::Stale => 3,
+        DataQuality::Demo => 4,
         DataQuality::Invalid => 5,
     };
     if rank(other) > rank(one) {
@@ -551,9 +574,9 @@ fn worse(one: DataQuality, other: DataQuality) -> DataQuality {
     }
 }
 
-/// Drop the nodes clash policies name: a node whose dated pillar falls within its gap of
+/// Which nodes the clash policies keep: a node whose dated pillar falls within its gap of
 /// another kept node drops itself or that node, in definition order.
-fn drop_clashes(nodes: Vec<ResolvedNode<'_>>) -> Vec<ResolvedNode<'_>> {
+fn kept_after_clashes(nodes: &[ResolvedNode<'_>]) -> Vec<bool> {
     let mut kept = vec![true; nodes.len()];
     for (index, node) in nodes.iter().enumerate() {
         let (Some(clash), Some(CurvePoint::Date(date))) = (node.node.clash, node.pillar) else {
@@ -580,76 +603,80 @@ fn drop_clashes(nodes: Vec<ResolvedNode<'_>>) -> Vec<ResolvedNode<'_>> {
             }
         }
     }
-    nodes
+    kept
+}
+
+/// The items whose nodes the clash policies keep.
+fn retain_kept<T>(items: Vec<T>, kept: &[bool]) -> Vec<T> {
+    items
         .into_iter()
         .zip(kept)
-        .filter_map(|(node, kept)| kept.then_some(node))
+        .filter_map(|(item, kept)| kept.then_some(item))
         .collect()
 }
 
-/// The native source a non-calibrated form builds from its resolved nodes.
-fn native_source(
-    definition: &CurveDefinition,
-    construction: &Construction,
-    nodes: Vec<ResolvedNode<'_>>,
+/// The native source a non-calibrated form builds, and the nodes it kept.
+fn native_source<'a>(
+    member: &Member<'_>,
+    role: &convex_curves::contracts::CurveRole,
+    mut nodes: Vec<ResolvedNode<'a>>,
     request: InstanceRequest<'_>,
-) -> Result<CurveSource, CurveInstanceError> {
-    let grid = |nodes: &[ResolvedNode<'_>]| -> Result<Vec<CurveNode>, CurveInstanceError> {
-        let mut grid = Vec::with_capacity(nodes.len() + 1);
-        if let Some(origin) = &definition.origin {
-            let unit = match construction.representation {
-                convex_curves::contracts::CurveRepresentation::DiscountFactors => {
-                    convex_curves::contracts::QuoteUnit::DiscountFactor
-                }
-                _ => convex_curves::contracts::QuoteUnit::SurvivalProbability,
-            };
-            grid.push(CurveNode {
-                pillar: match origin.pillar {
-                    OriginPillar::ModelTime => CurvePoint::Tenor(0.0),
-                    OriginPillar::ReferenceDate => CurvePoint::Date(request.reference_date),
-                },
-                quote: MarketQuote {
-                    value: binary64(origin.value)?,
-                    unit,
-                },
-            });
-        }
-        for node in nodes {
-            grid.push(CurveNode {
-                pillar: node.pillar.ok_or(CurveInstanceError::Invalid(
-                    "a supplied value sits at a model time or an explicit date",
-                ))?,
-                quote: node.quote,
-            });
-        }
-        Ok(grid)
-    };
+) -> Result<(CurveSource, Vec<ResolvedNode<'a>>), CurveInstanceError> {
+    let definition = member.definition();
     let base = |id: &CurveId| key(id, request.stamp);
-    Ok(match &definition.form {
-        CurveForm::Nodes => CurveSource::Nodes(grid(&nodes)?),
-        CurveForm::FlatForward => CurveSource::FlatForward {
-            nodes: grid(&nodes)?,
-        },
-        CurveForm::MonotoneConvex => CurveSource::MonotoneConvex {
-            nodes: grid(&nodes)?,
-        },
-        CurveForm::PiecewiseConstant => CurveSource::PiecewiseConstant {
-            nodes: grid(&nodes)?,
-        },
-        CurveForm::MoneyMarket => CurveSource::MoneyMarket(
-            nodes
-                .iter()
-                .map(|node| {
-                    dates::money_market_helper(
-                        node.node,
-                        node.observable,
-                        node.quote,
-                        request,
-                        construction.fra_settlement,
-                    )
-                })
-                .collect::<Result<_, _>>()?,
-        ),
+    if definition.form == CurveForm::MoneyMarket {
+        let mut helpers = Vec::with_capacity(nodes.len());
+        for node in &mut nodes {
+            let helper = dates::money_market_helper(
+                node.node,
+                node.observable,
+                node.quote,
+                request,
+                member.construction.fra_settlement,
+            )?;
+            node.pillar = Some(CurvePoint::Date(dated_pillar(node.node, &helper.terms)?));
+            helpers.push(helper);
+        }
+        let kept = kept_after_clashes(&nodes);
+        return Ok((
+            CurveSource::MoneyMarket(retain_kept(helpers, &kept)),
+            retain_kept(nodes, &kept),
+        ));
+    }
+    let kept = kept_after_clashes(&nodes);
+    let nodes = retain_kept(nodes, &kept);
+    let mut grid = Vec::with_capacity(nodes.len() + 1);
+    if let Some(origin) = &definition.origin {
+        let unit = match member.construction.representation {
+            convex_curves::contracts::CurveRepresentation::DiscountFactors => {
+                convex_curves::contracts::QuoteUnit::DiscountFactor
+            }
+            _ => convex_curves::contracts::QuoteUnit::SurvivalProbability,
+        };
+        grid.push(CurveNode {
+            pillar: match origin.pillar {
+                OriginPillar::ModelTime => CurvePoint::Tenor(0.0),
+                OriginPillar::ReferenceDate => CurvePoint::Date(request.reference_date),
+            },
+            quote: MarketQuote {
+                value: binary64(origin.value)?,
+                unit,
+            },
+        });
+    }
+    for node in &nodes {
+        grid.push(CurveNode {
+            pillar: node.pillar.ok_or(CurveInstanceError::Invalid(
+                "a supplied value sits at a model time or an explicit date",
+            ))?,
+            quote: node.quote,
+        });
+    }
+    let source = match &definition.form {
+        CurveForm::Nodes => CurveSource::Nodes(grid),
+        CurveForm::FlatForward => CurveSource::FlatForward { nodes: grid },
+        CurveForm::MonotoneConvex => CurveSource::MonotoneConvex { nodes: grid },
+        CurveForm::PiecewiseConstant => CurveSource::PiecewiseConstant { nodes: grid },
         CurveForm::ZeroSpread { base: id } => {
             let [node] = nodes.as_slice() else {
                 return Err(CurveInstanceError::Invalid(
@@ -665,25 +692,23 @@ fn native_source(
             CurveSource::DiscountEquivalent { base: base(id) }
         }
         CurveForm::OvernightProjection { discount } => {
-            let index_id = match construction.library_role()? {
-                convex_curves::contracts::CurveRole::Projection { index_id } => index_id.clone(),
-                _ => {
-                    return Err(CurveInstanceError::Invalid(
-                        "an overnight projection is a projection curve",
-                    ))
-                }
+            let convex_curves::contracts::CurveRole::Projection { index_id } = role else {
+                return Err(CurveInstanceError::Invalid(
+                    "an overnight projection is a projection curve",
+                ));
             };
             CurveSource::OvernightProjection {
                 discount: base(discount),
-                index_id,
+                index_id: index_id.clone(),
             }
         }
-        CurveForm::Calibrated => {
+        CurveForm::MoneyMarket | CurveForm::Calibrated => {
             return Err(CurveInstanceError::Invalid(
                 "a calibrated curve is captured, not stored as a recipe",
             ))
         }
-    })
+    };
+    Ok((source, nodes))
 }
 
 /// The definition, group and set versions behind one curve.
@@ -736,58 +761,71 @@ fn binary64(value: ExactDecimal) -> Result<f64, CurveInstanceError> {
         .ok_or(CurveInstanceError::Invalid("a value is a finite number"))
 }
 
+/// A repriced node's tolerance, in its observable's unit.
+fn tolerance(node: &NodeDefinition) -> Result<f64, CurveInstanceError> {
+    binary64(node.tolerance.ok_or(CurveInstanceError::Invalid(
+        "a repriced node declares its tolerance",
+    ))?)
+}
+
+/// The first version of a resource.
+fn first_version() -> Result<Version, CurveInstanceError> {
+    Version::new(1).map_err(|_| CurveInstanceError::Invalid("a version is positive"))
+}
+
 /// Admit each curve definition `command` writes, against its nodes' observables: those
 /// the command writes, or their first stored version, since a key's kind and schedule
-/// never change. The commit then rechecks their existence in its own transaction.
+/// never change. Each observable is read once for the command. The commit then rechecks
+/// their existence in its own transaction.
 pub async fn admit_curve_definitions(
     command: &convex_ports::reference_repository::ReferenceCommand,
     reference: &dyn convex_ports::reference_repository::ReferenceRepository,
 ) -> Result<(), convex_ports::reference_repository::ReferenceError> {
     use convex_ports::reference_repository::ReferenceError;
-    let written: BTreeMap<&MarketDataKey, &ObservableDefinition> = command
+    let definitions: Vec<&CurveDefinition> = command
+        .master_changes
+        .iter()
+        .filter_map(|change| match &change.definition {
+            MasterDefinition::CurveDefinition(definition) => Some(definition.as_ref()),
+            _ => None,
+        })
+        .collect();
+    if definitions.is_empty() {
+        return Ok(());
+    }
+    // The command's own bounds come first, so an oversized command reads nothing.
+    command.validate()?;
+    let mut observables: BTreeMap<&MarketDataKey, ObservableDefinition> = command
         .master_changes
         .iter()
         .filter_map(|change| match &change.definition {
             MasterDefinition::Observable(observable) => {
-                Some((&observable.market_data_key, observable.as_ref()))
+                Some((&observable.market_data_key, observable.as_ref().clone()))
             }
             _ => None,
         })
         .collect();
+    let missing = ReferenceError::InvalidInput("missing pinned reference resource");
     let first = Version::new(1).map_err(|_| ReferenceError::InvalidInput("invalid version"))?;
-    for change in &command.master_changes {
-        let MasterDefinition::CurveDefinition(definition) = &change.definition else {
-            continue;
-        };
-        let mut observables: BTreeMap<&MarketDataKey, ObservableDefinition> = BTreeMap::new();
+    for definition in &definitions {
         for node in &definition.nodes {
             if observables.contains_key(&node.market_data_key) {
                 continue;
             }
-            let observable = match written.get(&node.market_data_key) {
-                Some(observable) => (*observable).clone(),
-                None => match reference
-                    .get_master_version(&MasterKey::Observable(node.market_data_key.clone()), first)
-                    .await?
-                    .map(|record| record.definition)
-                {
-                    Some(MasterDefinition::Observable(observable)) => *observable,
-                    _ => {
-                        return Err(ReferenceError::InvalidInput(
-                            "missing pinned reference resource",
-                        ))
-                    }
-                },
+            let record = reference
+                .get_master_version(&MasterKey::Observable(node.market_data_key.clone()), first)
+                .await?;
+            let Some(MasterDefinition::Observable(observable)) =
+                record.map(|record| record.definition)
+            else {
+                return Err(missing);
             };
-            observables.insert(&node.market_data_key, observable);
+            observables.insert(&node.market_data_key, *observable);
         }
+    }
+    for definition in definitions {
         admit_curve_definition(definition, |key| {
-            observables
-                .get(key)
-                .cloned()
-                .ok_or(ReferenceError::InvalidInput(
-                    "missing pinned reference resource",
-                ))
+            observables.get(key).ok_or(missing.clone())
         })?;
     }
     Ok(())

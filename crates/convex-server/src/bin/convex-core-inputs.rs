@@ -71,8 +71,11 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     {
         return Err("invalid core import schema/bounds".into());
     }
+    // A perpetual is admitted before anything is written; a curve definition is admitted
+    // as its command commits, since it reads the observables earlier commands store.
     for r in &input.references {
         r.command.validate()?;
+        convex_engine::perpetual_valuation::admit_perpetuals(&r.command)?;
     }
     for c in &input.curves {
         c.validate()?;

@@ -302,19 +302,12 @@ impl FloatingNote {
         if index != &self.index_id {
             return Err(error("observation of another index"));
         }
-        let day = add_business_days(date, self.publication_lag, &self.index)
-            .map_err(|e| CashflowError::Date(e.to_string()))?;
-        let at = day
-            .as_naive_date()
-            .and_hms_opt(
-                self.publication_seconds / 3600,
-                self.publication_seconds / 60 % 60,
-                self.publication_seconds % 60,
-            )
-            .ok_or_else(|| error("invalid publication time"))?
-            .and_utc();
-        UtcTimestamp::from_datetime(at)
-            .map_err(|_| error("publication outside the timestamp range"))
+        expected_publication(
+            &self.index,
+            date,
+            self.publication_lag,
+            self.publication_seconds,
+        )
     }
 
     /// The note's contract, built with its own calendars.
@@ -786,6 +779,28 @@ fn invalid_key(error: impl std::fmt::Display) -> Failure {
 }
 
 // The ports suites' snapshot fixtures, as the worker's tests load them.
+/// A rate index administrator's expected publication of one observation: `lag` business
+/// days after `date` on the index's `calendar`, at `seconds` after midnight UTC.
+pub(crate) fn expected_publication(
+    calendar: &dyn convex_core::calendars::Calendar,
+    date: Date,
+    lag: i32,
+    seconds: u32,
+) -> Result<UtcTimestamp, CashflowError> {
+    let error = |reason: &str| CashflowError::InvalidTerms {
+        field: "publication",
+        reason: reason.into(),
+    };
+    let day =
+        add_business_days(date, lag, calendar).map_err(|e| CashflowError::Date(e.to_string()))?;
+    let at = day
+        .as_naive_date()
+        .and_hms_opt(seconds / 3600, seconds / 60 % 60, seconds % 60)
+        .ok_or_else(|| error("invalid publication time"))?
+        .and_utc();
+    UtcTimestamp::from_datetime(at).map_err(|_| error("publication outside the timestamp range"))
+}
+
 #[cfg(test)]
 #[allow(
     clippy::duplicate_mod,

@@ -1,5 +1,6 @@
 import { useQuery } from '@tanstack/react-query'
-import { readAllPages, type RuntimeResultsPage, useSession } from '@convex/api-client'
+import { useState } from 'react'
+import { type MasterPage, readAllPages, type RuntimeResultsPage, useSession } from '@convex/api-client'
 import type { HistoryPage, RuntimeHealth } from './types'
 
 const RECENT_ACTIVATIONS = 20
@@ -46,4 +47,38 @@ export function useRecentActivations(configurationId: string | null) {
       return { total: tail.total, items: [...tail.items].reverse() }
     },
   })
+}
+
+/**
+ * One page of a master kind's listing, its exact reply text, and the selected item. Moving
+ * to the first or next page clears the selection.
+ */
+export function useMasterPage(kind: string, limit: number, queryKey: readonly unknown[] = ['reference', kind]) {
+  const { call } = useSession()
+  const [after, setAfter] = useState<string | null>(null)
+  const [selected, setSelected] = useState<number | null>(null)
+  const page = useQuery({
+    queryKey: [...queryKey, after],
+    queryFn: async () => {
+      const cursor = after ? `&after=${encodeURIComponent(after)}` : ''
+      const reply = await call<MasterPage>(`/api/v1/reference/masters/${kind}?limit=${limit}${cursor}`)
+      return { ...reply.data, text: reply.text }
+    },
+  })
+  const items = page.data?.items ?? []
+  return {
+    page,
+    items,
+    selected,
+    setSelected,
+    chosen: selected === null ? undefined : items[selected],
+    first: () => {
+      setAfter(null)
+      setSelected(null)
+    },
+    next: () => {
+      setAfter(page.data?.next ?? null)
+      setSelected(null)
+    },
+  }
 }

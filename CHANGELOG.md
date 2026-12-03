@@ -908,9 +908,11 @@ the changes that matter when you upgrade.
 - **`admit_reference_command`** runs before every reference commit, the engine's and the
   seed importer's: perpetual admission, and each curve definition's construction decoded
   strictly against the nodes' observables.
-- **A configured curve built from another stored curve requires it too.** Compile,
-  request-time valuation and each Live read (`read_live_curves`) set `required_curves` to
-  the closure, so a snapshot of such a curve is no longer refused as holding an
+- **A snapshot requires each stored curve its configured curves are built from.** The
+  assembler sets a snapshot's `required_curves` to the assembly's curves plus each stored
+  dependency its records hold (`snapshot_required_curves`), and verification derives them
+  the same way. Reads still start from the configured curves, so each dependency is read
+  at the revision its dependant names. Such a snapshot is no longer refused as holding an
   unrequested recipe.
 - **`MarketDataAssembler` is generic over its key**, defaulting to bond quotes, so
   observations are assembled with the same sequencing, duplicate and staleness rules.
