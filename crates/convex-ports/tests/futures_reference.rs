@@ -16,7 +16,14 @@ fn futures_basket_and_cash_master_plans_are_complete_and_bounded() {
     assert_eq!(master.len(), 8);
     let mut commit = commit;
     commit.master_records = master;
-    validate_reference_links(&commit, |_| Ok(None), |_, _| Ok(None), |_, _| Ok(None)).unwrap();
+    validate_reference_links(
+        &commit,
+        |_| Ok(None),
+        |_, _| Ok(None),
+        |_| Ok(None),
+        |_, _| Ok(None),
+    )
+    .unwrap();
     let mut bad = command.clone();
     if let MasterDefinition::Basket(v) = &mut bad.master_changes[4].definition {
         v.basket.bonds[0].instrument.version = convex_core::contracts::Version::new(99).unwrap();
@@ -24,9 +31,14 @@ fn futures_basket_and_cash_master_plans_are_complete_and_bounded() {
     let mut planned = plan_reference_commit(&bad, conformance::first_time(), |_| Ok(None)).unwrap();
     planned.master_records =
         plan_master_changes(&bad.master_changes, conformance::first_time(), |_| Ok(None)).unwrap();
-    assert!(
-        validate_reference_links(&planned, |_| Ok(None), |_, _| Ok(None), |_, _| Ok(None)).is_err()
-    );
+    assert!(validate_reference_links(
+        &planned,
+        |_| Ok(None),
+        |_, _| Ok(None),
+        |_| Ok(None),
+        |_, _| Ok(None)
+    )
+    .is_err());
 }
 
 #[test]
@@ -58,7 +70,12 @@ fn master_version_known_at_and_missing_pin_validation_prevent_relabeling() {
             Ok(None)
         })
         .unwrap();
-    assert!(
-        validate_reference_links(&planned, |_| Ok(None), |_, _| Ok(None), |_, _| Ok(None)).is_err()
-    );
+    assert!(validate_reference_links(
+        &planned,
+        |_| Ok(None),
+        |_, _| Ok(None),
+        |_| Ok(None),
+        |_, _| Ok(None)
+    )
+    .is_err());
 }

@@ -11,9 +11,9 @@ Values arrive separately, as schema 2 quote events that name the binding version
 were normalized with. A definition holds no value and no observation date, so one
 definition serves every day.
 
-This is the first phase of market data management. Curve definitions built from keys,
-overrides, signed-off sets, rules and live rebuilds come later; the
-[audit and plan](internal/MARKET-DATA-MANAGEMENT-AUDIT.md) lists them.
+This is the first phase of market data management. [Curve definitions](CURVE-DEFINITIONS.md)
+built from keys are the second. Overrides, signed-off sets, rules and live rebuilds come
+later; the [audit and plan](internal/MARKET-DATA-MANAGEMENT-AUDIT.md) lists them.
 
 ## Keys
 
@@ -252,7 +252,7 @@ command, with its record, commit and version ceilings.
 
 ## Not covered yet
 
-Curve definitions that name keys, and instances built from a definition and a set, are
-the next phase. Until then no curve reads an observation, and the Live runtime prices
-from stored curves as before. Overrides, market data sets, validation rules, fallback and
-calendars as data follow.
+[Curve definitions](CURVE-DEFINITIONS.md) name keys, and an instance is built from a
+definition and one set of values. Until market data sets arrive, those values are
+supplied to the builder, and the Live runtime prices from stored curves as before.
+Overrides, market data sets, validation rules, fallback and calendars as data follow.

@@ -56,6 +56,7 @@ pub mod calc_graph;
 pub mod calibration_replay;
 pub mod core_workflow;
 pub mod curve_builder;
+pub mod curve_instances;
 pub mod curve_replay;
 pub mod curve_resolution;
 pub mod error;
@@ -950,7 +951,7 @@ impl PricingEngine {
 
     /// Commit a reference use case through the authoritative repository, then notify
     /// [`Self::subscribe_reference_commits`] of the master keys it wrote. A retried command
-    /// notifies again. A perpetual it writes must also build as the library's perpetual.
+    /// notifies again. The command is admitted first ([`admit_reference_command`]).
     pub async fn commit_reference(
         &self,
         command: &ports::reference_repository::ReferenceCommand,
@@ -959,7 +960,7 @@ impl PricingEngine {
         ports::reference_repository::ReferenceCommit,
         ports::reference_repository::ReferenceError,
     > {
-        perpetual_valuation::admit_perpetuals(command)?;
+        admit_reference_command(command, self.storage.bonds.as_ref()).await?;
         let receipt = self.storage.bonds.commit(command, recorded_at).await?;
         if !receipt.master_records.is_empty() {
             let keys: ReferenceCommitNotice = receipt
@@ -980,6 +981,26 @@ impl PricingEngine {
     ) -> tokio::sync::broadcast::Receiver<ReferenceCommitNotice> {
         self.commits.subscribe()
     }
+}
+
+/// Admit a reference command before any repository commits it: each perpetual it writes
+/// must build as the library's perpetual, and each curve definition must decode into the
+/// library's construction and read keys it can use. Every writer that commits reference
+/// data calls this first.
+pub async fn admit_reference_command(
+    command: &ports::reference_repository::ReferenceCommand,
+    reference: &dyn ports::reference_repository::ReferenceRepository,
+) -> Result<(), ports::reference_repository::ReferenceError> {
+    // A retry returns its receipt, or is refused if its payload differs.
+    if reference
+        .get_commit(&command.idempotency_key)
+        .await?
+        .is_some()
+    {
+        return Ok(());
+    }
+    perpetual_valuation::admit_perpetuals(command)?;
+    curve_instances::admit_curve_definitions(command, reference).await
 }
 
 /// Hexagonal port traits, re-exported from the [`convex_ports`] crate so that

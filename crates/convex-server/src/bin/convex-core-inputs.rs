@@ -71,6 +71,8 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     {
         return Err("invalid core import schema/bounds".into());
     }
+    // A perpetual is admitted before anything is written; a curve definition is admitted
+    // as its command commits, since it reads the observables earlier commands store.
     for r in &input.references {
         r.command.validate()?;
         convex_engine::perpetual_valuation::admit_perpetuals(&r.command)?;
@@ -86,6 +88,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     }
     let (storage, _, fixings) = convex_ext_redb::create_redb_storage_with_core(&args[0])?;
     for r in &input.references {
+        convex_engine::admit_reference_command(&r.command, storage.bonds.as_ref()).await?;
         storage.bonds.commit(&r.command, r.recorded_at).await?;
     }
     for c in &input.curves {

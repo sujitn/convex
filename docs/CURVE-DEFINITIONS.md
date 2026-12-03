@@ -1,0 +1,328 @@
+# Curve definitions and instances
+
+A curve definition says what a curve is and which market data keys its nodes read. It
+holds no market value and no reference date, so one definition serves every business day
+it is in force. Each day's values arrive separately, and an instance builder combines the
+definition with one set of resolved values. The result is the record pricing already reads:
+
+- a stored curve recipe for a native curve;
+- a calibration capture for a calibrated one, with the native curves connected to it.
+
+Definitions and groups are versioned reference master records, so a desk can add a node
+or change an interpolation without a release.
+
+This is the second phase of market data management, after
+[market data keys and source bindings](MARKET-DATA-KEYS.md). The
+[audit and plan](internal/MARKET-DATA-MANAGEMENT-AUDIT.md) lists the later phases.
+
+## Curve definitions
+
+A `curve_definition` master record is keyed by its curve and read by the newest version
+started (`NewestStarted`), so a node change applies from a date:
+
+```json
+{"curve_id": "D.OIS", "currency": "USD",
+ "construction": {
+   "role": {"kind": "Discount", "collateral_currency": "USD"},
+   "time_basis": "Act365Fixed", "representation": "DiscountFactors",
+   "interpolation": "LogLinear", "extrapolation": "None", "calibration": "Direct"},
+ "form": {"kind": "nodes"},
+ "origin": {"value": "1", "pillar": "model_time"},
+ "nodes": [
+   {"label": "50Y", "market_data_key": "curve_value:D.OIS/discount_factor:t50",
+    "side": "mid", "date_rule": {"kind": "model_time"}, "required": true}],
+ "depends_on": [],
+ "effective": {"from": "2026-01-01T00:00:00Z", "until": null},
+ "provenance": {"source": "desk", "evidence_reference": "curves"}}
+```
+
+`construction` holds the library recipe's own fields, written as the library writes
+them: `role`, `time_basis`, `representation`, `interpolation`, `extrapolation` and
+`calibration`. A curve's key, reference date, values and dependencies come from the
+instance, so `construction` holds none of them. The engine decodes it strictly, at
+commit and again at build. An unknown field is refused, never defaulted.
+
+Two fields are only needed for some curves:
+
+- `fra_settlement` (`AtStart` or `AtEnd`) is required on a curve with an FRA node.
+- `fit` holds a calibrated curve's fit settings (see below).
+
+A role the library cannot build yet, `{"kind": "Inflation", "index_id": …}`, is accepted
+at commit and refused at build. It is written as the library's role will be, so stored
+definitions do not change when that role arrives.
+
+## Forms
+
+`form` says how the nodes become the curve:
+
+| Form | Nodes | Node kinds | Calibration | Built as |
+|---|---|---|---|---|
+| `nodes` | 1–1,024, counting an origin | `curve_value` | `Direct` | stored recipe, `Nodes` source |
+| `flat_forward`, `monotone_convex`, `piecewise_constant` | 1–1,024 | `curve_value` | `Direct` | stored recipe, that source |
+| `zero_spread { base }` | 1 | `curve_value` of `zero_spread` | `Direct` | stored recipe, a continuous zero spread over `base` |
+| `discount_equivalent { base }` | none | — | `Direct` | stored recipe, `base`'s discount function |
+| `overnight_projection { discount }` | none | — | `Direct` | stored recipe, a zero-basis projection of `discount`; or fitted with a calibrated `discount` |
+| `money_market` | 1–1,023 | `deposit`, `fra` | `Piecewise` | stored recipe, an exact deposit and FRA chain |
+| `calibrated` | 1–128 | any instrument kind: not `curve_value` or `fixing` | `Piecewise`, `Global`, `Parametric`, `Ufr` or `CreditGlobal` | calibration capture |
+
+Each deposit or FRA in a `money_market` chain must start at the reference date or where an
+earlier one ends; the library refuses any other start rather than interpolate it. Its nodes
+sit at their instruments' end dates, the only pillar a stored recipe can hold.
+
+A native form connected to a calibrated curve by dependencies is held in the capture
+instead of a stored recipe (see [Calibrated curves](#calibrated-curves)).
+
+A native curve's `depends_on` names exactly the curve it is built from, or nothing. A
+calibrated curve names every other curve its instruments read.
+
+A supplied curve value must be the measure its representation reads:
+
+| Representation | Measure |
+|---|---|
+| `DiscountFactors` | `discount_factor` |
+| `ZeroRates` | `zero_rate` |
+| `SurvivalProbabilities` | `survival_probability` |
+| `IssuerSpreads` | `zero_spread` |
+
+A curve of supplied discount factors or survival probabilities may declare its `origin`:
+the value 1 at model time zero or at the reference date. The origin is part of the
+definition, never market data.
+
+## Nodes
+
+| Field | Meaning |
+|---|---|
+| `label` | The sensitivity bucket, unique within the curve |
+| `market_data_key` | The observable the node reads |
+| `side` | `bid`, `ask` or `mid`; the observable must consume it |
+| `date_rule` | Where the pillar sits (below) |
+| `clash` | Optional: `{min_gap_days, drop: this_node \| other_node}` |
+| `declared_spread` | Optional: added to the value, in the observable's unit |
+| `tolerance` | The repricing tolerance in the observable's unit; required on a `money_market` or `calibrated` node, refused elsewhere |
+| `required` | Whether the curve cannot be built without the node's value; an optional node with no value is left out |
+
+Date rules:
+
+| Rule | Pillar |
+|---|---|
+| `model_time` | A `curve_value`'s model time, on the curve's time basis |
+| `end_date` | The instrument's end: a deposit's maturity, an FRA's accrual end, a swap's last payment, a bond's maturity, an FX spot's settlement |
+| `explicit { date }` | That date. The definition must end by the end of that date, since the pillar is then in the past. A piecewise repo curve takes only `end_date`, where the library fits a loan |
+
+A clash policy compares dated pillars. When this node's pillar falls within
+`min_gap_days` of another kept node's, one of the two is dropped, in node order.
+
+## Calibrated curves
+
+A calibrated curve's nodes are full instruments. Their dates come from the observable's
+schedule and its rates convention: the spot lag, adjustment, end-of-month rule, calendars
+and payment lags, plus the rate index's fixing offset and overnight conventions. Nothing
+is inferred from a currency or an index name.
+
+The terms no rates convention holds are the definition's declared `fit`, by library
+family:
+
+```json
+"fit": {"family": "rates",
+  "bootstrap": {"lower_zero": -0.08, "upper_zero": 0.15, "max_iterations": 100},
+  "overlap_policy": "Reject",
+  "swaps": {"notional": "1000000", "side": "PayFixed", "rounding": "Unrounded",
+    "negative_coupons": "Allow",
+    "fixing_policy": {"unpublished": "Forecast", "final_only": true},
+    "collateral_agreement": {"id": "CSA-USD", "version": 1},
+    "term_resets": [{"rate_index_id": "USD.TERM3M", "tenor_months": 3,
+      "rate_period": "ResetInterval", "reset_adjustment": "ModifiedFollowing",
+      "fixing_adjustment": "Unadjusted", "index_end_of_month": false,
+      "index_end_adjustment": "Unadjusted"}]},
+  "history": {"unpublished": "Forecast", "final_only": true, "on_payment": "Include"},
+  "controls": {"jacobian_step": 1e-6, "minimum_singular_ratio": 1e-10, "svd_iterations": 1000}}
+```
+
+Each family has its own fit settings:
+
+- **`rates`** fits discount and projection curves from deposits, FRAs, OIS, swaps and
+  tenor basis swaps.
+  - A piecewise fit has a `bootstrap` bracket.
+  - Swaps take the declared `swaps` terms. A floating leg projects on the curve itself, or
+    on the first projection curve for its index that the curve depends on. A fitted
+    discount curve's own index projects on its zero-basis overnight projection: the one
+    group member of the `overnight_projection` form over it, which is fitted with it. That
+    projection has its discount curve's currency, time basis, interpolation and
+    extrapolation.
+  - Each swap is collateralized on the curve itself, or on the discount curve it depends on.
+- **`cash`** fits repo curves from repo rates. Government and issuer spread curves are
+  accepted too, and their bond-level nodes are refused at build (below).
+- **`credit`** is accepted, and its CDS nodes are refused at build (below).
+
+The curves of one group share their numerical controls and history policy. The capture
+lists the expected publication of each fixing an FRA or a swap observes. The rate index's
+publication rule (business-day lag on its calendar, at its time of day) times each one.
+
+A build writes each curve once:
+
+- **In the capture:** the calibrated curves, and every native curve connected to one by
+  dependencies. The curve store does not hold these.
+- **As a stored recipe:** every other native curve.
+
+A capture of rate curves replays only in a snapshot whose `as_of` is the instant the build
+was given.
+
+## Groups
+
+A `curve_group` master record names the curves defined and built together, read by
+newest version started:
+
+```json
+{"group_id": "USD", "curves": ["D.OIS", "P.SOFR", "P.3M", "P.6M"],
+ "effective": {"from": "2026-01-01T00:00:00Z", "until": null},
+ "provenance": {"source": "desk", "evidence_reference": "groups"}}
+```
+
+A group holds 1 to 64 curves, each named once, with at most 4,096 nodes between them,
+origins included. Its calibrated curves hold at most 128, since one capture fits them all.
+Every member's `depends_on` names members only. Curves are built in dependency order.
+
+## What a commit refuses
+
+The reference master refuses, in both repositories and in the file importer:
+
+- a node whose key has no observable definition;
+- a node whose observable is a kind its form cannot read, a side it does not consume, or
+  a schedule its date rule does not fit;
+- a node whose instrument or rate index is in another currency than the curve, except a
+  cross-currency basis;
+- a dependency with no definition, or one whose current definitions lead back to the
+  curve within a group's size;
+- a group with an undefined curve, a member depending on a non-member, or more nodes than
+  a group holds;
+- a definition breaking its own bounds: node counts, tolerances, labels, dependencies,
+  construction size.
+
+Each resource is read as the command leaves it: the version it writes, else the current
+one. Three later changes can therefore break a stored definition without a refusal at commit.
+Each is refused when the curves are built:
+
+- **An observable or rate index changed on its own.** The definition may now read a side the
+  observable no longer has. A build also checks the index version each convention pins,
+  where a commit checks the current one.
+- **A member changed on its own.** Its group is not read again, so the member may now depend
+  on a curve outside the group.
+- **Versions that start on different dates.** A build for a past or future date can pair two
+  definitions that were never current together, and those may depend on each other.
+
+Engine admission runs before any commit through the server and the seed importer
+(`convex-core-inputs`). It decodes the construction and checks:
+
+- the form's calibration mode, and that only a calibrated curve has fit settings;
+- each supplied value's measure;
+- the origin's value;
+- that an FRA curve declares its settlement;
+- that the fit family suits the role;
+- that a piecewise repo curve's nodes sit at their loans' end dates.
+
+The offline file importer cannot depend on the engine, so it applies the reference
+master's checks only. A build runs the engine's checks again, so a financial error in a
+definition it imported, or an observable changed since, is refused then.
+
+## Instances
+
+`build_curve_instances` takes:
+
+- a group and its version, or none;
+- each curve's definition version;
+- the definition of every key a node reads;
+- each resource a definition or observable pins (rates conventions, rate indices),
+  at its pinned version;
+- one resolved value per key, with its source, quality, source time and revision, and
+  where the values came from: a market data set version, the Live snapshot, or values
+  supplied directly;
+- the reference date, and the instant on it the curves are built for;
+- a stamp: the library version label every curve carries, the record version, the
+  recording time, provenance and freshness budget.
+
+Units are never converted. A node takes its observable's unit, so a fixture's mix of
+percent and decimal rates survives unchanged. An exact decimal becomes a binary64 by
+the correctly rounded parse of its own text.
+
+Each record names what it was built from in `input_versions`:
+
+- the curve definition version;
+- the group version;
+- the market data set version, when the values came from one.
+
+Its source time is the latest among its values and its dependencies'. Its quality is
+the worst among them. An invalid value builds no curve.
+
+A native curve's records are rebuilt by the library before they are returned. A
+calibrated group is fitted once, and its capture holds the fit's full diagnostics, which
+replay compares. Nothing partial is returned.
+
+## Refused at build
+
+These are accepted as configuration and refused when built, with a typed `Unsupported`
+naming what is missing. Nothing is approximated.
+
+| Node or curve | Why |
+|---|---|
+| `ois_future`, `rate_future` | A future's clearing rules, fixing history manifest and convexity source are held by no master yet |
+| `cds_spread`, `cds_upfront` | A CDS's dates and terms come from a CDS convention, which the convention master does not hold yet |
+| `bond` levels on a government or issuer curve | Bond-level nodes are not yet built into cash helpers from their bonds |
+| `meeting_dated` schedules | The end is the next policy meeting, and no master holds meeting dates |
+| `xccy_basis`, `fx_spot`, `fx_points` | The library refuses cross-currency economics today |
+| `inflation_zc`, `inflation_yoy`, the inflation role | The library has no inflation construction yet |
+| A calibrated curve observing more than 4,096 fixings | The library's calibration input holds at most 4,096 publication decisions, about 16 years of one overnight index's daily fixings |
+| A native curve over a calibrated one | A calibrated curve exists only in its capture, which no stored recipe reads |
+
+## Required curves
+
+A configured curve built from another stored curve brings that curve into every snapshot
+of it. A runtime still reads from its configured curves, each dependency at the revision
+its dependant names. The snapshot then requires each curve it holds, so it is no longer
+refused as holding an unrequested recipe.
+
+A snapshot holds at most 64 curves, dependencies included. When a Live read needs more, it
+returns none, and the snapshot reports every configured curve missing.
+
+## Tests
+
+- **Stored-recipe fixtures** (`crates/convex-engine/tests/curve_instances.rs`).
+  - Covered: the six showcase curves, the curve replay fixture, its discount view, and
+    1,673 cases of the library's curve pack.
+  - Each is built from a definition plus its supplied values.
+  - Its canonical recipe must equal the fixture's, and every query at its pillars and
+    midpoints must give the same answer, refusals included.
+  - Uncovered pack cases are counted by reason: 355 are expected library refusals, and
+    535 use sources a definition does not express (UFR tails, parametric models,
+    delegated ranges, segments and rolled curves).
+- **Calibration fixture.** A calibrated two-deposit curve builds exactly the inputs the
+  calibration replay fixture captures, and its capture replays.
+- **Multi-curve group.** An OIS discount curve with its SOFR projection, a 3M projection
+  from a deposit, FRA and swaps, and a 6M curve from a deposit and 3M/6M basis swaps
+  calibrate together and replay. A projection's swaps are collateralized on the discount
+  curve it depends on, even beside another discount curve.
+- **Refusals.** The commit check accepts every instrument kind at its end date on a
+  calibrated curve. Each one the library cannot build yet passes engine admission under its
+  role and is refused at build with its reason.
+- **Largest definitions.** Every form of supplied values builds at its most nodes.
+
+## Bounds
+
+| Bound | Value |
+|---|---|
+| Nodes per definition | 1,024 counting an origin; 1,023 deposits and FRAs; 128 on a calibrated curve |
+| Curves per group | 64 |
+| Nodes per group | 4,096; 128 across its calibrated curves |
+| Construction | 64 KiB, 16 levels deep |
+| Clash gap | 1–3,660 days |
+| Publication decisions per capture | 4,096 |
+
+The reference master's own bounds apply: 256 changes a command, with its record, commit
+and version ceilings. A reference command or listing holds up to 65,536 distinct
+identities in its access scope, so a 1,024-node definition commits and lists.
+
+## Not covered yet
+
+Definitions are built from supplied values until market data sets arrive. The Live
+runtime still prices from stored curves, and Live calibration from streamed observations
+follows with rebuild triggers. Overrides, signed-off sets, rules and the definition
+editor come later.

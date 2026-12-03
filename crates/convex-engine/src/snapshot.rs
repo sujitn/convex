@@ -496,7 +496,7 @@ impl SnapshotAssembler {
             references,
             quotes,
             fixings,
-            required_curves: request.required_curves.clone(),
+            required_curves: crate::curve_resolution::snapshot_required_curves(request),
             curves: request.curves.clone(),
             curve_recipes: request.curve_recipes.clone(),
             calibration: request.calibration.clone(),

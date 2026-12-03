@@ -911,6 +911,8 @@ def inventory_paths(root: Path) -> set[str]:
     paths.update(['crates/convex-ports/src/limits.rs', 'crates/convex-engine/src/limits.rs'])
     paths.update(['crates/convex-ports/src/market_data_keys.rs', 'crates/convex-ports/src/quote_event.rs',
                   'crates/convex-engine/src/market_ingestion.rs', 'crates/convex-server/src/observations.rs'])
+    paths.update(['crates/convex-ports/src/curve_definition.rs', 'crates/convex-engine/src/curve_instances.rs'])
+    paths.update(str(p.relative_to(root)) for p in (root / 'crates/convex-engine/src/curve_instances').glob('*.rs'))
     paths.update(['crates/convex-ports/src/level_pricing.rs', 'crates/convex-engine/src/level_pricing.rs',
                   'crates/convex-engine/src/workout_valuation.rs',
                   'crates/convex-engine/src/perpetual_valuation.rs'])

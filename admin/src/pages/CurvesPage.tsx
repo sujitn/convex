@@ -1,7 +1,8 @@
 import { useQuery } from '@tanstack/react-query'
 import { useState } from 'react'
-import { useSession } from '@convex/api-client'
+import { type MasterRecord, useSession } from '@convex/api-client'
 import { ErrorNotice, JsonBlock, Pager, Panel, Table } from '../components/ui'
+import { useMasterPage } from '../lib/queries'
 import type { CurvePage } from '../lib/types'
 
 const PAGE = 50
@@ -11,8 +12,81 @@ interface CurveNode {
   quote: { unit: string; value: number }
 }
 
-/** Stored curve recipes, read-only: recipes are written by the save route or the CLI. */
+/** One node of a curve definition, as the reference master stores it. */
+interface NodeDefinition {
+  label: string
+  market_data_key: string
+  side: string
+  date_rule: { kind: string; date?: string }
+  required: boolean
+}
+
+/** The fields of a curve definition this page shows. */
+interface CurveDefinitionView {
+  curve_id: string
+  form: { kind: string }
+  nodes: NodeDefinition[]
+  depends_on: string[]
+}
+
+/** Curve definitions, then stored recipes. */
 export function CurvesPage() {
+  return (
+    <div className="flex flex-col gap-4">
+      <CurveDefinitions />
+      <CurveRecipes />
+    </div>
+  )
+}
+
+/**
+ * Curve definitions, read-only: each is a reference master record, written through a
+ * reference transaction on the Reference screen.
+ */
+function CurveDefinitions() {
+  const { page, items, selected, setSelected, chosen, first, next } = useMasterPage(
+    'curve_definition',
+    PAGE,
+    ['curve-definitions'],
+  )
+  const definitionOf = (item: MasterRecord) => item.definition.definition as unknown as CurveDefinitionView
+  const nodes = chosen ? definitionOf(chosen).nodes : []
+  return (
+    <Panel title="Curve definitions">
+      <div className="flex flex-col gap-3">
+        <ErrorNotice error={page.error} />
+        <Table
+          columns={['Curve', 'Form', 'Nodes', 'Depends on', 'Version', 'Recorded']}
+          selected={selected}
+          onSelect={setSelected}
+          rows={items.map((item) => {
+            const d = definitionOf(item)
+            return [d.curve_id, d.form.kind, d.nodes.length, d.depends_on.join(', '), item.version, item.recorded_at]
+          })}
+        />
+        <Pager onFirst={first} onNext={next} hasNext={Boolean(page.data?.next)} />
+        {chosen && (
+          <div className="grid gap-4 lg:grid-cols-2">
+            <Table
+              columns={['Label', 'Key', 'Side', 'Pillar', 'Required']}
+              rows={nodes.map((n) => [
+                n.label,
+                n.market_data_key,
+                n.side,
+                n.date_rule.date ? `${n.date_rule.kind} ${n.date_rule.date}` : n.date_rule.kind,
+                n.required ? 'yes' : 'no',
+              ])}
+            />
+            <JsonBlock value={chosen} />
+          </div>
+        )}
+      </div>
+    </Panel>
+  )
+}
+
+/** Stored curve recipes, read-only: recipes are written by the save route or the CLI. */
+function CurveRecipes() {
   const { call } = useSession()
   const [after, setAfter] = useState<string | null>(null)
   const [selected, setSelected] = useState<string | null>(null)

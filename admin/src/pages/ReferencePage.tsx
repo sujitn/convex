@@ -9,6 +9,7 @@ import {
   masterLabel,
   newIdempotencyKey,
 } from '../lib/admin'
+import { useMasterPage } from '../lib/queries'
 
 const PAGE = 50
 // Books keep their own screen and routes.
@@ -28,6 +29,8 @@ const KINDS = [
   'benchmark_set',
   'observable',
   'source_binding',
+  'curve_definition',
+  'curve_group',
 ] as const
 
 export function ReferencePage() {
@@ -84,6 +87,7 @@ function Bonds({ onEdit }: { onEdit: (draft: string) => void }) {
       <ErrorNotice error={page.error} />
       <Table
         columns={['Instrument', 'ISIN', 'Type', 'Currency', 'Maturity', 'Description']}
+        selected={bonds.findIndex((b) => String(b.instrument_id) === selected)}
         onSelect={(index) => setSelected(String(bonds[index]?.instrument_id))}
         rows={bonds.map((b) => [
           String(b.instrument_id),
@@ -132,19 +136,7 @@ function Bonds({ onEdit }: { onEdit: (draft: string) => void }) {
 }
 
 function Masters({ kind, onEdit }: { kind: string; onEdit: (draft: string) => void }) {
-  const { call } = useSession()
-  const [after, setAfter] = useState<string | null>(null)
-  const [selected, setSelected] = useState<number | null>(null)
-  const page = useQuery({
-    queryKey: ['reference', kind, after],
-    queryFn: async () => {
-      const cursor = after ? `&after=${encodeURIComponent(after)}` : ''
-      const reply = await call<MasterPage>(`/api/v1/reference/masters/${kind}?limit=${PAGE}${cursor}`)
-      return { ...reply.data, text: reply.text }
-    },
-  })
-  const items = page.data?.items ?? []
-  const chosen = selected === null ? undefined : items[selected]
+  const { page, items, selected, setSelected, chosen, first, next } = useMasterPage(kind, PAGE)
   return (
     <div className="flex flex-col gap-3">
       <ErrorNotice error={page.error} />
@@ -154,17 +146,7 @@ function Masters({ kind, onEdit }: { kind: string; onEdit: (draft: string) => vo
         onSelect={setSelected}
         rows={items.map((item) => [masterLabel(item), item.version, item.recorded_at])}
       />
-      <Pager
-        onFirst={() => {
-          setAfter(null)
-          setSelected(null)
-        }}
-        onNext={() => {
-          setAfter(page.data?.next ?? null)
-          setSelected(null)
-        }}
-        hasNext={Boolean(page.data?.next)}
-      />
+      <Pager onFirst={first} onNext={next} hasNext={Boolean(page.data?.next)} />
       {chosen && (
         <div className="flex flex-col gap-2">
           <div>

@@ -448,6 +448,16 @@ the changes that matter when you upgrade.
 
 ### convex-server
 
+- **A large document of up to 65,536 distinct identities passes its access scope**, so a
+  1,024-node curve definition commits through `POST /api/v1/reference/transactions` and
+  lists through `GET /api/v1/reference/masters/curve_definition`. The bound covers
+  reference commands, imports, receipts and master listings, stored snapshots and results,
+  and books, where it was 1,024. Every other request keeps 1,024.
+- **The seed importer (`convex-core-inputs`) admits each command through the engine**
+  before committing it.
+- **An observation posted in the millisecond its definition or binding commits is
+  admitted.** It was refused as `UNKNOWN_KEY` or `UNBOUND_SOURCE`, because the batch was
+  judged at a time truncated to the millisecond.
 - **Rates-family observations.** `POST /api/v1/market/observations` admits a batch of 1 to
   256 schema 2 quote events, whole or not at all, when each event's key has an observable
   definition in force at its source time, its source has a binding at the version it
@@ -888,6 +898,26 @@ the changes that matter when you upgrade.
 
 ### convex-engine
 
+- **Curve instances** (`curve_instances`). `build_curve_instances` builds a group's curve
+  definitions and one set of resolved values into the records pricing reads: one
+  calibration capture, fitted and sealed, for its calibrated curves and the native curves
+  connected to them, and a stored recipe for every other native curve, dependencies first. Each record names its definition, group and set
+  versions. Instrument dates come from the observables' rates conventions, and the swap
+  terms no convention holds from the definition's declared fit. Rate futures, CDS, bond
+  levels, meeting-dated OIS, cross-currency, FX and inflation nodes are accepted and refused
+  at build with a typed `Unsupported`. A golden test builds the six showcase curves, the curve
+  replay fixture, its discount view and 1,673 cases of the library's curve pack from
+  definitions to the same canonical recipes and queries, and a calibrated two-deposit
+  curve to exactly the calibration replay fixture's inputs.
+- **`admit_reference_command`** runs before every reference commit, the engine's and the
+  seed importer's, except a retry, which returns its receipt: perpetual admission, and each curve definition's construction decoded
+  strictly against the nodes' observables.
+- **A snapshot requires each stored curve its configured curves are built from.** The
+  assembler sets a snapshot's `required_curves` to the assembly's curves plus each stored
+  dependency its records hold (`snapshot_required_curves`), and verification derives them
+  the same way. Reads still start from the configured curves, so each dependency is read
+  at the revision its dependant names. Such a snapshot is no longer refused as holding an
+  unrequested recipe.
 - **`MarketDataAssembler` is generic over its key**, defaulting to bond quotes, so
   observations are assembled with the same sequencing, duplicate and staleness rules.
   `source_count` reports how many sources supply one subject. Fields whose schema fixes
@@ -1132,6 +1162,20 @@ the changes that matter when you upgrade.
 
 ### convex-ports
 
+- **Curve definitions and groups** (`curve_definition`): `CurveDefinition` (curve, currency,
+  the library's construction as its JSON, a `CurveForm`, an optional origin, nodes and
+  `depends_on`) and `CurveGroupDefinition`, as the `curve_definition` and `curve_group`
+  master kinds, read `NewestStarted`. A `NodeDefinition` names a market data key, a side,
+  a `NodeDateRule` (`end_date`, `explicit`, `model_time`), an optional
+  `ClashPolicy` and declared spread, a repricing tolerance on a repriced node, and whether
+  it is required. A commit refuses a node key with no observable, a kind its form cannot
+  read, a side or schedule its rule does not fit, an instrument in another currency, an
+  undefined dependency or one a native curve does not read, a dependency
+  that leads back to the curve, and a group whose members depend outside it or hold more
+  than 4,096 nodes, or 128 calibrated ones. At most 1,024 nodes a curve (128 calibrated) and 64 curves a group.
+  See [CURVE-DEFINITIONS.md](docs/CURVE-DEFINITIONS.md).
+- **Breaking: `validate_reference_links` takes a reader of each key's current record**,
+  so a commit can follow current curve definitions. Both reference repositories pass one.
 - **Market data keys** (`market_data_keys`): `MarketDataKey`, `ObservableDefinition`
   (kind, schedule, rates convention, qualifier, unit, sides) and `SourceBinding` (provider
   identifier, a field per side, exact scale), as the `observable` and `source_binding`

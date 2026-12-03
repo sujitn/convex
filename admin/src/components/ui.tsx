@@ -118,7 +118,14 @@ export function Table({
             >
               {row.map((cell, column) => (
                 <td key={column} className="whitespace-nowrap px-2 py-1 font-mono text-xs">
-                  {cell ?? '—'}
+                  {onSelect && column === 0 ? (
+                    // Its click reaches the row, so the keyboard selects what a pointer does.
+                    <button type="button" aria-pressed={selected === index}>
+                      {cell ?? '—'}
+                    </button>
+                  ) : (
+                    (cell ?? '—')
+                  )}
                 </td>
               ))}
             </tr>

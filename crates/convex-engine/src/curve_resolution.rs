@@ -170,6 +170,22 @@ pub async fn live_curve_records(
     }
 }
 
+/// The curves a snapshot of `assembly` requires: the curves the assembly requires, then
+/// each stored curve its records add as a dependency. A snapshot holds a record only for
+/// a curve it requires. The assembly keeps its configured curves, so each later read
+/// still finds a dependency at the revision its dependant names.
+pub fn snapshot_required_curves(
+    assembly: &SnapshotAssembly,
+) -> Vec<convex_core::contracts::CurveId> {
+    let mut required = assembly.required_curves.clone();
+    for record in &assembly.curve_recipes {
+        if !required.contains(&record.curve_id) {
+            required.push(record.curve_id.clone());
+        }
+    }
+    required
+}
+
 /// Why gathering stopped.
 enum Gather {
     /// A curve is absent at the cutoff, or the store failed.

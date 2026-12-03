@@ -28,6 +28,7 @@ fn book_transport(path: &str) -> bool {
         path,
         "/api/v1/reference/transactions"
             | "/api/v1/reference/import"
+            | "/api/v1/reference/masters/:kind"
             | "/api/v1/reference/commits/:key"
             | "/api/v1/analytics/snapshots/:snapshot_id"
             | "/api/v1/analytics/results/:result_id"
@@ -588,11 +589,19 @@ fn requirement(
     }
     Ok(req)
 }
+/// Most identities one request's scope extraction collects.
+const MAX_REQUEST_SCOPES: usize = 1_024;
+/// Most distinct identities one large document's scope extraction collects: a reference
+/// command or listing can hold curve definitions of 1,024 keys each.
+const MAX_DOCUMENT_SCOPES: usize = 65_536;
+
 /// Scope extraction visits at most 65536 JSON nodes and collects at most 1024 identities.
 /// Original bytes are forwarded, preserving financial number/decimal representation.
 pub(crate) fn resources(value: &serde_json::Value) -> Result<Vec<Resource>, AccessError> {
     resources_bounded(value, false)
 }
+/// With `book`, a large document: at most 1,048,576 JSON nodes, and each identity counted
+/// once, up to 65,536.
 fn resources_bounded(value: &serde_json::Value, book: bool) -> Result<Vec<Resource>, AccessError> {
     fn put(
         result: &mut Vec<Resource>,
@@ -603,11 +612,29 @@ fn resources_bounded(value: &serde_json::Value, book: bool) -> Result<Vec<Resour
         if book && !seen.insert((resource.kind, resource.id.clone())) {
             return Ok(());
         }
-        if result.len() >= 1024 {
+        let most = if book {
+            MAX_DOCUMENT_SCOPES
+        } else {
+            MAX_REQUEST_SCOPES
+        };
+        if result.len() >= most {
             return Err(AccessError::InvalidRequest);
         }
         result.push(resource);
         Ok(())
+    }
+    /// A named identity: a valid id, never the wildcard.
+    fn put_named(
+        result: &mut Vec<Resource>,
+        seen: &mut BTreeSet<(ResourceKind, String)>,
+        kind: ResourceKind,
+        id: &str,
+        book: bool,
+    ) -> Result<(), AccessError> {
+        if !super::policy::valid_id(id) || id == "*" {
+            return Err(AccessError::InvalidRequest);
+        }
+        put(result, seen, Resource::new(kind, id), book)
     }
     let maximum = if book { 1_048_576 } else { 65536 };
     let mut seen = BTreeSet::new();
@@ -629,9 +656,6 @@ fn resources_bounded(value: &serde_json::Value, book: bool) -> Result<Vec<Resour
                         .and_then(|v| v.get("calculations"))
                         .is_some_and(|v| v.is_object())
                 {
-                    if !book && result.len() > 1020 {
-                        return Err(AccessError::InvalidRequest);
-                    }
                     for resource in [
                         Resource::new(ResourceKind::Instrument, "*"),
                         Resource::new(ResourceKind::Curve, "*"),
@@ -652,13 +676,7 @@ fn resources_bounded(value: &serde_json::Value, book: bool) -> Result<Vec<Resour
                         _ => None,
                     };
                     if let Some(kind) = kind {
-                        if (!book && result.len() >= 1024)
-                            || !super::policy::valid_id(id)
-                            || id == "*"
-                        {
-                            return Err(AccessError::InvalidRequest);
-                        }
-                        put(&mut result, &mut seen, Resource::new(kind, id), book)?;
+                        put_named(&mut result, &mut seen, kind, id, book)?;
                     }
                 }
                 for (key, value) in map {
@@ -683,23 +701,11 @@ fn resources_bounded(value: &serde_json::Value, book: bool) -> Result<Vec<Resour
                         let ids = value.as_array().ok_or(AccessError::InvalidRequest)?;
                         for value in ids {
                             let id = value.as_str().ok_or(AccessError::InvalidRequest)?;
-                            if (!book && result.len() >= 1024)
-                                || !super::policy::valid_id(id)
-                                || id == "*"
-                            {
-                                return Err(AccessError::InvalidRequest);
-                            }
-                            put(&mut result, &mut seen, Resource::new(kind, id), book)?;
+                            put_named(&mut result, &mut seen, kind, id, book)?;
                         }
                     }
                     if let (Some(kind), Some(id)) = (kind, value.as_str()) {
-                        if (!book && result.len() >= 1024)
-                            || !super::policy::valid_id(id)
-                            || id == "*"
-                        {
-                            return Err(AccessError::InvalidRequest);
-                        }
-                        put(&mut result, &mut seen, Resource::new(kind, id), book)?;
+                        put_named(&mut result, &mut seen, kind, id, book)?;
                     }
                     frontier.push(value);
                 }

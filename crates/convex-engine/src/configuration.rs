@@ -1,7 +1,7 @@
 //! Local configuration control use cases. Numerical fixtures reuse the actual snapshot/router path.
 #![forbid(unsafe_code)]
 use crate::{
-    curve_resolution::{live_curve_records, reads_stored_curves},
+    curve_resolution::{live_curve_records, reads_stored_curves, snapshot_required_curves},
     snapshot::{SnapshotAssembler, SnapshotValuator},
     RuntimePlan,
 };
@@ -783,6 +783,7 @@ impl ConfigurationUseCases {
         if let Some(calibration) = &mut expected.calibration {
             calibration.normalize();
         }
+        expected.required_curves = snapshot_required_curves(&expected);
         expected.required_curves.sort();
         expected.fixings.sort();
         if selected.staged.document.pricing != content.configuration

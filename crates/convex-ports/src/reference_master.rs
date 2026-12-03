@@ -8,12 +8,13 @@ use std::str::FromStr;
 
 use convex_core::calendars::BusinessDayConvention;
 use convex_core::contracts::{
-    BusinessDate, EntityId, ExactDecimal, IndexId, InstrumentId, ModelId, ReferenceDataId,
+    BusinessDate, CurveId, EntityId, ExactDecimal, IndexId, InstrumentId, ModelId, ReferenceDataId,
     SchemaVersion, SourceId, UtcTimestamp, Version,
 };
 use convex_core::daycounts::DayCountConvention;
 use serde::{Deserialize, Serialize};
 
+use crate::curve_definition::{CurveDefinition, CurveGroupDefinition};
 use crate::market_data_keys::{MarketDataKey, ObservableDefinition, ObservationKey, SourceBinding};
 use crate::reference_data::{BondReferenceData, BondType};
 use crate::reference_repository::{ReferenceError, ReferenceRecord, MAX_REFERENCE_VERSIONS};
@@ -781,6 +782,10 @@ pub enum MasterKey {
     Observable(MarketDataKey),
     /// How one source's quotes of one observable are read.
     SourceBinding(ObservationKey),
+    /// One curve's definition.
+    CurveDefinition(CurveId),
+    /// Curves defined and built together.
+    CurveGroup(ReferenceDataId),
 }
 
 /// The kind of a master resource, named as its storage-key prefix.
@@ -825,6 +830,10 @@ pub enum MasterKind {
     Observable,
     /// Source bindings.
     SourceBinding,
+    /// Curve definitions.
+    CurveDefinition,
+    /// Curve groups.
+    CurveGroup,
 }
 
 /// How a dated read chooses among one resource's versions known at the cutoff. The version
@@ -850,7 +859,9 @@ impl MasterKind {
             | Self::PricingRule
             | Self::BenchmarkSet
             | Self::Observable
-            | Self::SourceBinding => VersionSelection::NewestStarted,
+            | Self::SourceBinding
+            | Self::CurveDefinition
+            | Self::CurveGroup => VersionSelection::NewestStarted,
             Self::IssuerScope
             | Self::Calculation
             | Self::Entity
@@ -889,6 +900,8 @@ impl MasterKind {
             Self::BenchmarkSet => "benchmark_set",
             Self::Observable => "observable",
             Self::SourceBinding => "source_binding",
+            Self::CurveDefinition => "curve_definition",
+            Self::CurveGroup => "curve_group",
         }
     }
 }
@@ -916,6 +929,8 @@ impl MasterKey {
             Self::BenchmarkSet(_) => MasterKind::BenchmarkSet,
             Self::Observable(_) => MasterKind::Observable,
             Self::SourceBinding(_) => MasterKind::SourceBinding,
+            Self::CurveDefinition(_) => MasterKind::CurveDefinition,
+            Self::CurveGroup(_) => MasterKind::CurveGroup,
         }
     }
 
@@ -948,6 +963,8 @@ impl MasterKey {
                 key.market_data_key.as_str(),
                 key.source.as_str()
             ),
+            Self::CurveDefinition(id) => format!("curve_definition/{}", id.as_str()),
+            Self::CurveGroup(id) => format!("curve_group/{}", id.as_str()),
         }
     }
 }
@@ -999,6 +1016,10 @@ pub enum MasterDefinition {
     Observable(Box<ObservableDefinition>),
     /// How one source's quotes of one observable are read.
     SourceBinding(Box<SourceBinding>),
+    /// One curve's definition.
+    CurveDefinition(Box<CurveDefinition>),
+    /// Curves defined and built together.
+    CurveGroup(Box<CurveGroupDefinition>),
 }
 
 impl MasterDefinition {
@@ -1024,6 +1045,8 @@ impl MasterDefinition {
             Self::BenchmarkSet(_) => MasterKind::BenchmarkSet,
             Self::Observable(_) => MasterKind::Observable,
             Self::SourceBinding(_) => MasterKind::SourceBinding,
+            Self::CurveDefinition(_) => MasterKind::CurveDefinition,
+            Self::CurveGroup(_) => MasterKind::CurveGroup,
         }
     }
     /// Typed internal identity.
@@ -1048,6 +1071,8 @@ impl MasterDefinition {
             Self::BenchmarkSet(v) => MasterKey::BenchmarkSet(v.benchmark_set_id.clone()),
             Self::Observable(v) => MasterKey::Observable(v.market_data_key.clone()),
             Self::SourceBinding(v) => MasterKey::SourceBinding(v.observation_key()),
+            Self::CurveDefinition(v) => MasterKey::CurveDefinition(v.curve_id.clone()),
+            Self::CurveGroup(v) => MasterKey::CurveGroup(v.group_id.clone()),
         }
     }
     /// Economic validity.
@@ -1072,6 +1097,8 @@ impl MasterDefinition {
             Self::BenchmarkSet(v) => v.effective,
             Self::Observable(v) => v.effective,
             Self::SourceBinding(v) => v.effective,
+            Self::CurveDefinition(v) => v.effective,
+            Self::CurveGroup(v) => v.effective,
         }
     }
     /// Validate complete bounded fields, independently of backend state.
@@ -1171,6 +1198,14 @@ impl MasterDefinition {
                 &v.provenance
             }
             Self::SourceBinding(v) => {
+                v.validate()?;
+                &v.provenance
+            }
+            Self::CurveDefinition(v) => {
+                v.validate()?;
+                &v.provenance
+            }
+            Self::CurveGroup(v) => {
                 v.validate()?;
                 &v.provenance
             }
@@ -1939,6 +1974,7 @@ pub fn validate_reference_links(
         &convex_core::ids::InstrumentId,
     ) -> Result<Option<ReferenceRecord>, ReferenceError>,
     mut master_version: impl FnMut(&MasterKey, Version) -> Result<Option<MasterRecord>, ReferenceError>,
+    mut master_current: impl FnMut(&MasterKey) -> Result<Option<MasterRecord>, ReferenceError>,
     mut bond_version: impl FnMut(
         &convex_core::ids::InstrumentId,
         Version,
@@ -2102,6 +2138,7 @@ pub fn validate_reference_links(
         }
     }
     crate::market_data_keys::validate_market_data_links(commit, &mut resource, &mut bond_current)?;
+    crate::curve_definition::validate_curve_links(commit, &mut master_current)?;
     crate::futures_reference::validate_futures_links(commit, &mut resource, &mut bond_version)?;
     crate::level_pricing::validate_level_pricing_links(
         commit,

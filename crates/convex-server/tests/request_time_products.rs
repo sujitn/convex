@@ -1168,3 +1168,37 @@ async fn a_batch_lists_each_curve_it_read_once() {
     );
     engine.shutdown().await.unwrap();
 }
+
+/// A configured curve built from another stored curve prices at request time: the
+/// request's snapshot holds and requires the curve it is built from, read at the revision
+/// its dependant names.
+#[tokio::test]
+async fn a_request_time_quote_reads_the_curve_its_projection_is_built_from() {
+    let (setup, _, _) = products_setup().await;
+    let mut base = products::projection(recipes::recipe());
+    base["key"]["id"] = "USD-SOFR-BASE".into();
+    let mut view = products::projection(recipes::recipe());
+    view["dependencies"] = serde_json::json!([base["key"]]);
+    view["source"] = serde_json::json!({"DiscountEquivalent": {"base": base["key"]}});
+    let mut view = recipes::record(view);
+    view.version = fixture::version(8);
+    for record in [recipes::record(base), view] {
+        setup.storage.curves.save_recipe(&record).await.unwrap();
+    }
+    let (engine, known_at) = started(&setup).await;
+    activate(&setup).await;
+    let app = router(engine);
+    let (status, headers, body) = call(
+        &app,
+        "GET",
+        &format!(
+            "/api/v1/quotes/FRN-001?market_price=99.25&known_at={known_at}&settlement_date={SETTLEMENT}"
+        ),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let curves = headers["x-convex-curve-versions"].to_str().unwrap();
+    assert!(curves.contains("USD-SOFR-PROJECTION@8"), "{curves}");
+    assert!(curves.contains("USD-SOFR-BASE@7"), "{curves}");
+}
