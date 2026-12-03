@@ -871,38 +871,63 @@ impl Rates {
                 "12",
             ),
         ] {
-            let mut observable = ObservableDefinition {
-                market_data_key: MarketDataKey::new("pending").unwrap(),
-                kind,
-                schedule,
-                convention: Some(pin(convention)),
-                qualifier: None,
-                unit,
-                sides: SuppliedSides::Mid,
-                effective: effective(),
-                provenance: provenance(),
-            };
-            observable.market_data_key =
-                MarketDataKey::new(observable.canonical_key().unwrap()).unwrap();
-            observable.validate().unwrap();
-            rates.values.insert(
-                observable.market_data_key.clone(),
-                ResolvedObservation {
-                    source: SourceId::new("rates-feed").unwrap(),
-                    unit,
-                    bid: None,
-                    ask: None,
-                    mid: Some(ExactDecimal::parse(value).unwrap()),
-                    quality: DataQuality::Valid,
-                    source_time: time("2026-10-07T12:00:00Z"),
-                    revision: Version::new(1).unwrap(),
-                },
-            );
-            rates
-                .observables
-                .insert(observable.market_data_key.clone(), observable);
+            rates.quote(kind, schedule, Some(convention), unit, value);
         }
         rates
+    }
+
+    /// Define an observable and its day's mid, and return its key.
+    fn quote(
+        &mut self,
+        kind: ObservableKind,
+        schedule: Option<ObservableSchedule>,
+        convention: Option<&str>,
+        unit: PortsUnit,
+        value: &str,
+    ) -> MarketDataKey {
+        let mut observable = ObservableDefinition {
+            market_data_key: MarketDataKey::new("pending").unwrap(),
+            kind,
+            schedule,
+            convention: convention.map(pin),
+            qualifier: None,
+            unit,
+            sides: SuppliedSides::Mid,
+            effective: effective(),
+            provenance: provenance(),
+        };
+        let key = MarketDataKey::new(observable.canonical_key().unwrap()).unwrap();
+        observable.market_data_key = key.clone();
+        observable.validate().unwrap();
+        self.values.insert(
+            key.clone(),
+            ResolvedObservation {
+                source: SourceId::new("rates-feed").unwrap(),
+                unit,
+                bid: None,
+                ask: None,
+                mid: Some(ExactDecimal::parse(value).unwrap()),
+                quality: DataQuality::Valid,
+                source_time: time("2026-10-07T12:00:00Z"),
+                revision: Version::new(1).unwrap(),
+            },
+        );
+        self.observables.insert(key.clone(), observable);
+        key
+    }
+
+    /// Change one stored rates convention.
+    fn change(&mut self, id: &str, change: impl FnOnce(&mut RatesConvention)) {
+        let key = MasterKey::Convention(ReferenceDataId::new(id).unwrap());
+        let first = Version::new(1).unwrap();
+        let Some(MasterDefinition::Convention(convention)) = self.references.get_mut(&(key, first))
+        else {
+            panic!("no convention {id}");
+        };
+        let ConventionSettings::Rates(settings) = &mut convention.settings else {
+            panic!("{id} is a bond convention");
+        };
+        change(settings);
     }
 }
 
@@ -1165,41 +1190,21 @@ fn a_repo_curve_calibrates_from_repo_rates() {
         (convex_core::ids::Tenor::Months(1), "0.0353"),
         (convex_core::ids::Tenor::Months(3), "0.0356"),
     ] {
-        let mut observable = ObservableDefinition {
-            market_data_key: MarketDataKey::new("pending").unwrap(),
-            kind: ObservableKind::RepoRate {
+        let key = rates.quote(
+            ObservableKind::RepoRate {
                 collateral_id: ReferenceDataId::new("UST-GC").unwrap(),
                 currency: convex_core::Currency::USD,
             },
-            schedule: Some(ObservableSchedule::Spot { tenor }),
-            convention: Some(pin("USD-GC-REPO")),
-            qualifier: None,
-            unit: PortsUnit::DecimalRate,
-            sides: SuppliedSides::Mid,
-            effective: effective(),
-            provenance: provenance(),
-        };
-        observable.market_data_key =
-            MarketDataKey::new(observable.canonical_key().unwrap()).unwrap();
-        let key = observable.market_data_key.clone();
+            Some(ObservableSchedule::Spot { tenor }),
+            Some("USD-GC-REPO"),
+            PortsUnit::DecimalRate,
+            value,
+        );
+        rates.values.get_mut(&key).unwrap().quality = DataQuality::Delayed;
         nodes.push(calibrated_node(
             key.as_str(),
             key.as_str().rsplit(':').next().unwrap(),
         ));
-        rates.values.insert(
-            key.clone(),
-            ResolvedObservation {
-                source: SourceId::new("repo-feed").unwrap(),
-                unit: PortsUnit::DecimalRate,
-                bid: None,
-                ask: None,
-                mid: Some(ExactDecimal::parse(value).unwrap()),
-                quality: DataQuality::Delayed,
-                source_time: time("2026-10-07T12:00:00Z"),
-                revision: Version::new(1).unwrap(),
-            },
-        );
-        rates.observables.insert(key, observable);
     }
     let mut repo = rate_curve(
         "R.UST-GC",
@@ -1384,12 +1389,12 @@ fn optional_nodes_clashes_spreads_and_qualities_shape_a_native_curve() {
 fn admission_refuses_a_construction_its_nodes_cannot_build() {
     let taken = take(&support::recipe());
     let admit = |definition: &CurveDefinition| -> Result<(), &'static str> {
-        admit_curve_definition(definition, |key| Ok(&taken.observables[key])).map_err(|error| {
-            match error {
+        admit_curve_definition(definition, |key| Ok(&taken.observables[key]))
+            .map(drop)
+            .map_err(|error| match error {
                 convex_ports::reference_repository::ReferenceError::InvalidInput(reason) => reason,
                 other => panic!("{other:?}"),
-            }
-        })
+            })
     };
     let refused = |change: &dyn Fn(&mut CurveDefinition)| {
         let mut definition = taken.definition.clone();
@@ -1530,7 +1535,7 @@ fn each_unbuilt_instrument_is_admitted_and_refused_at_build_with_its_reason() {
             },
             None,
             PortsUnit::ExchangeRate,
-            "node in an FX rate, forward points or an index level",
+            "cross-currency node",
         ),
         (
             discount.clone(),
@@ -1567,34 +1572,14 @@ fn each_unbuilt_instrument_is_admitted_and_refused_at_build_with_its_reason() {
     ];
     for (role, fit, kind, schedule, unit, refused) in cases {
         let mut rates = Rates::new();
-        let mut observable = ObservableDefinition {
-            market_data_key: MarketDataKey::new("pending").unwrap(),
-            convention: matches!(kind, ObservableKind::Ois { .. }).then(|| pin("USD-SOFR-OIS")),
+        let convention = matches!(
             kind,
-            schedule,
-            qualifier: None,
-            unit,
-            sides: SuppliedSides::Mid,
-            effective: effective(),
-            provenance: provenance(),
-        };
-        observable.market_data_key =
-            MarketDataKey::new(observable.canonical_key().unwrap()).unwrap();
-        let key = observable.market_data_key.clone();
-        rates.values.insert(
-            key.clone(),
-            ResolvedObservation {
-                source: SourceId::new("feed").unwrap(),
-                unit,
-                bid: None,
-                ask: None,
-                mid: Some(ExactDecimal::parse("1").unwrap()),
-                quality: DataQuality::Valid,
-                source_time: time("2026-10-07T12:00:00Z"),
-                revision: Version::new(1).unwrap(),
-            },
-        );
-        rates.observables.insert(key.clone(), observable);
+            ObservableKind::Ois { .. }
+                | ObservableKind::CrossCurrencyBasis { .. }
+                | ObservableKind::InflationZeroCoupon { .. }
+        )
+        .then_some("USD-SOFR-OIS");
+        let key = rates.quote(kind, schedule, convention, unit, "1");
         let mut curve = rate_curve(
             "C.UNBUILT",
             role,
@@ -1620,12 +1605,7 @@ fn each_unbuilt_instrument_is_admitted_and_refused_at_build_with_its_reason() {
 #[test]
 fn swaps_are_collateralized_on_the_discount_curve_their_curve_depends_on() {
     let mut rates = Rates::new();
-    let seed: Value =
-        serde_json::from_str(include_str!("../../../deploy/showcase/seed.json")).unwrap();
-    let mut other = seed["curves"][0]["recipe"].clone();
-    other["key"]["id"] = "D.ALT".into();
-    other["reference_date"] = "2026-10-07".into();
-    let other = take(&other);
+    let other = showcase(0, "D.ALT");
     rates.observables.extend(other.observables.clone());
     rates.values.extend(other.values.clone());
     let mut definitions = vec![other.definition];
@@ -1664,21 +1644,6 @@ fn showcase(index: usize, id: &str) -> Taken {
     recipe["key"]["id"] = id.into();
     recipe["reference_date"] = "2026-10-07".into();
     take(&recipe)
-}
-
-/// The rates group's references with `change` made to the SOFR OIS convention.
-fn change_ois(rates: &mut Rates, change: impl Fn(&mut RatesConvention)) {
-    let key = (
-        MasterKey::Convention(ReferenceDataId::new("USD-SOFR-OIS").unwrap()),
-        Version::new(1).unwrap(),
-    );
-    let Some(MasterDefinition::Convention(convention)) = rates.references.get_mut(&key) else {
-        unreachable!()
-    };
-    let ConventionSettings::Rates(settings) = &mut convention.settings else {
-        unreachable!()
-    };
-    change(settings);
 }
 
 /// The builder checks what it is given: a group naming a curve twice is refused, and so is
@@ -1809,7 +1774,7 @@ fn a_swap_sits_at_its_last_payment() {
         capture.inputs["calibration"]["rates"][0]["recipe"]["pillars"].clone()
     };
     let mut rates = Rates::new();
-    change_ois(&mut rates, |ois| {
+    rates.change("USD-SOFR-OIS", |ois| {
         for leg in &mut ois.legs {
             leg.payment_lag_business_days = 2;
         }
@@ -1820,21 +1785,24 @@ fn a_swap_sits_at_its_last_payment() {
     // 12th and pays on the 14th.
     assert_eq!(pillars(&rates, curve.clone())[0], "2027-10-14");
 
-    // Broken dates ending that Saturday, paid on the business day before.
+    // Broken dates ending that Saturday: the lag counts from it, as the library pays, so the
+    // second business day after it is the 13th.
+    let key = MarketDataKey::new("ois:USD.SOFR:1Y").unwrap();
+    let broken = Some(ObservableSchedule::Explicit {
+        start: BusinessDate::parse("2026-10-09").unwrap(),
+        end: BusinessDate::parse("2027-10-09").unwrap(),
+    });
+    rates.observables.get_mut(&key).unwrap().schedule = broken.clone();
+    assert_eq!(pillars(&rates, curve.clone())[0], "2027-10-13");
+
+    // With no lag, a preceding leg pays on the business day before.
     let mut rates = Rates::new();
-    change_ois(&mut rates, |ois| {
+    rates.change("USD-SOFR-OIS", |ois| {
         for leg in &mut ois.legs {
             leg.business_day_convention = convex_core::calendars::BusinessDayConvention::Preceding;
         }
     });
-    let mut broken = rates.observables[&MarketDataKey::new("ois:USD.SOFR:1Y").unwrap()].clone();
-    broken.schedule = Some(ObservableSchedule::Explicit {
-        start: BusinessDate::parse("2026-10-09").unwrap(),
-        end: BusinessDate::parse("2027-10-09").unwrap(),
-    });
-    rates
-        .observables
-        .insert(broken.market_data_key.clone(), broken);
+    rates.observables.get_mut(&key).unwrap().schedule = broken;
     assert_eq!(pillars(&rates, curve)[0], "2027-10-08");
 }
 
@@ -1881,15 +1849,7 @@ fn a_money_market_curve_builds_from_a_deposit_and_an_fra() {
     let mut rates = Rates::new();
     // The chain starts at the reference date, where the library's curve does.
     for id in ["USD-3M-DEPOSIT", "USD-3M-FRA"] {
-        let key = (
-            MasterKey::Convention(ReferenceDataId::new(id).unwrap()),
-            Version::new(1).unwrap(),
-        );
-        if let Some(MasterDefinition::Convention(convention)) = rates.references.get_mut(&key) {
-            if let ConventionSettings::Rates(settings) = &mut convention.settings {
-                settings.spot_lag_business_days = 0;
-            }
-        }
+        rates.change(id, |convention| convention.spot_lag_business_days = 0);
     }
     let mut curve = usd_group().remove(2);
     curve.form = CurveForm::MoneyMarket;
@@ -1909,4 +1869,33 @@ fn a_money_market_curve_builds_from_a_deposit_and_an_fra() {
         .map(|q| (q.helper_id.as_str(), q.residual.abs() <= q.tolerance))
         .collect();
     assert_eq!(repriced, [("3M", true), ("3Mx6M", true)]);
+}
+
+/// Two fitted discount curves on one overnight index each project on their own.
+#[test]
+fn each_fitted_discount_curve_projects_on_its_own_overnight_projection() {
+    let mut group = usd_group();
+    group.truncate(2);
+    let [mut discount, mut projection] = [group[0].clone(), group[1].clone()];
+    discount.curve_id = CurveId::new("D.CSA").unwrap();
+    projection.curve_id = CurveId::new("P.CSA").unwrap();
+    projection.form = CurveForm::OvernightProjection {
+        discount: discount.curve_id.clone(),
+    };
+    projection.depends_on = vec![discount.curve_id.clone()];
+    group.extend([discount, projection]);
+    let capture = build_group(&Rates::new(), group)
+        .unwrap()
+        .calibration
+        .unwrap();
+    let projected: Vec<_> = capture.inputs["calibration"]["rates"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|rate| {
+            let swap = &rate["recipe"]["helpers"][0]["terms"];
+            swap["floating"]["projection_curve"]["id"].as_str().unwrap()
+        })
+        .collect();
+    assert_eq!(projected, ["P.SOFR", "P.CSA"]);
 }

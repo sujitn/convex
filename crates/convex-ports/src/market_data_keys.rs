@@ -627,6 +627,30 @@ impl ObservableKind {
         }
     }
 
+    /// The one currency this kind's own identity names, if it names one.
+    pub(crate) fn currency(&self) -> Option<Currency> {
+        match self {
+            Self::RepoRate { currency, .. }
+            | Self::CdsParSpread { currency, .. }
+            | Self::CdsUpfront { currency, .. } => Some(*currency),
+            Self::Deposit { .. }
+            | Self::Ois { .. }
+            | Self::OisFuture { .. }
+            | Self::Swap { .. }
+            | Self::Fra { .. }
+            | Self::RateFuture { .. }
+            | Self::TenorBasis { .. }
+            | Self::CrossCurrencyBasis { .. }
+            | Self::FxSpot { .. }
+            | Self::FxSwapPoints { .. }
+            | Self::InflationZeroCoupon { .. }
+            | Self::InflationYearOnYear { .. }
+            | Self::BondLevel { .. }
+            | Self::Fixing { .. }
+            | Self::CurveValue { .. } => None,
+        }
+    }
+
     /// The rate index resources this kind names.
     pub(crate) fn rate_indices(&self) -> Vec<&ReferenceDataId> {
         match self {

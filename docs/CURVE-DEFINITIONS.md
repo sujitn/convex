@@ -141,11 +141,12 @@ Each family has its own fit settings:
 - **`rates`** fits discount and projection curves from deposits, FRAs, OIS, swaps and
   tenor basis swaps.
   - A piecewise fit has a `bootstrap` bracket.
-  - Swaps take the declared `swaps` terms. A floating leg projects on the group's
-    projection curve for its index. A fitted discount curve's own index projects on its
+  - Swaps take the declared `swaps` terms. A floating leg projects on the curve itself, or
+    on the first projection curve for its index that the curve depends on. A fitted
+    discount curve's own index projects on its
     zero-basis overnight projection: the one group member of the `overnight_projection`
     form over it, which is fitted with it.
-  - Each swap is collateralized on the group's discount curve.
+  - Each swap is collateralized on the curve itself, or on the discount curve it depends on.
 - **`cash`** fits repo curves from repo rates. Government and issuer spread curves are
   accepted too, and their bond-level nodes are refused at build (below).
 - **`credit`** is accepted, and its CDS nodes are refused at build (below).
@@ -251,8 +252,7 @@ naming what is missing. Nothing is approximated.
 | `cds_spread`, `cds_upfront` | A CDS's dates and terms come from a CDS convention, which the convention master does not hold yet |
 | `bond` levels on a government or issuer curve | Bond-level nodes are not yet built into cash helpers from their bonds |
 | `meeting_dated` schedules | The end is the next policy meeting, and no master holds meeting dates |
-| `xccy_basis` | The library refuses cross-currency economics today |
-| `fx_spot`, `fx_points`, index-level values | No library curve takes FX rates, forward points or index levels yet |
+| `xccy_basis`, `fx_spot`, `fx_points` | The library refuses cross-currency economics today |
 | `inflation_zc`, `inflation_yoy`, the inflation role | The library has no inflation construction yet |
 | A calibrated curve observing more than 4,096 fixings | The library's calibration input holds at most 4,096 publication decisions, about 16 years of one overnight index's daily fixings |
 | A native curve over a calibrated one | A calibrated curve exists only in its capture, which no stored recipe reads |

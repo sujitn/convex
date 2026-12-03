@@ -50,6 +50,24 @@ fn discount_curve() -> CurveDefinition {
     }
 }
 
+/// An observable of `kind` on `schedule`, quoted as a mid.
+fn observable(
+    kind: convex_ports::market_data_keys::ObservableKind,
+    schedule: Option<convex_ports::market_data_keys::ObservableSchedule>,
+) -> convex_ports::market_data_keys::ObservableDefinition {
+    convex_ports::market_data_keys::ObservableDefinition {
+        market_data_key: MarketDataKey::new("any").unwrap(),
+        kind,
+        schedule,
+        convention: None,
+        qualifier: None,
+        unit: convex_ports::quote_event::QuoteUnit::DecimalRate,
+        sides: convex_ports::market_data_keys::SuppliedSides::Mid,
+        effective: discount_curve().effective,
+        provenance: discount_curve().provenance,
+    }
+}
+
 fn refused(definition: &CurveDefinition) -> &'static str {
     match definition.validate() {
         Err(ReferenceError::InvalidInput(reason)) => reason,
@@ -391,23 +409,6 @@ fn a_calibrated_node_reads_any_instrument_at_its_end_date() {
             None,
         ),
     ];
-    let observable = |kind: ObservableKind, schedule| ObservableDefinition {
-        market_data_key: MarketDataKey::new("any").unwrap(),
-        kind,
-        schedule,
-        convention: None,
-        qualifier: None,
-        unit: convex_ports::quote_event::QuoteUnit::DecimalRate,
-        sides: SuppliedSides::Mid,
-        effective: EffectiveInterval {
-            from: time("2026-01-01T00:00:00Z"),
-            until: None,
-        },
-        provenance: ReferenceProvenance {
-            source: SourceId::new("desk").unwrap(),
-            evidence_reference: "kinds".into(),
-        },
-    };
     let mut curve = discount_curve();
     curve.form = CurveForm::Calibrated;
     let mut end_date = node("5Y", "any");
@@ -440,24 +441,19 @@ fn a_calibrated_node_reads_any_instrument_at_its_end_date() {
 fn a_node_fits_its_curves_currency_and_form() {
     use convex_core::ids::Tenor;
     use convex_ports::market_data_keys::*;
-    let observable = |kind| ObservableDefinition {
-        market_data_key: MarketDataKey::new("any").unwrap(),
-        kind,
-        schedule: Some(ObservableSchedule::Spot {
+    let spot = || {
+        Some(ObservableSchedule::Spot {
             tenor: Tenor::Months(3),
-        }),
-        convention: None,
-        qualifier: None,
-        unit: convex_ports::quote_event::QuoteUnit::DecimalRate,
-        sides: SuppliedSides::Mid,
-        effective: discount_curve().effective,
-        provenance: discount_curve().provenance,
+        })
     };
     let repo = |currency| {
-        observable(ObservableKind::RepoRate {
-            collateral_id: ReferenceDataId::new("GC").unwrap(),
-            currency,
-        })
+        observable(
+            ObservableKind::RepoRate {
+                collateral_id: ReferenceDataId::new("GC").unwrap(),
+                currency,
+            },
+            spot(),
+        )
     };
     let mut curve = discount_curve();
     curve.form = CurveForm::Calibrated;
@@ -470,9 +466,12 @@ fn a_node_fits_its_curves_currency_and_form() {
         .check_node(&at_end, &repo(convex_core::Currency::EUR))
         .is_err());
 
-    let deposit = observable(ObservableKind::Deposit {
-        rate_index_id: ReferenceDataId::new("USD.TERM3M").unwrap(),
-    });
+    let deposit = observable(
+        ObservableKind::Deposit {
+            rate_index_id: ReferenceDataId::new("USD.TERM3M").unwrap(),
+        },
+        spot(),
+    );
     curve.form = CurveForm::MoneyMarket;
     curve.check_node(&at_end, &deposit).unwrap();
     let mut dated = at_end;

@@ -34,7 +34,9 @@ use convex_ports::curve_definition::{
     ClashDrop, CurveDefinition, CurveForm, CurveGroupDefinition, NodeDateRule, NodeDefinition,
     OriginPillar,
 };
-use convex_ports::market_data_keys::{MarketDataKey, ObservableDefinition, ObservationSide};
+use convex_ports::market_data_keys::{
+    MarketDataKey, ObservableDefinition, ObservableSchedule, ObservationSide,
+};
 use convex_ports::quote_event::QuoteUnit;
 use convex_ports::reference_master::{MasterDefinition, MasterKey, ReferencePin};
 use convex_ports::reference_repository::{ReferenceCommand, ReferenceError, ReferenceRepository};
@@ -423,8 +425,8 @@ fn build_order(request: InstanceRequest<'_>) -> Result<Vec<Member<'_>>, CurveIns
     order
         .into_iter()
         .map(|version| {
-            let construction = Construction::decode(&version.definition).map_err(refused)?;
-            construction::admit_construction(&version.definition, &construction, |key| {
+            version.definition.validate().map_err(refused)?;
+            let construction = admit_curve_definition(&version.definition, |key| {
                 request
                     .observables
                     .get(key)
@@ -515,24 +517,15 @@ fn resolve_nodes<'a>(
                 ))?,
             None => side,
         };
-        let unit = library_unit(observable.unit).ok_or(CurveInstanceError::Unsupported {
-            kind: "node in an FX rate, forward points or an index level",
-            reason: "no library curve takes these units yet",
-        })?;
-        let pillar = match &node.date_rule {
-            NodeDateRule::ModelTime => match &observable.schedule {
-                Some(convex_ports::market_data_keys::ObservableSchedule::ModelTime { years }) => {
-                    Some(CurvePoint::Tenor(binary64(*years)?))
-                }
-                _ => {
-                    return Err(CurveInstanceError::Invalid(
-                        "a model-time node reads a curve value at a model time",
-                    ))
-                }
-            },
-            NodeDateRule::Explicit { date } => Some(CurvePoint::Date(date.date())),
+        let unit = library_unit(observable.unit)
+            .ok_or_else(|| calibrated::unsupported_kind(&observable.kind))?;
+        let pillar = match (&node.date_rule, &observable.schedule) {
+            (NodeDateRule::Explicit { date }, _) => Some(CurvePoint::Date(date.date())),
+            (NodeDateRule::ModelTime, Some(ObservableSchedule::ModelTime { years })) => {
+                Some(CurvePoint::Tenor(binary64(*years)?))
+            }
             // A dated instrument's pillar comes from its terms, built with them.
-            NodeDateRule::EndDate | NodeDateRule::LastFixing => None,
+            _ => None,
         };
         nodes.push(ResolvedNode {
             node,
@@ -548,25 +541,6 @@ fn resolve_nodes<'a>(
         });
     }
     Ok(nodes)
-}
-
-/// A dated money market node's pillar: its instrument's end, or an FRA's fixing date.
-fn dated_pillar(
-    node: &NodeDefinition,
-    terms: &convex_curves::contracts::MoneyMarketTerms,
-) -> Result<Date, CurveInstanceError> {
-    use convex_curves::contracts::MoneyMarketTerms;
-    Ok(match (&node.date_rule, terms) {
-        (NodeDateRule::Explicit { date }, _) => date.date(),
-        (NodeDateRule::LastFixing, MoneyMarketTerms::Fra { fixing_date, .. }) => *fixing_date,
-        (NodeDateRule::EndDate, MoneyMarketTerms::Deposit { maturity_date, .. }) => *maturity_date,
-        (NodeDateRule::EndDate, MoneyMarketTerms::Fra { end_date, .. }) => *end_date,
-        _ => {
-            return Err(CurveInstanceError::Invalid(
-                "a money market node sits at its end date or its last fixing",
-            ))
-        }
-    })
 }
 
 /// The latest source time and worst quality of `read`, or none if it is empty.
@@ -656,7 +630,7 @@ fn native_source<'a>(
                 request,
                 member.construction.fra_settlement,
             )?;
-            node.pillar = Some(CurvePoint::Date(dated_pillar(node.node, &helper.terms)?));
+            node.pillar = Some(CurvePoint::Date(helper.terms.period().1));
             helpers.push(helper);
         }
         let kept = kept_after_clashes(&nodes);

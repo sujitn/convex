@@ -27,7 +27,6 @@ use convex::rates::{
     FloatingProfiles, LegCalendarPins, LegTerms, OvernightLegTerms, SwapSide, SwapTerms,
     TermLegTerms, TermRatePeriod, TermResetTerms,
 };
-use convex_core::calendars::checked::add_business_days;
 use convex_core::calendars::BusinessDayConvention;
 use convex_core::cashflows::{
     CashRounding, DateOffset, DateRules, DatedValue, NegativeCouponPolicy, OvernightConvention,
@@ -40,7 +39,7 @@ use convex_core::fixings::{FixingContext, UnpublishedFixingPolicy};
 use convex_core::Date;
 use convex_curves::contracts::{
     CalibrationMode, CurveKey, CurvePoint, CurveRecipe, CurveRole, CurveSource,
-    FitNumericalControls,
+    FitNumericalControls, MoneyMarketTerms,
 };
 use convex_ports::calibration::{CalibrationCurvePin, SnapshotCalibration};
 use convex_ports::curve_definition::{CurveForm, NodeDateRule, NodeDefinition};
@@ -55,7 +54,7 @@ use serde::{Deserialize, Serialize};
 
 use super::construction::{invalid, DefinitionRole};
 use super::{
-    dated_pillar, dates, first_version, input_versions, kept_after_clashes, key, latest_and_worst,
+    dates, first_version, input_versions, kept_after_clashes, key, latest_and_worst,
     library_recipe, resolve_nodes, retain_kept, tolerance, Construction, CurveInstanceError,
     InstanceRequest, Member, ResolvedNode,
 };
@@ -238,7 +237,7 @@ struct Calibrated<'m, 'a> {
 }
 
 /// A rate index's publication rule, on its pinned calendar.
-#[derive(PartialEq)]
+#[derive(Clone, PartialEq)]
 struct PublicationRule {
     calendar: convex::rates::ReferencePin,
     lag: i32,
@@ -275,14 +274,13 @@ impl Calendars {
         };
         if self
             .indices
-            .get(&index.index_id)
-            .is_some_and(|held| *held != rule)
+            .insert(index.index_id.clone(), rule.clone())
+            .is_some_and(|held| held != rule)
         {
             return Err(CurveInstanceError::Invalid(
                 "one index publishes by one rule in a capture",
             ));
         }
-        self.indices.insert(index.index_id.clone(), rule);
         Ok(())
     }
 
@@ -330,18 +328,12 @@ pub(super) fn build(
 ) -> Result<SnapshotCalibration, CurveInstanceError> {
     let curves: Vec<Calibrated<'_, '_>> = members
         .iter()
-        .filter(|member| member.definition().form == CurveForm::Calibrated)
-        .map(|member| {
+        .filter_map(|member| Some((member, member.construction.fit.as_ref()?)))
+        .map(|(member, fit)| {
             Ok(Calibrated {
                 member,
                 role: member.construction.library_role()?.clone(),
-                fit: member
-                    .construction
-                    .fit
-                    .as_ref()
-                    .ok_or(CurveInstanceError::Invalid(
-                        "a calibrated curve has fit settings",
-                    ))?,
+                fit,
             })
         })
         .collect::<Result<_, CurveInstanceError>>()?;
@@ -651,36 +643,22 @@ fn overnight_projection<'m>(
     curve: &Calibrated<'_, '_>,
     members: &'m [Member<'_>],
 ) -> Result<Option<(&'m CurveId, String)>, CurveInstanceError> {
-    let mut projections = members.iter().filter(|member| {
-        matches!(&member.definition().form, CurveForm::OvernightProjection { discount } if discount == curve.member.curve_id())
+    let mut projections = members.iter().filter_map(|member| {
+        match (&member.definition().form, &member.construction.role) {
+            (
+                CurveForm::OvernightProjection { discount },
+                DefinitionRole::Library(CurveRole::Projection { index_id }),
+            ) if discount == curve.member.curve_id() => Some((member.curve_id(), index_id.clone())),
+            _ => None,
+        }
     });
-    let Some(member) = projections.next() else {
-        return Ok(None);
-    };
+    let projection = projections.next();
     if projections.next().is_some() {
         return Err(CurveInstanceError::Invalid(
             "a fitted discount curve has at most one overnight projection",
         ));
     }
-    match member.construction.library_role()? {
-        CurveRole::Projection { index_id } => Ok(Some((member.curve_id(), index_id.clone()))),
-        _ => Err(CurveInstanceError::Invalid(
-            "an overnight projection is a projection curve",
-        )),
-    }
-}
-
-/// The group curve whose role is `role`'s kind and identity, if any.
-fn member_with_role<'m>(
-    members: &'m [Member<'_>],
-    matches: impl Fn(&CurveRole) -> bool,
-) -> Option<&'m CurveId> {
-    members
-        .iter()
-        .find_map(|member| match &member.construction.role {
-            DefinitionRole::Library(role) if matches(role) => Some(member.curve_id()),
-            _ => None,
-        })
+    Ok(projection)
 }
 
 /// What every swap or basis swap node of a curve shares: its declared terms, the
@@ -738,37 +716,26 @@ fn rate_recipe(
 ) -> Result<(RateCurveRecipe, Vec<Version>), CurveInstanceError> {
     let definition = curve.member.definition();
     let own = key(&definition.curve_id, request.stamp);
-    // The discount curve every swap is collateralized on: this one, or the discount curve
-    // among its dependencies.
-    let discount = match &curve.role {
-        CurveRole::Discount { .. } => Some(own.clone()),
-        _ => definition
-            .depends_on
-            .iter()
+    // What the curve's instruments read: itself, its own overnight projection, then the
+    // curves it depends on, whichever of them first has the role.
+    let reads = |wanted: &dyn Fn(&CurveRole) -> bool| {
+        std::iter::once(&definition.curve_id)
+            .chain(projection.as_ref().map(|(id, _)| *id))
+            .chain(&definition.depends_on)
             .find(|id| {
                 members.iter().any(|member| {
                     member.curve_id() == *id
-                        && matches!(
-                            member.construction.role,
-                            DefinitionRole::Library(CurveRole::Discount { .. })
-                        )
+                        && matches!(&member.construction.role, DefinitionRole::Library(role) if wanted(role))
                 })
             })
-            .map(|id| key(id, request.stamp)),
+            .map(|id| key(id, request.stamp))
     };
-    let overnight = projection.as_ref().map(|(id, _)| key(id, request.stamp));
-    // A floating leg projects its index on the group's projection curve of that index,
-    // or on this discount curve's own overnight projection.
-    let project = |index: &RateIndexDefinition| -> Result<CurveKey, CurveInstanceError> {
-        match member_with_role(
-            members,
-            |role| matches!(role, CurveRole::Projection { index_id } if index_id == index.index_id.as_str()),
-        ) {
-            Some(id) => Ok(key(id, request.stamp)),
-            None => overnight.clone().ok_or(CurveInstanceError::Invalid(
-                "a floating leg's index has a projection curve in its group",
-            )),
-        }
+    let discount = reads(&|role| matches!(role, CurveRole::Discount { .. }));
+    let project = |index: &RateIndexDefinition| {
+        reads(&|role| matches!(role, CurveRole::Projection { index_id } if index_id == index.index_id.as_str()))
+            .ok_or(CurveInstanceError::Invalid(
+                "a floating leg's index is projected by its curve or one it depends on",
+            ))
     };
     let mut nodes = nodes;
     let mut terms = Vec::with_capacity(nodes.len());
@@ -785,7 +752,12 @@ fn rate_recipe(
                 if let Some(index) = instrument.index {
                     calendars.observe(index)?;
                 }
-                let pillar = dated_pillar(node.node, &instrument.terms)?;
+                let pillar = match (&node.node.date_rule, &instrument.terms) {
+                    (NodeDateRule::LastFixing, MoneyMarketTerms::Fra { fixing_date, .. }) => {
+                        *fixing_date
+                    }
+                    (_, terms) => pillar_of(node.node, terms.period().1),
+                };
                 calendars.reach(instrument.terms.period().1);
                 (
                     RateCalibrationTerms::MoneyMarket(DatedRateHelper {
@@ -813,7 +785,8 @@ fn rate_recipe(
                     }
                 };
                 let instrument = setup.instrument;
-                let last = last_payment(&[fixed, floating], instrument)?;
+                let last = last_payment(fixed, floating, instrument)?;
+                let fixed = leg_terms(fixed, instrument, setup.swaps, calendars)?;
                 calendars.reach(last);
                 let swap = SwapTerms {
                     schema_version: 1,
@@ -824,8 +797,8 @@ fn rate_recipe(
                     effective_date: instrument.start,
                     maturity_date: instrument.end,
                     fixed: FixedLegTerms {
-                        rates: profile(fixed, instrument, decimal_rate(node)?)?,
-                        leg: leg_terms(fixed, instrument, setup.swaps, calendars)?,
+                        rates: profile(&fixed, decimal_rate(node)?),
+                        leg: fixed,
                     },
                     floating: floating_terms(
                         floating,
@@ -840,7 +813,7 @@ fn rate_recipe(
                 };
                 (
                     RateCalibrationTerms::Swap(Box::new(swap)),
-                    pillar_of(node.node, last)?,
+                    pillar_of(node.node, last),
                 )
             }
             ObservableKind::TenorBasis {
@@ -884,7 +857,7 @@ fn rate_recipe(
                 };
                 let pay_leg = leg(pay, BasisQuotedLeg::Pay)?;
                 let receive_leg = leg(receive, BasisQuotedLeg::Receive)?;
-                let last = last_payment(&[pay, receive], instrument)?;
+                let last = last_payment(pay, receive, instrument)?;
                 calendars.reach(last);
                 let basis = BasisSwapTerms {
                     schema_version: 1,
@@ -902,7 +875,7 @@ fn rate_recipe(
                         terms: Box::new(basis),
                         quoted_leg,
                     },
-                    pillar_of(node.node, last)?,
+                    pillar_of(node.node, last),
                 )
             }
             ObservableKind::OisFuture { .. } | ObservableKind::RateFuture { .. } => {
@@ -957,14 +930,11 @@ fn increasing(pillars: impl IntoIterator<Item = Date>) -> Vec<Date> {
         .collect()
 }
 
-/// A swap or repo node's pillar: its explicit date, or its instrument's last date.
-fn pillar_of(node: &NodeDefinition, last: Date) -> Result<Date, CurveInstanceError> {
+/// A node's pillar: its explicit date, or its instrument's `last`.
+fn pillar_of(node: &NodeDefinition, last: Date) -> Date {
     match &node.date_rule {
-        NodeDateRule::Explicit { date } => Ok(date.date()),
-        NodeDateRule::EndDate => Ok(last),
-        _ => Err(CurveInstanceError::Invalid(
-            "a swap or repo node sits at its end date or an explicit date",
-        )),
+        NodeDateRule::Explicit { date } => date.date(),
+        _ => last,
     }
 }
 
@@ -974,23 +944,29 @@ fn trade_id(node: &NodeDefinition) -> Result<TradeId, CurveInstanceError> {
         .map_err(|_| CurveInstanceError::Invalid("a node's label is a trade identity"))
 }
 
-/// The latest payment of a swap's legs: each leg's adjusted end, delayed by its payment
-/// lag on its calendar.
+/// A leg's accrual and payment rules.
+fn date_rules(leg: &LegConvention) -> DateRules {
+    DateRules {
+        accrual_adjustment: leg.business_day_convention,
+        payment_adjustment: leg.business_day_convention,
+        payment_delay: DateOffset::BusinessDays(leg.payment_lag_business_days as i32),
+        ..DateRules::default()
+    }
+}
+
+/// The later of a swap's two last payments.
 fn last_payment(
-    legs: &[&LegConvention],
+    one: &LegConvention,
+    other: &LegConvention,
     instrument: dates::InstrumentDates,
 ) -> Result<Date, CurveInstanceError> {
-    let mut last = None;
-    for leg in legs {
+    let paid = |leg: &LegConvention| {
         let calendar = dates::native_calendar(leg.calendar_code)?;
-        let end = calendar
-            .adjust(instrument.end, leg.business_day_convention)
-            .map_err(dates::calendar_error)?;
-        let paid = add_business_days(end, leg.payment_lag_business_days as i32, calendar.as_ref())
-            .map_err(dates::calendar_error)?;
-        last = last.max(Some(paid));
-    }
-    last.ok_or(CurveInstanceError::Invalid("a swap has a leg"))
+        date_rules(leg)
+            .payment_date(instrument.end, calendar.as_ref())
+            .map_err(|error| CurveInstanceError::Swap(error.into()))
+    };
+    Ok(paid(one)?.max(paid(other)?))
 }
 
 fn stub_type(stub: BondStub) -> StubType {
@@ -1003,23 +979,15 @@ fn stub_type(stub: BondStub) -> StubType {
     }
 }
 
-/// One value over a leg's whole life, on the leg's adjusted accrual dates.
-fn profile(
-    leg: &LegConvention,
-    instrument: dates::InstrumentDates,
-    value: Decimal,
-) -> Result<Vec<DatedValue>, CurveInstanceError> {
-    let calendar = dates::native_calendar(leg.calendar_code)?;
-    let adjusted = |date| {
-        calendar
-            .adjust(date, leg.business_day_convention)
-            .map_err(dates::calendar_error)
-    };
-    Ok(vec![DatedValue {
-        start: adjusted(instrument.start)?,
-        end: adjusted(instrument.end)?,
-        value,
-    }])
+/// `value` over a leg's whole life.
+fn profile(leg: &LegTerms, value: Decimal) -> Vec<DatedValue> {
+    leg.notionals
+        .iter()
+        .map(|notional| DatedValue {
+            value,
+            ..notional.clone()
+        })
+        .collect()
 }
 
 /// One leg's coupon terms, from its convention and the swap's declared terms.
@@ -1031,6 +999,12 @@ fn leg_terms(
 ) -> Result<LegTerms, CurveInstanceError> {
     calendars.note(&leg.calendar, leg.calendar_code)?;
     let pin = rates_pin(&leg.calendar);
+    let calendar = dates::native_calendar(leg.calendar_code)?;
+    let adjusted = |date| {
+        calendar
+            .adjust(date, leg.business_day_convention)
+            .map_err(dates::calendar_error)
+    };
     Ok(LegTerms {
         schedule: ScheduleSpec {
             start_date: instrument.start,
@@ -1041,20 +1015,17 @@ fn leg_terms(
             first_regular_date: None,
             penultimate_date: None,
         },
-        dates: DateRules {
-            accrual_adjustment: leg.business_day_convention,
-            payment_adjustment: leg.business_day_convention,
-            payment_delay: DateOffset::BusinessDays(leg.payment_lag_business_days as i32),
-            fixing_offset: None,
-            observation_offset: None,
-            ex_coupon: None,
-        },
+        dates: date_rules(leg),
         calendars: LegCalendarPins {
             accrual: pin.clone(),
             payment: pin,
         },
         day_count: leg.day_count,
-        notionals: profile(leg, instrument, swaps.notional.decimal())?,
+        notionals: vec![DatedValue {
+            start: adjusted(instrument.start)?,
+            end: adjusted(instrument.end)?,
+            value: swaps.notional.decimal(),
+        }],
         rounding: swaps.rounding,
         negative_coupons: swaps.negative_coupons,
     })
@@ -1080,8 +1051,8 @@ fn floating_terms(
     calendars.observe(index)?;
     let terms = leg_terms(leg, instrument, swaps, calendars)?;
     let profiles = FloatingProfiles {
-        spreads: profile(leg, instrument, spread)?,
-        gearings: profile(leg, instrument, Decimal::ONE)?,
+        spreads: profile(&terms, spread),
+        gearings: profile(&terms, Decimal::ONE),
     };
     let projection_curve = project(index)?;
     let index_calendar = rates_pin(&index.calendar);
@@ -1175,7 +1146,7 @@ fn cash_recipe(
         let instrument = dates::instrument_dates(node.observable, convention, request)?;
         calendars.note(&leg.calendar, leg.calendar_code)?;
         calendars.reach(instrument.end);
-        let pillar = pillar_of(node.node, instrument.end)?;
+        let pillar = pillar_of(node.node, instrument.end);
         node.pillar = Some(CurvePoint::Date(pillar));
         loans.push((leg, instrument, pillar));
     }
@@ -1228,7 +1199,7 @@ fn cash_recipe(
 }
 
 /// The typed refusal for a node kind no calibration builds yet.
-fn unsupported_kind(kind: &ObservableKind) -> CurveInstanceError {
+pub(super) fn unsupported_kind(kind: &ObservableKind) -> CurveInstanceError {
     let (kind, reason) = match kind {
         ObservableKind::CrossCurrencyBasis { .. }
         | ObservableKind::FxSpot { .. }

@@ -87,6 +87,7 @@ function Bonds({ onEdit }: { onEdit: (draft: string) => void }) {
       <ErrorNotice error={page.error} />
       <Table
         columns={['Instrument', 'ISIN', 'Type', 'Currency', 'Maturity', 'Description']}
+        selected={bonds.findIndex((b) => String(b.instrument_id) === selected)}
         onSelect={(index) => setSelected(String(bonds[index]?.instrument_id))}
         rows={bonds.map((b) => [
           String(b.instrument_id),

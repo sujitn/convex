@@ -122,25 +122,15 @@ pub(super) fn measure_of(representation: CurveRepresentation) -> Option<CurveVal
 /// - an FRA curve declares its settlement, and a fit suits its role.
 ///
 /// A role, an instrument or a unit the library cannot build yet is admitted, and refused
-/// when built.
+/// when built. Returns the decoded construction, which a build uses: the build admits each
+/// definition again, since one the offline importer stored has not been through this.
 pub fn admit_curve_definition<'o>(
     definition: &CurveDefinition,
-    observable: impl FnMut(
-        &convex_ports::market_data_keys::MarketDataKey,
-    ) -> Result<&'o ObservableDefinition, ReferenceError>,
-) -> Result<(), ReferenceError> {
-    admit_construction(definition, &Construction::decode(definition)?, observable)
-}
-
-/// [`admit_curve_definition`] over a construction already decoded. A build runs it again,
-/// since a definition the offline importer stored has not been through it.
-pub(super) fn admit_construction<'o>(
-    definition: &CurveDefinition,
-    construction: &Construction,
     mut observable: impl FnMut(
         &convex_ports::market_data_keys::MarketDataKey,
     ) -> Result<&'o ObservableDefinition, ReferenceError>,
-) -> Result<(), ReferenceError> {
+) -> Result<Construction, ReferenceError> {
+    let construction = Construction::decode(definition)?;
     let direct = matches!(construction.calibration, CalibrationMode::Direct);
     let calibration_fits = match &definition.form {
         CurveForm::MoneyMarket => matches!(construction.calibration, CalibrationMode::Piecewise),
@@ -200,9 +190,9 @@ pub(super) fn admit_construction<'o>(
         }
     }
     if let Some(fit) = &construction.fit {
-        fit.admit(construction)?;
+        fit.admit(&construction)?;
     }
-    Ok(())
+    Ok(construction)
 }
 
 pub(super) fn invalid(reason: &'static str) -> ReferenceError {

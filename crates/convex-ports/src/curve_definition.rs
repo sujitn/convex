@@ -8,18 +8,20 @@
 //! are defined together in a group and built in dependency order.
 #![forbid(unsafe_code)]
 
-use convex_core::contracts::{BusinessDate, CurveId, ExactDecimal, ReferenceDataId};
+use convex_core::contracts::{BusinessDate, CurveId, ExactDecimal, ReferenceDataId, UtcTimestamp};
 use convex_core::Currency;
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::market_data_keys::{
-    CurveValueMeasure, MarketDataKey, ObservableDefinition, ObservableKind, ObservableSchedule,
-    ObservationSide,
+    CurveValueMeasure, MarketDataKey, ObservableDefinition, ObservableKind, ObservationSide,
 };
-use crate::reference_master::{EffectiveInterval, ReferenceProvenance};
-use crate::reference_repository::ReferenceError;
+use crate::reference_master::{
+    EffectiveInterval, MasterDefinition, MasterKey, MasterRecord, ReferenceProvenance,
+};
+use crate::reference_repository::{ReferenceCommit, ReferenceError};
 
 /// Most nodes one curve definition holds; the library's node bound.
 pub const MAX_CURVE_NODES: usize = 1_024;
@@ -339,13 +341,11 @@ impl CurveDefinition {
         if !observable.sides.has(node.side) {
             return Err(invalid("a node takes a side its observable consumes"));
         }
-        if matches!(
-            observable.kind,
-            ObservableKind::RepoRate { currency, .. }
-                | ObservableKind::CdsParSpread { currency, .. }
-                | ObservableKind::CdsUpfront { currency, .. }
-                if currency != self.currency
-        ) {
+        if observable
+            .kind
+            .currency()
+            .is_some_and(|currency| currency != self.currency)
+        {
             return Err(invalid(WRONG_CURRENCY));
         }
         if self.form == CurveForm::MoneyMarket && node.date_rule != NodeDateRule::EndDate {
@@ -354,20 +354,10 @@ impl CurveDefinition {
                 "a money market curve's node sits at its instrument's end date",
             ));
         }
-        let schedule = observable.schedule.as_ref();
+        // A repriced form reads only instruments, and every other form only curve values.
         let fits = match node.date_rule {
-            NodeDateRule::ModelTime => {
-                matches!(schedule, Some(ObservableSchedule::ModelTime { .. }))
-            }
-            NodeDateRule::EndDate => match schedule {
-                Some(schedule) => !matches!(schedule, ObservableSchedule::ModelTime { .. }),
-                // An unscheduled instrument still ends: a bond at maturity, a spot at
-                // settlement.
-                None => matches!(
-                    observable.kind,
-                    ObservableKind::BondLevel { .. } | ObservableKind::FxSpot { .. }
-                ),
-            },
+            NodeDateRule::ModelTime => !self.form.is_repriced(),
+            NodeDateRule::EndDate => self.form.is_repriced(),
             NodeDateRule::LastFixing => matches!(
                 observable.kind,
                 ObservableKind::Fra { .. }
@@ -481,24 +471,46 @@ fn invalid(reason: &'static str) -> ReferenceError {
     ReferenceError::InvalidInput(reason)
 }
 
-/// Check curve definitions and groups against the resources they name, at commit. Each
-/// resource is read as this command leaves it: its version in the commit, else the
-/// current stored one.
+/// Master resources as a commit leaves them: the version it writes, else the current one
+/// known by the commit's time. Each is read once.
+struct AtCommit<'c, F> {
+    recorded_at: UtcTimestamp,
+    current: F,
+    read: BTreeMap<MasterKey, Option<Cow<'c, MasterDefinition>>>,
+}
+
+impl<F> AtCommit<'_, F>
+where
+    F: FnMut(&MasterKey) -> Result<Option<MasterRecord>, ReferenceError>,
+{
+    fn get(&mut self, key: MasterKey) -> Result<Option<&MasterDefinition>, ReferenceError> {
+        if !self.read.contains_key(&key) {
+            let stored = (self.current)(&key)?
+                .filter(|record| record.recorded_at <= self.recorded_at)
+                .map(|record| Cow::Owned(record.definition));
+            self.read.insert(key.clone(), stored);
+        }
+        Ok(self.read[&key].as_deref())
+    }
+
+    fn curve(&mut self, id: &CurveId) -> Result<Option<&CurveDefinition>, ReferenceError> {
+        Ok(match self.get(MasterKey::CurveDefinition(id.clone()))? {
+            Some(MasterDefinition::CurveDefinition(curve)) => Some(curve),
+            _ => None,
+        })
+    }
+}
+
+/// Check curve definitions and groups against the resources they name, at commit.
 /// - Each node's observable exists and passes [`CurveDefinition::check_node`], and its
 ///   rate indices are in the curve's currency, but for a cross-currency basis.
 /// - Each dependency's definition exists, and following definitions from the curve never
 ///   returns to it within one group's size.
 /// - Each group's curves exist, depend only on members, and hold at most 4,096 nodes.
-///
-/// Each resource is read once a commit.
 pub(crate) fn validate_curve_links(
-    commit: &crate::reference_repository::ReferenceCommit,
-    current: &mut impl FnMut(
-        &crate::reference_master::MasterKey,
-    )
-        -> Result<Option<crate::reference_master::MasterRecord>, ReferenceError>,
+    commit: &ReferenceCommit,
+    current: impl FnMut(&MasterKey) -> Result<Option<MasterRecord>, ReferenceError>,
 ) -> Result<(), ReferenceError> {
-    use crate::reference_master::{MasterDefinition, MasterKey};
     if !commit.master_records.iter().any(|record| {
         matches!(
             record.definition,
@@ -507,47 +519,38 @@ pub(crate) fn validate_curve_links(
     }) {
         return Ok(());
     }
-    let written: BTreeMap<MasterKey, &MasterDefinition> = commit
-        .master_records
-        .iter()
-        .map(|record| (record.definition.key(), &record.definition))
-        .collect();
-    let mut latest = |key: &MasterKey| -> Result<Option<MasterDefinition>, ReferenceError> {
-        Ok(match written.get(key) {
-            Some(definition) => Some((*definition).clone()),
-            None => current(key)?.map(|record| record.definition),
-        })
+    let mut resources = AtCommit {
+        recorded_at: commit.recorded_at,
+        current,
+        read: commit
+            .master_records
+            .iter()
+            .map(|record| {
+                let definition = &record.definition;
+                (definition.key(), Some(Cow::Borrowed(definition)))
+            })
+            .collect(),
     };
-    // Each curve's dependencies and node count.
-    let mut curves: BTreeMap<CurveId, Option<(Vec<CurveId>, usize)>> = BTreeMap::new();
-    let mut observables: BTreeMap<MarketDataKey, ObservableDefinition> = BTreeMap::new();
-    let mut currencies: BTreeMap<ReferenceDataId, Currency> = BTreeMap::new();
     for record in &commit.master_records {
         match &record.definition {
             MasterDefinition::CurveDefinition(definition) => {
                 for node in &definition.nodes {
-                    if !observables.contains_key(&node.market_data_key) {
-                        let key = MasterKey::Observable(node.market_data_key.clone());
-                        let Some(MasterDefinition::Observable(observable)) = latest(&key)? else {
-                            return Err(invalid("a node's key has an observable definition"));
-                        };
-                        observables.insert(node.market_data_key.clone(), *observable);
-                    }
-                    let observable = &observables[&node.market_data_key];
+                    let key = MasterKey::Observable(node.market_data_key.clone());
+                    let Some(MasterDefinition::Observable(observable)) = resources.get(key)? else {
+                        return Err(invalid("a node's key has an observable definition"));
+                    };
                     definition.check_node(node, observable)?;
-                    if matches!(observable.kind, ObservableKind::CrossCurrencyBasis { .. }) {
-                        continue;
-                    }
-                    for id in observable.kind.rate_indices() {
-                        if !currencies.contains_key(id) {
-                            let Some(MasterDefinition::RateIndex(index)) =
-                                latest(&MasterKey::RateIndex(id.clone()))?
-                            else {
-                                return Err(invalid("a node's rate index is defined"));
-                            };
-                            currencies.insert(id.clone(), index.currency);
-                        }
-                        if currencies[id] != definition.currency {
+                    let indices: Vec<_> = match &observable.kind {
+                        ObservableKind::CrossCurrencyBasis { .. } => vec![],
+                        kind => kind.rate_indices().into_iter().cloned().collect(),
+                    };
+                    for id in indices {
+                        let Some(MasterDefinition::RateIndex(index)) =
+                            resources.get(MasterKey::RateIndex(id))?
+                        else {
+                            return Err(invalid("a node's rate index is defined"));
+                        };
+                        if index.currency != definition.currency {
                             return Err(invalid(WRONG_CURRENCY));
                         }
                     }
@@ -564,25 +567,22 @@ pub(crate) fn validate_curve_links(
                     if reached.len() >= MAX_GROUP_CURVES {
                         return Err(invalid("a curve's dependencies fit within one group"));
                     }
-                    let Some((depends_on, _)) = shape(&id, &mut curves, &mut latest)? else {
-                        return Err(invalid("a curve depends on defined curves"));
-                    };
-                    pending.extend(depends_on);
+                    let curve = resources
+                        .curve(&id)?
+                        .ok_or(invalid("a curve depends on defined curves"))?;
+                    pending.extend(curve.depends_on.iter().cloned());
                 }
             }
             MasterDefinition::CurveGroup(group) => {
-                let members: BTreeSet<_> = group.curves.iter().collect();
                 let mut nodes = 0;
                 for id in &group.curves {
-                    let (depends_on, count) = shape(id, &mut curves, &mut latest)?
+                    let curve = resources
+                        .curve(id)?
                         .ok_or(invalid("a curve group holds defined curves"))?;
-                    if depends_on
-                        .iter()
-                        .any(|dependency| !members.contains(dependency))
-                    {
+                    if curve.depends_on.iter().any(|id| !group.curves.contains(id)) {
                         return Err(invalid("a group's curves depend only on its members"));
                     }
-                    nodes += count;
+                    nodes += curve.nodes.len();
                 }
                 if nodes > MAX_GROUP_NODES {
                     return Err(invalid("a curve group holds at most 4,096 nodes"));
@@ -592,27 +592,4 @@ pub(crate) fn validate_curve_links(
         }
     }
     Ok(())
-}
-
-/// A curve's dependencies and node count, read once into `curves`.
-fn shape(
-    id: &CurveId,
-    curves: &mut BTreeMap<CurveId, Option<(Vec<CurveId>, usize)>>,
-    latest: &mut impl FnMut(
-        &crate::reference_master::MasterKey,
-    )
-        -> Result<Option<crate::reference_master::MasterDefinition>, ReferenceError>,
-) -> Result<Option<(Vec<CurveId>, usize)>, ReferenceError> {
-    use crate::reference_master::{MasterDefinition, MasterKey};
-    if let Some(known) = curves.get(id) {
-        return Ok(known.clone());
-    }
-    let known = match latest(&MasterKey::CurveDefinition(id.clone()))? {
-        Some(MasterDefinition::CurveDefinition(curve)) => {
-            Some((curve.depends_on, curve.nodes.len()))
-        }
-        _ => None,
-    };
-    curves.insert(id.clone(), known.clone());
-    Ok(known)
 }
