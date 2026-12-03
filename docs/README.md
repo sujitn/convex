@@ -59,6 +59,7 @@ repository root after `python3 tools/fixtures.py materialize` (see
 - [Exponential UFR calibration to product prices](PRODUCT-UFR-CALIBRATION.md)
 - [Curve recipes in immutable snapshots](CURVE-SNAPSHOT-REPLAY.md)
 - [Market data keys and source bindings](MARKET-DATA-KEYS.md): one key per observable, how each source is read, and rates observations
+- [Curve definitions and instances](CURVE-DEFINITIONS.md): curves as versioned definitions over keys, built each day from one set of values
 - [Calibration snapshots and replay](CALIBRATION-SNAPSHOT-REPLAY.md)
 
 ## Swaps

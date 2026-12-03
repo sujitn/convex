@@ -28,6 +28,8 @@ const KINDS = [
   'benchmark_set',
   'observable',
   'source_binding',
+  'curve_definition',
+  'curve_group',
 ] as const
 
 export function ReferencePage() {
