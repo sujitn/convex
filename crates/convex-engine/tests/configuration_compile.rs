@@ -14,6 +14,8 @@ use convex_ports::{
 };
 use serde_json::{json, Value};
 
+#[path = "../../convex-ports/tests/support/snapshot_fixtures.rs"]
+mod fixture;
 #[path = "support/products.rs"]
 mod products;
 
@@ -842,5 +844,80 @@ async fn two_sets_pinning_one_security_at_different_versions_are_refused() {
             "two benchmark sets pin different versions of one security"
         ),
         other => panic!("expected an invalid selection, got {other:?}"),
+    }
+}
+
+/// A configured curve built from another stored curve requires that curve too: the
+/// compiled document and every snapshot of it hold the dependency closure.
+#[tokio::test]
+async fn a_configured_curve_requires_the_curves_it_is_built_from() {
+    let dir = tempfile::tempdir().unwrap();
+    let (storage, _) = storage(&dir).await;
+    let seed = seed();
+    let stored = |id: &str| -> SnapshotCurveRecipe {
+        let curve = seed["curves"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|curve| curve["curve_id"] == id)
+            .unwrap();
+        serde_json::from_value(curve.clone()).unwrap()
+    };
+    // A collateral discount curve no configuration names, and a second SOFR revision
+    // projected from it.
+    let mut collateral = stored("D.OIS");
+    collateral.curve_id = CurveId::new("D.CSA").unwrap();
+    collateral.recipe["key"]["id"] = "D.CSA".into();
+    storage.curves.save_recipe(&collateral).await.unwrap();
+    let mut sofr = stored("P.SOFR");
+    sofr.version = Version::new(2).unwrap();
+    sofr.recipe["key"]["version"] = "2".into();
+    sofr.recipe["representation"] = "DiscountFactors".into();
+    sofr.recipe["interpolation"] = "LogLinear".into();
+    sofr.recipe["dependencies"] = json!([collateral.recipe["key"]]);
+    sofr.recipe["source"] = json!({"OvernightProjection": {"discount": collateral.recipe["key"], "index_id": "USD.SOFR"}});
+    storage.curves.save_recipe(&sofr).await.unwrap();
+
+    let required = |document: &ConfigurationDocument| -> Vec<String> {
+        let mut ids: Vec<_> = document
+            .assembly
+            .required_curves
+            .iter()
+            .map(|id| id.as_str().to_owned())
+            .collect();
+        ids.sort();
+        ids
+    };
+    let mut replay = selection();
+    replay.mode = RuntimeMode::Replay;
+    let mut replay_capabilities = capabilities("showcase-feed");
+    replay_capabilities.providers[0]
+        .capabilities
+        .push(ProviderCapability::Replay);
+    let pinned = compile_with(&storage, &replay, &replay_capabilities)
+        .await
+        .unwrap();
+    assert_eq!(required(&pinned), ["D.CSA", "D.OIS", "P.SOFR"]);
+    let live = compile(&storage, &selection(), "showcase-feed")
+        .await
+        .unwrap();
+    assert_eq!(required(&live), ["D.CSA", "D.OIS", "P.SOFR"]);
+    // Each snapshot holds the records it requires: the pinned closure, and the closure a
+    // Live read finds at its cutoff.
+    let mut read = live.assembly.clone();
+    read.required_curves.retain(|id| id.as_str() != "D.CSA");
+    convex_engine::curve_resolution::read_live_curves(storage.curves.as_ref(), &mut read)
+        .await
+        .unwrap();
+    for assembly in [&pinned.assembly, &read] {
+        let mut content = fixture::content();
+        content.schema_version = 2;
+        content.curves.clear();
+        content.as_of = assembly.as_of;
+        content.known_at = assembly.known_at;
+        content.required_curves = assembly.required_curves.clone();
+        content.curve_recipes = assembly.curve_recipes.clone();
+        assert_eq!(content.curve_recipes.len(), 3);
+        convex_ports::snapshot::MarketSnapshot::new(content).unwrap();
     }
 }

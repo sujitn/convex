@@ -62,6 +62,12 @@ impl ResolvedCurves {
         &self.records
     }
 
+    /// Every curve a snapshot of these records requires: the roots and each curve they
+    /// are built from, roots first. A snapshot holds a record only for a curve it requires.
+    pub fn required(&self) -> Vec<convex_core::contracts::CurveId> {
+        required_by(&self.records)
+    }
+
     /// The stored record consumed for `id`.
     pub fn record(&self, id: &CurveId) -> Result<&SnapshotCurveRecipe, CurveResolutionError> {
         self.records
@@ -168,6 +174,30 @@ pub async fn live_curve_records(
         Err(Gather::Failed(CurveResolutionError::Port(error))) => Err(error),
         Err(Gather::TooLarge | Gather::Failed(_)) => Ok(Vec::new()),
     }
+}
+
+/// Read a Live assembly's stored curves at its cutoff: the records of its required curves
+/// and of every curve they are built from, each of which it then requires too.
+pub async fn read_live_curves(
+    store: &dyn CurveStore,
+    assembly: &mut SnapshotAssembly,
+) -> Result<(), TraitError> {
+    assembly.curve_recipes =
+        live_curve_records(store, &assembly.required_curves, assembly.known_at).await?;
+    for id in required_by(&assembly.curve_recipes) {
+        if !assembly.required_curves.contains(&id) {
+            assembly.required_curves.push(id);
+        }
+    }
+    Ok(())
+}
+
+/// The curves `records` are for, in order.
+fn required_by(records: &[SnapshotCurveRecipe]) -> Vec<convex_core::contracts::CurveId> {
+    records
+        .iter()
+        .map(|record| record.curve_id.clone())
+        .collect()
 }
 
 /// Why gathering stopped.

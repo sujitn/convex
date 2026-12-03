@@ -8,8 +8,7 @@
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use convex_core::contracts::{
-    BusinessDate, CurveId, InstrumentId, MeasureId, ModelId, UtcTimestamp, ValuationSubject,
-    Version,
+    BusinessDate, InstrumentId, MeasureId, ModelId, UtcTimestamp, ValuationSubject, Version,
 };
 use convex_ports::{
     configuration::{ConfigurationPin, InstrumentPin, NumericalSettings, SnapshotAssembly},
@@ -218,11 +217,7 @@ impl RequestValuer {
                 quoted_by: quoted_by.clone(),
             }],
             fixings: self.fixings.clone(),
-            required_curves: roots
-                .iter()
-                .map(|id| CurveId::new(id.as_str()))
-                .collect::<Result<_, _>>()
-                .map_err(invalid)?,
+            required_curves: curves.required(),
             curves: vec![],
             curve_recipes: curves.records().to_vec(),
             calibration: None,

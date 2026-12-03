@@ -389,11 +389,8 @@ pub async fn assemble_from_repository(
             instruments,
             quotes,
             fixings: vec![],
-            required_curves: roots
-                .iter()
-                .map(|id| CurveId::new(id.as_str()))
-                .collect::<Result<_, _>>()
-                .map_err(|_| ConfigurationError::Invalid("invalid configured curve identity"))?,
+            // The configured curves and each curve they are built from, at the cutoff.
+            required_curves: resolved.required(),
             curves: vec![],
             // Live reads each configured curve's current revision at every snapshot;
             // the resolution above still refuses a curve missing or stale at the cutoff.

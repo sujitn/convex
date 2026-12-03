@@ -1228,10 +1228,9 @@ async fn read_curves(
 ) -> Result<(), RuntimeError> {
     if let Some(store) = store {
         // A re-marked curve reaches the stream at the next tick or data deadline.
-        request.curve_recipes = bounded(crate::curve_resolution::live_curve_records(
+        bounded(crate::curve_resolution::read_live_curves(
             store.as_ref(),
-            &request.required_curves,
-            request.known_at,
+            request,
         ))
         .await?;
     }
