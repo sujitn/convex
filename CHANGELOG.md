@@ -448,10 +448,11 @@ the changes that matter when you upgrade.
 
 ### convex-server
 
-- **A reference command or listing of up to 65,536 distinct identities passes its access
-  scope**, so a 1,024-node curve definition commits through
-  `POST /api/v1/reference/transactions` and lists through
-  `GET /api/v1/reference/masters/curve_definition`. Other requests keep 1,024.
+- **A large document of up to 65,536 distinct identities passes its access scope**, so a
+  1,024-node curve definition commits through `POST /api/v1/reference/transactions` and
+  lists through `GET /api/v1/reference/masters/curve_definition`. The bound covers
+  reference commands, imports, receipts and master listings, stored snapshots and results,
+  and books, where it was 1,024. Every other request keeps 1,024.
 - **The seed importer (`convex-core-inputs`) admits each command through the engine**
   before committing it.
 - **Rates-family observations.** `POST /api/v1/market/observations` admits a batch of 1 to
