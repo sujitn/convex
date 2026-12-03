@@ -120,13 +120,25 @@ fn nodes_forms_and_dependencies_are_checked_on_their_own() {
             )
         })
         .collect();
-    assert_eq!(refused(&many), "a curve holds 1 to 1,024 nodes");
+    assert_eq!(
+        refused(&many),
+        "a curve holds 1 to 1,024 nodes, counting its origin"
+    );
+    // The origin takes one of the library's 1,024 places.
     many.nodes.pop();
+    assert_eq!(
+        refused(&many),
+        "a curve holds 1 to 1,024 nodes, counting its origin"
+    );
+    many.origin = None;
     many.validate().unwrap();
 
     let mut empty = discount_curve();
     empty.nodes.clear();
-    assert_eq!(refused(&empty), "a curve holds 1 to 1,024 nodes");
+    assert_eq!(
+        refused(&empty),
+        "a curve holds 1 to 1,024 nodes, counting its origin"
+    );
 
     let mut twice = discount_curve();
     twice.nodes.push(twice.nodes[0].clone());
@@ -188,7 +200,7 @@ fn nodes_forms_and_dependencies_are_checked_on_their_own() {
     view.nodes.clear();
     assert_eq!(
         refused(&view),
-        "a curve built from another names it in depends_on"
+        "a curve depends on exactly the curve it is built from, and on none if it is built from its own nodes"
     );
     view.depends_on = vec![base.clone()];
     view.validate().unwrap();
@@ -396,11 +408,13 @@ fn a_calibrated_node_reads_any_instrument_at_its_end_date() {
             evidence_reference: "kinds".into(),
         },
     };
+    let mut curve = discount_curve();
+    curve.form = CurveForm::Calibrated;
     let mut end_date = node("5Y", "any");
     end_date.date_rule = NodeDateRule::EndDate;
     for (kind, schedule) in kinds {
-        end_date
-            .check_observable(&CurveForm::Calibrated, &observable(kind.clone(), schedule))
+        curve
+            .check_node(&end_date, &observable(kind.clone(), schedule))
             .unwrap_or_else(|error| panic!("{kind:?}: {error:?}"));
     }
     let mut model_time = node("50Y", "any");
@@ -414,8 +428,56 @@ fn a_calibrated_node_reads_any_instrument_at_its_end_date() {
             index_id: IndexId::new("USD.SOFR").unwrap(),
         },
     ] {
-        assert!(model_time
-            .check_observable(&CurveForm::Calibrated, &observable(kind, None))
+        assert!(curve
+            .check_node(&model_time, &observable(kind, None))
             .is_err());
     }
+}
+
+/// A node's instrument is in its curve's currency, and a money market node sits at its
+/// instrument's end, which is all its stored recipe can say.
+#[test]
+fn a_node_fits_its_curves_currency_and_form() {
+    use convex_core::ids::Tenor;
+    use convex_ports::market_data_keys::*;
+    let observable = |kind| ObservableDefinition {
+        market_data_key: MarketDataKey::new("any").unwrap(),
+        kind,
+        schedule: Some(ObservableSchedule::Spot {
+            tenor: Tenor::Months(3),
+        }),
+        convention: None,
+        qualifier: None,
+        unit: convex_ports::quote_event::QuoteUnit::DecimalRate,
+        sides: SuppliedSides::Mid,
+        effective: discount_curve().effective,
+        provenance: discount_curve().provenance,
+    };
+    let repo = |currency| {
+        observable(ObservableKind::RepoRate {
+            collateral_id: ReferenceDataId::new("GC").unwrap(),
+            currency,
+        })
+    };
+    let mut curve = discount_curve();
+    curve.form = CurveForm::Calibrated;
+    let mut at_end = node("3M", "any");
+    at_end.date_rule = NodeDateRule::EndDate;
+    curve
+        .check_node(&at_end, &repo(convex_core::Currency::USD))
+        .unwrap();
+    assert!(curve
+        .check_node(&at_end, &repo(convex_core::Currency::EUR))
+        .is_err());
+
+    let deposit = observable(ObservableKind::Deposit {
+        rate_index_id: ReferenceDataId::new("USD.TERM3M").unwrap(),
+    });
+    curve.form = CurveForm::MoneyMarket;
+    curve.check_node(&at_end, &deposit).unwrap();
+    let mut dated = at_end;
+    dated.date_rule = NodeDateRule::Explicit {
+        date: BusinessDate::parse("2026-06-30").unwrap(),
+    };
+    assert!(curve.check_node(&dated, &deposit).is_err());
 }

@@ -2072,7 +2072,7 @@ pub async fn curve_definitions_link_to_keys_and_dependencies(
             None,
             zero_curve("D.OIS", &["curve_value:D.OIS/zero_rate:t1"], &[]),
         )],
-        "missing pinned reference resource",
+        "a node's key has an observable definition",
     )
     .await;
     refused(
@@ -2105,6 +2105,13 @@ pub async fn curve_definitions_link_to_keys_and_dependencies(
     spread.form = CurveForm::ZeroSpread {
         base: CurveId::new("D.OIS").unwrap(),
     };
+    let view = |id: &str, base: &str| {
+        let mut view = zero_curve(id, &[], &[base]);
+        view.form = CurveForm::DiscountEquivalent {
+            base: CurveId::new(base).unwrap(),
+        };
+        view
+    };
     // A dependency must be defined, in this command or before it.
     refused(
         "undefined-dependency",
@@ -2116,10 +2123,7 @@ pub async fn curve_definitions_link_to_keys_and_dependencies(
     refused(
         "cycle-in-command",
         vec![
-            define(
-                None,
-                zero_curve("D.OIS", &["curve_value:D.OIS/zero_rate:t0"], &["S.ACME"]),
-            ),
+            define(None, view("D.OIS", "S.ACME")),
             define(None, spread.clone()),
         ],
         "a curve's dependencies never lead back to it",
@@ -2139,13 +2143,53 @@ pub async fn curve_definitions_link_to_keys_and_dependencies(
     // A later version that closes a cycle through a stored definition is refused.
     refused(
         "cycle-through-stored",
-        vec![define(
-            Some(1),
-            zero_curve("D.OIS", &["curve_value:D.OIS/zero_rate:t0"], &["S.ACME"]),
-        )],
+        vec![define(Some(1), view("D.OIS", "S.ACME"))],
         "a curve's dependencies never lead back to it",
     )
     .await;
+    // A rate in another currency is refused.
+    let mut euro = zero_curve("D.EUR", &["ois:USD.SOFR:5Y"], &[]);
+    euro.form = CurveForm::Calibrated;
+    euro.nodes[0].side = ObservationSide::Bid;
+    euro.nodes[0].date_rule = NodeDateRule::EndDate;
+    euro.nodes[0].tolerance = Some(ExactDecimal::parse("0.0000001").unwrap());
+    let mut dollar = euro.clone();
+    dollar.curve_id = CurveId::new("D.FIT").unwrap();
+    euro.currency = convex_core::Currency::EUR;
+    refused(
+        "wrong-currency",
+        vec![define(None, euro)],
+        "a node's instrument is in its curve's currency",
+    )
+    .await;
+    // A node's side is read from the observable as it stands: one a later version adds
+    // is taken.
+    dollar.nodes[0].side = ObservationSide::Mid;
+    refused(
+        "side-not-yet-consumed",
+        vec![define(None, dollar.clone())],
+        "a node takes a side its observable consumes",
+    )
+    .await;
+    let mut widened = ois_5y(effective);
+    widened.sides = SuppliedSides::BidAskMid;
+    repository
+        .commit(
+            &command(
+                "side-added",
+                vec![],
+                vec![
+                    MasterChange {
+                        expected_version: Some(version(1)),
+                        definition: MasterDefinition::Observable(Box::new(widened)),
+                    },
+                    define(None, dollar),
+                ],
+            ),
+            at,
+        )
+        .await
+        .unwrap();
     // A group holds defined curves, and its curves depend only on members.
     refused(
         "undefined-member",
@@ -2172,7 +2216,7 @@ pub async fn curve_definitions_link_to_keys_and_dependencies(
             .await
             .unwrap()
             .len(),
-        2
+        3
     );
     let in_force = lookup("2026-12-02T00:00:00Z", "2026-12-02T00:00:00Z");
     let read = repository

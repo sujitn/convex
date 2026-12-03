@@ -1,8 +1,8 @@
 # Curve definitions and instances
 
 A curve definition says what a curve is and which market data keys its nodes read. It
-holds no value and no date, so one definition serves every business day. Each day's
-values arrive separately, and an instance builder combines the definition with one set
+holds no market value and no reference date, so one definition serves every business day
+it is in force. Each day's values arrive separately, and an instance builder combines the definition with one set
 of resolved values. The result is the record pricing already reads:
 
 - a stored curve recipe for a native curve;
@@ -57,13 +57,20 @@ definitions do not change when that role arrives.
 
 | Form | Nodes | Node kinds | Calibration | Built as |
 |---|---|---|---|---|
-| `nodes` | 1–1,024 | `curve_value` | `Direct` | stored recipe, `Nodes` source |
+| `nodes` | 1–1,024, counting an origin | `curve_value` | `Direct` | stored recipe, `Nodes` source |
 | `flat_forward`, `monotone_convex`, `piecewise_constant` | 1–1,024 | `curve_value` | `Direct` | stored recipe, that source |
 | `zero_spread { base }` | 1 | `curve_value` of `zero_spread` | `Direct` | stored recipe, a continuous zero spread over `base` |
 | `discount_equivalent { base }` | none | — | `Direct` | stored recipe, `base`'s discount function |
 | `overnight_projection { discount }` | none | — | `Direct` | stored recipe, a zero-basis projection of `discount`; or fitted with a calibrated `discount` |
-| `money_market` | 1–1,024 | `deposit`, `fra` | `Piecewise` | stored recipe, an exact deposit and FRA chain |
+| `money_market` | 1–1,023 | `deposit`, `fra` | `Piecewise` | stored recipe, an exact deposit and FRA chain |
 | `calibrated` | 1–128 | any instrument kind: not `curve_value` or `fixing` | `Piecewise`, `Global`, `Parametric`, `Ufr` or `CreditGlobal` | calibration capture |
+
+Each deposit or FRA in a `money_market` chain must start at the reference date or where an
+earlier one ends; the library refuses any other start rather than interpolate it. Its nodes
+sit at their instruments' end dates, the only pillar a stored recipe can hold.
+
+A native curve's `depends_on` names exactly the curve it is built from, or nothing. A
+calibrated curve names every other curve its instruments read.
 
 A supplied curve value must be the measure its representation reads:
 
@@ -169,6 +176,8 @@ The reference master refuses, in both repositories and in the file importer:
 - a node whose key has no observable definition;
 - a node whose observable is a kind its form cannot read, a side it does not consume, or
   a schedule its date rule does not fit;
+- a node whose instrument or rate index is in another currency than the curve, except a
+  cross-currency basis;
 - a dependency with no definition, or one whose current definitions lead back to the
   curve within a group's size;
 - a group with an undefined curve, a member depending on a non-member, or more than
@@ -176,8 +185,14 @@ The reference master refuses, in both repositories and in the file importer:
 - a definition breaking its own bounds: node counts, tolerances, labels, dependencies,
   construction size.
 
-A key's kind and schedule never change between versions, so its first version answers
-for every later one.
+Each resource is read as the command leaves it: the version it writes, else the current
+one. Two later changes can therefore break a stored definition without a refusal at commit.
+Both are refused when the curves are built:
+
+- **A member changed on its own.** Its group is not read again, so the member may now depend
+  on a curve outside the group.
+- **Versions that start on different dates.** A build for a past or future date can pair two
+  definitions that were never current together, and those may depend on each other.
 
 Engine admission runs before any commit through the server and the seed importer
 (`convex-core-inputs`). It decodes the construction and checks:
@@ -189,8 +204,8 @@ Engine admission runs before any commit through the server and the seed importer
 - that the fit family suits the role.
 
 The offline file importer cannot depend on the engine, so it applies the reference
-master's checks only. A financial error in a definition it imports is refused when the
-curve is built.
+master's checks only. A build runs the engine's checks again, so a financial error in a
+definition it imported is refused then.
 
 ## Instances
 
@@ -249,6 +264,9 @@ of it. A runtime still reads from its configured curves, each dependency at the 
 its dependant names. The snapshot then requires each curve it holds, so it is no longer
 refused as holding an unrequested recipe.
 
+A snapshot holds at most 64 curves, dependencies included. When a Live read needs more, it
+returns none, and the snapshot reports every configured curve missing.
+
 ## Tests
 
 - **Stored-recipe fixtures** (`crates/convex-engine/tests/curve_instances.rs`).
@@ -266,15 +284,16 @@ refused as holding an unrequested recipe.
   from a deposit, FRA and swaps, and a 6M curve from a deposit and 3M/6M basis swaps
   calibrate together and replay. A projection's swaps are collateralized on the discount
   curve it depends on, even beside another discount curve.
-- **Refusals.** Every instrument kind commits at its end date on a calibrated curve. Each
-  one the library cannot build yet is admitted under its role and refused at build with
-  its reason.
+- **Refusals.** The commit check accepts every instrument kind at its end date on a
+  calibrated curve. Each one the library cannot build yet passes engine admission under its
+  role and is refused at build with its reason.
+- **Largest definitions.** Every form of supplied values builds at its most nodes.
 
 ## Bounds
 
 | Bound | Value |
 |---|---|
-| Nodes per definition | 1,024; 128 on a calibrated curve |
+| Nodes per definition | 1,024 counting an origin; 1,023 deposits and FRAs; 128 on a calibrated curve |
 | Curves per group | 64 |
 | Nodes per group | 4,096 |
 | Construction | 64 KiB, 16 levels deep |

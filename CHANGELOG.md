@@ -455,6 +455,9 @@ the changes that matter when you upgrade.
   and books, where it was 1,024. Every other request keeps 1,024.
 - **The seed importer (`convex-core-inputs`) admits each command through the engine**
   before committing it.
+- **An observation posted in the millisecond its definition or binding commits is
+  admitted.** It was refused as `UNKNOWN_KEY` or `UNBOUND_SOURCE`, because the batch was
+  judged at a time truncated to the millisecond.
 - **Rates-family observations.** `POST /api/v1/market/observations` admits a batch of 1 to
   256 schema 2 quote events, whole or not at all, when each event's key has an observable
   definition in force at its source time, its source has a binding at the version it
@@ -1166,7 +1169,8 @@ the changes that matter when you upgrade.
   a `NodeDateRule` (`end_date`, `last_fixing`, `explicit`, `model_time`), an optional
   `ClashPolicy` and declared spread, a repricing tolerance on a repriced node, and whether
   it is required. A commit refuses a node key with no observable, a kind its form cannot
-  read, a side or schedule its rule does not fit, an undefined dependency, a dependency
+  read, a side or schedule its rule does not fit, an instrument in another currency, an
+  undefined dependency or one a native curve does not read, a dependency
   that leads back to the curve, and a group whose members depend outside it or hold more
   than 4,096 nodes. At most 1,024 nodes a curve (128 calibrated) and 64 curves a group.
   See [CURVE-DEFINITIONS.md](docs/CURVE-DEFINITIONS.md).

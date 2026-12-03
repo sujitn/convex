@@ -2138,7 +2138,7 @@ pub fn validate_reference_links(
         }
     }
     crate::market_data_keys::validate_market_data_links(commit, &mut resource, &mut bond_current)?;
-    crate::curve_definition::validate_curve_links(commit, &mut resource, &mut master_current)?;
+    crate::curve_definition::validate_curve_links(commit, &mut master_current)?;
     crate::futures_reference::validate_futures_links(commit, &mut resource, &mut bond_version)?;
     crate::level_pricing::validate_level_pricing_links(
         commit,

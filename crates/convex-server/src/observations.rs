@@ -219,8 +219,10 @@ impl ObservationBoard {
         if events.is_empty() || events.len() > MAX_BATCH {
             return Err(IngressError::Batch);
         }
-        let known_at = timestamp(wall_clock_ms())
-            .ok_or(IngressError::Unavailable("server clock is out of range"))?;
+        // The clock commits are stamped with: one truncated to the millisecond would miss a
+        // definition committed earlier in it.
+        let known_at = crate::reference::now()
+            .map_err(|_| IngressError::Unavailable("server clock is out of range"))?;
         let refusals = admissions(repository, &events, known_at).await?;
         let mut board = self
             .board
@@ -385,5 +387,61 @@ pub(crate) async fn get_observations(
         })
         .into_response(),
         Err(error) => ingress_error(error),
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+    use convex_engine::ports::reference_repository::ReferenceCommand;
+    use serde_json::json;
+
+    /// An event may be posted in the millisecond its definition commits: the commit is
+    /// known by then, though it was recorded part-way through that millisecond.
+    #[tokio::test]
+    async fn an_event_is_admitted_in_the_millisecond_its_definition_commits() {
+        const KEY: &str = "curve_value:D.OIS/zero_rate:t5";
+        let effective = json!({"from": "2026-01-01T00:00:00Z", "until": null});
+        let provenance = json!({"source": "fixture", "evidence_reference": "same-millisecond"});
+        let command: ReferenceCommand = serde_json::from_value(json!({
+            "idempotency_key": "same-millisecond", "changes": [],
+            "master_changes": [
+                {"expected_version": null, "definition": {"kind": "observable", "definition": {
+                    "market_data_key": KEY,
+                    "kind": {"kind": "curve_value", "curve_id": "D.OIS", "measure": "zero_rate"},
+                    "schedule": {"kind": "model_time", "years": "5"},
+                    "unit": "decimal_rate", "sides": "mid",
+                    "effective": effective, "provenance": provenance}}},
+                {"expected_version": null, "definition": {"kind": "source_binding", "definition": {
+                    "market_data_key": KEY, "source": "feed",
+                    "external": {"kind": "provider", "namespace": "feed", "value": "D.OIS-5"},
+                    "fields": {"mid": "value"}, "scale": "1",
+                    "effective": effective, "provenance": provenance}}}
+            ]
+        }))
+        .unwrap();
+        // Most of these commit and post within one millisecond.
+        for _ in 0..50 {
+            let repository = convex_ext_file::MemoryReferenceRepository::default();
+            repository
+                .commit(&command, crate::reference::now().unwrap())
+                .await
+                .unwrap();
+            let event: ObservationEvent = serde_json::from_value(json!({
+                "schema_version": 2, "key": {"market_data_key": KEY, "source": "feed"},
+                "binding_version": 1, "session": "feed/A", "sequence": 1,
+                "source_time_ms": wall_clock_ms() - 1_000, "receive_time_ms": 0,
+                "quality": "live", "entitled": true, "entitlement_tags": [],
+                "evidence_reference": null,
+                "event": {"kind": "image", "fields": [{"field": "mid",
+                    "update": {"action": "set", "value": {"value": "0.03", "unit": "decimal_rate"}}}]}
+            }))
+            .unwrap();
+            ObservationBoard::default()
+                .submit(&repository, vec![event])
+                .await
+                .unwrap();
+        }
     }
 }

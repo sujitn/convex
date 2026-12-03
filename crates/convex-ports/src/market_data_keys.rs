@@ -628,7 +628,7 @@ impl ObservableKind {
     }
 
     /// The rate index resources this kind names.
-    fn rate_indices(&self) -> Vec<&ReferenceDataId> {
+    pub(crate) fn rate_indices(&self) -> Vec<&ReferenceDataId> {
         match self {
             Self::Deposit { rate_index_id }
             | Self::Ois { rate_index_id }

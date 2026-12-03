@@ -37,6 +37,7 @@ use convex_ports::curve_definition::{
 use convex_ports::market_data_keys::{MarketDataKey, ObservableDefinition, ObservationSide};
 use convex_ports::quote_event::QuoteUnit;
 use convex_ports::reference_master::{MasterDefinition, MasterKey, ReferencePin};
+use convex_ports::reference_repository::{ReferenceCommand, ReferenceError, ReferenceRepository};
 use convex_ports::snapshot::SnapshotCurveRecipe;
 use convex_ports::TraitError;
 
@@ -68,6 +69,9 @@ pub enum CurveInstanceError {
     /// The library refused the built recipe.
     #[error(transparent)]
     Native(#[from] CurveContractError),
+    /// The library refused a swap node's terms.
+    #[error(transparent)]
+    Swap(#[from] convex::rates::SwapError),
     /// The library refused the calibrated curves' fit.
     #[error(transparent)]
     Calibration(Box<crate::calibration_replay::CalibrationReplayError>),
@@ -374,6 +378,7 @@ fn build_order(request: InstanceRequest<'_>) -> Result<Vec<Member<'_>>, CurveIns
         ));
     }
     if let Some((group, _)) = request.group {
+        group.validate().map_err(refused)?;
         if group.curves.len() != by_id.len()
             || group.curves.iter().any(|id| !by_id.contains_key(id))
         {
@@ -418,14 +423,30 @@ fn build_order(request: InstanceRequest<'_>) -> Result<Vec<Member<'_>>, CurveIns
     order
         .into_iter()
         .map(|version| {
+            let construction = Construction::decode(&version.definition).map_err(refused)?;
+            construction::admit_construction(&version.definition, &construction, |key| {
+                request
+                    .observables
+                    .get(key)
+                    .ok_or(ReferenceError::InvalidInput(
+                        "every key a node reads has its definition",
+                    ))
+            })
+            .map_err(refused)?;
             Ok(Member {
-                construction: Construction::decode(&version.definition).map_err(|_| {
-                    CurveInstanceError::Invalid("a curve's construction does not decode")
-                })?,
+                construction,
                 version,
             })
         })
         .collect()
+}
+
+/// A definition's own refusal, as a build's.
+fn refused(error: ReferenceError) -> CurveInstanceError {
+    CurveInstanceError::Invalid(match error {
+        ReferenceError::InvalidInput(reason) => reason,
+        _ => "a build's definitions are admitted",
+    })
 }
 
 /// A node with its pillar, its value in the observable's own unit, and when the value
@@ -774,15 +795,13 @@ fn first_version() -> Result<Version, CurveInstanceError> {
     Version::new(1).map_err(|_| CurveInstanceError::Invalid("a version is positive"))
 }
 
-/// Admit each curve definition `command` writes, against its nodes' observables: those
-/// the command writes, or their first stored version, since a key's kind and schedule
-/// never change. Each observable is read once for the command. The commit then rechecks
-/// their existence in its own transaction.
+/// Admit each curve definition `command` writes, against its nodes' observables as the
+/// command leaves them: those it writes, else their current stored versions. Each is read
+/// once for the command. The commit then rechecks them in its own transaction.
 pub async fn admit_curve_definitions(
-    command: &convex_ports::reference_repository::ReferenceCommand,
-    reference: &dyn convex_ports::reference_repository::ReferenceRepository,
-) -> Result<(), convex_ports::reference_repository::ReferenceError> {
-    use convex_ports::reference_repository::ReferenceError;
+    command: &ReferenceCommand,
+    reference: &dyn ReferenceRepository,
+) -> Result<(), ReferenceError> {
     let definitions: Vec<&CurveDefinition> = command
         .master_changes
         .iter()
@@ -806,15 +825,14 @@ pub async fn admit_curve_definitions(
             _ => None,
         })
         .collect();
-    let missing = ReferenceError::InvalidInput("missing pinned reference resource");
-    let first = Version::new(1).map_err(|_| ReferenceError::InvalidInput("invalid version"))?;
+    let missing = ReferenceError::InvalidInput("a node's key has an observable definition");
     for definition in &definitions {
         for node in &definition.nodes {
             if observables.contains_key(&node.market_data_key) {
                 continue;
             }
             let record = reference
-                .get_master_version(&MasterKey::Observable(node.market_data_key.clone()), first)
+                .get_master(&MasterKey::Observable(node.market_data_key.clone()))
                 .await?;
             let Some(MasterDefinition::Observable(observable)) =
                 record.map(|record| record.definition)

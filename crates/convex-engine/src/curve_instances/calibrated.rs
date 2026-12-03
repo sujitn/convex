@@ -238,6 +238,7 @@ struct Calibrated<'m, 'a> {
 }
 
 /// A rate index's publication rule, on its pinned calendar.
+#[derive(PartialEq)]
 struct PublicationRule {
     calendar: convex::rates::ReferencePin,
     lag: i32,
@@ -267,14 +268,21 @@ impl Calendars {
     /// publication rule.
     fn observe(&mut self, index: &RateIndexDefinition) -> Result<(), CurveInstanceError> {
         self.note(&index.calendar, index.calendar_code)?;
-        self.indices.insert(
-            index.index_id.clone(),
-            PublicationRule {
-                calendar: rates_pin(&index.calendar),
-                lag: index.publication_lag_business_days as i32,
-                seconds: index.publication_utc_seconds,
-            },
-        );
+        let rule = PublicationRule {
+            calendar: rates_pin(&index.calendar),
+            lag: index.publication_lag_business_days as i32,
+            seconds: index.publication_utc_seconds,
+        };
+        if self
+            .indices
+            .get(&index.index_id)
+            .is_some_and(|held| *held != rule)
+        {
+            return Err(CurveInstanceError::Invalid(
+                "one index publishes by one rule in a capture",
+            ));
+        }
+        self.indices.insert(index.index_id.clone(), rule);
         Ok(())
     }
 
@@ -387,11 +395,22 @@ pub(super) fn build(
             }
         }
     }
+    // The native curves the capture embeds count towards its time and quality.
+    let native_dependencies = native_inputs(&curves, &pins, natives)?;
+    read.extend(
+        native_dependencies
+            .iter()
+            .map(|(record, _)| (record.source_time, record.quality)),
+    );
+    pins.extend(
+        native_dependencies
+            .iter()
+            .map(|(record, _)| record.curve_id.clone()),
+    );
     let (source_time, quality) = latest_and_worst(read.into_iter()).ok_or(
         CurveInstanceError::Invalid("a calibrated curve reads a value"),
     )?;
     let known_at = request.stamp.recorded_at;
-    let native_dependencies = native_inputs(&curves, natives)?;
     let tables = calendars.tables(request.reference_date)?;
     let context = history.map(|history| CashflowContext {
         fixings: FixingContext {
@@ -410,8 +429,8 @@ pub(super) fn build(
         calendars: tables,
         helper_calendars: vec![],
         curves: native_dependencies
-            .iter()
-            .map(|(_, recipe)| recipe.clone())
+            .into_iter()
+            .map(|(_, recipe)| recipe)
             .collect(),
         calibration: Some(Box::new(CalibrationInput {
             rates,
@@ -428,14 +447,14 @@ pub(super) fn build(
     };
     let mut seen = BTreeSet::new();
     let mut versions: Vec<InputVersion> = Vec::new();
-    for curve in &curves {
-        for version in input_versions(curve.member.version, request)? {
+    // Every curve in the capture names its definition, a fitted projection's included.
+    for member in members.iter().filter(|m| pins.contains(m.curve_id())) {
+        for version in input_versions(member.version, request)? {
             if seen.insert((version.kind.clone(), version.id.clone())) {
                 versions.push(version);
             }
         }
     }
-    pins.extend(native_dependencies.into_iter().map(|(id, _)| id));
     let unsealed = SnapshotCalibration {
         schema_version: 1,
         graph_id: graph_id(request)?,
@@ -526,7 +545,6 @@ fn publications(
         })?;
         crate::floating_valuation::expected_publication(*calendar, date, rule.lag, rule.seconds)
     };
-    let refused = |_| CurveInstanceError::Invalid("the library refused a swap helper's terms");
     let mut needed = BTreeMap::new();
     for rate in rates {
         for helper in &rate.recipe.helpers {
@@ -542,10 +560,8 @@ fn publications(
                             reset: floating.reset,
                             fixing: floating.fixing,
                             observation: floating.observation,
-                        })
-                        .map_err(refused)?
-                        .fixing_requirements(context, publication)
-                        .map_err(refused)?
+                        })?
+                        .fixing_requirements(context, publication)?
                 }
                 RateCalibrationTerms::BasisSwap { terms, .. } => terms
                     .as_ref()
@@ -553,10 +569,8 @@ fn publications(
                     .build(&BasisSwapCalendars {
                         pay: floating_calendars(&terms.pay)?,
                         receive: floating_calendars(&terms.receive)?,
-                    })
-                    .map_err(refused)?
-                    .fixing_requirements(context, publication)
-                    .map_err(refused)?,
+                    })?
+                    .fixing_requirements(context, publication)?,
                 RateCalibrationTerms::MoneyMarket(_) | RateCalibrationTerms::RateFuture(_) => {
                     vec![]
                 }
@@ -591,17 +605,17 @@ fn graph_id(
 }
 
 /// The native curves a calibrated curve depends on, each with its own dependencies, as
-/// library recipes.
-fn native_inputs(
+/// library recipes. The `fitted` curves come from the fit itself.
+fn native_inputs<'n>(
     curves: &[Calibrated<'_, '_>],
-    natives: &[convex_ports::snapshot::SnapshotCurveRecipe],
-) -> Result<Vec<(CurveId, CurveRecipe)>, CurveInstanceError> {
-    let calibrated: BTreeSet<&CurveId> =
-        curves.iter().map(|curve| curve.member.curve_id()).collect();
+    fitted: &[CurveId],
+    natives: &'n [convex_ports::snapshot::SnapshotCurveRecipe],
+) -> Result<Vec<(&'n convex_ports::snapshot::SnapshotCurveRecipe, CurveRecipe)>, CurveInstanceError>
+{
     let mut wanted: Vec<CurveId> = curves
         .iter()
         .flat_map(|curve| curve.member.definition().depends_on.iter().cloned())
-        .filter(|id| !calibrated.contains(id))
+        .filter(|id| !fitted.contains(id))
         .collect();
     let mut chosen = BTreeMap::new();
     while let Some(id) = wanted.pop() {
@@ -626,7 +640,7 @@ fn native_inputs(
         .filter_map(|record| {
             chosen
                 .remove(&record.curve_id)
-                .map(|recipe| (record.curve_id.clone(), recipe))
+                .map(|recipe| (record, recipe))
         })
         .collect())
 }
@@ -810,11 +824,7 @@ fn rate_recipe(
                     effective_date: instrument.start,
                     maturity_date: instrument.end,
                     fixed: FixedLegTerms {
-                        rates: vec![DatedValue {
-                            start: instrument.start,
-                            end: instrument.end,
-                            value: decimal_rate(node)?,
-                        }],
+                        rates: profile(fixed, instrument, decimal_rate(node)?)?,
                         leg: leg_terms(fixed, instrument, setup.swaps, calendars)?,
                     },
                     floating: floating_terms(
@@ -926,7 +936,7 @@ fn rate_recipe(
             CurveSource::Helpers(helpers.iter().map(|helper| helper.id.clone()).collect()),
             request,
         ),
-        pillars: helpers.iter().map(|helper| helper.pillar).collect(),
+        pillars: increasing(helpers.iter().map(|helper| helper.pillar)),
         helpers,
         overnight_projection: projection.map(|(id, index_id)| OvernightProjectionBinding {
             key: key(id, request.stamp),
@@ -936,6 +946,15 @@ fn rate_recipe(
         overlap_policy: fit.overlap_policy,
     };
     Ok((recipe, versions))
+}
+
+/// The fit's grid: each pillar once, in date order, whatever order the nodes are listed in.
+fn increasing(pillars: impl IntoIterator<Item = Date>) -> Vec<Date> {
+    pillars
+        .into_iter()
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect()
 }
 
 /// A swap or repo node's pillar: its explicit date, or its instrument's last date.
@@ -961,7 +980,7 @@ fn last_payment(
     legs: &[&LegConvention],
     instrument: dates::InstrumentDates,
 ) -> Result<Date, CurveInstanceError> {
-    let mut last = instrument.end;
+    let mut last = None;
     for leg in legs {
         let calendar = dates::native_calendar(leg.calendar_code)?;
         let end = calendar
@@ -969,9 +988,9 @@ fn last_payment(
             .map_err(dates::calendar_error)?;
         let paid = add_business_days(end, leg.payment_lag_business_days as i32, calendar.as_ref())
             .map_err(dates::calendar_error)?;
-        last = last.max(paid);
+        last = last.max(Some(paid));
     }
-    Ok(last)
+    last.ok_or(CurveInstanceError::Invalid("a swap has a leg"))
 }
 
 fn stub_type(stub: BondStub) -> StubType {
@@ -982,6 +1001,25 @@ fn stub_type(stub: BondStub) -> StubType {
         BondStub::LongFirst => StubType::LongFirst,
         BondStub::LongLast => StubType::LongLast,
     }
+}
+
+/// One value over a leg's whole life, on the leg's adjusted accrual dates.
+fn profile(
+    leg: &LegConvention,
+    instrument: dates::InstrumentDates,
+    value: Decimal,
+) -> Result<Vec<DatedValue>, CurveInstanceError> {
+    let calendar = dates::native_calendar(leg.calendar_code)?;
+    let adjusted = |date| {
+        calendar
+            .adjust(date, leg.business_day_convention)
+            .map_err(dates::calendar_error)
+    };
+    Ok(vec![DatedValue {
+        start: adjusted(instrument.start)?,
+        end: adjusted(instrument.end)?,
+        value,
+    }])
 }
 
 /// One leg's coupon terms, from its convention and the swap's declared terms.
@@ -1016,11 +1054,7 @@ fn leg_terms(
             payment: pin,
         },
         day_count: leg.day_count,
-        notionals: vec![DatedValue {
-            start: instrument.start,
-            end: instrument.end,
-            value: swaps.notional.decimal(),
-        }],
+        notionals: profile(leg, instrument, swaps.notional.decimal())?,
         rounding: swaps.rounding,
         negative_coupons: swaps.negative_coupons,
     })
@@ -1045,16 +1079,9 @@ fn floating_terms(
     let index = dates::rate_index(rate_index, request)?;
     calendars.observe(index)?;
     let terms = leg_terms(leg, instrument, swaps, calendars)?;
-    let profile = |value: Decimal| {
-        vec![DatedValue {
-            start: instrument.start,
-            end: instrument.end,
-            value,
-        }]
-    };
     let profiles = FloatingProfiles {
-        spreads: profile(spread),
-        gearings: profile(Decimal::ONE),
+        spreads: profile(leg, instrument, spread)?,
+        gearings: profile(leg, instrument, Decimal::ONE)?,
     };
     let projection_curve = project(index)?;
     let index_calendar = rates_pin(&index.calendar);
@@ -1190,7 +1217,7 @@ fn cash_recipe(
                 ),
                 request,
             ),
-            pillars,
+            pillars: increasing(pillars),
             helpers,
             bootstrap: fit.bootstrap,
             basis_model: None,

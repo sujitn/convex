@@ -12,7 +12,7 @@ use convex_core::contracts::{BusinessDate, CurveId, ExactDecimal, ReferenceDataI
 use convex_core::Currency;
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::market_data_keys::{
     CurveValueMeasure, MarketDataKey, ObservableDefinition, ObservableKind, ObservableSchedule,
@@ -119,17 +119,17 @@ impl CurveForm {
         }
     }
 
-    /// How many nodes the form takes: a range, inclusive.
+    /// How many nodes the form takes: a range, inclusive. A deposit and FRA chain leaves
+    /// one for the origin the library adds.
     fn node_count(&self) -> (usize, usize) {
         match self {
             Self::DiscountEquivalent { .. } | Self::OvernightProjection { .. } => (0, 0),
             Self::ZeroSpread { .. } => (1, 1),
             Self::Calibrated => (1, MAX_CALIBRATED_NODES),
-            Self::Nodes
-            | Self::FlatForward
-            | Self::MonotoneConvex
-            | Self::PiecewiseConstant
-            | Self::MoneyMarket => (1, MAX_CURVE_NODES),
+            Self::Nodes | Self::FlatForward | Self::MonotoneConvex | Self::PiecewiseConstant => {
+                (1, MAX_CURVE_NODES)
+            }
+            Self::MoneyMarket => (1, MAX_CURVE_NODES - 1),
         }
     }
 }
@@ -265,15 +265,21 @@ impl CurveDefinition {
                 "a curve's construction is at most 64 KiB and 16 levels deep",
             ));
         }
+        if self.origin.is_some() && self.form != CurveForm::Nodes {
+            return Err(invalid(
+                "only a curve of supplied nodes declares its origin",
+            ));
+        }
         let (least, most) = self.form.node_count();
-        if self.nodes.len() < least || self.nodes.len() > most {
+        if self.nodes.len() < least || self.nodes.len() + usize::from(self.origin.is_some()) > most
+        {
             return Err(invalid(match self.form {
                 CurveForm::DiscountEquivalent { .. } | CurveForm::OvernightProjection { .. } => {
                     "a curve taken whole from another holds no nodes"
                 }
                 CurveForm::ZeroSpread { .. } => "a zero spread curve holds one node",
                 CurveForm::Calibrated => "a calibrated curve holds 1 to 128 nodes",
-                _ => "a curve holds 1 to 1,024 nodes",
+                _ => "a curve holds 1 to 1,024 nodes, counting its origin",
             }));
         }
         let mut labels = BTreeSet::new();
@@ -297,11 +303,6 @@ impl CurveDefinition {
                 }
             }
         }
-        if self.origin.is_some() && self.form != CurveForm::Nodes {
-            return Err(invalid(
-                "only a curve of supplied nodes declares its origin",
-            ));
-        }
         let mut dependencies = BTreeSet::new();
         for dependency in &self.depends_on {
             if dependency == &self.curve_id || !dependencies.insert(dependency) {
@@ -313,57 +314,48 @@ impl CurveDefinition {
                 "a curve depends on fewer curves than a group holds",
             ));
         }
-        if self
-            .form
-            .base()
-            .is_some_and(|base| !dependencies.contains(base))
-        {
-            return Err(invalid("a curve built from another names it in depends_on"));
-        }
-        Ok(())
-    }
-}
-
-impl NodeDefinition {
-    fn validate(&self, repriced: bool) -> Result<(), ReferenceError> {
-        match (repriced, &self.tolerance) {
-            (true, None) => {
-                return Err(invalid("a repriced node declares its tolerance"));
-            }
-            (false, Some(_)) => {
-                return Err(invalid("a supplied value takes no repricing tolerance"));
-            }
-            (true, Some(tolerance)) if tolerance.decimal() <= Decimal::ZERO => {
-                return Err(invalid("a node's tolerance is above 0"));
-            }
-            _ => {}
-        }
-        if self
-            .clash
-            .is_some_and(|clash| clash.min_gap_days == 0 || clash.min_gap_days > MAX_CLASH_GAP_DAYS)
-        {
-            return Err(invalid("a clash gap is 1 to 3,660 days"));
+        // The library takes a native curve's dependencies to be exactly what it reads.
+        if self.form != CurveForm::Calibrated && !self.depends_on.iter().eq(self.form.base()) {
+            return Err(invalid(
+                "a curve depends on exactly the curve it is built from, and on none if it is built from its own nodes",
+            ));
         }
         Ok(())
     }
 
-    /// Check the node against its observable's definition: the form reads its kind, and
-    /// the date rule fits its schedule.
-    pub fn check_observable(
+    /// Check one of the curve's nodes against its observable's definition: the form reads
+    /// its kind, the node takes a side it consumes, its own currency is the curve's, and
+    /// the date rule fits it.
+    pub fn check_node(
         &self,
-        form: &CurveForm,
+        node: &NodeDefinition,
         observable: &ObservableDefinition,
     ) -> Result<(), ReferenceError> {
-        if !form.accepts(&observable.kind) {
+        if !self.form.accepts(&observable.kind) {
             return Err(invalid(
                 "a node's observable is a kind its curve's form reads",
             ));
         }
-        if !observable.sides.has(self.side) {
+        if !observable.sides.has(node.side) {
             return Err(invalid("a node takes a side its observable consumes"));
         }
+        if matches!(
+            observable.kind,
+            ObservableKind::RepoRate { currency, .. }
+                | ObservableKind::CdsParSpread { currency, .. }
+                | ObservableKind::CdsUpfront { currency, .. }
+                if currency != self.currency
+        ) {
+            return Err(invalid(WRONG_CURRENCY));
+        }
+        if self.form == CurveForm::MoneyMarket && node.date_rule != NodeDateRule::EndDate {
+            // Its stored recipe has no pillar of its own: the library takes the maturity.
+            return Err(invalid(
+                "a money market curve's node sits at its instrument's end date",
+            ));
+        }
         let schedule = observable.schedule.as_ref();
-        let fits = match self.date_rule {
+        let fits = match node.date_rule {
             NodeDateRule::ModelTime => {
                 matches!(schedule, Some(ObservableSchedule::ModelTime { .. }))
             }
@@ -388,6 +380,32 @@ impl NodeDefinition {
             return Err(invalid(
                 "a node's date rule fits its observable: model time for a curve value, an end date for an instrument, a last fixing for an FRA or a future",
             ));
+        }
+        Ok(())
+    }
+}
+
+const WRONG_CURRENCY: &str = "a node's instrument is in its curve's currency";
+
+impl NodeDefinition {
+    fn validate(&self, repriced: bool) -> Result<(), ReferenceError> {
+        match (repriced, &self.tolerance) {
+            (true, None) => {
+                return Err(invalid("a repriced node declares its tolerance"));
+            }
+            (false, Some(_)) => {
+                return Err(invalid("a supplied value takes no repricing tolerance"));
+            }
+            (true, Some(tolerance)) if tolerance.decimal() <= Decimal::ZERO => {
+                return Err(invalid("a node's tolerance is above 0"));
+            }
+            _ => {}
+        }
+        if self
+            .clash
+            .is_some_and(|clash| clash.min_gap_days == 0 || clash.min_gap_days > MAX_CLASH_GAP_DAYS)
+        {
+            return Err(invalid("a clash gap is 1 to 3,660 days"));
         }
         Ok(())
     }
@@ -463,22 +481,18 @@ fn invalid(reason: &'static str) -> ReferenceError {
     ReferenceError::InvalidInput(reason)
 }
 
-/// Check curve definitions and groups against the resources they name, at commit:
-/// - each node's observable exists, is a kind the curve's form reads, consumes the
-///   node's side, and has a schedule its date rule fits;
-/// - each dependency's definition exists, and following current definitions from the
-///   curve never returns to it within one group's size;
-/// - each group's curves exist, depend only on members, and hold at most 4,096 nodes.
+/// Check curve definitions and groups against the resources they name, at commit. Each
+/// resource is read as this command leaves it: its version in the commit, else the
+/// current stored one.
+/// - Each node's observable exists and passes [`CurveDefinition::check_node`], and its
+///   rate indices are in the curve's currency, but for a cross-currency basis.
+/// - Each dependency's definition exists, and following definitions from the curve never
+///   returns to it within one group's size.
+/// - Each group's curves exist, depend only on members, and hold at most 4,096 nodes.
 ///
-/// A key's kind and schedule never change between versions, so its first version
-/// answers for all of them. Each observable and each current definition is read once a
-/// commit.
+/// Each resource is read once a commit.
 pub(crate) fn validate_curve_links(
     commit: &crate::reference_repository::ReferenceCommit,
-    resource: &mut impl FnMut(
-        &crate::reference_master::MasterKey,
-        convex_core::contracts::Version,
-    ) -> Result<crate::reference_master::MasterRecord, ReferenceError>,
     current: &mut impl FnMut(
         &crate::reference_master::MasterKey,
     )
@@ -493,55 +507,51 @@ pub(crate) fn validate_curve_links(
     }) {
         return Ok(());
     }
-    let first = convex_core::contracts::Version::new(1).map_err(|_| invalid("invalid version"))?;
-    // A curve's current dependencies and node count: this commit's version, else the
-    // stored current one.
-    let mut graph: std::collections::BTreeMap<CurveId, Option<(Vec<CurveId>, usize)>> = commit
+    let written: BTreeMap<MasterKey, &MasterDefinition> = commit
         .master_records
         .iter()
-        .filter_map(|record| match &record.definition {
-            MasterDefinition::CurveDefinition(definition) => Some((
-                definition.curve_id.clone(),
-                Some((definition.depends_on.clone(), definition.nodes.len())),
-            )),
-            _ => None,
-        })
+        .map(|record| (record.definition.key(), &record.definition))
         .collect();
-    let mut definition_now =
-        |id: &CurveId| -> Result<Option<(Vec<CurveId>, usize)>, ReferenceError> {
-            if let Some(known) = graph.get(id) {
-                return Ok(known.clone());
-            }
-            let known = match current(&MasterKey::CurveDefinition(id.clone()))?
-                .map(|record| record.definition)
-            {
-                Some(MasterDefinition::CurveDefinition(definition)) => {
-                    Some((definition.depends_on, definition.nodes.len()))
-                }
-                _ => None,
-            };
-            graph.insert(id.clone(), known.clone());
-            Ok(known)
-        };
-    let mut observables: std::collections::BTreeMap<MarketDataKey, ObservableDefinition> =
-        std::collections::BTreeMap::new();
+    let mut latest = |key: &MasterKey| -> Result<Option<MasterDefinition>, ReferenceError> {
+        Ok(match written.get(key) {
+            Some(definition) => Some((*definition).clone()),
+            None => current(key)?.map(|record| record.definition),
+        })
+    };
+    // Each curve's dependencies and node count.
+    let mut curves: BTreeMap<CurveId, Option<(Vec<CurveId>, usize)>> = BTreeMap::new();
+    let mut observables: BTreeMap<MarketDataKey, ObservableDefinition> = BTreeMap::new();
+    let mut currencies: BTreeMap<ReferenceDataId, Currency> = BTreeMap::new();
     for record in &commit.master_records {
         match &record.definition {
             MasterDefinition::CurveDefinition(definition) => {
                 for node in &definition.nodes {
                     if !observables.contains_key(&node.market_data_key) {
                         let key = MasterKey::Observable(node.market_data_key.clone());
-                        let MasterDefinition::Observable(observable) =
-                            resource(&key, first)?.definition
-                        else {
-                            return Err(invalid("a node names an observable"));
+                        let Some(MasterDefinition::Observable(observable)) = latest(&key)? else {
+                            return Err(invalid("a node's key has an observable definition"));
                         };
                         observables.insert(node.market_data_key.clone(), *observable);
                     }
-                    node.check_observable(&definition.form, &observables[&node.market_data_key])?;
+                    let observable = &observables[&node.market_data_key];
+                    definition.check_node(node, observable)?;
+                    if matches!(observable.kind, ObservableKind::CrossCurrencyBasis { .. }) {
+                        continue;
+                    }
+                    for id in observable.kind.rate_indices() {
+                        if !currencies.contains_key(id) {
+                            let Some(MasterDefinition::RateIndex(index)) =
+                                latest(&MasterKey::RateIndex(id.clone()))?
+                            else {
+                                return Err(invalid("a node's rate index is defined"));
+                            };
+                            currencies.insert(id.clone(), index.currency);
+                        }
+                        if currencies[id] != definition.currency {
+                            return Err(invalid(WRONG_CURRENCY));
+                        }
+                    }
                 }
-                // Follow current definitions from this curve; a dependency chain longer
-                // than a group, or one that returns to the curve, is refused.
                 let mut reached = BTreeSet::new();
                 let mut pending = definition.depends_on.clone();
                 while let Some(id) = pending.pop() {
@@ -554,7 +564,7 @@ pub(crate) fn validate_curve_links(
                     if reached.len() >= MAX_GROUP_CURVES {
                         return Err(invalid("a curve's dependencies fit within one group"));
                     }
-                    let Some((depends_on, _)) = definition_now(&id)? else {
+                    let Some((depends_on, _)) = shape(&id, &mut curves, &mut latest)? else {
                         return Err(invalid("a curve depends on defined curves"));
                     };
                     pending.extend(depends_on);
@@ -564,8 +574,8 @@ pub(crate) fn validate_curve_links(
                 let members: BTreeSet<_> = group.curves.iter().collect();
                 let mut nodes = 0;
                 for id in &group.curves {
-                    let (depends_on, count) =
-                        definition_now(id)?.ok_or(invalid("a curve group holds defined curves"))?;
+                    let (depends_on, count) = shape(id, &mut curves, &mut latest)?
+                        .ok_or(invalid("a curve group holds defined curves"))?;
                     if depends_on
                         .iter()
                         .any(|dependency| !members.contains(dependency))
@@ -582,4 +592,27 @@ pub(crate) fn validate_curve_links(
         }
     }
     Ok(())
+}
+
+/// A curve's dependencies and node count, read once into `curves`.
+fn shape(
+    id: &CurveId,
+    curves: &mut BTreeMap<CurveId, Option<(Vec<CurveId>, usize)>>,
+    latest: &mut impl FnMut(
+        &crate::reference_master::MasterKey,
+    )
+        -> Result<Option<crate::reference_master::MasterDefinition>, ReferenceError>,
+) -> Result<Option<(Vec<CurveId>, usize)>, ReferenceError> {
+    use crate::reference_master::{MasterDefinition, MasterKey};
+    if let Some(known) = curves.get(id) {
+        return Ok(known.clone());
+    }
+    let known = match latest(&MasterKey::CurveDefinition(id.clone()))? {
+        Some(MasterDefinition::CurveDefinition(curve)) => {
+            Some((curve.depends_on, curve.nodes.len()))
+        }
+        _ => None,
+    };
+    curves.insert(id.clone(), known.clone());
+    Ok(known)
 }
