@@ -502,7 +502,8 @@ where
 ///   rate indices are in the curve's currency, but for a cross-currency basis.
 /// - Each dependency's definition exists, and following definitions from the curve never
 ///   returns to it within one group's size.
-/// - Each group's curves exist, depend only on members, and hold at most 4,096 nodes.
+/// - Each group's curves exist, depend only on members, and hold at most 4,096 nodes, the
+///   calibrated ones at most 128.
 pub(crate) fn validate_curve_links(
     commit: &ReferenceCommit,
     current: impl FnMut(&MasterKey) -> Result<Option<MasterRecord>, ReferenceError>,
@@ -570,7 +571,7 @@ pub(crate) fn validate_curve_links(
                 }
             }
             MasterDefinition::CurveGroup(group) => {
-                let mut nodes = 0;
+                let (mut nodes, mut instruments) = (0, 0);
                 for id in &group.curves {
                     let curve = resources
                         .curve(id)?
@@ -579,6 +580,15 @@ pub(crate) fn validate_curve_links(
                         return Err(invalid("a group's curves depend only on its members"));
                     }
                     nodes += curve.recipe_node_count();
+                    if curve.form == CurveForm::Calibrated {
+                        instruments += curve.nodes.len();
+                    }
+                }
+                // One capture holds every calibrated curve of the group.
+                if instruments > MAX_CALIBRATED_NODES {
+                    return Err(invalid(
+                        "a group's calibrated curves hold at most 128 nodes between them",
+                    ));
                 }
                 if nodes > MAX_GROUP_NODES {
                     return Err(invalid("a curve group holds at most 4,096 nodes"));

@@ -6,15 +6,14 @@ use convex_core::calendars::checked::add_business_days;
 use convex_core::calendars::Calendar;
 use convex_core::ids::Tenor;
 use convex_core::{Currency, Date};
-use convex_curves::contracts::{FraSettlement, MarketQuote, MoneyMarketHelper, MoneyMarketTerms};
-use convex_ports::curve_definition::NodeDefinition;
+use convex_curves::contracts::{FraSettlement, MoneyMarketHelper, MoneyMarketTerms};
 use convex_ports::market_data_keys::{ObservableDefinition, ObservableKind, ObservableSchedule};
 use convex_ports::reference_master::{
     BondCalendar, ConventionSettings, LegConvention, LegRate, MasterDefinition, MasterKey,
     RateIndexDefinition, RatesConvention, ReferencePin,
 };
 
-use super::{tolerance, CurveInstanceError, InstanceRequest};
+use super::{tolerance, CurveInstanceError, InstanceRequest, Member, ResolvedNode};
 
 /// A rates instrument's start and end.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -170,7 +169,7 @@ pub(super) fn instrument_dates(
 
 /// Refuse a rate index in another currency. A commit checks each index's current version,
 /// and a build the version its convention pins.
-pub(super) fn in_currency(
+pub(super) fn check_index_currency(
     index: &RateIndexDefinition,
     currency: Currency,
 ) -> Result<(), CurveInstanceError> {
@@ -195,9 +194,8 @@ pub(super) struct MoneyMarketInstrument<'a> {
 /// A deposit's or an FRA's dated terms, from its convention and schedule.
 pub(super) fn money_market_terms<'a>(
     observable: &ObservableDefinition,
+    member: &Member<'_>,
     request: InstanceRequest<'a>,
-    fra_settlement: Option<FraSettlement>,
-    currency: Currency,
 ) -> Result<MoneyMarketInstrument<'a>, CurveInstanceError> {
     let convention = convention(observable, request)?;
     let leg = first_leg(convention)?;
@@ -218,14 +216,18 @@ pub(super) fn money_market_terms<'a>(
                 ));
             };
             let index = rate_index(pin, request)?;
-            in_currency(index, currency)?;
+            check_index_currency(index, member.definition().currency)?;
             let offset = index.conventions.fixing_offset_business_days.ok_or(
                 CurveInstanceError::Invalid("an FRA's index declares its fixing offset"),
             )?;
             let index_calendar = native_calendar(index.calendar_code)?;
-            let settlement = fra_settlement.ok_or(CurveInstanceError::Invalid(
-                "a curve with an FRA node declares the FRA settlement",
-            ))?;
+            let settlement =
+                member
+                    .construction
+                    .fra_settlement
+                    .ok_or(CurveInstanceError::Invalid(
+                        "a curve with an FRA node declares the FRA settlement",
+                    ))?;
             (
                 MoneyMarketTerms::Fra {
                     index_id: index.index_id.as_str().to_owned(),
@@ -254,17 +256,14 @@ pub(super) fn money_market_terms<'a>(
 
 /// A money market node's helper: its dated terms, its value and its tolerance.
 pub(super) fn money_market_helper(
-    node: &NodeDefinition,
-    observable: &ObservableDefinition,
-    quote: MarketQuote,
+    node: &ResolvedNode<'_>,
+    member: &Member<'_>,
     request: InstanceRequest<'_>,
-    fra_settlement: Option<FraSettlement>,
-    currency: Currency,
 ) -> Result<MoneyMarketHelper, CurveInstanceError> {
     Ok(MoneyMarketHelper {
-        id: node.label.as_str().to_owned(),
-        terms: money_market_terms(observable, request, fra_settlement, currency)?.terms,
-        quote,
-        tolerance: tolerance(node)?,
+        id: node.node.label.as_str().to_owned(),
+        terms: money_market_terms(node.observable, member, request)?.terms,
+        quote: node.quote,
+        tolerance: tolerance(node.node)?,
     })
 }

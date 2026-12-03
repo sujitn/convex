@@ -991,6 +991,14 @@ pub async fn admit_reference_command(
     command: &ports::reference_repository::ReferenceCommand,
     reference: &dyn ports::reference_repository::ReferenceRepository,
 ) -> Result<(), ports::reference_repository::ReferenceError> {
+    // A retry returns its receipt, or is refused if its payload differs.
+    if reference
+        .get_commit(&command.idempotency_key)
+        .await?
+        .is_some()
+    {
+        return Ok(());
+    }
     perpetual_valuation::admit_perpetuals(command)?;
     curve_instances::admit_curve_definitions(command, reference).await
 }

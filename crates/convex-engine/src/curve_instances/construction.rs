@@ -123,8 +123,9 @@ pub(super) fn measure_of(representation: CurveRepresentation) -> Option<CurveVal
 /// - a piecewise repo curve's node sits at its loan's end date, where the library fits it.
 ///
 /// A role, an instrument or a unit the library cannot build yet is admitted, and refused
-/// when built. Returns the decoded construction, which a build uses: the build admits each
-/// definition again, since an observable it reads may have changed since its commit.
+/// when built. Returns the decoded construction, which a build uses. The build admits each
+/// definition again, since the offline file importer does not and an observable it reads
+/// may have changed.
 pub fn admit_curve_definition<'o>(
     definition: &CurveDefinition,
     mut observable: impl FnMut(

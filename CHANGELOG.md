@@ -899,9 +899,9 @@ the changes that matter when you upgrade.
 ### convex-engine
 
 - **Curve instances** (`curve_instances`). `build_curve_instances` builds a group's curve
-  definitions and one set of resolved values into the records pricing reads: a stored
-  recipe for each native curve, dependencies first, and one calibration capture, fitted
-  and sealed, for its calibrated curves. Each record names its definition, group and set
+  definitions and one set of resolved values into the records pricing reads: one
+  calibration capture, fitted and sealed, for its calibrated curves and the native curves
+  connected to them, and a stored recipe for every other native curve, dependencies first. Each record names its definition, group and set
   versions. Instrument dates come from the observables' rates conventions, and the swap
   terms no convention holds from the definition's declared fit. Rate futures, CDS, bond
   levels, meeting-dated OIS, cross-currency, FX and inflation nodes are accepted and refused
@@ -910,7 +910,7 @@ the changes that matter when you upgrade.
   definitions to the same canonical recipes and queries, and a calibrated two-deposit
   curve to exactly the calibration replay fixture's inputs.
 - **`admit_reference_command`** runs before every reference commit, the engine's and the
-  seed importer's: perpetual admission, and each curve definition's construction decoded
+  seed importer's, except a retry, which returns its receipt: perpetual admission, and each curve definition's construction decoded
   strictly against the nodes' observables.
 - **A snapshot requires each stored curve its configured curves are built from.** The
   assembler sets a snapshot's `required_curves` to the assembly's curves plus each stored
@@ -1172,7 +1172,7 @@ the changes that matter when you upgrade.
   read, a side or schedule its rule does not fit, an instrument in another currency, an
   undefined dependency or one a native curve does not read, a dependency
   that leads back to the curve, and a group whose members depend outside it or hold more
-  than 4,096 nodes. At most 1,024 nodes a curve (128 calibrated) and 64 curves a group.
+  than 4,096 nodes, or 128 calibrated ones. At most 1,024 nodes a curve (128 calibrated) and 64 curves a group.
   See [CURVE-DEFINITIONS.md](docs/CURVE-DEFINITIONS.md).
 - **Breaking: `validate_reference_links` takes a reader of each key's current record**,
   so a commit can follow current curve definitions. Both reference repositories pass one.

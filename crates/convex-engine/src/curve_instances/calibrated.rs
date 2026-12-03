@@ -33,7 +33,7 @@ use convex_core::cashflows::{
     PaymentDateEntitlement, ScheduleSpec, StubType,
 };
 use convex_core::contracts::{
-    CurveId, ExactDecimal, IndexId, InputVersion, ReferenceDataId, TradeId, UtcTimestamp, Version,
+    CurveId, ExactDecimal, IndexId, InputVersion, ReferenceDataId, TradeId, Version,
 };
 use convex_core::fixings::{FixingContext, FixingRequirement, UnpublishedFixingPolicy};
 use convex_core::Date;
@@ -319,8 +319,8 @@ fn rates_pin(pin: &ReferencePin) -> convex::rates::ReferencePin {
     }
 }
 
-/// Build the calibration capture of a build's calibrated members, over the native curves
-/// the build wrote.
+/// Build the calibration capture of a build's calibrated members, over the `natives` it
+/// holds with them.
 pub(super) fn build(
     members: &[Member<'_>],
     natives: &[convex_ports::snapshot::SnapshotCurveRecipe],
@@ -357,16 +357,16 @@ pub(super) fn build(
             ));
         }
         pins.push(curve.member.curve_id().clone());
+        let projection = overnight_projection(curve, members)?;
+        if let Some((projection, _)) = &projection {
+            pins.push((*projection).clone());
+        }
         match curve.fit {
             FitSettings::Rates(fit) => {
                 if history.replace(fit.history).is_some_and(|held| held != fit.history) {
                     return Err(CurveInstanceError::Invalid(
                         "one group's rate curves share their history policy",
                     ));
-                }
-                let projection = overnight_projection(curve, members)?;
-                if let Some((projection, _)) = &projection {
-                    pins.push((*projection).clone());
                 }
                 let (recipe, versions) =
                     rate_recipe(curve, fit, projection, members, nodes, &mut calendars, request)?;
@@ -387,26 +387,16 @@ pub(super) fn build(
             }
         }
     }
-    // The native curves the capture embeds count towards its time and quality.
-    let native_dependencies = native_inputs(&curves, &pins, natives)?;
+    // The native curves the capture holds count towards its time and quality.
     read.extend(
-        native_dependencies
+        natives
             .iter()
-            .map(|(record, _)| (record.source_time, record.quality)),
+            .map(|record| (record.source_time, record.quality)),
     );
-    pins.extend(
-        native_dependencies
-            .iter()
-            .map(|(record, _)| record.curve_id.clone()),
-    );
+    pins.extend(natives.iter().map(|record| record.curve_id.clone()));
     let (source_time, quality) = latest_and_worst(read.into_iter()).ok_or(
         CurveInstanceError::Invalid("a calibrated curve reads a value"),
     )?;
-    // The build's one instant, which a snapshot of its recipes and this capture is at.
-    let as_of = natives
-        .iter()
-        .map(|record| record.source_time)
-        .fold(source_time, UtcTimestamp::max);
     let known_at = request.stamp.recorded_at;
     let tables = calendars.tables(request.reference_date)?;
     let context = history.map(|history| CashflowContext {
@@ -425,15 +415,18 @@ pub(super) fn build(
     let inputs = LibraryInputs {
         calendars: tables,
         helper_calendars: vec![],
-        curves: native_dependencies
-            .into_iter()
-            .map(|(_, recipe)| recipe)
-            .collect(),
+        curves: natives
+            .iter()
+            .map(|record| CurveRecipe::deserialize(&record.recipe))
+            .collect::<Result<_, _>>()?,
         calibration: Some(Box::new(CalibrationInput {
             rates,
             credit: vec![],
             cash,
-            rate_context: context.map(|cashflows| CalibrationContext { cashflows, as_of }),
+            rate_context: context.map(|cashflows| CalibrationContext {
+                cashflows,
+                as_of: request.as_of,
+            }),
             controls: controls.unwrap_or_default(),
         })),
         fixings: vec![],
@@ -471,13 +464,13 @@ pub(super) fn build(
         inputs: serde_json::to_value(&inputs)?,
         expected: serde_json::json!({}),
     };
-    crate::calibration_replay::capture_calibration(unsealed, as_of, known_at)
+    crate::calibration_replay::capture_calibration(unsealed, request.as_of, known_at)
         .map_err(|error| CurveInstanceError::Calibration(Box::new(error)))
 }
 
-/// Every publication decision the rate curves' FRAs and swaps need: an FRA's one fixing,
-/// and each swap's outstanding observations as the library lists them, on the capture's own holiday tables, and each index's
-/// publication rule times them on the same tables.
+/// Every publication decision the rate curves' FRAs and swaps need. An FRA has one fixing,
+/// and the library lists each swap's. Each index's publication rule times them on the
+/// capture's own holiday tables.
 fn publications(
     rates: &[RateCalibrationInput],
     tables: &[CalendarInput],
@@ -565,25 +558,27 @@ fn publications(
                         receive: floating_calendars(&terms.receive)?,
                     })?
                     .fixing_requirements(context, publication)?,
-                RateCalibrationTerms::MoneyMarket(helper) => match &helper.terms {
-                    MoneyMarketTerms::Fra {
-                        index_id,
-                        fixing_date,
-                        ..
-                    } => {
-                        let index_id = IndexId::new(index_id.clone()).map_err(|_| {
-                            CurveInstanceError::Invalid("an FRA names its rate index")
-                        })?;
-                        vec![FixingRequirement {
-                            expected_publication: publication(&index_id, *fixing_date)
-                                .map_err(convex::rates::SwapError::from)?,
+                RateCalibrationTerms::MoneyMarket(DatedRateHelper {
+                    terms:
+                        MoneyMarketTerms::Fra {
                             index_id,
-                            observation_date: *fixing_date,
-                        }]
-                    }
-                    MoneyMarketTerms::Deposit { .. } => vec![],
-                },
-                RateCalibrationTerms::RateFuture(_) => vec![],
+                            fixing_date,
+                            ..
+                        },
+                    ..
+                }) => {
+                    let index_id = IndexId::new(index_id.clone())
+                        .map_err(|_| CurveInstanceError::Invalid("an FRA names its rate index"))?;
+                    vec![FixingRequirement {
+                        expected_publication: publication(&index_id, *fixing_date)
+                            .map_err(convex::rates::SwapError::from)?,
+                        index_id,
+                        observation_date: *fixing_date,
+                    }]
+                }
+                RateCalibrationTerms::MoneyMarket(_) | RateCalibrationTerms::RateFuture(_) => {
+                    vec![]
+                }
             };
             for requirement in requirements {
                 needed.insert(
@@ -614,43 +609,6 @@ fn graph_id(
         .map_err(|_| CurveInstanceError::Invalid("a graph names a token"))
 }
 
-/// The native curves the capture holds, as library recipes in the order the build wrote
-/// them: those a calibrated curve depends on, and every native curve connected to one by
-/// dependencies, since a stored recipe cannot read a curve held in a capture. The `fitted`
-/// curves come from the fit itself.
-fn native_inputs<'n>(
-    curves: &[Calibrated<'_, '_>],
-    fitted: &[CurveId],
-    natives: &'n [convex_ports::snapshot::SnapshotCurveRecipe],
-) -> Result<Vec<(&'n convex_ports::snapshot::SnapshotCurveRecipe, CurveRecipe)>, CurveInstanceError>
-{
-    let mut recipes = natives
-        .iter()
-        .map(|record| Ok((record, CurveRecipe::deserialize(&record.recipe)?)))
-        .collect::<Result<Vec<_>, CurveInstanceError>>()?;
-    let mut held: BTreeSet<String> = curves
-        .iter()
-        .flat_map(|curve| &curve.member.definition().depends_on)
-        .filter(|id| !fitted.contains(id))
-        .map(|id| id.as_str().to_owned())
-        .collect();
-    let mut before = 0;
-    while held.len() != before {
-        before = held.len();
-        for (record, recipe) in &recipes {
-            let dependencies = || recipe.dependencies.iter().map(|key| key.id.clone());
-            if held.contains(record.curve_id.as_str())
-                || dependencies().any(|id| held.contains(&id))
-            {
-                held.insert(record.curve_id.as_str().to_owned());
-                held.extend(dependencies());
-            }
-        }
-    }
-    recipes.retain(|(record, _)| held.contains(record.curve_id.as_str()));
-    Ok(recipes)
-}
-
 /// A rate curve's zero-basis overnight projection: the one group member of the
 /// overnight projection form over it, with the index its projection role names.
 fn overnight_projection<'m>(
@@ -674,19 +632,25 @@ fn overnight_projection<'m>(
             "a fitted discount curve has at most one overnight projection",
         ));
     }
+    if !matches!(curve.role, CurveRole::Discount { .. }) {
+        return Err(CurveInstanceError::Invalid(
+            "an overnight projection is over a discount curve",
+        ));
+    }
     // The fit takes only the projection's index, and the rest from its discount curve.
     let methods = |member: &Member<'_>| {
         let construction = &member.construction;
         (
             member.definition().currency,
             construction.time_basis,
+            construction.representation,
             construction.interpolation,
             construction.extrapolation,
         )
     };
     if methods(member) != methods(curve.member) {
         return Err(CurveInstanceError::Invalid(
-            "an overnight projection has its discount curve's currency, time basis, interpolation and extrapolation",
+            "a fitted overnight projection has its discount curve's currency, time basis, representation, interpolation and extrapolation",
         ));
     }
     Ok(Some((member.curve_id(), index_id)))
@@ -763,7 +727,7 @@ fn rate_recipe(
     };
     let discount = reads(&|role| matches!(role, CurveRole::Discount { .. }));
     let project = |index: &RateIndexDefinition| {
-        dates::in_currency(index, definition.currency)?;
+        dates::check_index_currency(index, definition.currency)?;
         reads(&|role| matches!(role, CurveRole::Projection { index_id } if index_id == index.index_id.as_str()))
             .ok_or(CurveInstanceError::Invalid(
                 "a floating leg's index is projected by its curve or one it depends on",
@@ -775,25 +739,20 @@ fn rate_recipe(
         let observable = node.observable;
         let (helper_terms, pillar) = match &observable.kind {
             ObservableKind::Deposit { .. } | ObservableKind::Fra { .. } => {
-                let instrument = dates::money_market_terms(
-                    observable,
-                    request,
-                    curve.member.construction.fra_settlement,
-                    definition.currency,
-                )?;
+                let instrument = dates::money_market_terms(observable, curve.member, request)?;
                 calendars.note(&instrument.leg.calendar, instrument.leg.calendar_code)?;
                 if let Some(index) = instrument.index {
                     calendars.observe(index)?;
                 }
-                let pillar = pillar_of(node.node, instrument.terms.period().1);
-                calendars.reach(instrument.terms.period().1);
+                let end = instrument.terms.period().1;
+                calendars.reach(end);
                 (
                     RateCalibrationTerms::MoneyMarket(DatedRateHelper {
                         terms: instrument.terms,
                         curve: own.clone(),
                         calendar: rates_pin(&instrument.leg.calendar),
                     }),
-                    pillar,
+                    pillar_of(node.node, end),
                 )
             }
             ObservableKind::Ois { .. } | ObservableKind::Swap { .. } => {

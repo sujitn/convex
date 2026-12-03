@@ -3,8 +3,9 @@
 //!
 //! A native curve (supplied values, a dated deposit and FRA chain, or a curve taken from
 //! another) becomes today's [`SnapshotCurveRecipe`], so the curve store, replay and
-//! pricing read it unchanged. A calibrated curve becomes a calibration capture, which
-//! the snapshot that uses it holds and replays. Each record names the definition, group
+//! pricing read it unchanged. A calibrated curve, with every curve connected to it by
+//! dependencies, becomes a calibration capture, which the snapshot that uses it holds and
+//! replays. Each record names the definition, group
 //! and set versions behind it. Units are never converted, and an exact decimal becomes a
 //! binary64 by the correctly rounded parse of its own text.
 #![forbid(unsafe_code)]
@@ -186,6 +187,9 @@ pub struct InstanceRequest<'a> {
     pub references: &'a BTreeMap<(MasterKey, Version), MasterDefinition>,
     /// The curves' reference date.
     pub reference_date: Date,
+    /// The instant the curves are built for, on the reference date; no value read is later.
+    /// A capture of rate curves replays only in a snapshot at this instant.
+    pub as_of: UtcTimestamp,
     /// What every written record carries.
     pub stamp: &'a InstanceStamp,
 }
@@ -213,9 +217,6 @@ pub struct CurveInstances {
     /// The calibrated curves' capture, if the group has any, with the native curves
     /// connected to them.
     pub calibration: Option<SnapshotCalibration>,
-    /// The latest source time the build read. A capture of rate curves replays only in a
-    /// snapshot at this instant.
-    pub as_of: UtcTimestamp,
 }
 
 /// One curve of a build: its definition version and its construction, decoded once.
@@ -322,31 +323,44 @@ pub fn build_curve_instances(
             }
         })?;
     }
+    let captured = captured_curves(&members);
+    let (natives, recipes): (Vec<_>, Vec<_>) = recipes
+        .into_iter()
+        .partition(|record| captured.contains(&record.curve_id));
     let calibration = if fitted.is_empty() {
         None
     } else {
-        Some(calibrated::build(&members, &recipes, request)?)
+        Some(calibrated::build(&members, &natives, request)?)
     };
-    let as_of = recipes
-        .iter()
-        .map(|record| record.source_time)
-        .chain(calibration.iter().map(|capture| capture.source_time))
-        .max()
-        .ok_or(CurveInstanceError::Invalid("a build defines a curve"))?;
-    if let Some(capture) = &calibration {
-        recipes.retain(|record| {
-            capture
-                .curves
-                .iter()
-                .all(|pin| pin.curve_id != record.curve_id)
-        });
-    }
     crate::calibration_replay::check_captured_capacity(&recipes, calibration.as_ref())?;
     Ok(CurveInstances {
         recipes,
         calibration,
-        as_of,
     })
+}
+
+/// The curves the capture holds: the calibrated ones, and every curve connected to one by
+/// dependencies, since a stored recipe cannot read a captured curve.
+fn captured_curves<'m>(members: &'m [Member<'_>]) -> BTreeSet<&'m CurveId> {
+    let mut captured: BTreeSet<&CurveId> = members
+        .iter()
+        .filter(|member| member.definition().form == CurveForm::Calibrated)
+        .map(Member::curve_id)
+        .collect();
+    loop {
+        let found = captured.len();
+        for definition in members.iter().map(Member::definition) {
+            if captured.contains(&definition.curve_id)
+                || definition.depends_on.iter().any(|id| captured.contains(id))
+            {
+                captured.insert(&definition.curve_id);
+                captured.extend(&definition.depends_on);
+            }
+        }
+        if captured.len() == found {
+            return captured;
+        }
+    }
 }
 
 /// The library key a build writes for `curve`.
@@ -520,6 +534,11 @@ fn resolve_nodes<'a>(
                 "a value is in its observable's unit",
             ));
         }
+        if value.source_time > request.as_of {
+            return Err(CurveInstanceError::Invalid(
+                "a build reads no value later than its instant",
+            ));
+        }
         if value.quality == DataQuality::Invalid {
             return Err(CurveInstanceError::Invalid(
                 "an invalid value builds no curve",
@@ -641,14 +660,7 @@ fn native_source<'a>(
     if definition.form == CurveForm::MoneyMarket {
         let mut helpers = Vec::with_capacity(nodes.len());
         for node in &mut nodes {
-            let helper = dates::money_market_helper(
-                node.node,
-                node.observable,
-                node.quote,
-                request,
-                member.construction.fra_settlement,
-                definition.currency,
-            )?;
+            let helper = dates::money_market_helper(node, member, request)?;
             node.pillar = Some(CurvePoint::Date(helper.terms.period().1));
             helpers.push(helper);
         }
@@ -808,15 +820,6 @@ pub async fn admit_curve_definitions(
     }
     // The command's own bounds come first, so an oversized command reads nothing.
     command.validate()?;
-    // A retained command was admitted when it committed: the repository returns its
-    // receipt, or refuses its key with another payload.
-    if reference
-        .get_commit(&command.idempotency_key)
-        .await?
-        .is_some()
-    {
-        return Ok(());
-    }
     let mut observables: BTreeMap<&MarketDataKey, ObservableDefinition> = command
         .master_changes
         .iter()

@@ -2203,6 +2203,26 @@ pub async fn curve_definitions_link_to_keys_and_dependencies(
         "a group's curves depend only on its members",
     )
     .await;
+    // One capture fits every calibrated curve of a group, and holds 128 instruments.
+    let calibrated = |id: &str| {
+        let mut curve = zero_curve(id, &["ois:USD.SOFR:5Y"; 65], &[]);
+        curve.form = CurveForm::Calibrated;
+        for node in &mut curve.nodes {
+            node.date_rule = NodeDateRule::EndDate;
+            node.tolerance = Some(ExactDecimal::parse("0.0000001").unwrap());
+        }
+        define(None, curve)
+    };
+    refused(
+        "too-many-instruments",
+        vec![
+            calibrated("F.ONE"),
+            calibrated("F.TWO"),
+            group("FITTED", &["F.ONE", "F.TWO"]),
+        ],
+        "a group's calibrated curves hold at most 128 nodes between them",
+    )
+    .await;
     repository
         .commit(
             &command("group", vec![], vec![group("USD", &["D.OIS", "S.ACME"])]),

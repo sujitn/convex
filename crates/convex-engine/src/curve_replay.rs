@@ -55,15 +55,7 @@ impl From<CurveReplayError> for TraitError {
 pub fn rebuild_curve_recipes(
     records: &[SnapshotCurveRecipe],
 ) -> Result<CurveBuildOutput, CurveReplayError> {
-    if records.len() > MAX_SNAPSHOT_CURVES
-        || records
-            .iter()
-            .map(SnapshotCurveRecipe::input_count)
-            .sum::<usize>()
-            > MAX_SNAPSHOT_PILLARS
-    {
-        return Err(TraitError::CapacityExceeded.into());
-    }
+    crate::calibration_replay::check_captured_capacity(records, None)?;
     let mut ids = BTreeSet::new();
     let recipes = records
         .iter()

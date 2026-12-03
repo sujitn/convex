@@ -264,6 +264,7 @@ fn build(recipes: &[Value]) -> CurveInstances {
         observations: &observations,
         references: &BTreeMap::new(),
         reference_date: first.reference_date,
+        as_of: stamp.recorded_at,
         stamp: &stamp,
     })
     .unwrap()
@@ -585,6 +586,7 @@ fn a_calibrated_curve_builds_the_inputs_its_capture_replays() {
         observations: &observations,
         references: &references,
         reference_date: Date::parse("2026-10-02").unwrap(),
+        as_of: stamp.recorded_at,
         stamp: &stamp,
     })
     .unwrap();
@@ -1092,6 +1094,7 @@ fn a_multi_curve_rates_group_calibrates_from_its_definitions() {
         observations: &observations,
         references: &rates.references,
         reference_date: Date::parse("2026-10-07").unwrap(),
+        as_of: stamp.recorded_at,
         stamp: &stamp,
     })
     .unwrap();
@@ -1158,13 +1161,14 @@ fn build_group(
         observations: &observations,
         references: &rates.references,
         reference_date: Date::parse("2026-10-07").unwrap(),
+        as_of: stamp.recorded_at,
         stamp: &stamp,
     })?;
     // Whatever builds, a snapshot rebuilds.
     convex_engine::calibration_replay::rebuild_captured_curves(
         &built.recipes,
         built.calibration.as_ref(),
-        built.as_of,
+        stamp.recorded_at,
         stamp.recorded_at,
     )
     .unwrap_or_else(|error| panic!("a build replays: {error:?}"));
@@ -1239,6 +1243,16 @@ fn a_repo_curve_calibrates_from_repo_rates() {
         invalid(build_group(&rates, vec![moved])),
         "a piecewise repo curve's node sits at its loan's end date"
     );
+    // A repo curve has no overnight projection, so a build refuses one over it.
+    let mut projection = usd_group().remove(1);
+    projection.form = CurveForm::OvernightProjection {
+        discount: repo.curve_id.clone(),
+    };
+    projection.depends_on = vec![repo.curve_id.clone()];
+    assert_eq!(
+        invalid(build_group(&rates, vec![repo.clone(), projection])),
+        "an overnight projection is over a discount curve"
+    );
     let capture = build_group(&rates, vec![repo])
         .unwrap()
         .calibration
@@ -1250,8 +1264,6 @@ fn a_repo_curve_calibrates_from_repo_rates() {
     assert_eq!(helpers.len(), 3);
     assert_eq!(helpers[0]["kind"], "Repo");
     assert_eq!(helpers[0]["input"]["collateral_id"], "UST-GC");
-    let at = capture.source_time;
-    convex_engine::calibration_replay::replay_calibration(&capture, at, at).unwrap();
 }
 
 /// The typed refusal of a build, for its kind.
@@ -1284,6 +1296,7 @@ fn what_the_library_cannot_build_is_refused_with_its_reason() {
         observations: &observations,
         references: &BTreeMap::new(),
         reference_date: Date::parse("2026-10-02").unwrap(),
+        as_of: stamp.recorded_at,
         stamp: &stamp,
     });
     assert_eq!(unsupported(built), "inflation curve");
@@ -1344,6 +1357,7 @@ fn optional_nodes_clashes_spreads_and_qualities_shape_a_native_curve() {
             },
             references: &BTreeMap::new(),
             reference_date: Date::parse("2026-10-02").unwrap(),
+            as_of: stamp.recorded_at,
             stamp: &stamp,
         })
     };
@@ -1624,23 +1638,14 @@ fn each_unbuilt_instrument_is_admitted_and_refused_at_build_with_its_reason() {
 #[test]
 fn swaps_are_collateralized_on_the_discount_curve_their_curve_depends_on() {
     let mut rates = Rates::new();
-    for value in rates.values.values_mut() {
-        value.source_time = time("2026-10-07T11:00:00Z");
-    }
-    // Quoted later than the swaps, so the capture's instant is later than its own values.
-    let mut other = showcase(0, "D.ALT");
-    for value in other.values.values_mut() {
-        value.source_time = time("2026-10-07T11:30:00Z");
-    }
+    let other = showcase(0, "D.ALT");
     rates.observables.extend(other.observables.clone());
     rates.values.extend(other.values.clone());
     let mut definitions = vec![other.definition];
     definitions.extend(usd_group());
     let built = build_group(&rates, definitions).unwrap();
     assert_eq!(built.recipes.len(), 1);
-    assert_eq!(built.as_of, time("2026-10-07T11:30:00Z"));
     let capture = built.calibration.unwrap();
-    assert_eq!(capture.source_time, time("2026-10-07T11:00:00Z"));
     let projection = capture.inputs["calibration"]["rates"]
         .as_array()
         .unwrap()
@@ -1704,6 +1709,7 @@ fn a_build_refuses_a_malformed_group_and_an_unadmitted_definition() {
         },
         references: &BTreeMap::new(),
         reference_date: Date::parse("2026-10-07").unwrap(),
+        as_of: time("2026-10-07T12:00:00Z"),
         stamp: &InstanceStamp {
             recorded_at: time("2026-10-07T12:00:00Z"),
             ..stamp("1")
@@ -1769,13 +1775,14 @@ fn the_largest_definition_of_each_native_form_builds() {
 /// A capture's time and quality count the native curves it embeds.
 #[test]
 fn a_capture_is_as_late_and_as_poor_as_the_native_curves_it_embeds() {
+    // The day before's values, built for the reference date.
     let mut rates = Rates::new();
     for value in rates.values.values_mut() {
-        value.source_time = time("2026-10-07T11:00:00Z");
+        value.source_time = time("2026-10-06T11:00:00Z");
     }
     let mut native = showcase(0, "D.OIS");
     for value in native.values.values_mut() {
-        value.source_time = time("2026-10-07T11:30:00Z");
+        value.source_time = time("2026-10-06T11:30:00Z");
         value.quality = DataQuality::Delayed;
     }
     rates.observables.extend(native.observables);
@@ -1789,7 +1796,7 @@ fn a_capture_is_as_late_and_as_poor_as_the_native_curves_it_embeds() {
     let built = build_group(&rates, group).unwrap();
     assert!(built.recipes.is_empty());
     let capture = built.calibration.unwrap();
-    assert_eq!(capture.source_time, time("2026-10-07T11:30:00Z"));
+    assert_eq!(capture.source_time, time("2026-10-06T11:30:00Z"));
     assert_eq!(capture.quality, DataQuality::Delayed);
     let inputs: Vec<_> = capture
         .input_versions
@@ -1952,14 +1959,12 @@ fn an_fra_captures_its_publication_without_a_swap_on_its_index() {
         .unwrap()
         .calibration
         .unwrap();
-    let published: Vec<_> = capture.inputs["publications"]
+    let published = capture.inputs["publications"]
         .as_array()
         .unwrap()
         .iter()
-        .map(|publication| publication["index_id"].as_str().unwrap())
-        .filter(|index| *index == "USD.TERM3M")
-        .collect();
-    assert_eq!(published, ["USD.TERM3M"]);
+        .filter(|publication| publication["index_id"] == "USD.TERM3M");
+    assert_eq!(published.count(), 1);
 }
 
 /// A fitted discount curve's overnight projection inherits the curve's methods, so a build
@@ -1970,13 +1975,14 @@ fn a_fitted_overnight_projection_declares_its_discount_curves_methods() {
         ("time_basis", "Act360"),
         ("interpolation", "CubicSpline"),
         ("extrapolation", "None"),
+        ("representation", "DiscountFactors"),
     ] {
         let mut group = usd_group();
         group.truncate(2);
         group[1].construction[field] = other.into();
         assert_eq!(
             invalid(build_group(&Rates::new(), group)),
-            "an overnight projection has its discount curve's currency, time basis, interpolation and extrapolation",
+            "a fitted overnight projection has its discount curve's currency, time basis, representation, interpolation and extrapolation",
             "{field}"
         );
     }
@@ -1993,13 +1999,12 @@ fn a_build_refuses_a_pinned_index_in_another_currency() {
         ("USD.TERM3M", vec![money_market_curve()]),
     ] {
         let mut rates = Rates::new();
-        for definition in rates.references.values_mut() {
-            if let MasterDefinition::RateIndex(index) = definition {
-                if index.rate_index_id.as_str() == id {
-                    index.currency = convex_core::Currency::EUR;
-                }
-            }
-        }
+        let key = MasterKey::RateIndex(ReferenceDataId::new(id).unwrap());
+        let index = rates.references.get_mut(&(key, Version::new(1).unwrap()));
+        let Some(MasterDefinition::RateIndex(index)) = index else {
+            panic!("no rate index {id}");
+        };
+        index.currency = convex_core::Currency::EUR;
         assert_eq!(
             invalid(build_group(&rates, curves)),
             "a rate index is in its curve's currency",
@@ -2083,17 +2088,23 @@ async fn a_retried_definition_returns_its_receipt_after_its_observable_changes()
     });
     let keys = command("keys", resources);
     repository.commit(&keys, at).await.unwrap();
-    admit_curve_definitions(&define, &repository).await.unwrap();
+    convex_engine::admit_reference_command(&define, &repository)
+        .await
+        .unwrap();
     let receipt = repository.commit(&define, at).await.unwrap();
 
     let mids = command("mids", observables(Some(1), SuppliedSides::Mid));
     repository.commit(&mids, at).await.unwrap();
-    admit_curve_definitions(&define, &repository).await.unwrap();
+    convex_engine::admit_reference_command(&define, &repository)
+        .await
+        .unwrap();
     assert_eq!(repository.commit(&define, at).await.unwrap(), receipt);
     // A new command is still refused.
     let again = ReferenceCommand {
         idempotency_key: RequestId::new("again").unwrap(),
         ..define
     };
-    assert!(admit_curve_definitions(&again, &repository).await.is_err());
+    assert!(convex_engine::admit_reference_command(&again, &repository)
+        .await
+        .is_err());
 }

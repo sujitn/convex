@@ -2,11 +2,11 @@
 
 A curve definition says what a curve is and which market data keys its nodes read. It
 holds no market value and no reference date, so one definition serves every business day
-it is in force. Each day's values arrive separately, and an instance builder combines the definition with one set
-of resolved values. The result is the record pricing already reads:
+it is in force. Each day's values arrive separately, and an instance builder combines the
+definition with one set of resolved values. The result is the record pricing already reads:
 
 - a stored curve recipe for a native curve;
-- a calibration capture for a calibrated one.
+- a calibration capture for a calibrated one, with the native curves connected to it.
 
 Definitions and groups are versioned reference master records, so a desk can add a node
 or change an interpolation without a release.
@@ -68,6 +68,9 @@ definitions do not change when that role arrives.
 Each deposit or FRA in a `money_market` chain must start at the reference date or where an
 earlier one ends; the library refuses any other start rather than interpolate it. Its nodes
 sit at their instruments' end dates, the only pillar a stored recipe can hold.
+
+A native form connected to a calibrated curve by dependencies is held in the capture
+instead of a stored recipe (see [Calibrated curves](#calibrated-curves)).
 
 A native curve's `depends_on` names exactly the curve it is built from, or nothing. A
 calibrated curve names every other curve its instruments read.
@@ -161,8 +164,8 @@ A build writes each curve once:
   dependencies. The curve store does not hold these.
 - **As a stored recipe:** every other native curve.
 
-A capture of rate curves replays only in a snapshot whose `as_of` is the build's: the latest
-source time the whole build read.
+A capture of rate curves replays only in a snapshot whose `as_of` is the instant the build
+was given.
 
 ## Groups
 
@@ -176,7 +179,7 @@ newest version started:
 ```
 
 A group holds 1 to 64 curves, each named once, with at most 4,096 nodes between them,
-origins included.
+origins included. Its calibrated curves hold at most 128, since one capture fits them all.
 Every member's `depends_on` names members only. Curves are built in dependency order.
 
 ## What a commit refuses
@@ -190,15 +193,18 @@ The reference master refuses, in both repositories and in the file importer:
   cross-currency basis;
 - a dependency with no definition, or one whose current definitions lead back to the
   curve within a group's size;
-- a group with an undefined curve, a member depending on a non-member, or more than
-  4,096 nodes;
+- a group with an undefined curve, a member depending on a non-member, or more nodes than
+  a group holds;
 - a definition breaking its own bounds: node counts, tolerances, labels, dependencies,
   construction size.
 
 Each resource is read as the command leaves it: the version it writes, else the current
-one. A build then checks the rate index version each convention pins. Two later changes can therefore break a stored definition without a refusal at commit.
-Both are refused when the curves are built:
+one. Three later changes can therefore break a stored definition without a refusal at commit.
+Each is refused when the curves are built:
 
+- **An observable or rate index changed on its own.** The definition may now read a side the
+  observable no longer has. A build also checks the index version each convention pins,
+  where a commit checks the current one.
 - **A member changed on its own.** Its group is not read again, so the member may now depend
   on a curve outside the group.
 - **Versions that start on different dates.** A build for a past or future date can pair two
@@ -211,11 +217,12 @@ Engine admission runs before any commit through the server and the seed importer
 - each supplied value's measure;
 - the origin's value;
 - that an FRA curve declares its settlement;
-- that the fit family suits the role.
+- that the fit family suits the role;
+- that a piecewise repo curve's nodes sit at their loans' end dates.
 
 The offline file importer cannot depend on the engine, so it applies the reference
 master's checks only. A build runs the engine's checks again, so a financial error in a
-definition it imported is refused then.
+definition it imported, or an observable changed since, is refused then.
 
 ## Instances
 
@@ -229,7 +236,7 @@ definition it imported is refused then.
 - one resolved value per key, with its source, quality, source time and revision, and
   where the values came from: a market data set version, the Live snapshot, or values
   supplied directly;
-- the reference date;
+- the reference date, and the instant on it the curves are built for;
 - a stamp: the library version label every curve carries, the record version, the
   recording time, provenance and freshness budget.
 
@@ -304,10 +311,9 @@ returns none, and the snapshot reports every configured curve missing.
 |---|---|
 | Nodes per definition | 1,024 counting an origin; 1,023 deposits and FRAs; 128 on a calibrated curve |
 | Curves per group | 64 |
-| Nodes per group | 4,096 |
+| Nodes per group | 4,096; 128 across its calibrated curves |
 | Construction | 64 KiB, 16 levels deep |
 | Clash gap | 1–3,660 days |
-| Instruments per capture | 128 across all its calibrated curves |
 | Publication decisions per capture | 4,096 |
 
 The reference master's own bounds apply: 256 changes a command, with its record, commit
