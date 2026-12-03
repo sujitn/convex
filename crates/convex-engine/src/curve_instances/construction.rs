@@ -118,10 +118,11 @@ pub(super) fn measure_of(representation: CurveRepresentation) -> Option<CurveVal
 /// - its form takes its calibration mode, and only a calibrated curve has fit settings;
 /// - an overnight projection is a projection curve;
 /// - an origin is a discount factor or survival probability of 1;
-/// - each supplied curve value is the measure its representation reads, and each node's
-///   unit is one a curve takes.
+/// - each supplied curve value is the measure its representation reads;
+/// - an FRA curve declares its settlement, and a fit suits its role.
 ///
-/// A role the library cannot build yet is admitted, and refused when built.
+/// A role, an instrument or a unit the library cannot build yet is admitted, and refused
+/// when built.
 pub fn admit_curve_definition<'o>(
     definition: &CurveDefinition,
     mut observable: impl FnMut(
@@ -177,9 +178,6 @@ pub fn admit_curve_definition<'o>(
                     "a supplied curve value is the measure its curve's representation reads",
                 ));
             }
-        }
-        if library_unit(observable.unit).is_none() {
-            return Err(invalid("a node's unit is one a curve takes"));
         }
         if matches!(observable.kind, ObservableKind::Fra { .. })
             && construction.fra_settlement.is_none()

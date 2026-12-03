@@ -205,11 +205,16 @@ impl FitSettings {
                 CurveRole::Discount { .. } | CurveRole::Projection { .. }
             ),
             Self::Credit(_) => matches!(role, CurveRole::Credit { .. }),
-            Self::Cash(_) => matches!(role, CurveRole::Repo { .. } | CurveRole::Government { .. }),
+            Self::Cash(_) => matches!(
+                role,
+                CurveRole::Repo { .. }
+                    | CurveRole::Government { .. }
+                    | CurveRole::IssuerSpread { .. }
+            ),
         };
         if !fits {
             return Err(invalid(
-                "a rate fit is a discount or projection curve, a credit fit a credit curve, and a cash fit a repo or government curve",
+                "a rate fit is a discount or projection curve, a credit fit a credit curve, and a cash fit a repo, government or issuer spread curve",
             ));
         }
         Ok(())
@@ -719,11 +724,22 @@ fn rate_recipe(
 ) -> Result<(RateCurveRecipe, Vec<Version>), CurveInstanceError> {
     let definition = curve.member.definition();
     let own = key(&definition.curve_id, request.stamp);
-    // The discount curve every swap is collateralized on: this one, or a dependency.
+    // The discount curve every swap is collateralized on: this one, or the discount curve
+    // among its dependencies.
     let discount = match &curve.role {
         CurveRole::Discount { .. } => Some(own.clone()),
-        _ => member_with_role(members, |role| matches!(role, CurveRole::Discount { .. }))
-            .filter(|id| definition.depends_on.contains(id))
+        _ => definition
+            .depends_on
+            .iter()
+            .find(|id| {
+                members.iter().any(|member| {
+                    member.curve_id() == *id
+                        && matches!(
+                            member.construction.role,
+                            DefinitionRole::Library(CurveRole::Discount { .. })
+                        )
+                })
+            })
             .map(|id| key(id, request.stamp)),
     };
     let overnight = projection.as_ref().map(|(id, _)| key(id, request.stamp));
@@ -1108,7 +1124,7 @@ fn cash_recipe(
 ) -> Result<CashCalibrationInput, CurveInstanceError> {
     let CurveRole::Repo { collateral_id } = &curve.role else {
         return Err(CurveInstanceError::Unsupported {
-            kind: "government curve of bond levels",
+            kind: "government or issuer spread curve of bond levels",
             reason: "bond-level nodes are not yet built into cash helpers from their bonds",
         });
     };
@@ -1204,10 +1220,6 @@ fn unsupported_kind(kind: &ObservableKind) -> CurveInstanceError {
         ObservableKind::BondLevel { .. } => (
             "bond-level node",
             "bond-level nodes are not yet built into cash helpers from their bonds",
-        ),
-        ObservableKind::Fixing { .. } => (
-            "fixing node",
-            "a fixing is calibration history, not a curve instrument",
         ),
         _ => (
             "node",

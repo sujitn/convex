@@ -900,8 +900,8 @@ the changes that matter when you upgrade.
   and sealed, for its calibrated curves. Each record names its definition, group and set
   versions. Instrument dates come from the observables' rates conventions, and the swap
   terms no convention holds from the definition's declared fit. Rate futures, CDS, bond
-  levels, meeting-dated OIS, cross-currency and inflation nodes are accepted and refused at
-  build with a typed `Unsupported`. A golden test builds the six showcase curves, the curve
+  levels, meeting-dated OIS, cross-currency, FX and inflation nodes are accepted and refused
+  at build with a typed `Unsupported`. A golden test builds the six showcase curves, the curve
   replay fixture, its discount view and 1,673 cases of the library's curve pack from
   definitions to the same canonical recipes and queries, and a calibrated two-deposit
   curve to exactly the calibration replay fixture's inputs.

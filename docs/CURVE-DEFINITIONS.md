@@ -63,7 +63,7 @@ definitions do not change when that role arrives.
 | `discount_equivalent { base }` | none | — | `Direct` | stored recipe, `base`'s discount function |
 | `overnight_projection { discount }` | none | — | `Direct` | stored recipe, a zero-basis projection of `discount`; or fitted with a calibrated `discount` |
 | `money_market` | 1–1,024 | `deposit`, `fra` | `Piecewise` | stored recipe, an exact deposit and FRA chain |
-| `calibrated` | 1–128 | any instrument kind but `curve_value` | `Piecewise`, `Global`, `Parametric`, `Ufr` or `CreditGlobal` | calibration capture |
+| `calibrated` | 1–128 | any instrument kind: not `curve_value` or `fixing` | `Piecewise`, `Global`, `Parametric`, `Ufr` or `CreditGlobal` | calibration capture |
 
 A supplied curve value must be the measure its representation reads:
 
@@ -96,7 +96,7 @@ Date rules:
 | Rule | Pillar |
 |---|---|
 | `model_time` | A `curve_value`'s model time, on the curve's time basis |
-| `end_date` | The instrument's end: a deposit's maturity, an FRA's accrual end, a swap's last payment |
+| `end_date` | The instrument's end: a deposit's maturity, an FRA's accrual end, a swap's last payment, a bond's maturity, an FX spot's settlement |
 | `last_fixing` | An FRA's fixing date |
 | `explicit { date }` | That date. The definition must end by the end of that date, since the pillar is then in the past |
 
@@ -139,7 +139,8 @@ Each family has its own fit settings:
     zero-basis overnight projection: the one group member of the `overnight_projection`
     form over it, which is fitted with it.
   - Each swap is collateralized on the group's discount curve.
-- **`cash`** fits repo curves from repo rates.
+- **`cash`** fits repo curves from repo rates. Government and issuer spread curves are
+  accepted too, and their bond-level nodes are refused at build (below).
 - **`credit`** is accepted, and its CDS nodes are refused at build (below).
 
 The curves of one group share their numerical controls and history policy. The capture
@@ -182,7 +183,7 @@ Engine admission runs before any commit through the server and the seed importer
 (`convex-core-inputs`). It decodes the construction and checks:
 
 - the form's calibration mode, and that only a calibrated curve has fit settings;
-- each supplied value's measure, and that each node's unit is one a curve takes;
+- each supplied value's measure;
 - the origin's value;
 - that an FRA curve declares its settlement;
 - that the fit family suits the role.
@@ -235,7 +236,8 @@ naming what is missing. Nothing is approximated.
 | `cds_spread`, `cds_upfront` | A CDS's dates and terms come from a CDS convention, which the convention master does not hold yet |
 | `bond` levels on a government or issuer curve | Bond-level nodes are not yet built into cash helpers from their bonds |
 | `meeting_dated` schedules | The end is the next policy meeting, and no master holds meeting dates |
-| `xccy_basis`, `fx_spot`, `fx_points` | The library refuses cross-currency economics today |
+| `xccy_basis` | The library refuses cross-currency economics today |
+| `fx_spot`, `fx_points`, index-level values | No library curve takes FX rates, forward points or index levels yet |
 | `inflation_zc`, `inflation_yoy`, the inflation role | The library has no inflation construction yet |
 | A calibrated curve observing more than 4,096 fixings | The library's calibration input holds at most 4,096 publication decisions, about 16 years of one overnight index's daily fixings |
 | A native curve over a calibrated one | A calibrated curve exists only in its capture, which no stored recipe reads |
@@ -262,7 +264,11 @@ refused as holding an unrequested recipe.
   calibration replay fixture captures, and its capture replays.
 - **Multi-curve group.** An OIS discount curve with its SOFR projection, a 3M projection
   from a deposit, FRA and swaps, and a 6M curve from a deposit and 3M/6M basis swaps
-  calibrate together and replay.
+  calibrate together and replay. A projection's swaps are collateralized on the discount
+  curve it depends on, even beside another discount curve.
+- **Refusals.** Every instrument kind commits at its end date on a calibrated curve. Each
+  one the library cannot build yet is admitted under its role and refused at build with
+  its reason.
 
 ## Bounds
 

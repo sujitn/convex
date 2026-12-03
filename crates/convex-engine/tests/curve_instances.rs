@@ -1262,21 +1262,6 @@ fn what_the_library_cannot_build_is_refused_with_its_reason() {
     });
     assert_eq!(unsupported(built), "inflation curve");
 
-    // A calibrated credit curve: its CDS nodes have no convention to date them.
-    let mut credit = rate_curve(
-        "H.ACME",
-        json!({"kind": "Credit", "entity_id": "ACME", "seniority": "senior_unsecured", "recovery": 0.4}),
-        CurveForm::Calibrated,
-        None,
-        vec![calibrated_node("ois:USD.SOFR:1Y", "1Y")],
-        &[],
-    );
-    credit.construction["calibration"] = json!("Piecewise");
-    credit.construction["fit"] = json!({"family": "credit",
-        "bootstrap": {"lower_hazard": 0.0, "upper_hazard": 1.0, "max_iterations": 100},
-        "controls": controls()});
-    assert_eq!(unsupported(build_group(&rates, vec![credit])), "CDS node");
-
     // A native curve over a calibrated one: the calibrated curve exists only in its capture.
     let mut group = usd_group();
     group.truncate(1);
@@ -1450,4 +1435,213 @@ fn admission_refuses_a_construction_its_nodes_cannot_build() {
     let mut wrong_family = usd_group().remove(0);
     wrong_family.construction["role"] = json!({"kind": "Repo", "collateral_id": "UST-GC"});
     assert!(admit_curve_definition(&wrong_family, |key| Ok(&rates.observables[key])).is_err());
+}
+
+/// Each instrument a definition can name but the library cannot build yet commits under
+/// its curve's role, and is refused when built with the reason it waits on.
+#[test]
+fn each_unbuilt_instrument_commits_and_is_refused_at_build_with_its_reason() {
+    use convex_core::ids::{CurrencyPair, Tenor, YearMonth};
+    let id = |text: &str| ReferenceDataId::new(text).unwrap();
+    let spot = Some(ObservableSchedule::Spot {
+        tenor: Tenor::Years(5),
+    });
+    let credit = json!({"family": "credit",
+        "bootstrap": {"lower_hazard": 0.0, "upper_hazard": 1.0, "max_iterations": 100},
+        "controls": controls()});
+    let cash = json!({"family": "cash",
+        "bootstrap": {"lower_parameter": -0.05, "upper_parameter": 0.15, "max_iterations": 100},
+        "overlap": "Reject", "controls": controls()});
+    let discount = json!({"kind": "Discount", "collateral_currency": "USD"});
+    let cases = [
+        (
+            json!({"kind": "Credit", "entity_id": "ACME", "seniority": "senior_unsecured", "recovery": 0.4}),
+            credit,
+            ObservableKind::CdsParSpread {
+                entity_id: EntityId::new("ACME").unwrap(),
+                seniority: id("senior_unsecured"),
+                currency: convex_core::Currency::USD,
+            },
+            spot.clone(),
+            PortsUnit::SpreadBasisPoints,
+            "CDS node",
+        ),
+        (
+            json!({"kind": "Government", "benchmark_id": "UST"}),
+            cash.clone(),
+            ObservableKind::BondLevel {
+                instrument_id: InstrumentId::new("UST-10Y").unwrap(),
+                measure: LevelMeasure::Yield,
+            },
+            None,
+            PortsUnit::YieldDecimal,
+            "government or issuer spread curve of bond levels",
+        ),
+        (
+            json!({"kind": "IssuerSpread", "entity_id": "ACME", "model_id": "issuer-basis-v1"}),
+            cash,
+            ObservableKind::BondLevel {
+                instrument_id: InstrumentId::new("ACME-2031").unwrap(),
+                measure: LevelMeasure::Spread(LevelSpread::Library(
+                    convex_core::types::SpreadType::ZSpread,
+                )),
+            },
+            None,
+            PortsUnit::SpreadBasisPoints,
+            "government or issuer spread curve of bond levels",
+        ),
+        (
+            discount.clone(),
+            rate_fit(),
+            ObservableKind::RateFuture {
+                rate_index_id: id("USD.TERM3M"),
+                futures_id: InstrumentId::new("SR3H7").unwrap(),
+            },
+            Some(ObservableSchedule::Imm {
+                contract: YearMonth::new(2027, 3),
+            }),
+            PortsUnit::FuturePrice100MinusRate,
+            "rate future node",
+        ),
+        (
+            discount.clone(),
+            rate_fit(),
+            ObservableKind::CrossCurrencyBasis {
+                pair: CurrencyPair {
+                    base: convex_core::Currency::EUR,
+                    quote: convex_core::Currency::USD,
+                },
+                rate_index_id: id("USD.SOFR"),
+            },
+            spot.clone(),
+            PortsUnit::SpreadBasisPoints,
+            "cross-currency node",
+        ),
+        (
+            discount.clone(),
+            rate_fit(),
+            ObservableKind::FxSpot {
+                pair: CurrencyPair {
+                    base: convex_core::Currency::EUR,
+                    quote: convex_core::Currency::USD,
+                },
+            },
+            None,
+            PortsUnit::ExchangeRate,
+            "node in an FX rate, forward points or an index level",
+        ),
+        (
+            discount.clone(),
+            rate_fit(),
+            ObservableKind::InflationZeroCoupon {
+                index_id: IndexId::new("US.CPI").unwrap(),
+            },
+            spot.clone(),
+            PortsUnit::DecimalRate,
+            "inflation swap node",
+        ),
+        (
+            json!({"kind": "Inflation", "index_id": "US.CPI"}),
+            rate_fit(),
+            ObservableKind::InflationZeroCoupon {
+                index_id: IndexId::new("US.CPI").unwrap(),
+            },
+            spot.clone(),
+            PortsUnit::DecimalRate,
+            "inflation curve",
+        ),
+        (
+            discount,
+            rate_fit(),
+            ObservableKind::Ois {
+                rate_index_id: id("USD.SOFR"),
+            },
+            Some(ObservableSchedule::MeetingDated {
+                meeting: BusinessDate::parse("2027-01-28").unwrap(),
+            }),
+            PortsUnit::DecimalRate,
+            "meeting-dated observable",
+        ),
+    ];
+    for (role, fit, kind, schedule, unit, refused) in cases {
+        let mut rates = Rates::new();
+        let mut observable = ObservableDefinition {
+            market_data_key: MarketDataKey::new("pending").unwrap(),
+            convention: matches!(kind, ObservableKind::Ois { .. }).then(|| pin("USD-SOFR-OIS")),
+            kind,
+            schedule,
+            qualifier: None,
+            unit,
+            sides: SuppliedSides::Mid,
+            effective: effective(),
+            provenance: provenance(),
+        };
+        observable.market_data_key =
+            MarketDataKey::new(observable.canonical_key().unwrap()).unwrap();
+        let key = observable.market_data_key.clone();
+        rates.values.insert(
+            key.clone(),
+            ResolvedObservation {
+                source: SourceId::new("feed").unwrap(),
+                unit,
+                bid: None,
+                ask: None,
+                mid: Some(ExactDecimal::parse("1").unwrap()),
+                quality: DataQuality::Valid,
+                source_time: time("2026-10-07T12:00:00Z"),
+                revision: Version::new(1).unwrap(),
+            },
+        );
+        rates.observables.insert(key.clone(), observable);
+        let mut curve = rate_curve(
+            "C.UNBUILT",
+            role,
+            CurveForm::Calibrated,
+            Some(fit),
+            vec![calibrated_node(key.as_str(), "5Y")],
+            &[],
+        );
+        curve
+            .construction
+            .as_object_mut()
+            .unwrap()
+            .remove("fra_settlement");
+        curve.validate().unwrap();
+        admit_curve_definition(&curve, |key| Ok(&rates.observables[key]))
+            .unwrap_or_else(|error| panic!("{refused}: {error:?}"));
+        assert_eq!(unsupported(build_group(&rates, vec![curve])), refused);
+    }
+}
+
+/// A projection curve's swaps are collateralized on the discount curve it depends on, even
+/// when the group holds another discount curve listed first.
+#[test]
+fn swaps_are_collateralized_on_the_discount_curve_their_curve_depends_on() {
+    let mut rates = Rates::new();
+    let seed: Value =
+        serde_json::from_str(include_str!("../../../deploy/showcase/seed.json")).unwrap();
+    let mut other = seed["curves"][0]["recipe"].clone();
+    other["key"]["id"] = "D.ALT".into();
+    other["reference_date"] = "2026-10-07".into();
+    let other = take(&other);
+    rates.observables.extend(other.observables.clone());
+    rates.values.extend(other.values.clone());
+    let mut definitions = vec![other.definition];
+    definitions.extend(usd_group());
+    let built = build_group(&rates, definitions).unwrap();
+    assert_eq!(built.recipes.len(), 1);
+    let capture = built.calibration.unwrap();
+    let projection = capture.inputs["calibration"]["rates"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|rate| rate["recipe"]["curve"]["key"]["id"] == "P.3M")
+        .unwrap();
+    let swap = projection["recipe"]["helpers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|helper| helper["terms"]["kind"] == "swap")
+        .unwrap();
+    assert_eq!(swap["terms"]["collateral"]["discount_curve"]["id"], "D.OIS");
 }

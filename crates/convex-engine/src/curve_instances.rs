@@ -494,9 +494,10 @@ fn resolve_nodes<'a>(
                 ))?,
             None => side,
         };
-        let unit = library_unit(observable.unit).ok_or(CurveInstanceError::Invalid(
-            "a node's unit is one a curve takes",
-        ))?;
+        let unit = library_unit(observable.unit).ok_or(CurveInstanceError::Unsupported {
+            kind: "node in an FX rate, forward points or an index level",
+            reason: "no library curve takes these units yet",
+        })?;
         let pillar = match &node.date_rule {
             NodeDateRule::ModelTime => match &observable.schedule {
                 Some(convex_ports::market_data_keys::ObservableSchedule::ModelTime { years }) => {

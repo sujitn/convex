@@ -51,7 +51,8 @@ pub enum CurveForm {
     /// Dated deposits and FRAs, bootstrapped exactly within the curve's own recipe.
     MoneyMarket,
     /// Instruments the library calibrates as one graph: OIS, swaps, futures, basis swaps,
-    /// CDS, bonds and repo. The fit is captured with the snapshot that uses it.
+    /// CDS, bonds and repo. The fit is captured with the snapshot that uses it. A curve
+    /// value or a fixing is not an instrument.
     Calibrated,
     /// A continuous zero spread over a base curve; the one node is the spread.
     ZeroSpread {
@@ -110,7 +111,10 @@ impl CurveForm {
                     ObservableKind::Deposit { .. } | ObservableKind::Fra { .. }
                 )
             }
-            Self::Calibrated => !matches!(kind, ObservableKind::CurveValue { .. }),
+            Self::Calibrated => !matches!(
+                kind,
+                ObservableKind::CurveValue { .. } | ObservableKind::Fixing { .. }
+            ),
             Self::DiscountEquivalent { .. } | Self::OvernightProjection { .. } => false,
         }
     }
@@ -134,7 +138,8 @@ impl CurveForm {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum NodeDateRule {
-    /// At the instrument's end date, from its schedule and convention.
+    /// At the instrument's end date: from its schedule and convention, a bond's maturity,
+    /// or an FX spot's settlement.
     EndDate,
     /// At the instrument's last fixing date: an FRA's or a future's.
     LastFixing,
@@ -362,8 +367,15 @@ impl NodeDefinition {
             NodeDateRule::ModelTime => {
                 matches!(schedule, Some(ObservableSchedule::ModelTime { .. }))
             }
-            NodeDateRule::EndDate => schedule
-                .is_some_and(|schedule| !matches!(schedule, ObservableSchedule::ModelTime { .. })),
+            NodeDateRule::EndDate => match schedule {
+                Some(schedule) => !matches!(schedule, ObservableSchedule::ModelTime { .. }),
+                // An unscheduled instrument still ends: a bond at maturity, a spot at
+                // settlement.
+                None => matches!(
+                    observable.kind,
+                    ObservableKind::BondLevel { .. } | ObservableKind::FxSpot { .. }
+                ),
+            },
             NodeDateRule::LastFixing => matches!(
                 observable.kind,
                 ObservableKind::Fra { .. }
@@ -374,7 +386,7 @@ impl NodeDefinition {
         };
         if !fits {
             return Err(invalid(
-                "a node's date rule fits its observable: model time for a curve value, an end date for a scheduled instrument, a last fixing for an FRA or a future",
+                "a node's date rule fits its observable: model time for a curve value, an end date for an instrument, a last fixing for an FRA or a future",
             ));
         }
         Ok(())

@@ -258,3 +258,164 @@ fn a_group_names_one_to_sixty_four_curves_once() {
     twice.curves[1] = twice.curves[0].clone();
     assert!(twice.validate().is_err());
 }
+
+/// Every instrument kind a calibrated curve reads takes a node at its end date; a curve
+/// value or a fixing is not an instrument.
+#[test]
+fn a_calibrated_node_reads_any_instrument_at_its_end_date() {
+    use convex_core::ids::{CurrencyPair, Tenor, YearMonth};
+    use convex_ports::market_data_keys::*;
+    let id = |text: &str| ReferenceDataId::new(text).unwrap();
+    let spot = Some(ObservableSchedule::Spot {
+        tenor: Tenor::Years(5),
+    });
+    let pair = CurrencyPair {
+        base: convex_core::Currency::EUR,
+        quote: convex_core::Currency::USD,
+    };
+    let kinds = [
+        (
+            ObservableKind::Deposit {
+                rate_index_id: id("USD.TERM3M"),
+            },
+            spot.clone(),
+        ),
+        (
+            ObservableKind::Ois {
+                rate_index_id: id("USD.SOFR"),
+            },
+            spot.clone(),
+        ),
+        (
+            ObservableKind::OisFuture {
+                rate_index_id: id("USD.SOFR"),
+                futures_id: InstrumentId::new("SR1").unwrap(),
+            },
+            Some(ObservableSchedule::Imm {
+                contract: YearMonth::new(2027, 3),
+            }),
+        ),
+        (
+            ObservableKind::Swap {
+                rate_index_id: id("USD.TERM3M"),
+            },
+            spot.clone(),
+        ),
+        (
+            ObservableKind::Fra {
+                rate_index_id: id("USD.TERM3M"),
+            },
+            Some(ObservableSchedule::ForwardStart {
+                start: Tenor::Months(3),
+                tenor: Tenor::Months(3),
+            }),
+        ),
+        (
+            ObservableKind::RateFuture {
+                rate_index_id: id("USD.TERM3M"),
+                futures_id: InstrumentId::new("SR3").unwrap(),
+            },
+            Some(ObservableSchedule::Imm {
+                contract: YearMonth::new(2027, 3),
+            }),
+        ),
+        (
+            ObservableKind::TenorBasis {
+                rate_index_id: id("USD.TERM3M"),
+                basis_rate_index_id: id("USD.TERM6M"),
+            },
+            spot.clone(),
+        ),
+        (
+            ObservableKind::CrossCurrencyBasis {
+                pair: pair.clone(),
+                rate_index_id: id("EUR.ESTR"),
+            },
+            spot.clone(),
+        ),
+        (
+            ObservableKind::RepoRate {
+                collateral_id: id("UST-GC"),
+                currency: convex_core::Currency::USD,
+            },
+            spot.clone(),
+        ),
+        (ObservableKind::FxSpot { pair: pair.clone() }, None),
+        (ObservableKind::FxSwapPoints { pair }, spot.clone()),
+        (
+            ObservableKind::CdsParSpread {
+                entity_id: EntityId::new("ACME").unwrap(),
+                seniority: id("senior_unsecured"),
+                currency: convex_core::Currency::USD,
+            },
+            spot.clone(),
+        ),
+        (
+            ObservableKind::CdsUpfront {
+                entity_id: EntityId::new("ACME").unwrap(),
+                seniority: id("senior_unsecured"),
+                currency: convex_core::Currency::USD,
+                running_coupon_bps: 100,
+            },
+            spot.clone(),
+        ),
+        (
+            ObservableKind::InflationZeroCoupon {
+                index_id: IndexId::new("US.CPI").unwrap(),
+            },
+            spot.clone(),
+        ),
+        (
+            ObservableKind::InflationYearOnYear {
+                index_id: IndexId::new("US.CPI").unwrap(),
+            },
+            spot.clone(),
+        ),
+        (
+            ObservableKind::BondLevel {
+                instrument_id: InstrumentId::new("UST-10Y").unwrap(),
+                measure: LevelMeasure::Yield,
+            },
+            None,
+        ),
+    ];
+    let observable = |kind: ObservableKind, schedule| ObservableDefinition {
+        market_data_key: MarketDataKey::new("any").unwrap(),
+        kind,
+        schedule,
+        convention: None,
+        qualifier: None,
+        unit: convex_ports::quote_event::QuoteUnit::DecimalRate,
+        sides: SuppliedSides::Mid,
+        effective: EffectiveInterval {
+            from: time("2026-01-01T00:00:00Z"),
+            until: None,
+        },
+        provenance: ReferenceProvenance {
+            source: SourceId::new("desk").unwrap(),
+            evidence_reference: "kinds".into(),
+        },
+    };
+    let mut end_date = node("5Y", "any");
+    end_date.date_rule = NodeDateRule::EndDate;
+    for (kind, schedule) in kinds {
+        end_date
+            .check_observable(&CurveForm::Calibrated, &observable(kind.clone(), schedule))
+            .unwrap_or_else(|error| panic!("{kind:?}: {error:?}"));
+    }
+    let mut model_time = node("50Y", "any");
+    model_time.date_rule = NodeDateRule::ModelTime;
+    for kind in [
+        ObservableKind::CurveValue {
+            curve_id: CurveId::new("D.OIS").unwrap(),
+            measure: CurveValueMeasure::ZeroRate,
+        },
+        ObservableKind::Fixing {
+            index_id: IndexId::new("USD.SOFR").unwrap(),
+        },
+    ] {
+        assert!(model_time
+            .check_observable(&CurveForm::Calibrated, &observable(kind, None))
+            .is_err());
+    }
+}
