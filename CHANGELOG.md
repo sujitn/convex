@@ -901,14 +901,16 @@ the changes that matter when you upgrade.
 - **Curve instances** (`curve_instances`). `build_curve_instances` builds a group's curve
   definitions and one set of resolved values into the records pricing reads: one
   calibration capture, fitted and sealed, for its calibrated curves and the native curves
-  connected to them, and a stored recipe for every other native curve, dependencies first. Each record names its definition, group and set
-  versions. Instrument dates come from the observables' rates conventions, and the swap
-  terms no convention holds from the definition's declared fit. Rate futures, CDS, bond
-  levels, meeting-dated OIS, cross-currency, FX and inflation nodes are accepted and refused
-  at build with a typed `Unsupported`. A golden test builds the six showcase curves, the curve
-  replay fixture, its discount view and 1,673 cases of the library's curve pack from
-  definitions to the same canonical recipes and queries, and a calibrated two-deposit
-  curve to exactly the calibration replay fixture's inputs.
+  connected to them, and a stored recipe for every other native curve, dependencies first.
+  Each record names its definition's version, and the group's and market data set's when
+  the build has them. Instrument dates come from the observables' rates conventions, on
+  calendars that cover them, and the swap terms no convention holds from the definition's
+  declared fit. Rate futures, CDS, bond levels, meeting-dated OIS, cross-currency, FX and
+  inflation nodes are accepted and refused at build with a typed `Unsupported`. A golden
+  test builds the six showcase curves, the curve replay fixture, its discount view and
+  1,673 cases of the library's curve pack from definitions to the same canonical recipes
+  and queries, and a calibrated two-deposit curve to exactly the calibration replay
+  fixture's inputs.
 - **`admit_reference_command`** runs before every reference commit, the engine's and the
   seed importer's, except a retry, which returns its receipt: perpetual admission, and each curve definition's construction decoded
   strictly against the nodes' observables.
