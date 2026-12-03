@@ -983,10 +983,7 @@ fn stub_type(stub: BondStub) -> StubType {
 fn profile(leg: &LegTerms, value: Decimal) -> Vec<DatedValue> {
     leg.notionals
         .iter()
-        .map(|notional| DatedValue {
-            value,
-            ..notional.clone()
-        })
+        .map(|notional| DatedValue { value, ..*notional })
         .collect()
 }
 
