@@ -49,6 +49,22 @@ class AssuranceMutations(unittest.TestCase):
         self.rejects(check.check_workflow, source.replace('  assurance:', '  obsolete:'))
         self.rejects(check.check_workflow, source.replace('cargo fmt --all -- --check', 'cargo fmt --all'))
 
+    def test_parallel_assurance_jobs_cannot_drop_repeat_or_starve_a_check(self):
+        source = (ROOT/'.github/workflows/ci.yml').read_text()
+        self.rejects(check.check_workflow, source.replace('  assurance-6:', '  obsolete:'))
+        self.rejects(check.check_workflow, source.replace('    name: Bounded Rust Assurance 6', '    if: false\n    name: Bounded Rust Assurance 6'))
+        repeated = '        run: cargo run --locked -p convex --example bill_methods\n'
+        self.rejects(check.check_workflow, source.replace(repeated, repeated + repeated))
+        for command in check.JOB_PREREQUISITES:
+            with self.subTest(command=command):
+                self.rejects(check.check_workflow, source.replace(f'run: {command}\n', 'run: true\n', 1))
+        # A check moved into a job that does not build the example it reads.
+        moved = '      - name: Validate actual contextual ICMA C parity\n'
+        step = source[source.index(moved):].split('\n\n', 1)[0] + '\n\n'
+        self.assertEqual(source.count(step), 1)
+        last = source.index('\n  offline-comparison:\n') + 1
+        self.rejects(check.check_workflow, source[:last].replace(step, '') + step + source[last:])
+
     def test_lifecycle_checks_sources_and_purity_cannot_be_bypassed(self):
         source = (ROOT/'.github/workflows/ci.yml').read_text()
         commands = [c for c in check.REQUIRED_RUNS['assurance'] if 'lifecycle' in c]
@@ -89,7 +105,7 @@ class AssuranceMutations(unittest.TestCase):
         commands = [c for c in check.REQUIRED_RUNS['assurance']
                     if 'library_workflow' in c or 'library_operations' in c or 'library_cash' in c or 'cash_quotation_reference' in c or 'library_schema' in c or 'library/api.py' in c
                     or '--test library' in c or 'convex-wasm -p convex-mcp' in c
-                    or 'convex-library-schema' in c or 'requirements-schema' in c or 'library_ufr' in c or 'library_monotone' in c
+                    or 'convex-library-schema' in c or 'library_ufr' in c or 'library_monotone' in c
                     or 'government_inverse' in c or 'constrained_hedge' in c or 'floating_workout' in c or 'icma' in c
                     or c == 'cargo build --locked -p convex-ffi --lib']
         self.assertGreaterEqual(len(commands), 90)

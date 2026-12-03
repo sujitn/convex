@@ -6,6 +6,11 @@ on:
   pull_request:
     branches: [main]
 
+# A push to a pull request cancels its older run. Every commit on main runs to the end.
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: true
+
 env:
   CARGO_TERM_COLOR: always
   RUSTFLAGS: -Dwarnings
@@ -13,7 +18,7 @@ env:
 
 jobs:
   assurance:
-    name: Bounded Rust Assurance
+    name: Bounded Rust Assurance 1
     runs-on: ubuntu-latest
     env:
       # Hundreds of statically linked test binaries exceed runner disk with debuginfo.
@@ -43,6 +48,10 @@ jobs:
 
       - name: Cache cargo registry
         uses: Swatinem/rust-cache@v2
+        with:
+          # The assurance jobs share one cache, saved by the job that builds the most dependencies.
+          shared-key: assurance
+          save-if: false
 
       - name: Check dependency direction, inventory and quantitative files
         run: python3 tools/assurance/check.py
@@ -602,6 +611,40 @@ jobs:
       - name: Qualify checked C constructor inputs
         run: cargo test --locked -p convex-ffi --test constructor_inputs
 
+  assurance-2:
+    name: Bounded Rust Assurance 2
+    runs-on: ubuntu-latest
+    env:
+      # Hundreds of statically linked test binaries exceed runner disk with debuginfo.
+      CARGO_PROFILE_DEV_DEBUG: '0'
+    steps:
+      # The full feature matrix needs more space than the stock image leaves free.
+      - name: Free runner disk space
+        run: sudo rm -rf /usr/local/lib/android /usr/share/dotnet /usr/share/swift /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
+
+      - uses: actions/checkout@v6
+
+      - name: Materialize packed fixtures
+        run: python3 tools/fixtures.py materialize
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: '1.97.1'
+          components: clippy
+
+      - name: Setup Python
+        uses: actions/setup-python@v6
+        with:
+          python-version: '3.13'
+
+      - name: Cache cargo registry
+        uses: Swatinem/rust-cache@v2
+        with:
+          # The assurance jobs share one cache, saved by the job that builds the most dependencies.
+          shared-key: assurance
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
       - name: Qualify retired inferred liquidation route
         run: cargo test --locked -p convex-server --test retired_liquidity_route
 
@@ -1109,6 +1152,40 @@ jobs:
       - name: Check standalone library failures properties and ABI fuzzing
         run: cargo test --locked -p convex-math -p convex-core -p convex-ffi
 
+  assurance-3:
+    name: Bounded Rust Assurance 3
+    runs-on: ubuntu-latest
+    env:
+      # Hundreds of statically linked test binaries exceed runner disk with debuginfo.
+      CARGO_PROFILE_DEV_DEBUG: '0'
+    steps:
+      # The full feature matrix needs more space than the stock image leaves free.
+      - name: Free runner disk space
+        run: sudo rm -rf /usr/local/lib/android /usr/share/dotnet /usr/share/swift /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
+
+      - uses: actions/checkout@v6
+
+      - name: Materialize packed fixtures
+        run: python3 tools/fixtures.py materialize
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: '1.97.1'
+          components: clippy
+
+      - name: Setup Python
+        uses: actions/setup-python@v6
+        with:
+          python-version: '3.13'
+
+      - name: Cache cargo registry
+        uses: Swatinem/rust-cache@v2
+        with:
+          # The assurance jobs share one cache, saved by the job that builds the most dependencies.
+          shared-key: assurance
+          save-if: false
+
       - name: Exercise shared cashflow primitives through the standalone facade
         run: cargo run --locked -p convex --example cashflow_primitives
 
@@ -1370,6 +1447,49 @@ jobs:
       - name: Check complete raw native JSON C MCP and WASM adapter parity
         run: cargo test --locked -p convex --all-features --test library -p convex-ffi --test library -p convex-mcp --test library -p convex-wasm --test library
 
+  assurance-4:
+    name: Bounded Rust Assurance 4
+    runs-on: ubuntu-latest
+    env:
+      # Hundreds of statically linked test binaries exceed runner disk with debuginfo.
+      CARGO_PROFILE_DEV_DEBUG: '0'
+    steps:
+      # The full feature matrix needs more space than the stock image leaves free.
+      - name: Free runner disk space
+        run: sudo rm -rf /usr/local/lib/android /usr/share/dotnet /usr/share/swift /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
+
+      - uses: actions/checkout@v6
+
+      - name: Materialize packed fixtures
+        run: python3 tools/fixtures.py materialize
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: '1.97.1'
+          components: clippy
+
+      - name: Setup Python
+        uses: actions/setup-python@v6
+        with:
+          python-version: '3.13'
+
+      - name: Cache cargo registry
+        uses: Swatinem/rust-cache@v2
+        with:
+          # The assurance jobs share one cache, saved by the job that builds the most dependencies.
+          shared-key: assurance
+          save-if: false
+
+      - name: Create isolated schema test environment
+        run: python3 -m venv /tmp/convex-library-schema
+
+      - name: Install pinned schema test tooling
+        run: /tmp/convex-library-schema/bin/python -m pip install -r tools/library/requirements-schema.txt
+
+      - name: Build current native library before C transport checks
+        run: cargo build --locked -p convex-ffi
+
       - name: Check existing client contracts and full adapter suites
         run: cargo test --locked -p convex-ffi -p convex-wasm -p convex-mcp
 
@@ -1381,12 +1501,6 @@ jobs:
 
       - name: Run supplied library requests with schema support
         run: cargo run --locked -p convex --example library_workflow --features schemars
-
-      - name: Create isolated schema test environment
-        run: python3 -m venv /tmp/convex-library-schema
-
-      - name: Install pinned schema test tooling
-        run: /tmp/convex-library-schema/bin/python -m pip install -r tools/library/requirements-schema.txt
 
       - name: Validate actual generated schema against full requests and rejected mutations
         run: /tmp/convex-library-schema/bin/python tests/scripts/library_schema.py --binary target/debug/examples/library_workflow
@@ -1615,6 +1729,9 @@ jobs:
       - name: Run contextual ICMA consumer with schema support
         run: cargo run --locked -p convex --example icma_quotation --features schemars
 
+      - name: Validate actual contextual ICMA C parity
+        run: python3 tests/scripts/icma_parity.py --binary target/debug/examples/icma_quotation --library target/debug/libconvex_ffi.so
+
       - name: Validate actual contextual ICMA schema
         run: /tmp/convex-library-schema/bin/python tests/scripts/icma_schema.py --binary target/debug/examples/icma_quotation
 
@@ -1662,9 +1779,6 @@ jobs:
 
       - name: Validate contextual helper request schema
         run: /tmp/convex-library-schema/bin/python tests/scripts/icma_helpers_schema.py --binary target/debug/examples/icma_helpers
-
-      - name: Build current native library before C transport checks
-        run: cargo build --locked -p convex-ffi
 
       - name: Verify contextual helper native C transport parity
         run: python3 tests/scripts/icma_helpers_parity.py --binary target/debug/examples/icma_helpers --library target/debug/libconvex_ffi.so
@@ -2022,6 +2136,49 @@ jobs:
 
       - name: Complete original forward profile chronology
         run: python3 tests/scripts/lot_pnl_chronology.py
+
+  assurance-5:
+    name: Bounded Rust Assurance 5
+    runs-on: ubuntu-latest
+    env:
+      # Hundreds of statically linked test binaries exceed runner disk with debuginfo.
+      CARGO_PROFILE_DEV_DEBUG: '0'
+    steps:
+      # The full feature matrix needs more space than the stock image leaves free.
+      - name: Free runner disk space
+        run: sudo rm -rf /usr/local/lib/android /usr/share/dotnet /usr/share/swift /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
+
+      - uses: actions/checkout@v6
+
+      - name: Materialize packed fixtures
+        run: python3 tools/fixtures.py materialize
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: '1.97.1'
+          components: clippy
+
+      - name: Setup Python
+        uses: actions/setup-python@v6
+        with:
+          python-version: '3.13'
+
+      - name: Cache cargo registry
+        uses: Swatinem/rust-cache@v2
+        with:
+          # The assurance jobs share one cache, saved by the job that builds the most dependencies.
+          shared-key: assurance
+          save-if: false
+
+      - name: Create isolated schema test environment
+        run: python3 -m venv /tmp/convex-library-schema
+
+      - name: Install pinned schema test tooling
+        run: /tmp/convex-library-schema/bin/python -m pip install -r tools/library/requirements-schema.txt
+
+      - name: Build current native library before C transport checks
+        run: cargo build --locked -p convex-ffi
 
       - name: Boundary amendment and lot split gate 3
         run: python3 tests/scripts/lot_pnl_census.py
@@ -2429,6 +2586,49 @@ jobs:
       - name: Qualify full settlement four adapters
         run: cargo test --locked --all-features -p convex -p convex-ffi -p convex-mcp -p convex-wasm --test settled_claims_pnl -- --test-threads=1
 
+  assurance-6:
+    name: Bounded Rust Assurance 6
+    runs-on: ubuntu-latest
+    env:
+      # Hundreds of statically linked test binaries exceed runner disk with debuginfo.
+      CARGO_PROFILE_DEV_DEBUG: '0'
+    steps:
+      # The full feature matrix needs more space than the stock image leaves free.
+      - name: Free runner disk space
+        run: sudo rm -rf /usr/local/lib/android /usr/share/dotnet /usr/share/swift /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
+
+      - uses: actions/checkout@v6
+
+      - name: Materialize packed fixtures
+        run: python3 tools/fixtures.py materialize
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: '1.97.1'
+          components: clippy
+
+      - name: Setup Python
+        uses: actions/setup-python@v6
+        with:
+          python-version: '3.13'
+
+      - name: Cache cargo registry
+        uses: Swatinem/rust-cache@v2
+        with:
+          # The assurance jobs share one cache, saved by the job that builds the most dependencies.
+          shared-key: assurance
+          save-if: false
+
+      - name: Create isolated schema test environment
+        run: python3 -m venv /tmp/convex-library-schema
+
+      - name: Install pinned schema test tooling
+        run: /tmp/convex-library-schema/bin/python -m pip install -r tools/library/requirements-schema.txt
+
+      - name: Build current native library before C transport checks
+        run: cargo build --locked -p convex-ffi
+
       - name: Qualify full settlement default minimal and schema consumers
         run: |
           cargo run --locked -p convex --example settled_claims_pnl
@@ -2669,9 +2869,6 @@ jobs:
       - name: Verify actual separate-process C floating workout parity
         run: python3 tests/scripts/floating_workout_parity.py --binary target/debug/examples/floating_workout --library target/debug/libconvex_ffi.so
 
-      - name: Validate actual contextual ICMA C parity
-        run: python3 tests/scripts/icma_parity.py --binary target/debug/examples/icma_quotation --library target/debug/libconvex_ffi.so
-
       - name: Validate actual contextual government C parity
         run: python3 tests/scripts/icma_government_parity.py --binary target/debug/examples/icma_government --library target/debug/libconvex_ffi.so
 
@@ -2885,6 +3082,8 @@ jobs:
 
       - name: Cache cargo registry
         uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Check comparison fixtures and complete manifests
         run: python3 reconciliation/comparison.py check
@@ -2990,6 +3189,8 @@ jobs:
 
       - name: Cache cargo registry
         uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Run tests
         run: cargo test --locked --all-features --workspace -- --test-threads=1
@@ -3142,6 +3343,8 @@ jobs:
 
       - name: Cache cargo registry
         uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       # The production-readiness probes include known failures that must be repaired.
       # No continue-on-error: this job is a failing production gate until then.
@@ -3179,6 +3382,8 @@ jobs:
 
       - name: Cache cargo registry
         uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Run Clippy
         run: cargo clippy --locked --all-features --workspace -- -D warnings
@@ -3196,6 +3401,8 @@ jobs:
 
       - name: Cache cargo registry
         uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Build documentation
         run: cargo doc --locked --no-deps --all-features --workspace
@@ -3215,6 +3422,8 @@ jobs:
 
       - name: Cache cargo registry
         uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       # Same check the release workflow runs: build each published crate from
       # its .crate file. Catches path-only dependencies and missing files
@@ -3242,10 +3451,18 @@ jobs:
 
       - name: Cache cargo registry
         uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       # `excel` profile = panic=unwind; see [profile.excel] in Cargo.toml.
       - name: Build convex-ffi
         run: cargo build --locked --profile excel -p convex-ffi -p convex --lib --example library_workflow --features convex/schemars
+
+      # The library above is built as it ships. The example programs below only print expected
+      # values, so they skip its whole-program optimization.
+      - name: Build the example programs without whole-program optimization
+        shell: bash
+        run: printf 'CARGO_PROFILE_EXCEL_LTO=off\nCARGO_PROFILE_EXCEL_CODEGEN_UNITS=16\n' >> "$GITHUB_ENV"
 
       - name: Build supplemental native operation consumer
         run: cargo build --locked --profile excel -p convex --example library_operations --features schemars
@@ -3531,6 +3748,8 @@ jobs:
 
       - name: Cache cargo registry
         uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       # The composition, its single redb database and the application path on Windows.
       - name: Run storage and server tests

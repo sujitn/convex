@@ -20,7 +20,6 @@ TREASURY_RUNS = (
     'cargo run --locked -p convex --example treasury_bill --features schemars',
     'python3 tests/scripts/treasury_bill_check.py --binary target/debug/examples/treasury_bill',
     '/tmp/convex-library-schema/bin/python tests/scripts/treasury_bill_schema.py --binary target/debug/examples/treasury_bill',
-    'cargo build --locked -p convex-ffi',
     'python3 tests/scripts/treasury_bill_parity.py prepare --binary target/debug/examples/treasury_bill --output target/treasury-bill-parity.json',
     'python3 tests/scripts/treasury_bill_parity.py compare --library target/debug/libconvex_ffi.so --parity target/treasury-bill-parity.json',
 )
@@ -628,8 +627,6 @@ REQUIRED_RUNS = {
         'cargo run --locked -p convex --example library_workflow',
         'cargo run --locked -p convex --example library_workflow --no-default-features',
         'cargo run --locked -p convex --example library_workflow --features schemars',
-        'python3 -m venv /tmp/convex-library-schema',
-        '/tmp/convex-library-schema/bin/python -m pip install -r tools/library/requirements-schema.txt',
         '/tmp/convex-library-schema/bin/python tests/scripts/library_schema.py --binary target/debug/examples/library_workflow',
         'python3 tests/scripts/library_operations_inputs.py',
         'cargo test --locked -p convex --all-features --test library_operations -p convex-ffi --test library_operations -p convex-mcp --test library_operations -p convex-wasm --test library_operations',
@@ -790,6 +787,24 @@ def check_dependencies(metadata: dict, allowed: set[str]) -> set[str]:
     require(names <= allowed, f'unreviewed pure-domain dependencies: {sorted(names - allowed)}')
     return names
 
+# What an assurance job sets up for itself, and what its steps read of it.
+JOB_PREREQUISITES = {
+    'python3 -m venv /tmp/convex-library-schema': '/tmp/convex-library-schema/bin/python tests/',
+    '/tmp/convex-library-schema/bin/python -m pip install -r tools/library/requirements-schema.txt': '/tmp/convex-library-schema/bin/python tests/',
+    'cargo build --locked -p convex-ffi': 'target/debug/libconvex_ffi.so',
+}
+
+
+def check_job_prerequisites(job: str) -> None:
+    """Each job starts from a clean checkout, so it builds what its steps read, and before they read it."""
+    runs = re.findall(r'^\s+run: (.+)$', job, re.M)
+    for command, output in JOB_PREREQUISITES.items():
+        require(runs.count(command) == (output in job), f'an assurance job runs once what it reads, and nothing else: {command}')
+        require(output not in job or job.index(f'run: {command}\n') < job.index(output), f'an assurance job reads before it runs: {command}')
+    for read in re.finditer(r'target/debug/examples/(\w+)', job):
+        require(re.search(rf'--example {read[1]}\b', job[:read.start()]), f'an assurance job reads an example it has not built: {read[1]}')
+
+
 def check_workflow(text: str) -> None:
     # This is a narrow check for the committed workflow structure, not a YAML
     # parser/security boundary.
@@ -800,6 +815,11 @@ def check_workflow(text: str) -> None:
         require(name in bodies, f'missing required CI job: {name}')
         body = bodies[name]
         if name == 'assurance':
+            # Its checks run in parallel jobs, `assurance`, `assurance-2` and so on.
+            parts = [part for job, part in bodies.items() if re.fullmatch(r'assurance(-\d+)?', job)]
+            for part in parts:
+                check_job_prerequisites(part)
+            body = '\n'.join(parts)
             guard = ("      - name: Check coverage is not weakened against the PR base\n"
                 "        if: github.event_name == 'pull_request'\n"
                 "        env:\n"
