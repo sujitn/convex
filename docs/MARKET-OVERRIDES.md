@@ -167,11 +167,11 @@ Under `local_development` requests carry no identity, so every change commits at
 | An override's life | 30 days |
 | A proposal's life, where its policy sets one | 30 days |
 | Overrides in force in a set, desk marks aside | 4,096 |
-| Overrides one curve reads | 254 |
+| Overrides one curve reads | 253 |
 | A note | 1,024 bytes |
 | Superseded desk marks kept | 1 day |
 | Superseded versions of other overrides kept | 7 days |
 | Retries under one idempotency key | 1 day, or 10 minutes to approve or withdraw a desk mark |
 
-The current version of every override is kept, expired or not. A retry after
-its limit is a new request.
+The current version of every override is kept, expired or not. After its limit, a retry may
+be taken as a new request.

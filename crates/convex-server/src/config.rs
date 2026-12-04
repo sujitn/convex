@@ -293,10 +293,10 @@ impl ServerConfig {
         Self::parse_file(content)
     }
 
+    /// Read a file's settings. They are validated once the environment's are applied, since
+    /// either may supply what the other needs.
     fn parse_file(content: &str) -> Result<Self, ConfigError> {
-        let config: Self = toml::from_str(content).map_err(|_| ConfigError::FileParse)?;
-        config.validate()?;
-        Ok(config)
+        toml::from_str(content).map_err(|_| ConfigError::FileParse)
     }
 
     /// Apply supported CONVEX_ overrides atomically. Invalid and unknown values fail.
@@ -753,7 +753,8 @@ mod tests {
             assert_eq!(config.limits.clear_hold_seconds, hold);
         }
         assert!(matches!(
-            ServerConfig::parse_file("[limits]\nclear_hold_seconds = 301"),
+            ServerConfig::parse_file("[limits]\nclear_hold_seconds = 301")
+                .and_then(|config| config.validate()),
             Err(ConfigError::InvalidValue {
                 field: "limits.clear_hold_seconds",
                 ..
@@ -793,7 +794,8 @@ mod tests {
         for days in [0, 7, 3651] {
             assert!(
                 matches!(
-                    ServerConfig::parse_file(&format!("[limits]\nrecord_retention_days = {days}")),
+                    ServerConfig::parse_file(&format!("[limits]\nrecord_retention_days = {days}"))
+                        .and_then(|config| config.validate()),
                     Err(ConfigError::InvalidValue {
                         field: "limits.record_retention_days",
                         ..
@@ -940,6 +942,23 @@ mod tests {
                 matches!(result, Err(ConfigError::InvalidValue { field: actual, .. }) if actual == field)
             );
             assert_eq!(config.host, "0.0.0.0");
+        }
+    }
+
+    /// A file's settings may need the environment's.
+    #[test]
+    fn a_file_is_validated_with_the_environment_applied() {
+        for (file, variable, value) in [
+            ("desk_level_source='desk'", "CONVEX_OVERRIDE_SET", "DESK"),
+            (
+                "profile='live'\nhost='127.0.0.1'\n[access]\nmode='local_development'",
+                "CONVEX_CONFIGURATION_ID",
+                "SHOWCASE-USD",
+            ),
+        ] {
+            let mut config = ServerConfig::parse_file(file).unwrap();
+            assert!(config.validate().is_err(), "{file}");
+            overrides(&mut config, &[(variable, value)]).unwrap();
         }
     }
 

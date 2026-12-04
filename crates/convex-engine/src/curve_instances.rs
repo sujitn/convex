@@ -45,8 +45,9 @@ use convex_ports::reference_repository::{ReferenceCommand, ReferenceError, Refer
 use convex_ports::snapshot::SnapshotCurveRecipe;
 use convex_ports::TraitError;
 
-/// Overrides one curve reads, so its record can name each.
-pub const MAX_INSTANCE_OVERRIDES: usize = 254;
+/// Overrides one curve reads: its record names 256 inputs, of which its definition, its group
+/// and its market data set are three.
+pub const MAX_INSTANCE_OVERRIDES: usize = 253;
 
 /// Why no instance was built. Nothing partial is returned.
 #[derive(Debug, thiserror::Error)]
@@ -915,7 +916,7 @@ fn input_versions(
         .collect();
     if applied.len() > MAX_INSTANCE_OVERRIDES {
         return Err(CurveInstanceError::Invalid(
-            "a curve reads at most 254 overrides",
+            "a curve reads at most 253 overrides",
         ));
     }
     for (override_id, version) in applied {

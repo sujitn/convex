@@ -2191,6 +2191,42 @@ async fn a_retried_definition_returns_its_receipt_after_its_observable_changes()
         .is_err());
 }
 
+/// The desk's override of `target`, from the morning of 7 October 2026 until `until`.
+fn in_force(
+    target: OverrideTarget,
+    value: &str,
+    unit: PortsUnit,
+    until: &str,
+) -> (OverrideTarget, OverrideVersion) {
+    let definition = MarketOverride {
+        set_id: ReferenceDataId::new("DESK").unwrap(),
+        target: target.clone(),
+        value: QuoteValue {
+            value: value.parse().unwrap(),
+            unit,
+        },
+        reason: OverrideReason::SourceError,
+        note: None,
+        proposed_by: "trader-a".into(),
+        approved_by: "trader-b".into(),
+        proposal_version: Some(Version::new(1).unwrap()),
+        effective: EffectiveInterval {
+            from: time("2026-10-07T09:00:00Z"),
+            until: Some(time(until)),
+        },
+        provenance: provenance(),
+    };
+    definition.validate().unwrap();
+    let version = Version::new(4).unwrap();
+    (
+        target,
+        OverrideVersion {
+            version,
+            definition,
+        },
+    )
+}
+
 /// A build reads an override in force in place of the value it overrides, shifts a curve
 /// supplied as zero rates, and names each override it read.
 #[test]
@@ -2212,32 +2248,7 @@ fn overrides_in_force_replace_values_and_shift_zero_rates() {
                  until: &str| {
         let overrides = applied
             .iter()
-            .map(|(target, value, unit)| {
-                let definition = MarketOverride {
-                    set_id: ReferenceDataId::new("DESK").unwrap(),
-                    target: target.clone(),
-                    value: QuoteValue {
-                        value: value.parse().unwrap(),
-                        unit: *unit,
-                    },
-                    reason: OverrideReason::SourceError,
-                    note: None,
-                    proposed_by: "trader-a".into(),
-                    approved_by: "trader-b".into(),
-                    proposal_version: Some(Version::new(1).unwrap()),
-                    effective: EffectiveInterval {
-                        from: time("2026-10-07T09:00:00Z"),
-                        until: Some(time(until)),
-                    },
-                    provenance: provenance(),
-                };
-                definition.validate().unwrap();
-                let held = OverrideVersion {
-                    version: Version::new(4).unwrap(),
-                    definition,
-                };
-                (target.clone(), held)
-            })
+            .map(|(target, value, unit)| in_force(target.clone(), value, *unit, until))
             .collect();
         build_curve_instances(InstanceRequest {
             group: None,
@@ -2348,4 +2359,78 @@ fn overrides_in_force_replace_values_and_shift_zero_rates() {
             ..
         })
     ));
+}
+
+/// A curve's record names every override it reads beside its definition, its group and its
+/// market data set.
+#[test]
+fn a_curve_reads_as_many_overrides_as_its_record_names() {
+    let mut recipe = support::recipe();
+    recipe["interpolation"] = "Linear".into();
+    recipe["extrapolation"] = "None".into();
+    let nodes: Vec<Value> = (0..=MAX_INSTANCE_OVERRIDES as u32)
+        .map(|n| {
+            let quote = json!({"unit": "DecimalRate", "value": 0.03});
+            json!({"pillar": {"Tenor": f64::from(n) / 8.0}, "quote": quote})
+        })
+        .collect();
+    recipe["source"] = json!({ "Nodes": nodes });
+    let curve = take(&recipe);
+    let curve_id = curve.definition.curve_id.clone();
+    let definitions = [DefinitionVersion {
+        version: Version::new(1).unwrap(),
+        definition: curve.definition.clone(),
+    }];
+    let group = CurveGroupDefinition {
+        group_id: ReferenceDataId::new("USD").unwrap(),
+        curves: vec![curve_id.clone()],
+        effective: effective(),
+        provenance: provenance(),
+    };
+    let observations = ResolvedObservations {
+        origin: ObservationOrigin::Set {
+            set_id: ReferenceDataId::new("USD-CLOSE").unwrap(),
+            business_date: BusinessDate::parse("2026-10-07").unwrap(),
+            version: Version::new(4).unwrap(),
+        },
+        values: curve.values.clone(),
+    };
+    let stamp = InstanceStamp {
+        recorded_at: time("2026-10-07T12:00:00Z"),
+        ..stamp("1")
+    };
+    let build = |overridden: usize| {
+        let overrides = curve.definition.nodes[..overridden]
+            .iter()
+            .map(|node| {
+                let target = OverrideTarget::CurveNode {
+                    curve_id: curve_id.clone(),
+                    label: node.label.clone(),
+                };
+                in_force(
+                    target,
+                    "0.04",
+                    PortsUnit::DecimalRate,
+                    "2026-10-07T21:00:00Z",
+                )
+            })
+            .collect();
+        build_curve_instances(InstanceRequest {
+            group: Some((&group, Version::new(2).unwrap())),
+            definitions: &definitions,
+            observables: &curve.observables,
+            observations: &observations,
+            overrides: &overrides,
+            references: &BTreeMap::new(),
+            reference_date: Date::parse("2026-10-07").unwrap(),
+            as_of: stamp.recorded_at,
+            stamp: &stamp,
+        })
+    };
+    let built = build(MAX_INSTANCE_OVERRIDES).unwrap();
+    assert_eq!(built.recipes[0].input_versions.len(), 256);
+    assert_eq!(
+        invalid(build(MAX_INSTANCE_OVERRIDES + 1)),
+        "a curve reads at most 253 overrides"
+    );
 }

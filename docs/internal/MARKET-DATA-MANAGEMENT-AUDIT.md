@@ -666,6 +666,9 @@ Accepted, and refused at build with a typed `Unsupported` until the masters exis
   through a ten-hour day. Every reference write is then refused until marks are a day old.
 - Overrides of observations, nodes and curves apply to curves built from definitions. Live
   still prices from stored curves.
+- A curve's record names up to 253 overrides. A result copies its curves' inputs and holds 256
+  with its own, and so does a calibrated group's capture. Pricing from built curves (Phase 5)
+  needs a result to name its curves alone.
 - The MCP tools (§5.3) are not built.
 
 **What this means for Live pricing on calibrated curves.** Today Live prices only from
@@ -914,7 +917,7 @@ failure contract.
 | Nodes per group | — | **4,096** | Snapshot pillar total |
 | Keys per set | 65,536 | **16,384** | A frozen value is about 350 B of JSON (key, source, decimal, quality, times, binding, override), so 65,536 keys is about 22 MiB, above the 16 MiB record ceiling. 16,384 keys is about 5.5 MiB. Live holds 4,096 instruments plus observables, and the assembler cap of 10,000 keys rises with this. |
 | Active overrides per set | 4,096 | 4,096 | |
-| Overrides consumed by one curve instance | — | **254** | `input_versions` holds 256, less the definition and the set |
+| Overrides consumed by one curve instance | — | **253** | `input_versions` holds 256, less the definition, the group and the set |
 | Rules per selector | 64 | 64 | |
 | Fallback chain | 8 | 8; bindings per key ≤ 8 | |
 | Observation subscription | — | 4,096 pairs | Same order as the Live instrument cap |
