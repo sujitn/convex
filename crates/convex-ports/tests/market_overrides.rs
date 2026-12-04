@@ -96,18 +96,22 @@ fn only_a_proposed_override_has_another_approver() {
 }
 
 #[test]
-fn a_sets_cutoff_is_a_time_of_day() {
-    let set = |cutoff: u32| -> MarketDataSetDefinition {
+fn a_sets_id_is_bounded_and_its_cutoff_is_a_time_of_day() {
+    let named = |set_id: &str, cutoff: u32| -> MarketDataSetDefinition {
         serde_json::from_value(json!({
-            "set_id": "DESK", "purpose": "desk_close", "cutoff_utc_seconds": cutoff,
+            "set_id": set_id, "purpose": "desk_close", "cutoff_utc_seconds": cutoff,
             "effective": {"from": FROM, "until": null},
             "provenance": {"source": "desk", "evidence_reference": "unit-test"},
         }))
         .unwrap()
     };
-    set(86_399).validate().unwrap();
+    named(&"S".repeat(96), 86_399).validate().unwrap();
     assert_eq!(
-        refused(set(86_400).validate()),
+        refused(named(&"S".repeat(97), 86_399).validate()),
+        "a market data set's ID has at most 96 characters"
+    );
+    assert_eq!(
+        refused(named("DESK", 86_400).validate()),
         "a market data set's cutoff is a time of day"
     );
 }

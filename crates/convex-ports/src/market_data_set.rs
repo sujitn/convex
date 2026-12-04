@@ -29,6 +29,9 @@ use crate::snapshot::{content_digest, MAX_SNAPSHOT_BYTES};
 
 /// Most values one frozen set holds: its bonds' levels, its observations and its overrides.
 pub const MAX_SET_VALUES: usize = 16_384;
+/// Longest ID of a set. A curve built from a frozen set is labelled with the set's ID, its date
+/// and its version, in at most 128 characters.
+pub const MAX_SET_ID_CHARACTERS: usize = 96;
 /// Most curve groups whose observations one set holds.
 pub const MAX_SET_CURVE_GROUPS: usize = 64;
 
@@ -88,9 +91,12 @@ pub struct MarketDataSetDefinition {
 }
 
 impl MarketDataSetDefinition {
-    /// Validate the definition on its own: its cutoff is a time of day, and it names each
-    /// curve group once.
+    /// Validate the definition on its own: its ID leaves room for a date and a version, its
+    /// cutoff is a time of day, and it names each curve group once.
     pub fn validate(&self) -> Result<(), ReferenceError> {
+        if self.set_id.as_str().len() > MAX_SET_ID_CHARACTERS {
+            return Err(invalid("a market data set's ID has at most 96 characters"));
+        }
         if self.cutoff_utc_seconds >= 86_400 {
             return Err(ReferenceError::InvalidInput(
                 "a market data set's cutoff is a time of day",
@@ -168,7 +174,7 @@ pub struct DatedMarketDataSet {
     /// Who froze it; absent where the weekday close schedule did.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub frozen_by: Option<String>,
-    /// When it was frozen: the instant its overrides were in force.
+    /// When it was frozen, with the overrides then in force.
     pub frozen_at: UtcTimestamp,
     /// Who signed it off; absent until then.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -304,7 +310,8 @@ pub struct MarketDataSetImage {
     pub levels: BTreeMap<InstrumentId, FrozenLevel>,
     /// Each selected key's value.
     pub observations: BTreeMap<MarketDataKey, ResolvedObservation>,
-    /// The selected keys whose source held no usable value.
+    /// The selected keys with no value: the source held none it could use, or two curve groups
+    /// select the key from different sources.
     pub missing: BTreeSet<MarketDataKey>,
     /// The selected curve groups not in force, none of whose observations are held.
     pub groups_not_in_force: BTreeSet<ReferenceDataId>,

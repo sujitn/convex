@@ -21,8 +21,8 @@ A frozen set holds:
 - **`levels`:** each bond's level as its Live result read it, with its source and any override
   it came from.
 - **`observations`:** the value of each observable the set selects, from one named source.
-- **`missing`:** each selected observable whose source held no usable value. A source that
-  reports a gap, an error or a closed market has none.
+- **`missing`:** each selected observable with no value. Its source reports a gap, an error or a
+  closed market, or two curve groups select it from different sources.
 - **`groups_not_in_force`:** each selected curve group not in force at the freeze. None of its
   observations are held.
 - **`overrides`:** the set's own overrides in force, copied whole. The override history is
@@ -49,7 +49,8 @@ each [book close](../crates/convex-server/README.md#desk-closes-and-pl-since-the
 2. freezes the set from the same results;
 3. names the frozen version in `market_data_set`.
 
-A refused close freezes nothing.
+A close refused before step 2 freezes nothing. One that fails after it leaves the frozen version
+stored, and no close pins it.
 
 A close freezes the set whichever role its approval policy names. A close taken after the
 date's set was signed off freezes a new version, which needs its own sign-off.
@@ -87,6 +88,9 @@ If a signed-off set is frozen again with other values, the new version is not si
 **Curves** are built from the definitions as they were known when the set was frozen, so one
 version always gives the same curves. They are not stored, and Live prices do not read them.
 
+All four routes need market data access and whole instrument, curve, observable and source
+grants.
+
 ## Who freezes and who signs off
 
 | Set | Freezes | Signs off |
@@ -95,8 +99,9 @@ version always gives the same curves. They are not stored, and Live prices do no
 | `control` | controller | Another controller, who is a person |
 
 An [approval policy](MARKET-OVERRIDES.md#approval-policies) changes this for one purpose, with
-`"governed_kind": "dated_market_data_set"`. It sets no `max_open_seconds`. Any trader may sign
-off a set the schedule froze.
+`"governed_kind": "dated_market_data_set"`. It sets no `max_open_seconds`, and
+`needs_second_subject` false lets whoever froze a set sign it off. A set the schedule froze may be
+signed off by anyone with the role and identity the policy names.
 
 ## Refusals
 
@@ -118,6 +123,7 @@ off a set the schedule froze.
 | Values in one frozen set | 16,384 |
 | One frozen set, as JSON | 16 MiB |
 | Curve groups one set selects | 64 |
+| Characters in a set's ID | 96 |
 | Frozen sets one server stores | 100,000 |
 
 Frozen values are never deleted. Each close the desk takes by hand can store another copy of

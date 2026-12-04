@@ -473,6 +473,36 @@ async fn a_curve_group_builds_the_same_from_one_frozen_version() {
     desk.server.stop().await;
 }
 
+/// One key has one value, so a key two groups select from different sources has none.
+#[tokio::test]
+async fn a_key_selected_from_two_sources_is_missing() {
+    let desk = desk().await;
+    let mut set = set_resources().pop().unwrap();
+    set["expected_version"] = json!(2);
+    set["definition"]["definition"]["observations"] = json!([
+        {"curve_group_id": "USD-GOV", "source": "rates-feed"},
+        {"curve_group_id": "USD-ALT", "source": "other-feed"},
+    ]);
+    let group = json!({"group_id": "USD-ALT", "curves": ["D.GOV"]});
+    let transaction = json!({
+        "idempotency_key": "two-sources", "changes": [],
+        "master_changes": [change(None, "curve_group", group), set],
+    });
+    let path = "/api/v1/reference/transactions";
+    let (status, body) = desk
+        .post(path, "two-sources", None, Some(&transaction))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let close = desk.freeze("close", json!({"set_id": OVERRIDE_SET})).await;
+    let set = desk.set(&pin(&close)).await;
+    assert_eq!(set["values"]["observations"], json!({}), "{set}");
+    assert_eq!(set["values"]["missing"].as_array().unwrap().len(), 3);
+    let (status, body) = desk.curves(&pin(&close)).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    assert_eq!(body["code"], "SET_CURVES_NOT_BUILT");
+    desk.server.stop().await;
+}
+
 /// The schedule's closes value one reading of the Live results, so they pin one version. The
 /// server reads the wall clock, as in the book close suite, so a weekend checks nothing.
 #[tokio::test]

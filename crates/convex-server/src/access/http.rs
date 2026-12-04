@@ -407,8 +407,8 @@ fn requirement(
                 req.action = OverrideWrite;
             }
         }
-        // Frozen market data sets. A freeze or a sign-off covers every bond and observable the
-        // set holds, as a read of one does, so each needs wildcard grants.
+        // Frozen market data sets. A freeze or a sign-off covers every bond, observable and
+        // source the set holds, as a read of one does, so each needs wildcard grants.
         "/api/v1/market/sets"
         | "/api/v1/market/sets/curves"
         | "/api/v1/market/sets/freeze"
@@ -421,6 +421,7 @@ fn requirement(
                 Resource::new(R::Instrument, "*"),
                 Resource::new(R::Curve, "*"),
                 Resource::new(R::Observable, "*"),
+                Resource::new(R::Source, "*"),
             ]);
         }
         "/api/v1/approval-policies"

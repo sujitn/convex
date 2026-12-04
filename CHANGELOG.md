@@ -1202,6 +1202,7 @@ the changes that matter when you upgrade.
   Its values are one `MarketDataSetImage` in a `MarketDataSetStore`.
 - **Breaking:** `StorageAdapter` gains `market_data_sets`, `MarketDataSetDefinition` gains
   `observations` and `BookCloseDefinition` gains `market_data_set`. Stored records still read.
+- **Breaking:** a market data set's ID has at most 96 characters.
 - **Market data sets, overrides, approval policies and proposals** (`market_data_set`,
   `market_override`, `approval`) are master kinds. One `ApprovalRule` covers overrides,
   policies and a book's limits. `Role` and `IdentityKind` move here from the server

@@ -8,6 +8,7 @@
 // Internal early-return errors are the finished HTTP response itself.
 #![allow(clippy::result_large_err)]
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use axum::extract::rejection::{JsonRejection, QueryRejection};
@@ -22,6 +23,7 @@ use convex_engine::market_data_sets::{
     control_image, levels_read, resolve_observation, GroupInForce, SetCurves, SetCurvesError,
 };
 use convex_engine::ports::approval::{ApprovalRule, ApprovalScope};
+use convex_engine::ports::market_data_keys::MarketDataKey;
 use convex_engine::ports::market_data_set::{
     DatedMarketDataSet, DatedSetKey, DatedSetPin, MarketDataSetDefinition, MarketDataSetId,
     MarketDataSetImage, OverrideVersion, SetPurpose,
@@ -98,6 +100,8 @@ struct SetValues {
     image: MarketDataSetImage,
     /// The instant the values are at.
     as_of: UtcTimestamp,
+    /// The instant its overrides are in force.
+    frozen_at: UtcTimestamp,
     copied_from: Option<DatedSetPin>,
 }
 
@@ -116,9 +120,9 @@ async fn live_values(
     };
     let mut image = MarketDataSetImage {
         levels: levels_read(results, state.engine.runtime_quote_sources()),
-        overrides: overrides_in_force(repo, &set.set_id, at).await?,
         ..MarketDataSetImage::default()
     };
+    let mut sources: BTreeMap<MarketDataKey, &SourceId> = BTreeMap::new();
     for selector in &set.observations {
         let group = GroupInForce::read(repo, &selector.curve_group_id, lookup)
             .await
@@ -129,29 +133,35 @@ async fn live_values(
             continue;
         };
         for key in group.observed_keys() {
-            let held = state
-                .observations
-                .read(
-                    key,
-                    Some(&selector.source),
-                    at.datetime().timestamp_millis(),
-                )
-                .map_err(crate::market::ingress_error)?;
-            match held.first().and_then(resolve_observation) {
-                Some(value) => {
-                    image.observations.insert(key.clone(), value);
-                }
-                None => {
-                    image.missing.insert(key.clone());
-                }
+            let other = sources.insert(key.clone(), &selector.source);
+            if other.is_some_and(|other| *other != selector.source) {
+                image.missing.insert(key.clone());
+            }
+        }
+    }
+    // A key selected from two sources is missing already.
+    sources.retain(|key, _| !image.missing.contains(key));
+    for (key, source) in sources {
+        let held = state
+            .observations
+            .read(&key, Some(source), at.datetime().timestamp_millis())
+            .map_err(crate::market::ingress_error)?;
+        match held.first().and_then(resolve_observation) {
+            Some(value) => {
+                image.observations.insert(key, value);
+            }
+            None => {
+                image.missing.insert(key);
             }
         }
     }
     // Nothing read above is later than this.
     let as_of = now().map_err(reference_error)?;
+    image.overrides = overrides_in_force(repo, &set.set_id, as_of).await?;
     Ok(SetValues {
         image,
         as_of,
+        frozen_at: as_of,
         copied_from: None,
     })
 }
@@ -164,11 +174,13 @@ async fn copied_values(
 ) -> Result<SetValues, Response> {
     let repo: &dyn ReferenceRepository = state.engine.reference_repository().as_ref();
     let (record, image) = frozen_set(state, &copied.master_key(), Some(copied.version)).await?;
-    let at = now().map_err(reference_error)?;
-    let overrides = overrides_in_force(repo, &set.set_id, at).await?;
+    let as_of = set_of(&record)?.as_of();
+    let frozen_at = commit_time([as_of]).map_err(reference_error)?;
+    let overrides = overrides_in_force(repo, &set.set_id, frozen_at).await?;
     Ok(SetValues {
         image: control_image(image, overrides),
-        as_of: set_of(&record)?.as_of(),
+        as_of,
+        frozen_at,
         copied_from: Some(copied),
     })
 }
@@ -211,7 +223,7 @@ async fn freeze(
         };
     }
     let floor = held.iter().map(|record| record.recorded_at);
-    let at = commit_time(floor.chain([values.as_of])).map_err(reference_error)?;
+    let at = commit_time(floor.chain([values.frozen_at])).map_err(reference_error)?;
     let change = MasterChange {
         expected_version: held.map(|record| record.version),
         definition: MasterDefinition::DatedMarketDataSet(Box::new(DatedMarketDataSet {
@@ -220,7 +232,7 @@ async fn freeze(
             image_id,
             copied_from: values.copied_from,
             frozen_by,
-            frozen_at: at,
+            frozen_at: values.frozen_at,
             signed_off_by: None,
             corrects,
             effective: EffectiveInterval {
