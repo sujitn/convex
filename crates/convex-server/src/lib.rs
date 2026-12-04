@@ -43,6 +43,7 @@ mod limit_acknowledgements;
 pub mod limit_monitor;
 mod limits;
 pub mod market;
+mod market_data_sets;
 mod market_overrides;
 pub mod observations;
 mod reference;

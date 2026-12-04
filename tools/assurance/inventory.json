@@ -7351,8 +7351,8 @@
     },
     {
       "path": "crates/convex-ports/src/market_data_set.rs",
-      "invariants": "Market data management phase 3: a market data set holds no value and no date. It names its purpose, which never changes once stored, and the time of day its business date ends. A scenario set takes no override.",
-      "bounds": "cutoff_utc_seconds is below 86,400. Existing reference command, record and version bounds apply.",
+      "invariants": "Market data management phases 3 and 4: a market data set's definition holds no value and no date. It names its purpose, which never changes once stored, the time of day its business date ends and the curve groups whose observations it holds, each from one source. A scenario set takes no override. A dated set names one immutable image, identified by the digest of its canonical JSON, whose values are at its business date. At commit its definition is a desk close or control set, a control set copies a stored desk close and no other set copies, and a book's close pins a stored desk close of its own date.",
+      "bounds": "cutoff_utc_seconds is below 86,400. A definition names at most 64 curve groups, each once. An image holds at most 16,384 values and 16 MiB. Existing reference command, record and version bounds apply.",
       "failure_contract": "Every refusal is ReferenceError::InvalidInput with a fixed reason, before any write.",
       "tests": [
         "crates/convex-ports/tests/market_overrides.rs",
@@ -7375,7 +7375,7 @@
     },
     {
       "path": "crates/convex-ports/src/approval.rs",
-      "invariants": "One rule type says who proposes, who approves and whether they are two subjects, for overrides, approval policies and a book's limits. A policy governs market overrides only, names only roles that may override market data, leaves marks to traders, and a control set's changes to controllers. One proposal is open per resource; it holds an override or a policy, never another proposal, and ends exactly when it is closed.",
+      "invariants": "One rule type says who proposes, who approves and whether they are two subjects, for overrides, approval policies and a book's limits. A policy governs market overrides, or the freezing and sign-off of desk close or control sets, which has no time limit. It names only roles that may override market data, leaves marks to traders, and a control set's changes to controllers. One proposal is open per resource; it holds an override or a policy, never another proposal, and ends exactly when it is closed.",
       "bounds": "A proposal stays open at most 30 days where its policy limits it. Existing reference command, record and version bounds apply.",
       "failure_contract": "ApprovalRefusal names self-approval, an approver that is not a person, or an expired proposal. An approval at the proposal's own instant, or earlier by a clock that stepped back, is in time.",
       "tests": [
@@ -7398,7 +7398,7 @@
     },
     {
       "path": "crates/convex-server/src/approvals.rs",
-      "invariants": "Overrides, approval policies and their proposals are written only here, one request at a time. A change whose rule needs no second subject commits at once; otherwise it waits as a proposal, and approving it commits the change and closes the proposal in one command. An approval is judged by the rule in force when it is made. Generic reference writes naming any of these are refused.",
+      "invariants": "Overrides, approval policies and their proposals are written only here, one request at a time, and frozen market data sets are written under the same lock. A change whose rule needs no second subject commits at once; otherwise it waits as a proposal, and approving it commits the change and closes the proposal in one command. An approval is judged by the rule in force when it is made. Generic reference writes naming any of these are refused.",
       "bounds": "Superseded desk marks are kept 1 day and their receipts 10 minutes; other superseded override versions 7 days and their receipts 1 day; pruned at most once in ten minutes. An override past the set's bound is refused when it is proposed and again when it commits. The current version of each override is always kept.",
       "failure_contract": "Typed refusals (SELF_APPROVAL, APPROVER_NOT_HUMAN, APPROVAL_ROLE, PROPOSAL_EXPIRED, PROPOSAL_CLOSED, PROPOSAL_OUTDATED, OVERRIDE_EXPIRED, VERSION_CONFLICT), each before any write. A retry under the same key answers as first answered.",
       "tests": [
@@ -7413,6 +7413,27 @@
       "bounds": "4,096 overrides in force in a set, the desk's marks aside, which the runtime's universe bounds.",
       "failure_contract": "SET_OVERRIDES_EXCEEDED past the bound; every other refusal is the approval flow's or the repository's.",
       "tests": [
+        "crates/convex-server/tests/market_overrides.rs"
+      ],
+      "exceptions": []
+    },
+    {
+      "path": "crates/convex-engine/src/market_data_sets.rs",
+      "invariants": "A desk close set's levels are the quotes the Live results read, never a later one. A control set copies a desk close's image and puts its own bond levels in place of the desk's. A frozen set's curves are built from its image and from definitions as known when it was frozen, so one version always builds the same curves. Nothing is written to the curve store. No value is converted, composited or filled in.",
+      "bounds": "The image's and the curve builder's existing bounds apply.",
+      "failure_contract": "A source in a gap, error, closed, unentitled or incomplete state has no value. SetCurvesError names a group not in force, a reference refusal or the builder's own refusal; nothing partial is returned.",
+      "tests": [
+        "crates/convex-server/tests/market_data_sets.rs"
+      ],
+      "exceptions": []
+    },
+    {
+      "path": "crates/convex-server/src/market_data_sets.rs",
+      "invariants": "Dated sets are written only here: frozen by a caller of the policy's proposing role or by a book's close, and signed off by its approving role. Unchanged values write nothing. New values over a signed-off version are not signed off and name the version they correct. A close pins the version frozen from the results it values, and the closes of one schedule run read the results once.",
+      "bounds": "One curve build holds one analytics slot. Images are never deleted.",
+      "failure_contract": "Typed refusals (APPROVAL_ROLE, SELF_APPROVAL, APPROVER_NOT_HUMAN, SET_SIGNED_OFF, VERSION_CONFLICT, CURVE_GROUP_NOT_IN_FORCE, SET_CURVES_NOT_BUILT), each before any write. A close whose set cannot be frozen is refused.",
+      "tests": [
+        "crates/convex-server/tests/market_data_sets.rs",
         "crates/convex-server/tests/market_overrides.rs"
       ],
       "exceptions": []

@@ -3,11 +3,13 @@
 use convex_core::contracts::*;
 use convex_ports::access::{IdentityKind, Role};
 use convex_ports::approval::*;
+use convex_ports::market_data_keys::MarketDataKey;
 use convex_ports::market_data_set::*;
 use convex_ports::market_override::*;
 use convex_ports::quote_event::QuoteField;
 use convex_ports::reference_master::{MasterDefinition, MasterKind};
 use convex_ports::reference_repository::ReferenceError;
+use convex_ports::TraitError;
 use serde_json::{json, Value};
 
 const FROM: &str = "2026-12-01T09:00:00Z";
@@ -181,8 +183,24 @@ fn a_policy_governs_overrides_and_leaves_control_sets_to_controllers() {
     );
     assert_eq!(
         refused(policy(MasterKind::Book, ApprovalScope::DeskMarks, Role::Trader).validate()),
-        "an approval policy governs market overrides"
+        "an approval policy governs market overrides, or desk close or control sets"
     );
+    // A set frozen each day is signed off under a policy of its own purpose, whenever.
+    let frozen = MasterKind::DatedMarketDataSet;
+    let mut sign_off = policy(frozen, control, Role::Controller);
+    sign_off.validate().unwrap();
+    sign_off.rule.max_open_seconds = Some(3_600);
+    assert_eq!(
+        refused(sign_off.validate()),
+        "a frozen set awaits its sign-off without a time limit"
+    );
+    for scope in [
+        ApprovalScope::DeskMarks,
+        ApprovalScope::Purpose(SetPurpose::Live),
+    ] {
+        let unfrozen = policy(frozen, scope, Role::Trader);
+        assert!(unfrozen.validate().is_err(), "{scope:?}");
+    }
     // A role no override route admits would leave the change to nobody.
     let marks = ApprovalScope::DeskMarks;
     assert_eq!(
@@ -258,4 +276,38 @@ fn a_trader_is_never_a_controller() {
         Role::Controller,
         Role::Trader
     ]));
+}
+
+/// A frozen image orders its overrides, one of each target, and is bounded.
+#[test]
+fn a_frozen_image_is_ordered_and_bounded() {
+    let override_of = |bond: &str| {
+        let mut definition = bond_level("98.5", "price_per100");
+        definition.target = OverrideTarget::BondLevel {
+            instrument_id: InstrumentId::new(bond).unwrap(),
+        };
+        OverrideVersion {
+            version: Version::new(1).unwrap(),
+            definition,
+        }
+    };
+    let image = |bonds: &[&str]| MarketDataSetImage {
+        overrides: bonds.iter().map(|bond| override_of(bond)).collect(),
+        ..Default::default()
+    };
+    image(&["A", "B"]).canonical_bytes().unwrap();
+    for bonds in [["B", "A"], ["A", "A"]] {
+        assert!(image(&bonds).canonical_bytes().is_err(), "{bonds:?}");
+    }
+    let missing = |count: usize| MarketDataSetImage {
+        missing: (0..count)
+            .map(|n| MarketDataKey::new(format!("fixing:K{n}")).unwrap())
+            .collect(),
+        ..Default::default()
+    };
+    missing(MAX_SET_VALUES).canonical_bytes().unwrap();
+    assert!(matches!(
+        missing(MAX_SET_VALUES + 1).canonical_bytes(),
+        Err(TraitError::CapacityExceeded)
+    ));
 }

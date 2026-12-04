@@ -603,6 +603,7 @@ mod tests {
             currency: "USD".into(),
             settlement_date: BusinessDate::parse("2026-10-06").unwrap(),
             snapshot_ids: vec![SnapshotId::new("snapshot-1").unwrap()],
+            market_data_set: None,
             curve_versions: vec![],
             positions: positions
                 .into_iter()

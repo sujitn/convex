@@ -22,7 +22,7 @@ use convex_ports::{
     TraitError,
 };
 use serde::{Deserialize, Serialize};
-use std::{sync::Arc, time::Duration};
+use std::{collections::BTreeMap, sync::Arc, time::Duration};
 use thiserror::Error;
 use tokio::sync::{broadcast, mpsc, oneshot, watch, Mutex};
 pub(crate) use worker::accepted;
@@ -371,6 +371,8 @@ pub(crate) struct RuntimeController {
     /// The plan's instruments in ID order, each with its place in the results table,
     /// which is in pin order.
     by_instrument: Box<[(String, usize)]>,
+    /// Each planned bond's quote source, by instrument ID.
+    quote_sources: BTreeMap<String, SourceId>,
     updates: broadcast::Sender<Arc<PublishedValuation>>,
     demo: bool,
     stopped: watch::Sender<bool>,
@@ -419,6 +421,14 @@ impl RuntimeController {
             })
             .unwrap_or_default();
         by_instrument.sort_unstable();
+        let quote_sources = services
+            .iter()
+            .flat_map(|s| &s.plan.assembly.quotes)
+            .filter_map(|quote| {
+                let source = SourceId::new(&quote.key.source).ok()?;
+                Some((quote.key.instrument_id.as_str().to_owned(), source))
+            })
+            .collect();
         let (updates, _) = broadcast::channel(RESULT_BROADCAST);
         let (stopped, _) = watch::channel(false);
         Self {
@@ -432,6 +442,7 @@ impl RuntimeController {
             health: Arc::new(parking_lot::RwLock::new(RuntimeHealth::default())),
             results: Arc::new(parking_lot::RwLock::new(Arc::default())),
             by_instrument: by_instrument.into(),
+            quote_sources,
             updates,
             demo,
             stopped,
@@ -575,6 +586,9 @@ impl RuntimeController {
             next_after: more.then(|| page[page.len() - 1].0.clone()),
             more,
         }
+    }
+    pub(crate) fn quote_sources(&self) -> &BTreeMap<String, SourceId> {
+        &self.quote_sources
     }
     pub(crate) fn settlement_date(&self) -> Option<BusinessDate> {
         self.settlement_date

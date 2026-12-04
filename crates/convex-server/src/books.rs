@@ -1136,11 +1136,19 @@ pub(crate) fn accepted_results<'a>(
     engine: &convex_engine::PricingEngine,
     instruments: impl IntoIterator<Item = &'a str>,
 ) -> Accepted {
+    accept(engine, engine.runtime_results_of(instruments))
+}
+
+/// The complete results among `results`, by instrument and priced version.
+pub(crate) fn accept(
+    engine: &convex_engine::PricingEngine,
+    results: impl IntoIterator<Item = Arc<PublishedValuation>>,
+) -> Accepted {
     let demo = engine
         .configuration_use_cases()
         .is_some_and(|cases| cases.accepts(DataQuality::Demo));
     let mut accepted = Accepted::new();
-    for published in engine.runtime_results_of(instruments) {
+    for published in results {
         let envelope = &published.result;
         let quality = envelope.quality();
         if envelope.status() != ResultStatus::Complete

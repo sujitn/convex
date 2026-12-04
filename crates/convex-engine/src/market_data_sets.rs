@@ -1,0 +1,375 @@
+//! Frozen market data sets: the values one is frozen with, and the curves built from it.
+//!
+//! A desk close set holds what the Live runtime's results read, so the levels behind a book's
+//! close can be read back. A control set copies a desk close and puts its own overrides in
+//! place of the desk's levels. A frozen set's values never change and its definitions are
+//! read as they were known when it was frozen, so a build from one version always gives the
+//! same curves.
+#![forbid(unsafe_code)]
+#![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+use convex_core::contracts::{
+    DataQuality, ExactDecimal, InstrumentId, ModelId, ReferenceDataId, SourceId, UtcTimestamp,
+    Version,
+};
+use convex_ports::curve_definition::CurveGroupDefinition;
+use convex_ports::market_data_keys::{
+    MarketDataKey, ObservableDefinition, ObservationKey, ObservationSide,
+};
+use convex_ports::market_data_set::{
+    DatedMarketDataSet, FrozenLevel, MarketDataSetImage, OverrideVersion, ResolvedObservation,
+};
+use convex_ports::market_override::OverrideTarget;
+use convex_ports::quote_event::{DataState, QuoteSnapshot};
+use convex_ports::reference_master::{
+    ConventionSettings, LegRate, MasterDefinition, MasterKey, ReferenceLookup, ReferencePin,
+};
+use convex_ports::reference_repository::{ReferenceError, ReferenceRepository};
+use convex_ports::runtime::PublishedValuation;
+
+use crate::curve_instances::{
+    build_curve_instances, CurveInstanceError, CurveInstances, DefinitionVersion, InstanceRequest,
+    InstanceStamp, ObservationOrigin, ResolvedObservations,
+};
+
+/// The construction revision recorded with each curve built from a set.
+const SET_CURVES_MODEL: &str = "curve-definitions-v1";
+/// The freshness budget of a curve built from a set: its business day.
+const SET_CURVES_MAX_AGE_MS: i64 = 86_400_000;
+
+/// One curve group in force at one lookup, with its curves and what they read.
+#[derive(Debug, Clone)]
+pub struct GroupInForce {
+    group: CurveGroupDefinition,
+    version: Version,
+    definitions: Vec<DefinitionVersion>,
+    observables: BTreeMap<MarketDataKey, ObservableDefinition>,
+}
+
+impl GroupInForce {
+    /// Read `group_id` at `lookup`; none where the group, one of its curves or one of their
+    /// observables is not in force.
+    pub async fn read(
+        reference: &dyn ReferenceRepository,
+        group_id: &ReferenceDataId,
+        lookup: ReferenceLookup,
+    ) -> Result<Option<Self>, ReferenceError> {
+        let key = MasterKey::CurveGroup(group_id.clone());
+        let Some(record) = reference.get_master_at(&key, lookup).await? else {
+            return Ok(None);
+        };
+        let MasterDefinition::CurveGroup(group) = record.definition else {
+            return Ok(None);
+        };
+        let mut definitions = Vec::with_capacity(group.curves.len());
+        let mut observables = BTreeMap::new();
+        for curve_id in &group.curves {
+            let key = MasterKey::CurveDefinition(curve_id.clone());
+            let Some(curve) = reference.get_master_at(&key, lookup).await? else {
+                return Ok(None);
+            };
+            let MasterDefinition::CurveDefinition(definition) = curve.definition else {
+                return Ok(None);
+            };
+            for node in &definition.nodes {
+                if observables.contains_key(&node.market_data_key) {
+                    continue;
+                }
+                let key = MasterKey::Observable(node.market_data_key.clone());
+                let record = reference.get_master_at(&key, lookup).await?;
+                let Some(MasterDefinition::Observable(observable)) =
+                    record.map(|record| record.definition)
+                else {
+                    return Ok(None);
+                };
+                observables.insert(node.market_data_key.clone(), *observable);
+            }
+            definitions.push(DefinitionVersion {
+                version: curve.version,
+                definition: *definition,
+            });
+        }
+        Ok(Some(Self {
+            group: *group,
+            version: record.version,
+            definitions,
+            observables,
+        }))
+    }
+
+    /// The keys its curves read whose values arrive as observations.
+    pub fn observed_keys(&self) -> impl Iterator<Item = &MarketDataKey> {
+        self.observables
+            .iter()
+            .filter(|(_, observable)| observable.kind.is_observed())
+            .map(|(key, _)| key)
+    }
+
+    /// Every convention its observables pin, with the rate indices and calendars each pins.
+    async fn references(
+        &self,
+        reference: &dyn ReferenceRepository,
+    ) -> Result<BTreeMap<(MasterKey, Version), MasterDefinition>, ReferenceError> {
+        let mut read = BTreeMap::new();
+        let mut pinned: Vec<(MasterKey, Version)> = self
+            .observables
+            .values()
+            .filter_map(|observable| observable.convention.as_ref())
+            .map(|pin| (MasterKey::Convention(pin.id.clone()), pin.version))
+            .collect();
+        while let Some((key, version)) = pinned.pop() {
+            if read.contains_key(&(key.clone(), version)) {
+                continue;
+            }
+            let record = reference.get_master_version(&key, version).await?.ok_or(
+                ReferenceError::InvalidInput("missing pinned reference resource"),
+            )?;
+            let calendar = |pin: &ReferencePin| (MasterKey::Calendar(pin.id.clone()), pin.version);
+            match &record.definition {
+                MasterDefinition::Convention(convention) => {
+                    if let ConventionSettings::Rates(rates) = &convention.settings {
+                        for leg in &rates.legs {
+                            pinned.push(calendar(&leg.calendar));
+                            if let LegRate::Floating { rate_index } = &leg.rate {
+                                let key = MasterKey::RateIndex(rate_index.id.clone());
+                                pinned.push((key, rate_index.version));
+                            }
+                        }
+                    }
+                }
+                MasterDefinition::RateIndex(index) => pinned.push(calendar(&index.calendar)),
+                _ => {}
+            }
+            read.insert((key, version), record.definition);
+        }
+        Ok(read)
+    }
+}
+
+/// Each bond's level as its Live result read it, whatever came of the valuation. A bond whose
+/// result read no quote has none.
+pub fn levels_read(
+    results: &[Arc<PublishedValuation>],
+    sources: &BTreeMap<String, SourceId>,
+) -> BTreeMap<InstrumentId, FrozenLevel> {
+    results
+        .iter()
+        .filter_map(|published| {
+            let quote = published.quote_input.clone()?;
+            let convex_core::contracts::ValuationSubject::InstrumentVersion {
+                instrument_id, ..
+            } = &published.result.provenance().subject
+            else {
+                return None;
+            };
+            let level = FrozenLevel {
+                source: sources.get(instrument_id.as_str()).cloned(),
+                quote,
+            };
+            Some((instrument_id.clone(), level))
+        })
+        .collect()
+}
+
+/// One source's observation as a set holds it; none where its source holds no usable value.
+pub fn resolve_observation(held: &QuoteSnapshot<ObservationKey>) -> Option<ResolvedObservation> {
+    let quality = match held.state {
+        DataState::Live => DataQuality::Valid,
+        DataState::Delayed => DataQuality::Delayed,
+        DataState::Indicative | DataState::Manual => DataQuality::Indicative,
+        DataState::Stale => DataQuality::Stale,
+        DataState::AwaitingImage
+        | DataState::Gap
+        | DataState::Invalid
+        | DataState::Closed
+        | DataState::Unauthorized
+        | DataState::Incomplete => return None,
+    };
+    let side = |side: ObservationSide| {
+        held.fields
+            .get(&side)
+            .map(|read| ExactDecimal::new(read.value.value))
+    };
+    let latest = held
+        .fields
+        .values()
+        .max_by_key(|read| read.source_time_ms)?;
+    let source_time = chrono::DateTime::from_timestamp_millis(latest.source_time_ms)
+        .and_then(|time| UtcTimestamp::from_datetime(time).ok())?;
+    Some(ResolvedObservation {
+        source: held.watermark.key.source.clone(),
+        unit: latest.value.unit,
+        bid: side(ObservationSide::Bid),
+        ask: side(ObservationSide::Ask),
+        mid: side(ObservationSide::Mid),
+        quality,
+        source_time,
+        revision: Version::new(held.watermark.sequence).ok()?,
+    })
+}
+
+/// A control set's values: the desk close `copied`, with each bond level in `overrides` in
+/// place of the desk's. The desk's own overrides of observations and curves are not copied.
+pub fn control_image(
+    copied: MarketDataSetImage,
+    overrides: Vec<OverrideVersion>,
+) -> MarketDataSetImage {
+    let mut levels = copied.levels;
+    for held in &overrides {
+        let OverrideTarget::BondLevel { instrument_id } = &held.definition.target else {
+            continue;
+        };
+        let set_at = held.definition.effective.from;
+        let Some(quote) = held.definition.level_quote(held.version, set_at) else {
+            continue;
+        };
+        let source = levels
+            .remove(instrument_id)
+            .and_then(|replaced| replaced.source);
+        levels.insert(instrument_id.clone(), FrozenLevel { source, quote });
+    }
+    MarketDataSetImage {
+        levels,
+        overrides,
+        ..copied
+    }
+}
+
+/// Why a frozen set's curves were not built.
+#[derive(Debug, thiserror::Error)]
+pub enum SetCurvesError {
+    /// The group, or something it reads, was not in force when the set was frozen.
+    #[error("the curve group was not in force when the set was frozen")]
+    NotInForce,
+    /// The reference repository refused a read.
+    #[error(transparent)]
+    Reference(#[from] ReferenceError),
+    /// The curves could not be built.
+    #[error(transparent)]
+    Build(#[from] CurveInstanceError),
+}
+
+/// One curve group, ready to build from one version of a frozen set.
+#[derive(Debug)]
+pub struct SetCurves {
+    group: GroupInForce,
+    references: BTreeMap<(MasterKey, Version), MasterDefinition>,
+    observations: ResolvedObservations,
+    overrides: BTreeMap<OverrideTarget, OverrideVersion>,
+    as_of: UtcTimestamp,
+    stamp: InstanceStamp,
+}
+
+impl SetCurves {
+    /// Read what `group_id` builds from `image`, the values of `version` of `set`.
+    pub async fn read(
+        reference: &dyn ReferenceRepository,
+        set: &DatedMarketDataSet,
+        version: Version,
+        image: MarketDataSetImage,
+        group_id: &ReferenceDataId,
+    ) -> Result<Self, SetCurvesError> {
+        let as_of = set.as_of();
+        let lookup = ReferenceLookup {
+            as_of,
+            known_at: set.frozen_at,
+        };
+        let group = GroupInForce::read(reference, group_id, lookup)
+            .await?
+            .ok_or(SetCurvesError::NotInForce)?;
+        let references = group.references(reference).await?;
+        let overrides = image
+            .overrides
+            .into_iter()
+            .map(|held| (held.definition.target.clone(), held))
+            .collect();
+        let business_date = String::from(set.business_date);
+        let stamp = InstanceStamp {
+            label: format!("{}/{business_date}/{}", set.set_id, version.get()),
+            version,
+            recorded_at: set.frozen_at,
+            source: SourceId::new(set.set_id.as_str()).map_err(|_| ReferenceError::Unavailable)?,
+            model_id: ModelId::new(SET_CURVES_MODEL).map_err(|_| ReferenceError::Unavailable)?,
+            max_age_ms: SET_CURVES_MAX_AGE_MS,
+        };
+        Ok(Self {
+            group,
+            references,
+            observations: ResolvedObservations {
+                origin: ObservationOrigin::Set {
+                    set_id: set.set_id.clone(),
+                    business_date: set.business_date,
+                    version,
+                },
+                values: image.observations,
+            },
+            overrides,
+            as_of,
+            stamp,
+        })
+    }
+
+    /// Build the curves. A calibrated group is fitted here, so this is blocking work.
+    pub fn build(&self) -> Result<CurveInstances, SetCurvesError> {
+        Ok(build_curve_instances(InstanceRequest {
+            group: Some((&self.group.group, self.group.version)),
+            definitions: &self.group.definitions,
+            observables: &self.group.observables,
+            observations: &self.observations,
+            overrides: &self.overrides,
+            references: &self.references,
+            reference_date: convex_core::Date::from(self.as_of.datetime().date_naive()),
+            as_of: self.as_of,
+            stamp: &self.stamp,
+        })?)
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    const KEY: &str = "curve_value:D.GOV/zero_rate:t5";
+
+    /// The five-year zero rate as its source's board holds it in `state`.
+    fn held(state: &str) -> QuoteSnapshot<ObservationKey> {
+        let key = json!({"market_data_key": KEY, "source": "rates-feed"});
+        serde_json::from_value(json!({
+            "watermark": {
+                "schema_version": 2, "key": key, "binding_version": 1,
+                "session": "rates-feed/A", "sequence": 7, "source_time_ms": 1_000,
+                "receive_time_ms": 2_000, "quality": "live", "entitled": true,
+                "entitlement_tags": [], "evidence_reference": null, "event": {"kind": "heartbeat"},
+            },
+            "state": state,
+            "fields": {"mid": {
+                "value": {"value": "0.041", "unit": "decimal_rate"},
+                "source_time_ms": 1_000, "receive_time_ms": 2_000, "sequence": 7,
+            }},
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn only_a_usable_observation_is_frozen() {
+        for (state, quality) in [
+            ("live", DataQuality::Valid),
+            ("delayed", DataQuality::Delayed),
+            ("stale", DataQuality::Stale),
+            ("manual", DataQuality::Indicative),
+        ] {
+            let frozen = resolve_observation(&held(state)).unwrap();
+            assert_eq!(frozen.quality, quality, "{state}");
+            assert_eq!(frozen.mid.unwrap().decimal().to_string(), "0.041");
+            assert_eq!(frozen.revision.get(), 7);
+        }
+        for state in ["awaiting_image", "gap", "closed", "invalid", "unauthorized"] {
+            assert_eq!(resolve_observation(&held(state)), None, "{state}");
+        }
+    }
+}

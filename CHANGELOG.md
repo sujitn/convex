@@ -450,6 +450,12 @@ the changes that matter when you upgrade.
 
 ### convex-server
 
+- **A book's close can be read back to its levels.** Where `override_set` names a desk close
+  set, each close freezes that set's values and names the version in `market_data_set`.
+  Frozen sets are signed off, copied into control sets and built into curves through
+  `/api/v1/market/sets`. See [MARKET-DATA-SETS.md](docs/MARKET-DATA-SETS.md).
+- **The scheduled closes of one day value one reading of the Live results.** Each book read
+  its own before.
 - **Market overrides and approval.** `PUT /api/v1/market/overrides` sets a value in place of
   an observed one until it expires, and `/api/v1/approval-policies` says which changes need
   a second person. New roles and codes are in
@@ -911,6 +917,12 @@ the changes that matter when you upgrade.
 
 ### convex-engine
 
+- **`market_data_sets`** freezes a set's values and builds a curve group from them.
+- **Breaking:** `ResolvedObservation` and `OverrideVersion` move from `curve_instances` to
+  `convex_ports::market_data_set`. A curve built from a set names it in its inputs as
+  `dated_market_data_set`, not `market_data_set`.
+- **Breaking:** `build_curve_instances` applies every override in `InstanceRequest::overrides`,
+  and the caller reads those in force. It dropped the others itself before.
 - **The Live runtime prices market overrides** of one set
   (`PricingEngineBuilder::with_override_set`). An override stands in for its bond's quote
   until it expires, whatever the quote's age.
@@ -1186,6 +1198,10 @@ the changes that matter when you upgrade.
 
 ### convex-ports
 
+- **A market data set frozen for a business date** is a master kind, `dated_market_data_set`.
+  Its values are one `MarketDataSetImage` in a `MarketDataSetStore`.
+- **Breaking:** `StorageAdapter` gains `market_data_sets`, `MarketDataSetDefinition` gains
+  `observations` and `BookCloseDefinition` gains `market_data_set`. Stored records still read.
 - **Market data sets, overrides, approval policies and proposals** (`market_data_set`,
   `market_override`, `approval`) are master kinds. One `ApprovalRule` covers overrides,
   policies and a book's limits. `Role` and `IdentityKind` move here from the server

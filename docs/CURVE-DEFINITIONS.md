@@ -253,7 +253,8 @@ Each record names what it was built from in `input_versions`:
 
 - the curve definition version;
 - the group version;
-- the market data set version, when the values came from one;
+- the [frozen set's](MARKET-DATA-SETS.md) version, as `dated_market_data_set`, when the
+  values came from one;
 - each market override applied.
 
 Its source time is the latest among its values and its dependencies'. Its quality is
@@ -262,6 +263,9 @@ the worst among them. An invalid value builds no curve.
 A native curve's records are rebuilt by the library before they are returned. A
 calibrated group is fitted once, and its capture holds the fit's full diagnostics, which
 replay compares. Nothing partial is returned.
+
+`GET /api/v1/market/sets/curves` builds a group from a frozen market data set and returns it
+without storing it. See [frozen market data sets](MARKET-DATA-SETS.md#routes).
 
 ## Refused at build
 

@@ -15,7 +15,7 @@ use crate::curve_definition::AtCommit;
 use crate::limits::{free_text, lasts_at_most, subject};
 use crate::market_data_keys::{MarketDataKey, ObservableDefinition};
 use crate::market_data_set::{MarketDataSetId, SetPurpose};
-use crate::quote_event::{QuoteField, QuoteUnit, QuoteValue};
+use crate::quote_event::{FieldObservation, QuoteField, QuoteInput, QuoteUnit, QuoteValue};
 use crate::reference_master::{
     bond_at_commit, EffectiveInterval, MasterDefinition, MasterKey, MasterRecord,
     ReferenceProvenance,
@@ -243,6 +243,27 @@ impl MarketOverride {
             _ => None,
         }
     }
+
+    /// The manual quote `version` of a bond's level stands in with, set at `set_at`; none for
+    /// another target or unit.
+    #[must_use]
+    pub fn level_quote(&self, version: Version, set_at: UtcTimestamp) -> Option<QuoteInput> {
+        let set_at_ms = set_at.datetime().timestamp_millis();
+        Some(QuoteInput {
+            field: self.level_field()?,
+            observation: FieldObservation {
+                value: self.value.clone(),
+                source_time_ms: set_at_ms,
+                receive_time_ms: set_at_ms,
+                sequence: version.get(),
+            },
+            market_override: Some(AppliedOverride {
+                set_id: self.set_id.clone(),
+                version,
+                expires_at: self.effective.until?,
+            }),
+        })
+    }
 }
 
 fn invalid(reason: &'static str) -> ReferenceError {
@@ -263,16 +284,10 @@ pub(crate) fn validate_override_links(
         let MasterDefinition::MarketOverride(value) = record.definition.as_committed() else {
             continue;
         };
-        let purpose = match resources.get(MasterKey::MarketDataSet(value.set_id.clone()))? {
-            Some(MasterDefinition::MarketDataSet(set)) if set.purpose != SetPurpose::Scenario => {
-                set.purpose
-            }
-            _ => {
-                return Err(invalid(
-                    "an override names a defined set that takes overrides",
-                ))
-            }
-        };
+        let purpose = resources
+            .set_purpose(&value.set_id)?
+            .filter(|purpose| *purpose != SetPurpose::Scenario)
+            .ok_or_else(|| invalid("an override names a defined set that takes overrides"))?;
         // A mark commits under its own approval rule, so it is nothing but a mark.
         let is_markable = purpose != SetPurpose::Control
             && matches!(value.target, OverrideTarget::BondLevel { .. });

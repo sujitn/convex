@@ -18,6 +18,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use crate::market_data_keys::{
     CurveValueMeasure, MarketDataKey, ObservableDefinition, ObservableKind, ObservationSide,
 };
+use crate::market_data_set::{MarketDataSetId, SetPurpose};
 use crate::reference_master::{
     EffectiveInterval, MasterDefinition, MasterKey, MasterRecord, ReferenceProvenance,
 };
@@ -531,6 +532,17 @@ where
     ) -> Result<Option<&ObservableDefinition>, ReferenceError> {
         Ok(match self.get(MasterKey::Observable(key.clone()))? {
             Some(MasterDefinition::Observable(observable)) => Some(observable),
+            _ => None,
+        })
+    }
+
+    /// What the market data set `id` is for, if it is defined.
+    pub(crate) fn set_purpose(
+        &mut self,
+        id: &MarketDataSetId,
+    ) -> Result<Option<SetPurpose>, ReferenceError> {
+        Ok(match self.get(MasterKey::MarketDataSet(id.clone()))? {
+            Some(MasterDefinition::MarketDataSet(set)) => Some(set.purpose),
             _ => None,
         })
     }

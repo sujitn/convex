@@ -38,6 +38,7 @@ use crate::error::ApiError;
 use crate::handlers::AppState;
 use crate::limits::current;
 use crate::market::{ingress_error, rejected, QuoteIngress, RowError, MAX_BATCH};
+use crate::market_data_sets::market_data_set;
 use crate::market_overrides::{in_force, new_override};
 use crate::reference::{now, reference_error};
 
@@ -218,12 +219,7 @@ async fn save_marks(
 ) -> Result<Response, Response> {
     let repo: &dyn ReferenceRepository = state.engine.reference_repository().as_ref();
     let mut writes = state.approval_writes.lock().await;
-    let set = current(repo, MasterKey::MarketDataSet(desk.set_id.clone()))
-        .await
-        .map_err(reference_error)?;
-    let Some(MasterDefinition::MarketDataSet(set)) = set.map(|record| record.definition) else {
-        return Err(reference_error(ReferenceError::NotFound));
-    };
+    let set = market_data_set(repo, &desk.set_id).await?;
     let from = now().map_err(reference_error)?;
     let cutoff = NaiveTime::from_num_seconds_from_midnight_opt(set.cutoff_utc_seconds, 0)
         .ok_or_else(|| reference_error(ReferenceError::Unavailable))?;

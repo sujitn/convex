@@ -9,10 +9,10 @@
 //! A valued position records the clean price and accrued interest of the accepted Live
 //! result it read, both per 100 face as quoted, and the instrument version that result
 //! priced. It also records the yield risk that result published, which explains the P&L
-//! since the close, or that it published none. The snapshot ids pin the information set
-//! those results consumed, so the levels in force are those snapshots' quotes, and the
-//! curve versions name each curve they read. A position the close could not value records
-//! why.
+//! since the close, or that it published none. The market data set it pins holds the levels
+//! those results read, and the curve versions name each curve they read. Live snapshots are
+//! not stored, so the snapshot ids only tell one result's inputs from another's. A position
+//! the close could not value records why.
 #![forbid(unsafe_code)]
 #![deny(
     unused_must_use,
@@ -31,6 +31,7 @@ use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 
 use crate::limits::{subject, MAX_REASON_DETAIL_BYTES};
+use crate::market_data_set::DatedSetPin;
 use crate::reference_master::{
     BookId, EffectiveInterval, QuantityUnit, ReferenceProvenance, MAX_BOOK_POSITIONS,
 };
@@ -216,6 +217,10 @@ pub struct BookCloseDefinition {
     pub settlement_date: BusinessDate,
     /// The snapshots whose results the close read, sorted and unique.
     pub snapshot_ids: Vec<SnapshotId>,
+    /// The frozen set holding the levels those results read; absent where the server names
+    /// no desk close set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub market_data_set: Option<DatedSetPin>,
     /// Each version of a curve those results read, sorted and unique.
     pub curve_versions: Vec<CurveVersion>,
     /// Each position of the book version, in book order; at least one valued.
@@ -248,6 +253,13 @@ impl BookCloseDefinition {
         }
         if let CloseTaker::Desk { subject: taker } = &self.taken_by {
             subject(taker)?;
+        }
+        if self
+            .market_data_set
+            .as_ref()
+            .is_some_and(|pin| pin.business_date != self.close_date)
+        {
+            return Err(invalid("a close pins a market data set of its own date"));
         }
         let mut instruments = BTreeSet::new();
         let mut is_any_valued = false;

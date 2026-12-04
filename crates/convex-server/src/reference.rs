@@ -36,8 +36,8 @@ enum OwnRoute {
     Closes,
     /// Books, whose routes start each snapshot at its commit time.
     Books,
-    /// Market overrides, approval policies and proposals, whose routes apply the approval
-    /// rules.
+    /// Market overrides, frozen market data sets, approval policies and proposals, whose
+    /// routes apply the approval rules.
     Approvals,
 }
 
@@ -51,9 +51,10 @@ impl OwnRoute {
             | MasterKind::LimitAcknowledgements => Some(Self::Limits),
             MasterKind::BookClose => Some(Self::Closes),
             MasterKind::Book => Some(Self::Books),
-            MasterKind::MarketOverride | MasterKind::ApprovalPolicy | MasterKind::Proposal => {
-                Some(Self::Approvals)
-            }
+            MasterKind::MarketOverride
+            | MasterKind::DatedMarketDataSet
+            | MasterKind::ApprovalPolicy
+            | MasterKind::Proposal => Some(Self::Approvals),
             MasterKind::IssuerScope
             | MasterKind::Calculation
             | MasterKind::Entity

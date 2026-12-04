@@ -72,6 +72,24 @@ fn a_close_round_trips_and_is_keyed_by_its_book() {
         .unwrap();
 }
 
+/// A close pins the frozen set of its own date, and one without a pin is as it was.
+#[test]
+fn a_close_pins_a_set_of_its_own_date() {
+    let mut pinned = record();
+    pinned["market_data_set"] =
+        json!({"set_id": "DESK-CLOSE", "business_date": "2026-10-05", "version": 2});
+    let close = definition(pinned.clone());
+    assert_eq!(serde_json::to_value(&close).unwrap(), pinned);
+    MasterDefinition::BookClose(Box::new(close))
+        .validate()
+        .unwrap();
+    pinned["market_data_set"]["business_date"] = json!("2026-10-06");
+    assert_eq!(
+        refused(pinned),
+        ReferenceError::InvalidInput("a close pins a market data set of its own date")
+    );
+}
+
 #[test]
 fn a_close_refuses_unknown_fields() {
     let mut extra = record();

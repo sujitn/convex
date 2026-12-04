@@ -35,6 +35,7 @@ use crate::access::{recorded_subject, AccessContext, AccessError, Grantee};
 use crate::books::{optional_expected, typed_error};
 use crate::handlers::AppState;
 use crate::limits::{after, commit, commit_time, conflict, current, different_payload};
+use crate::market_data_sets::market_data_set;
 use crate::market_overrides::within_set_bound;
 use crate::reference::{
     expected_version, key, now, page_cursor, reference_error, with_reference_version,
@@ -53,8 +54,9 @@ const OVERRIDE_RECEIPTS: chrono::Duration = chrono::Duration::days(1);
 /// The least time between two retention passes.
 const RETENTION_INTERVAL: Duration = Duration::from_secs(10 * 60);
 
-/// Serializes the writes of overrides, approval policies and their proposals, so each is
-/// checked against the versions it replaces, and times their retention.
+/// Serializes the writes of overrides, frozen market data sets, approval policies and their
+/// proposals, so each is checked against the versions it replaces, and times the retention of
+/// overrides.
 #[derive(Default)]
 pub(crate) struct ApprovalWrites {
     last_retention: Option<Instant>,
@@ -98,25 +100,28 @@ impl ApprovalWrites {
     }
 }
 
-/// The refusal of a generic reference write naming an override, an approval policy or a
-/// proposal: their approval rules hold only on their own routes.
+/// The refusal of a generic reference write naming an override, a frozen market data set, an
+/// approval policy or a proposal: their approval rules hold only on their own routes.
 pub(crate) fn approval_route_required() -> Response {
     typed_error(
         StatusCode::FORBIDDEN,
         "APPROVAL_ROUTE_REQUIRED",
-        "market overrides, approval policies and proposals are written only through their own routes",
+        "market overrides, frozen market data sets, approval policies and proposals are written only through their own routes",
     )
 }
 
 /// Who the caller is to an approval rule: their identity kind and roles.
-fn grantee(state: &AppState, ctx: &Option<Extension<AccessContext>>) -> Result<Grantee, Response> {
+pub(crate) fn grantee(
+    state: &AppState,
+    ctx: &Option<Extension<AccessContext>>,
+) -> Result<Grantee, Response> {
     match ctx {
         Some(Extension(ctx)) => state.access.grantee(ctx).map_err(response),
         None => Err(response(AccessError::Unauthenticated)),
     }
 }
 
-fn require_role(caller: &Grantee, role: Role) -> Result<(), Response> {
+pub(crate) fn require_role(caller: &Grantee, role: Role) -> Result<(), Response> {
     if caller.roles.contains(&role) {
         return Ok(());
     }
@@ -127,7 +132,7 @@ fn require_role(caller: &Grantee, role: Role) -> Result<(), Response> {
     ))
 }
 
-fn evidence(idempotency_key: &RequestId) -> Result<ReferenceProvenance, Response> {
+pub(crate) fn evidence(idempotency_key: &RequestId) -> Result<ReferenceProvenance, Response> {
     Ok(ReferenceProvenance {
         source: SourceId::new("approvals-api")
             .map_err(|_| reference_error(ReferenceError::Unavailable))?,
@@ -147,16 +152,21 @@ async fn rule_for(
     let scope = if change.is_desk_mark() {
         ApprovalScope::DeskMarks
     } else {
-        let set = current(repo, MasterKey::MarketDataSet(change.set_id.clone()))
-            .await
-            .map_err(reference_error)?;
-        match set.map(|record| record.definition) {
-            Some(MasterDefinition::MarketDataSet(set)) => ApprovalScope::Purpose(set.purpose),
-            _ => return Err(reference_error(ReferenceError::NotFound)),
-        }
+        ApprovalScope::Purpose(market_data_set(repo, &change.set_id).await?.purpose)
     };
+    policy_rule(repo, MasterKind::MarketOverride, scope, at).await
+}
+
+/// The rule in force at `at` for changes of `governed_kind` in `scope`: its policy's, or the
+/// default where none is.
+pub(crate) async fn policy_rule(
+    repo: &dyn ReferenceRepository,
+    governed_kind: MasterKind,
+    scope: ApprovalScope,
+    at: UtcTimestamp,
+) -> Result<ApprovalRule, Response> {
     let policy = MasterKey::ApprovalPolicy(ApprovalPolicyKey {
-        governed_kind: MasterKind::MarketOverride,
+        governed_kind,
         scope,
     });
     let lookup = ReferenceLookup {
@@ -354,7 +364,7 @@ fn is_retry(
     Ok(is_own && *record.definition.as_committed() == approved(change, &approval))
 }
 
-fn written(record: &MasterRecord) -> Response {
+pub(crate) fn written(record: &MasterRecord) -> Response {
     let status = if is_open_proposal(record) {
         StatusCode::ACCEPTED
     } else {
@@ -554,7 +564,7 @@ fn decided_before(
     }
 }
 
-fn refused(refusal: ApprovalRefusal) -> Response {
+pub(crate) fn refused(refusal: ApprovalRefusal) -> Response {
     match refusal {
         ApprovalRefusal::SelfApproval => typed_error(
             StatusCode::FORBIDDEN,

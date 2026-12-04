@@ -1,6 +1,6 @@
 //! Market overrides and their approval over the real router under required access: who may
-//! propose, who may approve, and what a policy changes. How a Live runtime prices an
-//! override is covered with the desk's levels.
+//! propose, who may approve, and what a policy changes; and who freezes and signs off a
+//! market data set. How a Live runtime prices an override is covered with the desk's levels.
 #[allow(dead_code)] // This suite uses the issuer and policy subset.
 #[path = "support/access_fixture.rs"]
 mod fixture;
@@ -14,6 +14,7 @@ use axum::http::{Request, StatusCode};
 use axum::{Extension, Router};
 use convex_core::contracts::{ReferenceDataId, RequestId};
 use convex_engine::ports::market_data::QuoteSource;
+use convex_engine::ports::market_data_set::MarketDataSetImage;
 use convex_engine::ports::quote_event::QuoteField;
 use convex_engine::ports::reference_master::MasterChange;
 use convex_engine::ports::reference_repository::ReferenceCommand;
@@ -421,4 +422,72 @@ async fn an_override_can_be_ended_after_its_bonds_rule_changes() {
         .call("trader-a", put, "end", Some(1), lasting(1))
         .await;
     assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+}
+
+/// A frozen control set is signed off by a second controller, who is a person.
+#[tokio::test]
+async fn a_frozen_set_needs_a_second_signature() {
+    let server = server().await;
+    let storage = &server.setup.storage;
+    let no_values = MarketDataSetImage::default();
+    let image = storage.market_data_sets.save_image(&no_values);
+    let image_id = image.await.unwrap();
+    let close: MasterChange = serde_json::from_value(json!({
+        "expected_version": null,
+        "definition": {"kind": "dated_market_data_set", "definition": {
+            "set_id": "DESK", "business_date": "2025-06-02", "image_id": image_id,
+            "frozen_at": "2025-06-02T21:00:00Z",
+            "effective": {"from": "2025-06-02T21:00:00Z", "until": null},
+            "provenance": {"source": "fixture", "evidence_reference": "market-overrides"},
+        }},
+    }))
+    .unwrap();
+    let command = ReferenceCommand {
+        idempotency_key: RequestId::new("desk-close").unwrap(),
+        changes: vec![],
+        master_changes: vec![close],
+    };
+    let at = support::fixture::time("2025-06-02T21:00:00Z");
+    storage.bonds.commit(&command, at).await.unwrap();
+
+    let copied = json!({"set_id": "DESK", "business_date": "2025-06-02", "version": 1});
+    let request = json!({"set_id": "IPV", "copy_of": copied});
+    let freeze = ("POST", "/api/v1/market/sets/freeze");
+    let (status, body) = server
+        .call("trader-a", freeze, "by-trader", None, request.clone())
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert_eq!(body["code"], "APPROVAL_ROLE");
+    let frozen = server
+        .call("controller-a", freeze, "freeze", None, request.clone())
+        .await;
+    assert_eq!(frozen.0, StatusCode::CREATED, "{}", frozen.1);
+    let retried = server
+        .call("controller-a", freeze, "freeze", None, request.clone())
+        .await;
+    assert_eq!(retried, frozen);
+    // Another controller's request under the same key is not a retry.
+    let (status, body) = server
+        .call("controller-b", freeze, "freeze", None, request)
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+
+    let dated = json!({"set_id": "IPV", "business_date": "2025-06-02"});
+    let sign_off = ("POST", "/api/v1/market/sets/sign-off");
+    for (subject, code) in [
+        ("controller-a", "SELF_APPROVAL"),
+        ("trader-a", "APPROVAL_ROLE"),
+    ] {
+        let (status, body) = server
+            .call(subject, sign_off, subject, Some(1), dated.clone())
+            .await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{subject}: {body}");
+        assert_eq!(body["code"], code, "{subject}");
+    }
+    let signed = server
+        .call("controller-b", sign_off, "sign", Some(1), dated)
+        .await;
+    assert_eq!(signed.0, StatusCode::OK, "{}", signed.1);
+    let held = &signed.1["definition"]["definition"];
+    assert_ne!(held["signed_off_by"], held["frozen_by"], "{held}");
 }

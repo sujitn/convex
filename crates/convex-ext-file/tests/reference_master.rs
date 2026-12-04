@@ -135,3 +135,8 @@ async fn only_a_curve_of_zero_rates_is_shifted() {
     let repo = Arc::new(MemoryReferenceRepository::default());
     conformance::only_a_curve_of_zero_rates_is_shifted(repo).await;
 }
+
+#[tokio::test]
+async fn a_set_is_frozen_by_date() {
+    conformance::a_set_is_frozen_by_date(Arc::new(MemoryReferenceRepository::default())).await;
+}
