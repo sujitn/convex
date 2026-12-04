@@ -129,3 +129,9 @@ async fn market_overrides_expire_and_prune() {
     conformance::market_overrides_expire_and_prune(Arc::new(MemoryReferenceRepository::default()))
         .await;
 }
+
+#[tokio::test]
+async fn only_a_curve_of_zero_rates_is_shifted() {
+    let repo = Arc::new(MemoryReferenceRepository::default());
+    conformance::only_a_curve_of_zero_rates_is_shifted(repo).await;
+}

@@ -300,7 +300,7 @@ impl ServerConfig {
     }
 
     /// Apply supported CONVEX_ overrides atomically. Invalid and unknown values fail.
-    /// See env_var_names and the server configuration guide for the supported settings.
+    /// The server configuration guide lists the supported settings.
     pub fn apply_env_overrides(&mut self) -> Result<(), ConfigError> {
         self.apply_overrides(std::env::vars_os())
     }
@@ -319,9 +319,6 @@ impl ServerConfig {
                 .map_err(|_| ConfigError::EnvironmentEncoding {
                     name: "CONVEX_ variable name".into(),
                 })?;
-            if !Self::env_var_names().contains(&name.as_str()) {
-                return Err(ConfigError::UnknownEnvironment { name });
-            }
             let value = value
                 .into_string()
                 .map_err(|_| ConfigError::EnvironmentEncoding { name: name.clone() })?;
@@ -705,32 +702,6 @@ impl ServerConfig {
             },
         }
     }
-
-    /// Supported environment names; unknown CONVEX_ variables are rejected.
-    pub fn env_var_names() -> &'static [&'static str] {
-        &[
-            "CONVEX_PROFILE",
-            "CONVEX_ACCESS_MODE",
-            "CONVEX_ACCESS_POLICY_FILE",
-            "CONVEX_TLS_BOUNDARY",
-            "CONVEX_CORS_ORIGINS",
-            "CONVEX_HOST",
-            "CONVEX_PORT",
-            "CONVEX_WEBSOCKET_ENABLED",
-            "CONVEX_STORAGE_PATH",
-            "CONVEX_QUOTES_FILE",
-            "CONVEX_RUNTIME_PLAN",
-            "CONVEX_CURVES_FILE",
-            "CONVEX_FIXINGS_FILE",
-            "CONVEX_BONDS_FILE",
-            "CONVEX_ADMIN_UI_DIR",
-            "CONVEX_DESK_UI_DIR",
-            "CONVEX_DESK_LEVEL_SOURCE",
-            "CONVEX_LIMITS_CLEAR_HOLD_SECONDS",
-            "CONVEX_LIMITS_RECORD_RETENTION_DAYS",
-            "CONVEX_BOOKS_CLOSE_TIME_UTC",
-        ]
-    }
 }
 
 #[cfg(test)]
@@ -866,9 +837,13 @@ mod tests {
                 ("CONVEX_PORT", "0"),
                 ("CONVEX_WEBSOCKET_ENABLED", "false"),
                 ("CONVEX_STORAGE_PATH", "/custom/store"),
+                ("CONVEX_CONFIGURATION_ID", "SHOWCASE-USD"),
+                ("CONVEX_OVERRIDE_SET", "DESK-CLOSE"),
             ],
         )
         .unwrap();
+        assert_eq!(config.configuration_id.as_deref(), Some("SHOWCASE-USD"));
+        assert_eq!(config.override_set.as_deref(), Some("DESK-CLOSE"));
         assert_eq!(config.profile, ServerProfile::Demo);
         assert_eq!(
             config.bind_address().unwrap(),

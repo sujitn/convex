@@ -2469,3 +2469,58 @@ pub async fn market_overrides_expire_and_prune(repository: Arc<dyn ReferenceRepo
         assert_eq!(receipt.unwrap().is_some(), is_kept, "{key}");
     }
 }
+
+/// A shift is set only on a curve supplied as zero rates or spreads, and can still be ended
+/// once its curve is supplied otherwise.
+pub async fn only_a_curve_of_zero_rates_is_shifted(repository: Arc<dyn ReferenceRepository>) {
+    let shift = |expected, until| {
+        let mut change = mark(expected, "T-MARKED", "5", "2026-12-01T09:00:00Z", until);
+        let MasterDefinition::MarketOverride(held) = &mut change.definition else {
+            unreachable!("a mark is an override");
+        };
+        held.reason = OverrideReason::StaleSource;
+        held.target = OverrideTarget::CurveShift {
+            curve_id: CurveId::new("D.OIS").unwrap(),
+        };
+        change
+    };
+    let supplied_as = |expected, measure: &str| {
+        let keys = ["0", "50"].map(|years| format!("curve_value:D.OIS/{measure}:t{years}"));
+        define(expected, zero_curve("D.OIS", &[&keys[0], &keys[1]], &[]))
+    };
+    let at = time("2026-12-01T09:00:00Z");
+    let mut resources = vec![desk_close_set(None, SetPurpose::DeskClose)];
+    for measure in [
+        CurveValueMeasure::ZeroRate,
+        CurveValueMeasure::DiscountFactor,
+    ] {
+        resources.extend(["0", "50"].map(|years| curve_value("D.OIS", measure, years)));
+    }
+    let resources = command("shift-resources", vec![], resources);
+    repository.commit(&resources, at).await.unwrap();
+
+    let (sooner, later) = ("2026-12-02T21:00:00Z", "2026-12-04T21:00:00Z");
+    for (key, change, is_accepted) in [
+        ("factors", supplied_as(None, "discount_factor"), true),
+        ("shifted-factors", shift(None, later), false),
+        ("rates", supplied_as(Some(1), "zero_rate"), true),
+        ("shifted-rates", shift(None, sooner), true),
+        (
+            "factors-again",
+            supplied_as(Some(2), "discount_factor"),
+            true,
+        ),
+        ("extended", shift(Some(1), later), false),
+        ("ended", shift(Some(1), "2026-12-01T10:00:00Z"), true),
+    ] {
+        let command = command(key, vec![], vec![change]);
+        match repository.commit(&command, at).await {
+            Ok(_) => assert!(is_accepted, "{key}"),
+            Err(refusal) => {
+                let reason = "a shifted curve is supplied as zero rates or zero spreads";
+                assert_eq!(refusal, ReferenceError::InvalidInput(reason), "{key}");
+                assert!(!is_accepted, "{key}");
+            }
+        }
+    }
+}

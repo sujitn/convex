@@ -507,12 +507,30 @@ where
         Ok(self.read[&key].as_deref())
     }
 
+    /// The stored record of `key`, which a commit writing `key` replaces.
+    pub(crate) fn replaced(
+        &mut self,
+        key: &MasterKey,
+    ) -> Result<Option<MasterRecord>, ReferenceError> {
+        (self.current)(key)
+    }
+
     pub(crate) fn curve(
         &mut self,
         id: &CurveId,
     ) -> Result<Option<&CurveDefinition>, ReferenceError> {
         Ok(match self.get(MasterKey::CurveDefinition(id.clone()))? {
             Some(MasterDefinition::CurveDefinition(curve)) => Some(curve),
+            _ => None,
+        })
+    }
+
+    pub(crate) fn observable(
+        &mut self,
+        key: &MarketDataKey,
+    ) -> Result<Option<&ObservableDefinition>, ReferenceError> {
+        Ok(match self.get(MasterKey::Observable(key.clone()))? {
+            Some(MasterDefinition::Observable(observable)) => Some(observable),
             _ => None,
         })
     }
@@ -542,10 +560,9 @@ pub(crate) fn validate_curve_links(
         match &record.definition {
             MasterDefinition::CurveDefinition(definition) => {
                 for node in &definition.nodes {
-                    let key = MasterKey::Observable(node.market_data_key.clone());
-                    let Some(MasterDefinition::Observable(observable)) = resources.get(key)? else {
-                        return Err(invalid("a node's key has an observable definition"));
-                    };
+                    let observable = resources
+                        .observable(&node.market_data_key)?
+                        .ok_or(invalid("a node's key has an observable definition"))?;
                     definition.check_node(node, observable)?;
                     let indices: Vec<_> = match &observable.kind {
                         ObservableKind::CrossCurrencyBasis { .. } => vec![],

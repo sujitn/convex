@@ -66,8 +66,9 @@ fails, the runtime stops, as it does when a curve read fails.
 
 - An override of a node wins over one of its key.
 - A node's declared spread is still added.
-- A shift moves only a curve supplied as zero rates or zero spreads. Any other curve with a
-  shift is refused as `Unsupported`.
+- A shift moves only a curve supplied as zero rates or zero spreads. A shift of any other
+  curve is refused when it is set. A curve redefined while a shift is in force is refused as
+  `Unsupported` until the shift ends.
 - The curve's `input_versions` name each override applied, as `market_override`.
 
 The Live runtime prices from stored curves, so these apply only to curves built from
@@ -106,7 +107,8 @@ If-Match: 3
 - **Approve:** `POST /api/v1/market/overrides/approve`, with `{"set_id", "target"}` and the
   proposal's version in `If-Match`.
 - **Withdraw a proposal:** `POST /api/v1/market/overrides/withdraw`, the same way.
-- **End an override early:** `PUT` it again with an earlier `expires_at`.
+- **End an override early:** `PUT` it again with an earlier `expires_at`. With the same value,
+  this is allowed even if its target or its bond's pricing rule has changed since.
 - **Read:** `GET /api/v1/market/overrides?set_id=DESK-CLOSE` lists the overrides in force and
   the open proposals.
 
@@ -136,8 +138,8 @@ for a second trader, who has an hour:
 
 `scope` is `desk_marks` or `{"purpose": "live"}`, with any set purpose. Traders propose desk
 marks, controllers propose and approve a control set's changes, and either role may do the
-rest. An approval is judged by the rule in
-force when it is made.
+rest. Where `needs_second_subject` is false, both roles are the same. An approval is judged
+by the rule in force when it is made.
 
 A book's limits keep their own routes and records, under the same kind of rule.
 
@@ -169,7 +171,7 @@ Under `local_development` requests carry no identity, so every change commits at
 | A note | 1,024 bytes |
 | Superseded desk marks kept | 1 day |
 | Superseded versions of other overrides kept | 7 days |
-| Retries under one idempotency key | 1 day |
+| Retries under one idempotency key | 1 day, or 10 minutes to approve or withdraw a desk mark |
 
-The current version of every override is kept, expired or not. A retry after a day is a new
-request.
+The current version of every override is kept, expired or not. A retry after
+its limit is a new request.

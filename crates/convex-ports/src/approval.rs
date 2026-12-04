@@ -184,8 +184,8 @@ pub struct ApprovalPolicyDefinition {
 
 impl ApprovalPolicyDefinition {
     /// Validate the policy on its own: it governs overrides, its roles are ones that may
-    /// override market data, only traders propose the desk's marks, and only controllers
-    /// propose and approve a control set's changes.
+    /// override market data, a change one subject commits has one role, only traders propose
+    /// the desk's marks, and only controllers propose and approve a control set's changes.
     pub fn validate(&self) -> Result<(), ReferenceError> {
         if self.governs.governed_kind != MasterKind::MarketOverride {
             return Err(invalid("an approval policy governs market overrides"));
@@ -201,6 +201,11 @@ impl ApprovalPolicyDefinition {
         if !proposer.overrides_market_data() || !approver.overrides_market_data() {
             return Err(invalid(
                 "overrides are proposed and approved by traders or controllers",
+            ));
+        }
+        if !self.rule.needs_second_subject && proposer != approver {
+            return Err(invalid(
+                "a change one subject commits is proposed and approved by one role",
             ));
         }
         match self.governs.scope {
@@ -276,8 +281,9 @@ impl ProposalDefinition {
     pub fn validate(&self) -> Result<(), ReferenceError> {
         // A proposal never holds another, so this does not recurse.
         match self.change.as_ref() {
-            MasterDefinition::MarketOverride(change) => change.validate()?,
-            MasterDefinition::ApprovalPolicy(change) => change.validate()?,
+            MasterDefinition::MarketOverride(_) | MasterDefinition::ApprovalPolicy(_) => {
+                self.change.validate()?;
+            }
             _ => {
                 return Err(invalid(
                     "a proposal changes a market override or an approval policy",

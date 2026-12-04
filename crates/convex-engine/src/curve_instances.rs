@@ -36,8 +36,7 @@ use convex_ports::curve_definition::{
     OriginPillar,
 };
 use convex_ports::market_data_keys::{
-    CurveValueMeasure, MarketDataKey, ObservableDefinition, ObservableKind, ObservableSchedule,
-    ObservationSide,
+    MarketDataKey, ObservableDefinition, ObservableSchedule, ObservationSide,
 };
 use convex_ports::market_override::{MarketOverride, OverrideTarget};
 use convex_ports::quote_event::QuoteUnit;
@@ -604,20 +603,13 @@ fn shift_in_unit(
     shift: &OverrideVersion,
     observable: &ObservableDefinition,
 ) -> Result<ExactDecimal, CurveInstanceError> {
-    let is_rate = matches!(
-        observable.kind,
-        ObservableKind::CurveValue {
-            measure: CurveValueMeasure::ZeroRate | CurveValueMeasure::ZeroSpread,
-            ..
-        }
-    );
     let decimal_places = match observable.unit {
         QuoteUnit::DecimalRate => 4,
         QuoteUnit::PercentRate => 2,
         QuoteUnit::SpreadBasisPoints => 0,
         _ => return Err(unshifted()),
     };
-    if !is_rate {
+    if !observable.kind.takes_parallel_shift() {
         return Err(unshifted());
     }
     let mut shift = shift.definition.value.value;

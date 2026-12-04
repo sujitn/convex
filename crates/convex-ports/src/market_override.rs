@@ -181,6 +181,15 @@ impl MarketOverride {
         }
     }
 
+    /// Whether it only ends the override it replaces sooner. That is allowed even where what
+    /// it replaces has changed since, and would now refuse the value.
+    #[must_use]
+    pub fn only_ends_sooner(&self, replaced: Option<&MasterRecord>) -> bool {
+        matches!(replaced.map(|record| &record.definition),
+            Some(MasterDefinition::MarketOverride(earlier))
+                if self.value == earlier.value && self.effective.until <= earlier.effective.until)
+    }
+
     /// Validate the override on its own: its expiry, its subjects, its note and, for a
     /// bond's level or a curve's shift, its unit.
     pub fn validate(&self) -> Result<(), ReferenceError> {
@@ -270,43 +279,83 @@ pub(crate) fn validate_override_links(
         if value.is_desk_mark() && !is_markable {
             return Err(invalid("the desk marks bonds' levels in its own sets"));
         }
-        match &value.target {
-            OverrideTarget::Observation { market_data_key } => {
-                let key = MasterKey::Observable(market_data_key.clone());
-                let Some(MasterDefinition::Observable(observable)) = resources.get(key)? else {
-                    return Err(invalid("an overridden observation has a definition"));
-                };
-                same_unit(value, observable)?;
-            }
-            OverrideTarget::CurveNode { curve_id, label } => {
-                let curve = resources
-                    .curve(curve_id)?
-                    .ok_or(invalid("an overridden node's curve is defined"))?;
-                let node = curve
-                    .nodes
-                    .iter()
-                    .find(|node| node.label == *label)
-                    .ok_or(invalid("an overridden node is one of its curve's"))?;
-                let key = MasterKey::Observable(node.market_data_key.clone());
-                let Some(MasterDefinition::Observable(observable)) = resources.get(key)? else {
-                    return Err(invalid("a node's key has an observable definition"));
-                };
-                same_unit(value, observable)?;
-            }
-            OverrideTarget::CurveShift { curve_id } => {
-                resources
-                    .curve(curve_id)?
-                    .ok_or(invalid("a shifted curve is defined"))?;
-            }
-            OverrideTarget::BondLevel { instrument_id } => {
-                let id = instrument_id.clone().into();
-                if bond_at_commit(commit, &id, bond_current)?.is_none() {
-                    return Err(invalid("an overridden bond is defined"));
+        match check_target(value, commit, &mut resources, bond_current) {
+            Err(ReferenceError::InvalidInput(reason)) => {
+                let replaced =
+                    resources.replaced(&MasterKey::MarketOverride(value.override_key()))?;
+                if !value.only_ends_sooner(replaced.as_ref()) {
+                    return Err(invalid(reason));
                 }
             }
+            checked => checked?,
         }
     }
     Ok(())
+}
+
+/// Check that what `value` replaces exists and takes its value.
+fn check_target(
+    value: &MarketOverride,
+    commit: &ReferenceCommit,
+    resources: &mut AtCommit<
+        '_,
+        impl FnMut(&MasterKey) -> Result<Option<MasterRecord>, ReferenceError>,
+    >,
+    bond_current: &mut impl FnMut(
+        &convex_core::ids::InstrumentId,
+    ) -> Result<Option<ReferenceRecord>, ReferenceError>,
+) -> Result<(), ReferenceError> {
+    match &value.target {
+        OverrideTarget::Observation { market_data_key } => {
+            let observable = resources
+                .observable(market_data_key)?
+                .ok_or(invalid("an overridden observation has a definition"))?;
+            same_unit(value, observable)
+        }
+        OverrideTarget::CurveNode { curve_id, label } => {
+            let key = resources
+                .curve(curve_id)?
+                .ok_or(invalid("an overridden node's curve is defined"))?
+                .nodes
+                .iter()
+                .find(|node| node.label == *label)
+                .map(|node| node.market_data_key.clone())
+                .ok_or(invalid("an overridden node is one of its curve's"))?;
+            let observable = resources
+                .observable(&key)?
+                .ok_or(invalid("a node's key has an observable definition"))?;
+            same_unit(value, observable)
+        }
+        OverrideTarget::CurveShift { curve_id } => {
+            let curve = resources
+                .curve(curve_id)?
+                .ok_or(invalid("a shifted curve is defined"))?;
+            let keys: Vec<_> = curve
+                .nodes
+                .iter()
+                .map(|node| node.market_data_key.clone())
+                .collect();
+            let mut is_shiftable = !keys.is_empty();
+            for key in &keys {
+                is_shiftable = is_shiftable
+                    && resources
+                        .observable(key)?
+                        .is_some_and(|observable| observable.kind.takes_parallel_shift());
+            }
+            if is_shiftable {
+                return Ok(());
+            }
+            Err(invalid(
+                "a shifted curve is supplied as zero rates or zero spreads",
+            ))
+        }
+        OverrideTarget::BondLevel { instrument_id } => {
+            let id = instrument_id.clone().into();
+            bond_at_commit(commit, &id, bond_current)?
+                .map(|_| ())
+                .ok_or(invalid("an overridden bond is defined"))
+        }
+    }
 }
 
 fn same_unit(

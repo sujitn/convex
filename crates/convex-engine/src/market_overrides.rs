@@ -9,6 +9,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use convex_core::contracts::{InstrumentId, UtcTimestamp};
+use convex_ports::level_pricing::PricingMethod;
 use convex_ports::market_data_set::{MarketDataSetId, SetPurpose};
 use convex_ports::market_override::{
     AppliedOverride, MarketOverride, MarketOverrideKey, OverrideTarget,
@@ -61,18 +62,33 @@ pub(crate) async fn admit_bond_levels(
         let rule = reference
             .pricing_rule_for_valuation(&instrument_id.clone().into(), lookup)
             .await?;
-        let method = rule.as_ref().map(|rule| &rule.method);
-        let quoted = method.map_or(QuoteField::MidPrice, |method| method.quote_field());
-        if held.level_field() != Some(quoted) {
-            return Err(ReferenceError::InvalidInput(
-                "a bond's level is overridden in the unit its pricing rule quotes",
-            ));
+        let Err(refusal) = check_quoted_level(held, rule.as_ref().map(|rule| &rule.method)) else {
+            continue;
+        };
+        let replaced = MasterKey::MarketOverride(held.override_key());
+        let replaced = reference.get_master(&replaced).await?;
+        if !held.only_ends_sooner(replaced.as_ref()) {
+            return Err(refusal);
         }
-        if let Some(method) = method.filter(|method| method.is_level()) {
-            check_level(method, held.value.value).map_err(|_| {
-                ReferenceError::InvalidInput("an overridden level is outside its method's range")
-            })?;
-        }
+    }
+    Ok(())
+}
+
+/// Check that a bond quoted by `method`, or by its price with none, takes `level`.
+fn check_quoted_level(
+    level: &MarketOverride,
+    method: Option<&PricingMethod>,
+) -> Result<(), ReferenceError> {
+    let quoted = method.map_or(QuoteField::MidPrice, PricingMethod::quote_field);
+    if level.level_field() != Some(quoted) {
+        return Err(ReferenceError::InvalidInput(
+            "a bond's level is overridden in the unit its pricing rule quotes",
+        ));
+    }
+    if let Some(method) = method.filter(|method| method.is_level()) {
+        check_level(method, level.value.value).map_err(|_| {
+            ReferenceError::InvalidInput("an overridden level is outside its method's range")
+        })?;
     }
     Ok(())
 }

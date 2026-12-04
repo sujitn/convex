@@ -4,6 +4,8 @@
 #[allow(dead_code)] // This suite uses the issuer and policy subset.
 #[path = "support/access_fixture.rs"]
 mod fixture;
+#[path = "../../convex-engine/tests/support/products.rs"]
+mod products;
 #[path = "../../convex-engine/tests/support/runtime_setup.rs"]
 mod support;
 
@@ -33,7 +35,7 @@ const POLICIES: &str = "/api/v1/approval-policies";
 
 struct Server {
     _issuer: IssuerFixture,
-    _setup: support::Setup,
+    setup: support::Setup,
     router: Router,
     /// A Live runtime's subscription, so the desk's marks are taken.
     _runtime: Box<dyn std::any::Any>,
@@ -82,27 +84,18 @@ async fn server() -> Server {
     let access = AccessControl::new(issuer.verifier.clone(), document).unwrap();
 
     let setup = support::setup().await;
-    let provenance = json!({"source": "fixture", "evidence_reference": "market-overrides"});
-    let effective = json!({"from": "2025-01-01T00:00:00Z", "until": null});
-    let master = |kind: &str, mut definition: Value| -> MasterChange {
-        definition["effective"] = effective.clone();
-        definition["provenance"] = provenance.clone();
+    let set = |id: &str, purpose: &str| -> MasterChange {
         serde_json::from_value(json!({
             "expected_version": null,
-            "definition": {"kind": kind, "definition": definition},
+            "definition": {"kind": "market_data_set", "definition": {
+                "set_id": id, "purpose": purpose, "cutoff_utc_seconds": 0,
+                "effective": {"from": "2025-01-01T00:00:00Z", "until": null},
+                "provenance": {"source": "fixture", "evidence_reference": "market-overrides"},
+            }},
         }))
         .unwrap()
     };
-    let set = |id: &str, purpose: &str| {
-        master(
-            "market_data_set",
-            json!({"set_id": id, "purpose": purpose, "cutoff_utc_seconds": 0}),
-        )
-    };
-    let rule = master(
-        "pricing_rule",
-        json!({"instrument_id": BOND, "method": {"kind": "yield"}}),
-    );
+    let rule = products::pricing_rule(BOND, json!({"kind": "yield"}));
     let command = ReferenceCommand {
         idempotency_key: RequestId::new("sets-and-rule").unwrap(),
         changes: vec![],
@@ -129,7 +122,7 @@ async fn server() -> Server {
         .layer(Extension(ingress));
     Server {
         _issuer: issuer,
-        _setup: setup,
+        setup,
         router,
         _runtime: Box::new(runtime),
     }
@@ -393,4 +386,39 @@ async fn an_override_is_refused_when_it_would_not_apply() {
         )
         .await;
     assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+}
+
+/// An override set before its bond's rule changed can be ended, though not extended.
+#[tokio::test]
+async fn an_override_can_be_ended_after_its_bonds_rule_changes() {
+    let server = server().await;
+    let put = ("PUT", OVERRIDES);
+    let approve = ("POST", "/api/v1/market/overrides/approve");
+    let lasting = |minutes| level("DESK", "0.05", chrono::Duration::minutes(minutes));
+    let (status, body) = server.call("trader-a", put, "set", None, lasting(60)).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    let (status, body) = server
+        .call("trader-b", approve, "approve", Some(1), target("DESK"))
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+
+    let mut rule = products::pricing_rule(BOND, json!({"kind": "price"}));
+    rule.expected_version = Some(support::fixture::version(1));
+    let command = ReferenceCommand {
+        idempotency_key: RequestId::new("quoted-by-price").unwrap(),
+        changes: vec![],
+        master_changes: vec![rule],
+    };
+    let at = support::fixture::time("2025-06-02T00:00:00Z");
+    let bonds = &server.setup.storage.bonds;
+    bonds.commit(&command, at).await.unwrap();
+
+    let (status, body) = server
+        .call("trader-a", put, "extend", Some(1), lasting(120))
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    let (status, body) = server
+        .call("trader-a", put, "end", Some(1), lasting(1))
+        .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
 }

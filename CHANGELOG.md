@@ -459,6 +459,7 @@ the changes that matter when you upgrade.
 - **Breaking: `desk_level_source` needs `override_set`** (`CONVEX_OVERRIDE_SET`), a stored
   market data set with purpose `live` or `desk_close`.
 - **Breaking: an access policy cannot grant one identity both `trader` and `controller`.**
+- **`CONVEX_CONFIGURATION_ID` is read.** It was refused as an unknown variable.
 - **`convex-feed-sim` leaves the desk's marks alone.** Its feed file drops `level_source` and
   `levels`.
 - **A large document of up to 65,536 distinct identities passes its access scope**, so a

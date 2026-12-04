@@ -580,6 +580,18 @@ impl ObservableKind {
         }
     }
 
+    /// Whether a parallel shift moves its value: a curve's zero rate or zero spread.
+    #[must_use]
+    pub fn takes_parallel_shift(&self) -> bool {
+        matches!(
+            self,
+            Self::CurveValue {
+                measure: CurveValueMeasure::ZeroRate | CurveValueMeasure::ZeroSpread,
+                ..
+            }
+        )
+    }
+
     /// The sides this kind's values may be supplied on: a curve value or a fixing is a mid.
     fn sides(&self) -> &'static [SuppliedSides] {
         use SuppliedSides as S;

@@ -193,6 +193,16 @@ fn a_policy_governs_overrides_and_leaves_control_sets_to_controllers() {
         refused(policy(overrides, marks, Role::Controller).validate()),
         "the desk's marks are proposed by traders"
     );
+    // One subject would commit what another role was to approve.
+    let live = ApprovalScope::Purpose(SetPurpose::Live);
+    let mut unapproved = policy(overrides, live, Role::Trader);
+    unapproved.rule.approver_role = Role::Controller;
+    unapproved.validate().unwrap();
+    unapproved.rule.needs_second_subject = false;
+    assert_eq!(
+        refused(unapproved.validate()),
+        "a change one subject commits is proposed and approved by one role"
+    );
     let mut endless = policy(overrides, ApprovalScope::DeskMarks, Role::Trader);
     endless.rule.max_open_seconds = Some(MAX_PROPOSAL_OPEN_SECONDS + 1);
     assert_eq!(
@@ -210,7 +220,7 @@ fn a_proposal_ends_exactly_when_it_is_closed() {
         proposed_by: PROPOSER.into(),
         closed: None,
         effective: level.effective,
-        provenance: level.provenance,
+        provenance: level.provenance.clone(),
     };
     let reason = "a proposal ends exactly when it is closed";
     assert_eq!(refused(proposal.validate()), reason);
@@ -220,9 +230,15 @@ fn a_proposal_ends_exactly_when_it_is_closed() {
         by: PROPOSER.into(),
     });
     assert_eq!(refused(proposal.validate()), reason);
-    // A proposal changes only what approval policies govern, never another proposal.
     proposal.effective.until = Some(at("2026-12-01T10:00:00Z"));
     proposal.validate().unwrap();
+    // Its change is checked whole, as it would be on its own.
+    let mut unexplained = level;
+    unexplained.provenance.evidence_reference = String::new();
+    let mut invalid = proposal.clone();
+    *invalid.change = MasterDefinition::MarketOverride(Box::new(unexplained));
+    assert!(invalid.validate().is_err());
+    // A proposal changes only what approval policies govern, never another proposal.
     *proposal.change = MasterDefinition::Proposal(Box::new(proposal.clone()));
     assert_eq!(
         refused(proposal.validate()),

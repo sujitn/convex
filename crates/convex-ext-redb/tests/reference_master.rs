@@ -275,3 +275,9 @@ async fn market_overrides_expire_and_prune() {
     let (_dir, repo) = repository();
     conformance::market_overrides_expire_and_prune(repo).await;
 }
+
+#[tokio::test]
+async fn only_a_curve_of_zero_rates_is_shifted() {
+    let (_dir, repo) = repository();
+    conformance::only_a_curve_of_zero_rates_is_shifted(repo).await;
+}
