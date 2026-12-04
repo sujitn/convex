@@ -50,7 +50,7 @@ each [book close](../crates/convex-server/README.md#desk-closes-and-pl-since-the
 3. names the frozen version in `market_data_set`.
 
 A close refused before step 2 freezes nothing. One that fails after it leaves the frozen version
-stored, and no close pins it.
+stored, and does not pin it.
 
 A close freezes the set whichever role its approval policy names. A close taken after the
 date's set was signed off freezes a new version, which needs its own sign-off.
