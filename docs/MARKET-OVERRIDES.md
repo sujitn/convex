@@ -1,0 +1,177 @@
+# Market overrides and approval
+
+An override is a value a person sets in place of an observed one. It belongs to one market
+data set, replaces one target, and stops applying at its expiry. A desk's mark of a bond's
+level is an override too, so marks survive a restart.
+
+Some changes need a second person. An approval policy says which, who proposes and who
+approves.
+
+This is the third phase of market data management, after
+[market data keys](MARKET-DATA-KEYS.md) and [curve definitions](CURVE-DEFINITIONS.md). The
+[audit and plan](internal/MARKET-DATA-MANAGEMENT-AUDIT.md) lists the later phases.
+
+## Market data sets
+
+A `market_data_set` master record names a set, says what it is for, and says when its
+business day ends. It holds no market value.
+
+```json
+{"set_id": "DESK-CLOSE", "purpose": "desk_close", "cutoff_utc_seconds": 75600,
+ "effective": {"from": "2026-01-01T00:00:00Z", "until": null},
+ "provenance": {"source": "desk", "evidence_reference": "sets"}}
+```
+
+| Purpose | For | Who overrides it |
+|---|---|---|
+| `live` | Intraday pricing | Traders |
+| `desk_close` | The desk's marks at the end of its day | Traders |
+| `control` | Independently verified prices | Controllers only |
+| `scenario` | Named for configuration | No one: it takes no override |
+
+A set's purpose never changes. One identity never holds both the `trader` and `controller`
+roles: an access policy granting both is refused.
+
+## What an override replaces
+
+| Target | Replaces | Value's unit |
+|---|---|---|
+| `bond_level { instrument_id }` | One bond's level | `price_per100`, `yield_decimal` or `spread_basis_points` |
+| `observation { market_data_key }` | Every side of one observable | The observable's |
+| `curve_node { curve_id, label }` | One node of one curve | The node's observable's |
+| `curve_shift { curve_id }` | Every value of one curve, in parallel | `spread_basis_points` |
+
+A set holds one override of each target, so two never conflict. A later version replaces
+the earlier one.
+
+### Bonds in the Live runtime
+
+A server's [`override_set`](../crates/convex-server/README.md) names the set its Live runtime
+reads. A `bond_level` override in that set stands in for the bond's quote:
+
+- It must be in the unit the bond's pricing rule quotes, and within its method's range. A
+  price for a bond quoted by its spread is refused. A `control` set takes any unit.
+- It is current until it expires, however long ago it was set. The quote's age limit does
+  not apply to it.
+- At expiry the bond goes back to its source's latest quote. With none, its result says the
+  quote is missing.
+- Each result's snapshot names the override's set, version and expiry.
+
+A write reaches the runtime at once. The runtime reads no override on a tick. If a read
+fails, the runtime stops, as it does when a curve read fails.
+
+### Curves
+
+`build_curve_instances` takes the overrides a build applies:
+
+- An override of a node wins over one of its key.
+- A node's declared spread is still added.
+- A shift moves only a curve supplied as zero rates or zero spreads. A shift of any other
+  curve is refused when it is set. A curve redefined while a shift is in force is refused as
+  `Unsupported` until the shift ends.
+- The curve's `input_versions` name each override applied, as `market_override`.
+
+The Live runtime prices from stored curves, so these apply only to curves built from
+definitions.
+
+## Desk marks
+
+`POST /api/v1/market/levels` saves each mark as a `bond_level` override in `override_set`,
+until the set's next weekday cutoff. See the server's
+[desk levels](../crates/convex-server/README.md#desk-levels).
+
+## Setting an override
+
+```text
+PUT /api/v1/market/overrides
+Idempotency-Key: ust10-stale-1
+If-Match: 3
+```
+
+```json
+{"set_id": "DESK-CLOSE",
+ "target": {"kind": "bond_level", "instrument_id": "BOND-001"},
+ "value": {"value": "125", "unit": "spread_basis_points"},
+ "reason": "stale_source", "note": "no update since 14:00",
+ "expires_at": "2026-12-04T21:00:00Z"}
+```
+
+`If-Match` names the version being replaced, and is absent for a target's first override.
+`reason` is `stale_source`, `source_error`, `unquoted` or `price_verification`.
+
+| Reply | Meaning |
+|---|---|
+| 201, 200 | Committed, as its first or a later version |
+| 202 | Proposed: it applies once approved |
+
+- **Approve:** `POST /api/v1/market/overrides/approve`, with `{"set_id", "target"}` and the
+  proposal's version in `If-Match`.
+- **Withdraw a proposal:** `POST /api/v1/market/overrides/withdraw`, the same way.
+- **End an override early:** `PUT` it again with an earlier `expires_at`. With the same value,
+  this is allowed even if its target or its bond's pricing rule has changed since.
+- **Read:** `GET /api/v1/market/overrides?set_id=DESK-CLOSE` lists the overrides in force and
+  the open proposals.
+
+## Approval policies
+
+With no policy in force, each kind of change takes its default:
+
+| Change | Proposes | Approves | Second person |
+|---|---|---|---|
+| A desk mark | trader | — | No |
+| An override of a `live` or `desk_close` set | trader | trader | Yes |
+| An override of a `control` set | controller | controller | Yes |
+| An approval policy | operator | operator | Yes |
+
+Except for desk marks, the approver must be a person. A service may propose.
+
+`PUT /api/v1/approval-policies` proposes another rule for one scope, and a second operator
+approves it through `POST /api/v1/approval-policies/approve`. This one makes desk marks wait
+for a second trader, who has an hour:
+
+```json
+{"governs": {"governed_kind": "market_override", "scope": "desk_marks"},
+ "rule": {"proposer_role": "trader", "approver_role": "trader",
+          "needs_second_subject": true, "approver_identity": "human",
+          "max_open_seconds": 3600}}
+```
+
+`scope` is `desk_marks` or `{"purpose": "live"}`, with any set purpose. Traders propose desk
+marks, controllers propose and approve a control set's changes, and either role may do the
+rest. Where `needs_second_subject` is false, both roles are the same. An approval is judged
+by the rule in force when it is made.
+
+A book's limits keep their own routes and records, under the same kind of rule.
+
+## Refusals
+
+| Code | Status | Why |
+|---|---|---|
+| `SELF_APPROVAL` | 403 | The approver proposed the change |
+| `APPROVER_NOT_HUMAN` | 403 | The policy needs a person |
+| `APPROVAL_ROLE` | 403 | The policy names another role |
+| `APPROVAL_ROUTE_REQUIRED` | 403 | A generic reference write named an override, a policy or a proposal |
+| `VERSION_CONFLICT` | 409 | `If-Match` is not the current version |
+| `PROPOSAL_CLOSED` | 409 | Already approved or withdrawn |
+| `PROPOSAL_EXPIRED` | 409 | Open longer than its policy allows |
+| `PROPOSAL_OUTDATED` | 409 | What it replaces has changed since |
+| `OVERRIDE_EXPIRED` | 409 | The override would already have expired |
+| `SET_OVERRIDES_EXCEEDED` | 409 | The set holds its most overrides |
+
+Under `local_development` requests carry no identity, so every change commits at once.
+
+## Bounds
+
+| Bound | Value |
+|---|---|
+| An override's life | 30 days |
+| A proposal's life, where its policy sets one | 30 days |
+| Overrides in force in a set, desk marks aside | 4,096 |
+| Overrides one curve reads | 253 |
+| A note | 1,024 bytes |
+| Superseded desk marks kept | 1 day |
+| Superseded versions of other overrides kept | 7 days |
+| Retries under one idempotency key | 1 day, or 10 minutes to approve or withdraw a desk mark |
+
+The current version of every override is kept, expired or not. After its limit, a retry may
+be taken as a new request.

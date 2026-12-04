@@ -881,7 +881,9 @@ pub(super) fn expiry(
         }
     }
     for quote in inputs.quotes() {
-        if let Some(image) = &quote.image {
+        if let Some(applied) = &quote.market_override {
+            deadlines.push(applied.expires_at);
+        } else if let Some(image) = &quote.image {
             for field in &quote.requirement.fields {
                 if let Some(value) = image.fields.get(field) {
                     let epoch = value

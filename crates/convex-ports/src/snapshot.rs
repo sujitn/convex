@@ -19,6 +19,7 @@ use crate::level_pricing::{
     BenchmarkSecurity, PricingMethod, ResolvedBenchmarkSet, ResolvedPricingRule,
     MAX_SNAPSHOT_BENCHMARK_SETS, NOT_AN_OAS_CALLABLE,
 };
+use crate::market_override::AppliedOverride;
 use crate::quote_event::{
     DataState, QuoteEvent, QuoteEventKind, QuoteField, QuoteKey, QuoteQuality, QuoteSnapshot,
 };
@@ -332,6 +333,9 @@ pub struct SnapshotQuote {
     pub delivery_watermark: Option<QuoteEvent>,
     /// Retained field observations, original ages and accepted-data watermark.
     pub image: Option<QuoteSnapshot>,
+    /// The override the image came from, in place of the source's own quote.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub market_override: Option<AppliedOverride>,
 }
 
 /// One selected quote of a snapshot: a shared, immutable entry. A Live process
@@ -2061,6 +2065,14 @@ fn check_quote(quote: &SnapshotQuote) -> Result<(), TraitError> {
     if let Some(delivery) = &quote.delivery_watermark {
         selected(delivery)?;
     }
+    if quote.market_override.is_some()
+        && quote
+            .image
+            .as_ref()
+            .is_none_or(|image| image.state != DataState::Manual)
+    {
+        return Err(TraitError::InvalidInput("an override is a manual quote"));
+    }
     if let Some(image) = &quote.image {
         selected(&image.watermark)?;
         if !matches!(
@@ -2161,7 +2173,8 @@ fn derive_quality(
     let mut add = |dependency: String, reason| issues.push(SnapshotIssue { dependency, reason });
     // A quote of the level a bond's rule quotes it by is the desk's or a feed's level: a
     // manual one is the desk's mark, and only its age is judged, not its skew. A bond's
-    // benchmark quotes are judged as quotes of their own.
+    // benchmark quotes are judged as quotes of their own. An override is the declared value
+    // until it expires, so neither its age nor its skew is judged.
     let is_level = |quote: &SharedQuote| {
         let method = match inputs.own_level {
             OwnLevel::Rule(method) => method,
@@ -2215,7 +2228,7 @@ fn derive_quality(
             DataState::Invalid => Some(K::Invalid),
             DataState::Stale => Some(K::Stale),
             DataState::Delayed => Some(K::Delayed),
-            DataState::Manual if is_own_level => None,
+            DataState::Manual if is_own_level || quote.market_override.is_some() => None,
             DataState::Indicative | DataState::Manual => Some(K::Indicative),
             DataState::Unauthorized => Some(K::Unauthorized),
             DataState::Incomplete => Some(K::MissingField),
@@ -2230,27 +2243,35 @@ fn derive_quality(
                     add(format!("{id}:{field:?}"), K::MissingField);
                 }
                 Some(value) => {
-                    if !is_own_level {
+                    if !is_own_level && quote.market_override.is_none() {
                         source_times.push(value.source_time_ms);
                     }
                     let max_age_ms = quote.requirement.max_age_ms;
                     let ahead = before(now_ms, value.receive_time_ms, &mut until)
                         | before(now_ms, value.source_time_ms, &mut until);
-                    let aged = aged(
-                        now_ms,
-                        now_sub_ms,
-                        value.source_time_ms,
-                        0,
-                        max_age_ms,
-                        &mut until,
-                    ) | aged(
-                        now_ms,
-                        now_sub_ms,
-                        value.receive_time_ms,
-                        0,
-                        max_age_ms,
-                        &mut until,
-                    );
+                    let aged = match &quote.market_override {
+                        Some(applied) => {
+                            let expiry_ms = applied.expires_at.datetime().timestamp_millis();
+                            !before(now_ms, expiry_ms, &mut until)
+                        }
+                        None => {
+                            aged(
+                                now_ms,
+                                now_sub_ms,
+                                value.source_time_ms,
+                                0,
+                                max_age_ms,
+                                &mut until,
+                            ) | aged(
+                                now_ms,
+                                now_sub_ms,
+                                value.receive_time_ms,
+                                0,
+                                max_age_ms,
+                                &mut until,
+                            )
+                        }
+                    };
                     if ahead || aged {
                         add(format!("{id}:{field:?}"), K::Stale);
                     }

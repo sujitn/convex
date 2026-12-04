@@ -13,7 +13,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use convex_core::contracts::*;
 use convex_ports::{
     configuration::*,
-    level_pricing::{ResolvedBenchmarkSet, MAX_SNAPSHOT_BENCHMARK_SETS},
+    level_pricing::{LevelCurve, ResolvedBenchmarkSet, MAX_SNAPSHOT_BENCHMARK_SETS},
     quote_event::{QuoteField, QuoteKey},
     reference_master::{BookId, MasterDefinition, MasterKey, ReferenceLookup},
     reference_repository::{ReferenceError, ReferenceRepository},
@@ -207,6 +207,12 @@ pub async fn assemble_from_repository(
             .pricing_rule_for_valuation(&key, lookup)
             .await
             .map_err(reference_error)?;
+        let level_curve = rule.as_ref().and_then(|rule| rule.method.level_curve());
+        if level_curve == Some(LevelCurve::Swap) && pricing.analytics_curves.swap_curve.is_none() {
+            return Err(ConfigurationError::Invalid(
+                "a bond quoted by an asset swap spread needs the configuration's swap curve",
+            ));
+        }
         if let Some(id) = rule
             .as_ref()
             .and_then(|rule| rule.benchmark_set_id.as_ref())

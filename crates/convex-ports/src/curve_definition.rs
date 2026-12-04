@@ -469,17 +469,35 @@ fn invalid(reason: &'static str) -> ReferenceError {
 
 /// Master resources as a commit leaves them: the version it writes, else the current one
 /// known by the commit's time. Each is read once.
-struct AtCommit<'c, F> {
+pub(crate) struct AtCommit<'c, F> {
     recorded_at: UtcTimestamp,
     current: F,
     read: BTreeMap<MasterKey, Option<Cow<'c, MasterDefinition>>>,
 }
 
-impl<F> AtCommit<'_, F>
+impl<'c, F> AtCommit<'c, F>
 where
     F: FnMut(&MasterKey) -> Result<Option<MasterRecord>, ReferenceError>,
 {
-    fn get(&mut self, key: MasterKey) -> Result<Option<&MasterDefinition>, ReferenceError> {
+    pub(crate) fn new(commit: &'c ReferenceCommit, current: F) -> Self {
+        Self {
+            recorded_at: commit.recorded_at,
+            current,
+            read: commit
+                .master_records
+                .iter()
+                .map(|record| {
+                    let definition = &record.definition;
+                    (definition.key(), Some(Cow::Borrowed(definition)))
+                })
+                .collect(),
+        }
+    }
+
+    pub(crate) fn get(
+        &mut self,
+        key: MasterKey,
+    ) -> Result<Option<&MasterDefinition>, ReferenceError> {
         if !self.read.contains_key(&key) {
             let stored = (self.current)(&key)?
                 .filter(|record| record.recorded_at <= self.recorded_at)
@@ -489,9 +507,30 @@ where
         Ok(self.read[&key].as_deref())
     }
 
-    fn curve(&mut self, id: &CurveId) -> Result<Option<&CurveDefinition>, ReferenceError> {
+    /// The stored record of `key`, which a commit writing `key` replaces.
+    pub(crate) fn replaced(
+        &mut self,
+        key: &MasterKey,
+    ) -> Result<Option<MasterRecord>, ReferenceError> {
+        (self.current)(key)
+    }
+
+    pub(crate) fn curve(
+        &mut self,
+        id: &CurveId,
+    ) -> Result<Option<&CurveDefinition>, ReferenceError> {
         Ok(match self.get(MasterKey::CurveDefinition(id.clone()))? {
             Some(MasterDefinition::CurveDefinition(curve)) => Some(curve),
+            _ => None,
+        })
+    }
+
+    pub(crate) fn observable(
+        &mut self,
+        key: &MarketDataKey,
+    ) -> Result<Option<&ObservableDefinition>, ReferenceError> {
+        Ok(match self.get(MasterKey::Observable(key.clone()))? {
+            Some(MasterDefinition::Observable(observable)) => Some(observable),
             _ => None,
         })
     }
@@ -516,26 +555,14 @@ pub(crate) fn validate_curve_links(
     }) {
         return Ok(());
     }
-    let mut resources = AtCommit {
-        recorded_at: commit.recorded_at,
-        current,
-        read: commit
-            .master_records
-            .iter()
-            .map(|record| {
-                let definition = &record.definition;
-                (definition.key(), Some(Cow::Borrowed(definition)))
-            })
-            .collect(),
-    };
+    let mut resources = AtCommit::new(commit, current);
     for record in &commit.master_records {
         match &record.definition {
             MasterDefinition::CurveDefinition(definition) => {
                 for node in &definition.nodes {
-                    let key = MasterKey::Observable(node.market_data_key.clone());
-                    let Some(MasterDefinition::Observable(observable)) = resources.get(key)? else {
-                        return Err(invalid("a node's key has an observable definition"));
-                    };
+                    let observable = resources
+                        .observable(&node.market_data_key)?
+                        .ok_or(invalid("a node's key has an observable definition"))?;
                     definition.check_node(node, observable)?;
                     let indices: Vec<_> = match &observable.kind {
                         ObservableKind::CrossCurrencyBasis { .. } => vec![],

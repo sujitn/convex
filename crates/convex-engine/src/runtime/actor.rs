@@ -1,5 +1,7 @@
 //! Single writer for accepted events, exact dependency recovery, result/outbox state and input health.
 use super::*;
+use crate::market_overrides::LevelOverrideReader;
+use convex_core::contracts::InstrumentId;
 /// Revisions and generations reserved per durable Live write.
 const LIVE_RESERVATION: u64 = 1 << 20;
 /// Live quotes one tick admits: the capacity of the server's HTTP ingress queue.
@@ -64,6 +66,8 @@ pub(super) struct Actor {
     /// A Live plan that pins no curve data reads its curves here at each snapshot's
     /// cutoff: the store request-time pricing reads.
     stored_curves: Option<Arc<dyn convex_ports::storage::CurveStore>>,
+    /// The bond levels a market data set overrides; the input loop follows them.
+    overrides: Option<LevelOverrideReader>,
 }
 impl Actor {
     pub(super) async fn restore(
@@ -228,6 +232,14 @@ impl Actor {
             services.fixings.clone(),
             services.snapshots.clone(),
         );
+        let overrides = engine.override_set.clone().map(|set_id| {
+            LevelOverrideReader::new(
+                engine.storage.bonds.clone(),
+                set_id,
+                &services.plan.assembly.quotes,
+                engine.subscribe_reference_commits(),
+            )
+        });
         let live_source = match &services.input {
             RuntimeInput::Live(source) => Some(source.clone()),
             _ => None,
@@ -276,6 +288,7 @@ impl Actor {
             baseline: None,
             summary: None,
             stored_curves,
+            overrides,
         };
         // Reopen replay from the beginning, verify its accepted prefix, and only then continue.
         if let RuntimeInput::Replay(source) = &mut actor.services.input {
@@ -331,6 +344,10 @@ impl Actor {
                 .map(|p| convex_core::ids::InstrumentId::from(p.instrument_id.clone()))
                 .collect();
             actor.live = Some(bounded(source.subscribe(&ids)).await?);
+        }
+        if let Some(overrides) = actor.overrides.take() {
+            actor.apply_overrides(&overrides, overrides.bonds()).await?;
+            actor.overrides = Some(overrides);
         }
         actor.refresh_health();
         Ok(actor)
@@ -793,11 +810,38 @@ impl Actor {
             .as_ref()
             .and_then(|capture| capture.applied_overrides.iter().map(|o| o.expires_at).min())
             .map(at);
-        self.data_deadline = data.into_iter().chain(overrides).min();
+        let levels = self
+            .live_state
+            .as_ref()
+            .and_then(|live| live.quotes.next_override_expiry())
+            .map(at);
+        self.data_deadline = data.into_iter().chain(overrides).chain(levels).min();
+    }
+    /// Put the overrides in force for `bonds` in place of their quotes, and value them.
+    async fn apply_overrides(
+        &mut self,
+        overrides: &LevelOverrideReader,
+        bonds: Vec<InstrumentId>,
+    ) -> Result<(), RuntimeError> {
+        let now = wall_clock()?;
+        let read = tokio::time::timeout(IO_BUDGET, overrides.read(bonds, now))
+            .await
+            .map_err(|_| RuntimeError::Deadline)?
+            .map_err(|_| RuntimeError::Storage)?;
+        let Some(live) = self.live_state.as_mut() else {
+            return Err(RuntimeError::State("overrides apply only in Live"));
+        };
+        // A snapshot holds nothing recorded after it, even when the clock steps back.
+        let recorded = read.iter().filter_map(|(_, level)| level.as_ref());
+        let at = recorded.fold(now, |at, level| at.max(level.recorded_at));
+        live.quotes.set_overrides(read);
+        self.revalue(at).await
     }
     async fn expire_data(&mut self) -> Result<(), RuntimeError> {
-        let now =
-            UtcTimestamp::from_datetime(chrono::Utc::now()).map_err(|_| RuntimeError::Source)?;
+        self.revalue(wall_clock()?).await
+    }
+    /// Value again at `now`, with no new quote.
+    async fn revalue(&mut self, now: UtcTimestamp) -> Result<(), RuntimeError> {
         let mut next = self.checkpoint.clone();
         next.as_of = next.as_of.max(now);
         next.known_at = next.known_at.max(now);
@@ -1012,6 +1056,7 @@ impl Actor {
         stop: &mut watch::Receiver<bool>,
     ) -> Result<(), RuntimeError> {
         let mut source_finished = false;
+        let mut overrides = self.overrides.take();
         loop {
             let deadline = self
                 .data_deadline
@@ -1028,6 +1073,9 @@ impl Actor {
                 }
                 command = rx.recv() => match command { Some(command) => self.process_command(command).await?, None => { self.flush_outbox().await?; return Ok(()); } },
                 _ = tokio::time::sleep_until(deadline), if self.data_deadline.is_some() => { self.expire_data().await?; }
+                bonds = changed_overrides(&mut overrides) => {
+                    if let Some(overrides) = &overrides { self.apply_overrides(overrides, bonds).await?; }
+                }
                 event = self.next_event(), if !source_finished => {
                     match event {
                         Ok(event) => {
@@ -1219,6 +1267,16 @@ impl Actor {
                 .as_ref()
                 .map(|a| a.revision),
         })
+    }
+}
+fn wall_clock() -> Result<UtcTimestamp, RuntimeError> {
+    UtcTimestamp::from_datetime(chrono::Utc::now()).map_err(|_| RuntimeError::Source)
+}
+/// The bonds whose overrides changed next; never, when none are followed.
+async fn changed_overrides(overrides: &mut Option<LevelOverrideReader>) -> Vec<InstrumentId> {
+    match overrides {
+        Some(overrides) => overrides.changed().await,
+        None => std::future::pending().await,
     }
 }
 /// Read the curves of a plan that pins none from `store` at `request`'s cutoff.

@@ -89,6 +89,7 @@ impl WorkoutQuote {
                 Ok(Self::YieldToWorst(level))
             }
             PricingMethod::ZSpread {}
+            | PricingMethod::AssetSwapPar {}
             | PricingMethod::BenchmarkSpread { .. }
             | PricingMethod::DiscountMargin {}
             | PricingMethod::Oas {} => Err(LevelError::Refused(format!(

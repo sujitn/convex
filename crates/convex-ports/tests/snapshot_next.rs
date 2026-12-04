@@ -80,6 +80,7 @@ fn entry(
             max_age_ms,
             quoted_by: None,
         },
+        market_override: None,
         delivery_watermark: Some(event.clone()),
         image: Some(QuoteSnapshot {
             watermark: event,

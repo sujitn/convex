@@ -38,11 +38,16 @@ use convex_ports::curve_definition::{
 use convex_ports::market_data_keys::{
     MarketDataKey, ObservableDefinition, ObservableSchedule, ObservationSide,
 };
+use convex_ports::market_override::{MarketOverride, OverrideTarget};
 use convex_ports::quote_event::QuoteUnit;
 use convex_ports::reference_master::{MasterDefinition, MasterKey, ReferencePin};
 use convex_ports::reference_repository::{ReferenceCommand, ReferenceError, ReferenceRepository};
 use convex_ports::snapshot::SnapshotCurveRecipe;
 use convex_ports::TraitError;
+
+/// Overrides one curve reads: its record names 256 inputs, of which its definition, its group
+/// and its market data set are three.
+pub const MAX_INSTANCE_OVERRIDES: usize = 253;
 
 /// Why no instance was built. Nothing partial is returned.
 #[derive(Debug, thiserror::Error)]
@@ -144,6 +149,15 @@ pub struct ResolvedObservations {
     pub values: BTreeMap<MarketDataKey, ResolvedObservation>,
 }
 
+/// One market override version.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OverrideVersion {
+    /// Its reference master version.
+    pub version: Version,
+    /// The override.
+    pub definition: MarketOverride,
+}
+
 /// One curve definition version.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DefinitionVersion {
@@ -182,6 +196,9 @@ pub struct InstanceRequest<'a> {
     pub observables: &'a BTreeMap<MarketDataKey, ObservableDefinition>,
     /// The values read.
     pub observations: &'a ResolvedObservations,
+    /// One market data set's overrides of them, by target. One that is not in force at
+    /// `as_of` does not apply.
+    pub overrides: &'a BTreeMap<OverrideTarget, OverrideVersion>,
     /// Each resource a definition or observable pins, at its pinned version: rates
     /// conventions, rate indices and calendars.
     pub references: &'a BTreeMap<(MasterKey, Version), MasterDefinition>,
@@ -195,6 +212,38 @@ pub struct InstanceRequest<'a> {
 }
 
 impl<'a> InstanceRequest<'a> {
+    /// The override of `target` in force at the build's instant.
+    fn override_of(&self, target: &OverrideTarget) -> Option<&'a OverrideVersion> {
+        self.overrides
+            .get(target)
+            .filter(|held| held.definition.effective.contains(self.as_of))
+    }
+
+    /// The override `node` of `curve` reads in place of its key's value: its own, or its
+    /// key's.
+    fn node_override(
+        &self,
+        curve: &CurveDefinition,
+        node: &NodeDefinition,
+    ) -> Option<&'a OverrideVersion> {
+        self.override_of(&OverrideTarget::CurveNode {
+            curve_id: curve.curve_id.clone(),
+            label: node.label.clone(),
+        })
+        .or_else(|| {
+            self.override_of(&OverrideTarget::Observation {
+                market_data_key: node.market_data_key.clone(),
+            })
+        })
+    }
+
+    /// The shift of `curve`'s zero rates.
+    fn shift(&self, curve: &CurveDefinition) -> Option<&'a OverrideVersion> {
+        self.override_of(&OverrideTarget::CurveShift {
+            curve_id: curve.curve_id.clone(),
+        })
+    }
+
     /// The resource `pin` names, of kind `key`.
     pub(crate) fn resource(
         &self,
@@ -509,12 +558,78 @@ struct ResolvedNode<'a> {
     revision: Version,
 }
 
+/// The value one node reads, before its declared spread.
+struct NodeValue {
+    value: ExactDecimal,
+    unit: QuoteUnit,
+    source_time: UtcTimestamp,
+    quality: DataQuality,
+    revision: Version,
+}
+
+impl NodeValue {
+    fn of_observation(read: &ResolvedObservation, side: ObservationSide) -> Option<Self> {
+        Some(Self {
+            value: read.side(side)?,
+            unit: read.unit,
+            source_time: read.source_time,
+            quality: read.quality,
+            revision: read.revision,
+        })
+    }
+
+    /// An approved value, observed when it took effect.
+    fn of_override(held: &OverrideVersion) -> Self {
+        Self {
+            value: ExactDecimal::new(held.definition.value.value),
+            unit: held.definition.value.unit,
+            source_time: held.definition.effective.from,
+            quality: DataQuality::Valid,
+            revision: held.version,
+        }
+    }
+}
+
+/// A shift moves the zero rates or spreads a curve is supplied, and nothing is approximated
+/// for one that is supplied something else.
+fn unshifted() -> CurveInstanceError {
+    CurveInstanceError::Unsupported {
+        kind: "curve shift",
+        reason: "only a curve supplied as zero rates or zero spreads is shifted",
+    }
+}
+
+/// A shift's basis points in the unit of `observable`, one of the shifted curve's values.
+fn shift_in_unit(
+    shift: &OverrideVersion,
+    observable: &ObservableDefinition,
+) -> Result<ExactDecimal, CurveInstanceError> {
+    let decimal_places = match observable.unit {
+        QuoteUnit::DecimalRate => 4,
+        QuoteUnit::PercentRate => 2,
+        QuoteUnit::SpreadBasisPoints => 0,
+        _ => return Err(unshifted()),
+    };
+    if !observable.kind.takes_parallel_shift() {
+        return Err(unshifted());
+    }
+    let mut shift = shift.definition.value.value;
+    shift
+        .set_scale(shift.scale() + decimal_places)
+        .map_err(|_| CurveInstanceError::Invalid("a shift has too many decimal places"))?;
+    Ok(ExactDecimal::new(shift))
+}
+
 /// Each node's value, and its pillar where its rule alone places it, without the optional
 /// nodes that have no value.
 fn resolve_nodes<'a>(
     definition: &'a CurveDefinition,
     request: InstanceRequest<'a>,
 ) -> Result<Vec<ResolvedNode<'a>>, CurveInstanceError> {
+    let shift = request.shift(definition);
+    if shift.is_some() && definition.nodes.is_empty() {
+        return Err(unshifted());
+    }
     let mut nodes = Vec::with_capacity(definition.nodes.len());
     for node in &definition.nodes {
         let observable =
@@ -524,12 +639,15 @@ fn resolve_nodes<'a>(
                 .ok_or(CurveInstanceError::Invalid(
                     "every key a node reads has its definition",
                 ))?;
-        let supplied = request
-            .observations
-            .values
-            .get(&node.market_data_key)
-            .and_then(|value| Some((value, value.side(node.side)?)));
-        let Some((value, side)) = supplied else {
+        let supplied = match request.node_override(definition, node) {
+            Some(held) => Some(NodeValue::of_override(held)),
+            None => request
+                .observations
+                .values
+                .get(&node.market_data_key)
+                .and_then(|value| NodeValue::of_observation(value, node.side)),
+        };
+        let Some(value) = supplied else {
             if node.required {
                 return Err(CurveInstanceError::Missing {
                     curve: definition.curve_id.clone(),
@@ -554,16 +672,20 @@ fn resolve_nodes<'a>(
                 "an invalid value builds no curve",
             ));
         }
-        let side = match node.declared_spread {
-            Some(spread) => side
+        let shift = match shift {
+            Some(held) => Some(shift_in_unit(held, observable)?),
+            None => None,
+        };
+        let mut adjusted = value.value;
+        for added in node.declared_spread.into_iter().chain(shift) {
+            adjusted = adjusted
                 .decimal()
-                .checked_add(spread.decimal())
+                .checked_add(added.decimal())
                 .map(ExactDecimal::new)
                 .ok_or(CurveInstanceError::Invalid(
-                    "a declared spread overflows its value",
-                ))?,
-            None => side,
-        };
+                    "a declared spread or a shift overflows its value",
+                ))?;
+        }
         let unit = library_unit(observable.unit)
             .ok_or_else(|| calibrated::unsupported_kind(&observable.kind))?;
         let pillar = match (&node.date_rule, &observable.schedule) {
@@ -579,7 +701,7 @@ fn resolve_nodes<'a>(
             observable,
             pillar,
             quote: MarketQuote {
-                value: binary64(side)?,
+                value: binary64(adjusted)?,
                 unit,
             },
             source_time: value.source_time,
@@ -782,6 +904,26 @@ fn input_versions(
                 String::from(*business_date)
             ))?,
             version: *version,
+        });
+    }
+    let definition = &definition.definition;
+    let applied: BTreeMap<String, Version> = definition
+        .nodes
+        .iter()
+        .filter_map(|node| request.node_override(definition, node))
+        .chain(request.shift(definition))
+        .map(|held| (held.definition.override_key().input_id(), held.version))
+        .collect();
+    if applied.len() > MAX_INSTANCE_OVERRIDES {
+        return Err(CurveInstanceError::Invalid(
+            "a curve reads at most 253 overrides",
+        ));
+    }
+    for (override_id, version) in applied {
+        inputs.push(InputVersion {
+            kind: id("market_override")?,
+            id: id(&override_id)?,
+            version,
         });
     }
     Ok(inputs)

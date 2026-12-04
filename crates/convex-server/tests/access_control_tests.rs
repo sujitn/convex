@@ -1008,6 +1008,10 @@ async fn policy_replacement_has_one_winner_and_file_errors_do_not_retain_authori
         .resources
         .insert(ResourceKind::Book, vec!["*".into(), "BOOK-A".into()]);
     assert_eq!(bad.validate(), Err(AccessError::InvalidPolicy));
+    // Price verification is independent of the desk, so no identity is in both.
+    let mut bad = policy();
+    bad.grants[0].roles = vec![Role::Trader, Role::Controller];
+    assert_eq!(bad.validate(), Err(AccessError::InvalidPolicy));
     // One session's topics cover every instrument a runtime values, every book the limit
     // monitor watches and as many books' requests for quote, and that is both the default
     // and the most a grant may set.

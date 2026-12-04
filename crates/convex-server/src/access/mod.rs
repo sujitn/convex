@@ -127,6 +127,21 @@ pub(crate) fn recorded_subject(ctx: &Option<axum::Extension<AccessContext>>) -> 
         .and_then(|axum::Extension(ctx)| ctx.subject_fingerprint())
         .map_or_else(|| "local-development".to_owned(), |f| format!("access:{f}"))
 }
+/// What an access policy says a caller is, as an approval rule reads it.
+#[derive(Debug, Clone)]
+pub(crate) struct Grantee {
+    pub(crate) kind: IdentityKind,
+    pub(crate) roles: Vec<Role>,
+}
+impl Grantee {
+    /// Requests carry no identity there, so the caller is a person with every role.
+    pub(crate) fn local_development() -> Self {
+        Self {
+            kind: IdentityKind::Human,
+            roles: Role::ALL.to_vec(),
+        }
+    }
+}
 struct SubjectUsage {
     window: Instant,
     count: u32,
@@ -459,6 +474,25 @@ impl AccessControl {
             .check(identity, now, action, data, resources);
         tracing::debug!(target: "convex_server::access_audit", policy_version = policy.version, subject = ?ctx.subject_fingerprint(), action = ?action, allowed = result.is_ok(), "Authorization decision");
         result
+    }
+    /// The identity kind and roles the current policy grants the caller, who has already
+    /// been authorized for the request.
+    pub(crate) fn grantee(&self, ctx: &AccessContext) -> Result<Grantee, AccessError> {
+        if self.local && ctx.local {
+            return Ok(Grantee::local_development());
+        }
+        let identity = ctx.identity.as_ref().ok_or(AccessError::Unauthenticated)?;
+        let state = self.policy.read().map_err(|_| AccessError::Unavailable)?;
+        let policy = state.document.as_ref().ok_or(AccessError::Unavailable)?;
+        policy
+            .grants
+            .iter()
+            .find(|grant| grant.subject == identity.subject)
+            .map(|grant| Grantee {
+                kind: grant.kind,
+                roles: grant.roles.clone(),
+            })
+            .ok_or(AccessError::Forbidden)
     }
     /// Check current identity, roles and all resources at admission/delivery time.
     pub fn authorize(

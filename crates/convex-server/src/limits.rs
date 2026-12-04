@@ -41,6 +41,7 @@ use convex_core::contracts::{
     Version,
 };
 use convex_engine::limits::{evaluate_limits, LimitBook, LimitPosition, LimitTerms};
+use convex_engine::ports::approval::ApprovalRule;
 use convex_engine::ports::book_close::CurveVersion;
 use convex_engine::ports::limits::{
     excess_expiry, validate_limits, LimitAcknowledgement, LimitDefinition, LimitEvaluation,
@@ -257,7 +258,7 @@ fn check_new_excesses(
 }
 
 /// One microsecond after `time`: a closed proposal's end must follow its start.
-fn after(time: UtcTimestamp) -> Result<UtcTimestamp, ReferenceError> {
+pub(crate) fn after(time: UtcTimestamp) -> Result<UtcTimestamp, ReferenceError> {
     UtcTimestamp::from_datetime(time.datetime() + chrono::Duration::microseconds(1))
         .map_err(|_| ReferenceError::Unavailable)
 }
@@ -464,7 +465,7 @@ fn proposal_response(record: &MasterRecord, status: StatusCode) -> Response {
     with_reference_version((status, Json(view)).into_response(), record.version)
 }
 
-fn written(record: &MasterRecord) -> StatusCode {
+pub(crate) fn written(record: &MasterRecord) -> StatusCode {
     if record.version.get() == 1 {
         StatusCode::CREATED
     } else {
@@ -743,7 +744,7 @@ async fn approve(
     }
     let (record, proposal) = open_proposal(state, ctx, &id, expected).await?;
     book_for_limits(repo, &id, &proposal.limits).await?;
-    if proposal.proposed_by == subject {
+    if ApprovalRule::LIMITS.is_self_approval(&proposal.proposed_by, &subject) {
         return Err(typed_error(
             StatusCode::FORBIDDEN,
             "LIMIT_SELF_APPROVAL",

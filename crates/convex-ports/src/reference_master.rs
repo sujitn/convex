@@ -14,8 +14,11 @@ use convex_core::contracts::{
 use convex_core::daycounts::DayCountConvention;
 use serde::{Deserialize, Serialize};
 
+use crate::approval::{ApprovalPolicyDefinition, ApprovalPolicyKey, ProposalDefinition};
 use crate::curve_definition::{CurveDefinition, CurveGroupDefinition};
 use crate::market_data_keys::{MarketDataKey, ObservableDefinition, ObservationKey, SourceBinding};
+use crate::market_data_set::{MarketDataSetDefinition, MarketDataSetId};
+use crate::market_override::{MarketOverride, MarketOverrideKey};
 use crate::reference_data::{BondReferenceData, BondType};
 use crate::reference_repository::{ReferenceError, ReferenceRecord, MAX_REFERENCE_VERSIONS};
 
@@ -786,6 +789,14 @@ pub enum MasterKey {
     CurveDefinition(CurveId),
     /// Curves defined and built together.
     CurveGroup(ReferenceDataId),
+    /// One market data set's definition.
+    MarketDataSet(MarketDataSetId),
+    /// One set's override of one target.
+    MarketOverride(MarketOverrideKey),
+    /// Who proposes and approves one kind and scope of change.
+    ApprovalPolicy(ApprovalPolicyKey),
+    /// A proposed change to one resource, awaiting approval.
+    Proposal(Box<MasterKey>),
 }
 
 /// The kind of a master resource, named as its storage-key prefix.
@@ -834,6 +845,14 @@ pub enum MasterKind {
     CurveDefinition,
     /// Curve groups.
     CurveGroup,
+    /// Market data sets.
+    MarketDataSet,
+    /// Market overrides.
+    MarketOverride,
+    /// Approval policies.
+    ApprovalPolicy,
+    /// Proposed changes.
+    Proposal,
 }
 
 /// How a dated read chooses among one resource's versions known at the cutoff. The version
@@ -861,7 +880,10 @@ impl MasterKind {
             | Self::Observable
             | Self::SourceBinding
             | Self::CurveDefinition
-            | Self::CurveGroup => VersionSelection::NewestStarted,
+            | Self::CurveGroup
+            | Self::MarketDataSet
+            | Self::MarketOverride
+            | Self::ApprovalPolicy => VersionSelection::NewestStarted,
             Self::IssuerScope
             | Self::Calculation
             | Self::Entity
@@ -874,7 +896,8 @@ impl MasterKind {
             | Self::LimitSet
             | Self::LimitProposal
             | Self::LimitAcknowledgements
-            | Self::BookClose => VersionSelection::NewestHolding,
+            | Self::BookClose
+            | Self::Proposal => VersionSelection::NewestHolding,
         }
     }
 
@@ -902,7 +925,23 @@ impl MasterKind {
             Self::SourceBinding => "source_binding",
             Self::CurveDefinition => "curve_definition",
             Self::CurveGroup => "curve_group",
+            Self::MarketDataSet => "market_data_set",
+            Self::MarketOverride => "market_override",
+            Self::ApprovalPolicy => "approval_policy",
+            Self::Proposal => "proposal",
         }
+    }
+}
+
+impl From<MarketOverrideKey> for MasterKey {
+    fn from(key: MarketOverrideKey) -> Self {
+        Self::MarketOverride(key)
+    }
+}
+
+impl From<ApprovalPolicyKey> for MasterKey {
+    fn from(key: ApprovalPolicyKey) -> Self {
+        Self::ApprovalPolicy(key)
     }
 }
 
@@ -931,6 +970,10 @@ impl MasterKey {
             Self::SourceBinding(_) => MasterKind::SourceBinding,
             Self::CurveDefinition(_) => MasterKind::CurveDefinition,
             Self::CurveGroup(_) => MasterKind::CurveGroup,
+            Self::MarketDataSet(_) => MasterKind::MarketDataSet,
+            Self::MarketOverride(_) => MasterKind::MarketOverride,
+            Self::ApprovalPolicy(_) => MasterKind::ApprovalPolicy,
+            Self::Proposal(_) => MasterKind::Proposal,
         }
     }
 
@@ -965,6 +1008,10 @@ impl MasterKey {
             ),
             Self::CurveDefinition(id) => format!("curve_definition/{}", id.as_str()),
             Self::CurveGroup(id) => format!("curve_group/{}", id.as_str()),
+            Self::MarketDataSet(id) => format!("market_data_set/{}", id.as_str()),
+            Self::MarketOverride(key) => format!("market_override/{}", key.storage_text()),
+            Self::ApprovalPolicy(key) => format!("approval_policy/{}", key.storage_text()),
+            Self::Proposal(target) => format!("proposal/{}", target.storage_key()),
         }
     }
 }
@@ -1020,9 +1067,27 @@ pub enum MasterDefinition {
     CurveDefinition(Box<CurveDefinition>),
     /// Curves defined and built together.
     CurveGroup(Box<CurveGroupDefinition>),
+    /// One market data set's definition.
+    MarketDataSet(Box<MarketDataSetDefinition>),
+    /// A value set in place of an observed one; written only through the override routes.
+    MarketOverride(Box<MarketOverride>),
+    /// Who proposes and approves one kind and scope of change.
+    ApprovalPolicy(Box<ApprovalPolicyDefinition>),
+    /// A proposed change; written only through the routes of the resource it changes.
+    Proposal(Box<ProposalDefinition>),
 }
 
 impl MasterDefinition {
+    /// What committing this leads to: the change an open proposal would commit, so it is
+    /// checked when it is proposed, and any other definition itself.
+    #[must_use]
+    pub fn as_committed(&self) -> &Self {
+        match self {
+            Self::Proposal(proposal) if proposal.is_open() => &proposal.change,
+            definition => definition,
+        }
+    }
+
     /// The resource kind.
     pub fn kind(&self) -> MasterKind {
         match self {
@@ -1047,6 +1112,10 @@ impl MasterDefinition {
             Self::SourceBinding(_) => MasterKind::SourceBinding,
             Self::CurveDefinition(_) => MasterKind::CurveDefinition,
             Self::CurveGroup(_) => MasterKind::CurveGroup,
+            Self::MarketDataSet(_) => MasterKind::MarketDataSet,
+            Self::MarketOverride(_) => MasterKind::MarketOverride,
+            Self::ApprovalPolicy(_) => MasterKind::ApprovalPolicy,
+            Self::Proposal(_) => MasterKind::Proposal,
         }
     }
     /// Typed internal identity.
@@ -1073,6 +1142,10 @@ impl MasterDefinition {
             Self::SourceBinding(v) => MasterKey::SourceBinding(v.observation_key()),
             Self::CurveDefinition(v) => MasterKey::CurveDefinition(v.curve_id.clone()),
             Self::CurveGroup(v) => MasterKey::CurveGroup(v.group_id.clone()),
+            Self::MarketDataSet(v) => MasterKey::MarketDataSet(v.set_id.clone()),
+            Self::MarketOverride(v) => MasterKey::MarketOverride(v.override_key()),
+            Self::ApprovalPolicy(v) => MasterKey::ApprovalPolicy(v.governs),
+            Self::Proposal(v) => MasterKey::Proposal(Box::new(v.target())),
         }
     }
     /// Economic validity.
@@ -1099,6 +1172,10 @@ impl MasterDefinition {
             Self::SourceBinding(v) => v.effective,
             Self::CurveDefinition(v) => v.effective,
             Self::CurveGroup(v) => v.effective,
+            Self::MarketDataSet(v) => v.effective,
+            Self::MarketOverride(v) => v.effective,
+            Self::ApprovalPolicy(v) => v.effective,
+            Self::Proposal(v) => v.effective,
         }
     }
     /// Validate complete bounded fields, independently of backend state.
@@ -1206,6 +1283,22 @@ impl MasterDefinition {
                 &v.provenance
             }
             Self::CurveGroup(v) => {
+                v.validate()?;
+                &v.provenance
+            }
+            Self::MarketDataSet(v) => {
+                v.validate()?;
+                &v.provenance
+            }
+            Self::MarketOverride(v) => {
+                v.validate()?;
+                &v.provenance
+            }
+            Self::ApprovalPolicy(v) => {
+                v.validate()?;
+                &v.provenance
+            }
+            Self::Proposal(v) => {
                 v.validate()?;
                 &v.provenance
             }
@@ -1937,6 +2030,17 @@ pub fn plan_master_changes(
                         ));
                     }
                 }
+                if let (
+                    MasterDefinition::MarketDataSet(next),
+                    MasterDefinition::MarketDataSet(held),
+                ) = (&change.definition, &previous.definition)
+                {
+                    if next.purpose != held.purpose {
+                        return Err(ReferenceError::InvalidInput(
+                            "a market data set keeps its purpose across versions",
+                        ));
+                    }
+                }
                 previous
                     .version
                     .get()
@@ -2139,6 +2243,11 @@ pub fn validate_reference_links(
     }
     crate::market_data_keys::validate_market_data_links(commit, &mut resource, &mut bond_current)?;
     crate::curve_definition::validate_curve_links(commit, &mut master_current)?;
+    crate::market_override::validate_override_links(
+        commit,
+        &mut master_current,
+        &mut bond_current,
+    )?;
     crate::futures_reference::validate_futures_links(commit, &mut resource, &mut bond_version)?;
     crate::level_pricing::validate_level_pricing_links(
         commit,

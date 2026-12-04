@@ -550,8 +550,8 @@ impl Intake<'_> {
             None if quote_input.field == QuoteField::MidPrice => QuotedInput::Price(level),
             _ => return Err("the bond's Live quote is not in its rule's field".into()),
         };
-        let (discount, curves) = match method {
-            Some(method) if method.reads_discount_curve() => {
+        let (pricing_curves, curves) = match method {
+            Some(method) if method.level_curve().is_some() => {
                 let curves = self
                     .context
                     .curves_for(bond)
@@ -566,7 +566,7 @@ impl Intake<'_> {
                         version,
                     })
                     .collect();
-                (Some(curves.discount), read)
+                (Some(curves), read)
             }
             _ => (None, Vec::new()),
         };
@@ -581,7 +581,9 @@ impl Intake<'_> {
                 quoted,
                 size,
                 request.settlement_date.date(),
-                discount.as_ref(),
+                pricing_curves
+                    .as_ref()
+                    .and_then(|curves| curves.level_curve(method)),
             )
             .map_err(|error| error.to_string())?;
         let is_level = method.is_some_and(|method| method.is_level());

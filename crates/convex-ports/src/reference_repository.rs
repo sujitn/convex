@@ -101,6 +101,68 @@ pub enum ReferenceChange {
     },
 }
 
+/// What a retention pass keeps of market overrides. A desk re-marks its bonds all day, so
+/// unpruned marks would reach the repository's bounds on versions and commits. The current
+/// version of each override is always kept.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OverrideRetention {
+    /// What is kept of the desk's marks.
+    pub marks: KeptSince,
+    /// What is kept of every other override.
+    pub others: KeptSince,
+}
+
+/// The instants before which a retention pass removes history.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct KeptSince {
+    /// Superseded versions recorded before this are removed.
+    pub versions: UtcTimestamp,
+    /// Receipts recorded before this are removed. A retry after that is a new request.
+    pub receipts: UtcTimestamp,
+}
+
+impl OverrideRetention {
+    /// Whether `record` is removed once a later version supersedes it.
+    #[must_use]
+    pub fn removes_version(&self, record: &MasterRecord) -> bool {
+        self.kept_since(record)
+            .is_some_and(|kept| record.recorded_at < kept.versions)
+    }
+
+    /// Whether the receipt of `commit` is removed: it wrote only overrides and proposals of
+    /// them, each past its retention.
+    #[must_use]
+    pub fn removes_receipt(&self, commit: &ReferenceCommit) -> bool {
+        commit.records.is_empty()
+            && !commit.master_records.is_empty()
+            && commit.master_records.iter().all(|record| {
+                self.kept_since(record)
+                    .is_some_and(|kept| commit.recorded_at < kept.receipts)
+            })
+    }
+
+    fn kept_since(&self, record: &MasterRecord) -> Option<KeptSince> {
+        let definition = match &record.definition {
+            MasterDefinition::Proposal(proposal) => proposal.change.as_ref(),
+            definition => definition,
+        };
+        match definition {
+            MasterDefinition::MarketOverride(held) if held.is_desk_mark() => Some(self.marks),
+            MasterDefinition::MarketOverride(_) => Some(self.others),
+            _ => None,
+        }
+    }
+}
+
+/// What a retention pass removed.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PrunedOverrides {
+    /// Superseded override versions.
+    pub versions: usize,
+    /// Receipts of override-only commands.
+    pub receipts: usize,
+}
+
 impl ReferenceChange {
     /// Identity addressed by this operation.
     pub fn instrument_id(&self) -> &InstrumentId {
@@ -251,6 +313,14 @@ pub trait ReferenceRepository: Send + Sync {
         _limit: usize,
     ) -> Result<Vec<MasterRecord>, ReferenceError> {
         Err(ReferenceError::Unsupported("book listing"))
+    }
+    /// Remove market override history and receipts that `retention` does not keep. No other
+    /// kind is ever removed. Backends without retention refuse.
+    async fn prune_overrides(
+        &self,
+        _retention: OverrideRetention,
+    ) -> Result<PrunedOverrides, ReferenceError> {
+        Err(ReferenceError::Unsupported("override retention"))
     }
     /// Current master records of one kind ordered by identity, strictly after the `after`
     /// identity, at most `limit`. Backends without master listing refuse.

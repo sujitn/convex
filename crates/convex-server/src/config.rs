@@ -167,6 +167,9 @@ pub struct ServerConfig {
     /// source, written only through `POST /api/v1/market/levels`. Unset, that route
     /// takes no level.
     pub desk_level_source: Option<String>,
+    /// The market data set whose overrides a Live runtime prices its bonds from. The desk's
+    /// levels are saved in it, so `desk_level_source` needs it.
+    pub override_set: Option<String>,
     /// The limit monitor's settings.
     pub limits: LimitSettings,
     /// Book settings.
@@ -191,6 +194,7 @@ impl Default for ServerConfig {
             admin_ui_dir: None,
             desk_ui_dir: None,
             desk_level_source: None,
+            override_set: None,
             limits: LimitSettings::default(),
             books: BookSettings::default(),
         }
@@ -230,6 +234,8 @@ pub struct EffectiveConfig<'a> {
     pub desk_ui_dir: Option<&'static str>,
     /// The desk's level source; an identity, not a path.
     pub desk_level_source: Option<&'a str>,
+    /// The market data set overrides are read from; an identity, not a path.
+    pub override_set: Option<&'a str>,
     /// The limit monitor's settings.
     pub limits: LimitSettings,
     /// The scheduled close time, once valid.
@@ -287,14 +293,14 @@ impl ServerConfig {
         Self::parse_file(content)
     }
 
+    /// Read a file's settings. They are validated once the environment's are applied, since
+    /// either may supply what the other needs.
     fn parse_file(content: &str) -> Result<Self, ConfigError> {
-        let config: Self = toml::from_str(content).map_err(|_| ConfigError::FileParse)?;
-        config.validate()?;
-        Ok(config)
+        toml::from_str(content).map_err(|_| ConfigError::FileParse)
     }
 
     /// Apply supported CONVEX_ overrides atomically. Invalid and unknown values fail.
-    /// See env_var_names and the server configuration guide for the supported settings.
+    /// The server configuration guide lists the supported settings.
     pub fn apply_env_overrides(&mut self) -> Result<(), ConfigError> {
         self.apply_overrides(std::env::vars_os())
     }
@@ -313,9 +319,6 @@ impl ServerConfig {
                 .map_err(|_| ConfigError::EnvironmentEncoding {
                     name: "CONVEX_ variable name".into(),
                 })?;
-            if !Self::env_var_names().contains(&name.as_str()) {
-                return Err(ConfigError::UnknownEnvironment { name });
-            }
             let value = value
                 .into_string()
                 .map_err(|_| ConfigError::EnvironmentEncoding { name: name.clone() })?;
@@ -392,6 +395,7 @@ impl ServerConfig {
                 "CONVEX_ADMIN_UI_DIR" => candidate.admin_ui_dir = Some(value),
                 "CONVEX_DESK_UI_DIR" => candidate.desk_ui_dir = Some(value),
                 "CONVEX_DESK_LEVEL_SOURCE" => candidate.desk_level_source = Some(value),
+                "CONVEX_OVERRIDE_SET" => candidate.override_set = Some(value),
                 "CONVEX_LIMITS_CLEAR_HOLD_SECONDS" => {
                     candidate.limits.clear_hold_seconds =
                         value.parse().map_err(|_| ConfigError::InvalidValue {
@@ -450,6 +454,20 @@ impl ServerConfig {
                 ConfigError::InvalidValue {
                     field: "desk_level_source",
                     expected: "a quote source id",
+                }
+            })?;
+            if self.override_set.is_none() {
+                return Err(ConfigError::Unsupported {
+                    field: "desk_level_source",
+                    reason: "the desk's levels are saved in override_set, which is not set",
+                });
+            }
+        }
+        if let Some(set) = &self.override_set {
+            convex_core::contracts::ReferenceDataId::new(set).map_err(|_| {
+                ConfigError::InvalidValue {
+                    field: "override_set",
+                    expected: "a market data set id",
                 }
             })?;
         }
@@ -670,6 +688,10 @@ impl ServerConfig {
                 .desk_level_source
                 .as_deref()
                 .filter(|id| convex_core::contracts::SourceId::new(*id).is_ok()),
+            override_set: self
+                .override_set
+                .as_deref()
+                .filter(|id| convex_core::contracts::ReferenceDataId::new(*id).is_ok()),
             limits: self.limits,
             books: BookSettings {
                 close_time_utc: self
@@ -679,32 +701,6 @@ impl ServerConfig {
                     .filter(|text| parse_close_time(text).is_some()),
             },
         }
-    }
-
-    /// Supported environment names; unknown CONVEX_ variables are rejected.
-    pub fn env_var_names() -> &'static [&'static str] {
-        &[
-            "CONVEX_PROFILE",
-            "CONVEX_ACCESS_MODE",
-            "CONVEX_ACCESS_POLICY_FILE",
-            "CONVEX_TLS_BOUNDARY",
-            "CONVEX_CORS_ORIGINS",
-            "CONVEX_HOST",
-            "CONVEX_PORT",
-            "CONVEX_WEBSOCKET_ENABLED",
-            "CONVEX_STORAGE_PATH",
-            "CONVEX_QUOTES_FILE",
-            "CONVEX_RUNTIME_PLAN",
-            "CONVEX_CURVES_FILE",
-            "CONVEX_FIXINGS_FILE",
-            "CONVEX_BONDS_FILE",
-            "CONVEX_ADMIN_UI_DIR",
-            "CONVEX_DESK_UI_DIR",
-            "CONVEX_DESK_LEVEL_SOURCE",
-            "CONVEX_LIMITS_CLEAR_HOLD_SECONDS",
-            "CONVEX_LIMITS_RECORD_RETENTION_DAYS",
-            "CONVEX_BOOKS_CLOSE_TIME_UTC",
-        ]
     }
 }
 
@@ -757,7 +753,8 @@ mod tests {
             assert_eq!(config.limits.clear_hold_seconds, hold);
         }
         assert!(matches!(
-            ServerConfig::parse_file("[limits]\nclear_hold_seconds = 301"),
+            ServerConfig::parse_file("[limits]\nclear_hold_seconds = 301")
+                .and_then(|config| config.validate()),
             Err(ConfigError::InvalidValue {
                 field: "limits.clear_hold_seconds",
                 ..
@@ -797,7 +794,8 @@ mod tests {
         for days in [0, 7, 3651] {
             assert!(
                 matches!(
-                    ServerConfig::parse_file(&format!("[limits]\nrecord_retention_days = {days}")),
+                    ServerConfig::parse_file(&format!("[limits]\nrecord_retention_days = {days}"))
+                        .and_then(|config| config.validate()),
                     Err(ConfigError::InvalidValue {
                         field: "limits.record_retention_days",
                         ..
@@ -841,9 +839,13 @@ mod tests {
                 ("CONVEX_PORT", "0"),
                 ("CONVEX_WEBSOCKET_ENABLED", "false"),
                 ("CONVEX_STORAGE_PATH", "/custom/store"),
+                ("CONVEX_CONFIGURATION_ID", "SHOWCASE-USD"),
+                ("CONVEX_OVERRIDE_SET", "DESK-CLOSE"),
             ],
         )
         .unwrap();
+        assert_eq!(config.configuration_id.as_deref(), Some("SHOWCASE-USD"));
+        assert_eq!(config.override_set.as_deref(), Some("DESK-CLOSE"));
         assert_eq!(config.profile, ServerProfile::Demo);
         assert_eq!(
             config.bind_address().unwrap(),
@@ -940,6 +942,23 @@ mod tests {
                 matches!(result, Err(ConfigError::InvalidValue { field: actual, .. }) if actual == field)
             );
             assert_eq!(config.host, "0.0.0.0");
+        }
+    }
+
+    /// A file's settings may need the environment's.
+    #[test]
+    fn a_file_is_validated_with_the_environment_applied() {
+        for (file, variable, value) in [
+            ("desk_level_source='desk'", "CONVEX_OVERRIDE_SET", "DESK"),
+            (
+                "profile='live'\nhost='127.0.0.1'\n[access]\nmode='local_development'",
+                "CONVEX_CONFIGURATION_ID",
+                "SHOWCASE-USD",
+            ),
+        ] {
+            let mut config = ServerConfig::parse_file(file).unwrap();
+            assert!(config.validate().is_err(), "{file}");
+            overrides(&mut config, &[(variable, value)]).unwrap();
         }
     }
 

@@ -866,7 +866,7 @@ pub struct EntityPage {
     pub more: bool,
 }
 
-/// The most entries one [`AuditStore::prune`] removes, in one transaction.
+/// The most entries one pruning transaction removes, an [`AuditStore::prune`] among them.
 pub const MAX_PRUNE_BATCH: usize = 4096;
 
 /// The most IDs one [`AuditStore::prune`] keeps: each watched limit's latest record and

@@ -38,6 +38,7 @@ CONFIG_ID = 'DESK-USD'
 FEED_SOURCE = 'desk-feed'
 LEVEL_SOURCE = 'desk'
 SET_ID = 'UST-OTR'
+OVERRIDE_SET = 'DESK-CLOSE'  # the market data set the desk's marks are saved in
 INDEX_ID = 'USD.SOFR'  # the projection recipe's index, which the rate index names
 FIXING_SOURCE = 'demo-administrator'
 FIXING_LAG_DAYS = 1  # published the next business day,
@@ -275,16 +276,16 @@ QUOTE_UNITS = {'mid_price': 'price_per100', 'mid_spread': 'spread_basis_points',
 
 @dataclass
 class Quote:
-    """A bond's opening quote, where it is read from, the value activation expects, and how
-    the feed moves it: a price by its modified duration, a level or a price by its credit
-    beta."""
+    """A bond's opening quote, where it is read from, the value activation expects, and, for
+    a price, how the feed moves it: by its modified duration and its credit beta. A desk's
+    mark stands until a trader marks it again."""
     instrument_id: str
     source: str
     field: str
     value: str
     expected_measure: str
     expected_value: Decimal
-    credit_beta: float
+    credit_beta: float | None = None
     modified_duration: float | None = None
 
     @property
@@ -386,7 +387,7 @@ def add_investment_grade(universe: Universe, opening_yields: dict[str, Decimal])
         universe.rules.append(rule(instrument_id, {'kind': 'benchmark_spread', 'tenor': tenor},
                                    benchmark_set=SET_ID, width=widths('basis_points', '2', '4', '8')))
         universe.quotes.append(Quote(instrument_id, LEVEL_SOURCE, 'mid_spread', spread,
-                                     'ytm_mid', opening_yields[tenor] + Decimal(spread) / 10000, credit_beta=1.0))
+                                     'ytm_mid', opening_yields[tenor] + Decimal(spread) / 10000))
 
 
 def add_high_yield(universe: Universe) -> None:
@@ -415,7 +416,7 @@ def add_high_yield(universe: Universe) -> None:
                                          Decimal(level), credit_beta=2.5, modified_duration=3.0))
         else:
             universe.quotes.append(Quote(instrument_id, LEVEL_SOURCE, 'mid_yield', level, 'ytw_mid',
-                                         Decimal(level), credit_beta=2.5))
+                                         Decimal(level)))
 
 
 def add_floaters(universe: Universe) -> None:
@@ -433,7 +434,7 @@ def add_floaters(universe: Universe) -> None:
                                    floating_terms={'index': 'Sofr', 'spread': quoted_margin, 'reset_frequency': 4, 'cap': None, 'floor': None}))
         universe.rules.append(rule(instrument_id, {'kind': 'discount_margin'}))
         universe.quotes.append(Quote(instrument_id, LEVEL_SOURCE, 'mid_spread', margin,
-                                     'discount_margin_mid', Decimal(margin), credit_beta=0.5))
+                                     'discount_margin_mid', Decimal(margin)))
 
 
 def add_sinkers(universe: Universe) -> None:
@@ -471,7 +472,7 @@ def add_perpetuals(universe: Universe) -> None:
                                    is_callable=True))
         universe.rules.append(rule(instrument_id, {'kind': 'yield'}))
         universe.quotes.append(Quote(instrument_id, LEVEL_SOURCE, 'mid_yield', level, 'ytw_mid',
-                                     Decimal(level), credit_beta=2.0))
+                                     Decimal(level)))
 
 
 def build(settlement: date) -> Universe:
@@ -542,9 +543,10 @@ LIMITS = {
 # The files
 # ---------------------------------------------------------------------------------------
 
-def references(universe: Universe, recorded: str, market_data_keys: list) -> list:
-    """The reference commands: masters, bonds, rules with the benchmark set, books, and the
-    curves' market data keys."""
+def references(universe: Universe, recorded: str, market_data_keys: list, cutoff_utc_seconds: int) -> list:
+    """The reference commands: masters, bonds, rules with the benchmark set, books, the
+    curves' market data keys, and the desk's market data set, whose marks end at
+    `cutoff_utc_seconds` each weekday."""
     held = {position.instrument_id for _, positions in BOOKS.values() for position in positions}
     unheld = {b['instrument_id'] for b in universe.bonds} - held - set(universe.benchmark_ids)
     assert not unheld, f'every bond is held or a benchmark: {unheld}'
@@ -568,12 +570,16 @@ def references(universe: Universe, recorded: str, market_data_keys: list) -> lis
                        'reference_version': None, 'source_identifier': None, 'sector': None, 'rating': position.rating}
                       for position in positions],
         'provenance': PROVENANCE}) for book_id, (name, positions) in BOOKS.items()]
+    market_data_set = master('market_data_set', {
+        'set_id': OVERRIDE_SET, 'purpose': 'desk_close', 'cutoff_utc_seconds': cutoff_utc_seconds,
+        'effective': EFFECTIVE, 'provenance': PROVENANCE})
     commands = [
         ('demo-masters', [], entities + [calendar, rate_index] + conventions),
         ('demo-bonds', [{'kind': 'create', 'bond': b} for b in universe.bonds], []),
         ('demo-rules', [], universe.rules + [universe.benchmark_set]),
         ('demo-books', [], books),
         ('demo-market-data-keys', [], market_data_keys),
+        ('demo-market-data-set', [], [market_data_set]),
     ]
     return [{'recorded_at': recorded, 'command': {'idempotency_key': key, 'changes': changes, 'master_changes': masters}}
             for key, changes, masters in commands]
@@ -633,14 +639,12 @@ def opening_events(universe: Universe, now: datetime) -> list:
 
 
 def feed_plan(universe: Universe, curves: list, last_fixing: str) -> dict:
-    """The feed's priced bonds, the desk's marked ones, the curves it moves with rates, and the
-    index whose fixings it publishes."""
+    """The feed's priced bonds, the curves it moves with rates, and the index whose fixings it
+    publishes."""
     return {
-        'source': FEED_SOURCE, 'level_source': LEVEL_SOURCE,
+        'source': FEED_SOURCE,
         'prices': [{'instrument_id': q.instrument_id, 'price': q.value, 'modified_duration': q.modified_duration,
                     'credit_beta': q.credit_beta} for q in universe.quotes if q.source == FEED_SOURCE],
-        'levels': [{'instrument_id': q.instrument_id, 'field': q.field, 'credit_beta': q.credit_beta}
-                   for q in universe.quotes if q.source == LEVEL_SOURCE],
         'curves': curves,
         'fixings': {'index_id': INDEX_ID, 'source': FIXING_SOURCE, 'rate': str(SOFR), 'last_observation': last_fixing,
                     'publication_lag_business_days': FIXING_LAG_DAYS, 'publication_hour_utc': FIXING_HOUR_UTC},
@@ -665,7 +669,9 @@ def generate(work: Path, now: datetime | None = None) -> Launch:
     universe = build(settlement)
     curves, pricing, keys = showcase_inputs(recorded_at)
     fixings = sofr_fixings(settlement, recorded)
-    seed = {'schema_version': 1, 'references': references(universe, recorded, keys), 'curves': curves,
+    # The set's day ends at the launch's time of day, so the opening marks outlast the run.
+    cutoff_utc_seconds = now.hour * 3600 + now.minute * 60 + now.second
+    seed = {'schema_version': 1, 'references': references(universe, recorded, keys, cutoff_utc_seconds), 'curves': curves,
             'fixings': fixings, 'pricing_configs': [pricing]}
     cutoff = stamp(now)
     selection = {

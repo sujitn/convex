@@ -93,6 +93,8 @@ pub struct AppState {
     /// book retirements and revivals, so the watched-books bound is counted and committed
     /// as one step.
     pub(crate) limit_writes: tokio::sync::Mutex<()>,
+    /// Serializes the writes of overrides, approval policies and their proposals.
+    pub(crate) approval_writes: tokio::sync::Mutex<crate::approvals::ApprovalWrites>,
     /// Each source's last rates-family observation, kept in memory.
     pub(crate) observations: crate::observations::ObservationBoard,
 }
@@ -590,6 +592,7 @@ async fn staged_input(
         None => None,
     };
     let curves = context.curves_for(&bond).await?;
+    let method = in_force.as_ref().map(|in_force| &in_force.rule.method);
     let pricing = quoted
         .map(|quoted| {
             engine
@@ -598,7 +601,7 @@ async fn staged_input(
                     in_force.as_ref(),
                     quoted,
                     settlement_date,
-                    Some(&curves.discount),
+                    curves.level_curve(method),
                 )
                 .map(|pricing| (quoted, pricing))
         })

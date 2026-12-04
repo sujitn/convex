@@ -7,7 +7,7 @@ use convex_core::contracts::{RequestId, UtcTimestamp, Version};
 use convex_core::ids::InstrumentId;
 use convex_ports::reference_master::*;
 use convex_ports::reference_repository::*;
-use convex_ports::storage::{BondFilter, Page, Pagination};
+use convex_ports::storage::{BondFilter, Page, Pagination, MAX_PRUNE_BATCH};
 use redb::{Database, ReadableDatabase, ReadableTable, ReadableTableMetadata, TableDefinition};
 
 const CURRENT: TableDefinition<&str, &[u8]> = TableDefinition::new("reference_current_v2");
@@ -93,6 +93,40 @@ impl RedbReferenceRepository {
                 decode(value.value())
             })
             .collect()
+    }
+
+    /// Remove one batch of override versions in one transaction.
+    fn remove_versions(&self, versions: &[(String, u64)]) -> Result<(), ReferenceError> {
+        let write =
+            crate::database::begin_write(&self.db).map_err(|_| ReferenceError::Unavailable)?;
+        {
+            let mut history = write
+                .open_table(MASTER_HISTORY)
+                .map_err(|_| ReferenceError::Unavailable)?;
+            for (key, version) in versions {
+                history
+                    .remove((key.as_str(), *version))
+                    .map_err(|_| ReferenceError::Unavailable)?;
+            }
+        }
+        write.commit().map_err(|_| ReferenceError::UnknownOutcome)
+    }
+
+    /// Remove one batch of override receipts in one transaction.
+    fn remove_receipts(&self, receipts: &[String]) -> Result<(), ReferenceError> {
+        let write =
+            crate::database::begin_write(&self.db).map_err(|_| ReferenceError::Unavailable)?;
+        {
+            let mut commits = write
+                .open_table(COMMITS)
+                .map_err(|_| ReferenceError::Unavailable)?;
+            for key in receipts {
+                commits
+                    .remove(key.as_str())
+                    .map_err(|_| ReferenceError::Unavailable)?;
+            }
+        }
+        write.commit().map_err(|_| ReferenceError::UnknownOutcome)
     }
 }
 
@@ -427,6 +461,36 @@ impl ReferenceRepository for RedbReferenceRepository {
             })
             .collect()
     }
+    async fn prune_overrides(
+        &self,
+        retention: OverrideRetention,
+    ) -> Result<PrunedOverrides, ReferenceError> {
+        // Superseded versions and receipts never change, so they are found without holding
+        // the write transaction that a desk's marks wait for.
+        let (versions, receipts) = {
+            let read = self
+                .db
+                .begin_read()
+                .map_err(|_| ReferenceError::Unavailable)?;
+            (
+                superseded_overrides(&read, retention)?,
+                override_receipts(&read, retention)?,
+            )
+        };
+        let pruned = PrunedOverrides {
+            versions: versions.len(),
+            receipts: receipts.len(),
+        };
+        // In batches, so a long backlog never keeps other writers waiting for one transaction.
+        for batch in versions.chunks(MAX_PRUNE_BATCH) {
+            self.remove_versions(batch)?;
+        }
+        for batch in receipts.chunks(MAX_PRUNE_BATCH) {
+            self.remove_receipts(batch)?;
+        }
+        Ok(pruned)
+    }
+
     async fn list_masters(
         &self,
         kind: MasterKind,
@@ -543,6 +607,86 @@ impl ReferenceRepository for RedbReferenceRepository {
             target_version,
         }))
     }
+}
+
+/// Storage keys and versions of the superseded overrides `retention` removes. A resource's
+/// versions are stored oldest first, so each is read only up to its first recent one.
+fn superseded_overrides(
+    read: &redb::ReadTransaction,
+    retention: OverrideRetention,
+) -> Result<Vec<(String, u64)>, ReferenceError> {
+    let recent = retention.marks.versions.max(retention.others.versions);
+    let history = read
+        .open_table(MASTER_HISTORY)
+        .map_err(|_| ReferenceError::Unavailable)?;
+    let mut superseded = Vec::new();
+    for kind in [MasterKind::MarketOverride, MasterKind::Proposal] {
+        // `0` follows `/`, so "{prefix}0" is the first key after every "{prefix}/..." key.
+        let end = format!("{}0", kind.prefix());
+        let mut next = format!("{}/", kind.prefix());
+        loop {
+            let first = history
+                .range((next.as_str(), 0)..(end.as_str(), 0))
+                .map_err(|_| ReferenceError::Unavailable)?
+                .next();
+            let Some(entry) = first else { break };
+            let (key, _) = entry.map_err(|_| ReferenceError::Unavailable)?;
+            let key = key.value().0.to_owned();
+            let mut older: Option<u64> = None;
+            for entry in history
+                .range((key.as_str(), 0)..=(key.as_str(), u64::MAX))
+                .map_err(|_| ReferenceError::Unavailable)?
+            {
+                let (version, value) = entry.map_err(|_| ReferenceError::Unavailable)?;
+                let record: MasterRecord = decode(value.value())?;
+                superseded.extend(older.map(|version| (key.clone(), version)));
+                if record.recorded_at >= recent {
+                    break;
+                }
+                older = retention
+                    .removes_version(&record)
+                    .then_some(version.value().1);
+            }
+            // The first key after every version of this one.
+            next = format!("{key}\0");
+        }
+    }
+    Ok(superseded)
+}
+
+/// A receipt's commit time, read without the rest of its content.
+#[derive(serde::Deserialize)]
+struct ReceiptTime {
+    result: RecordedAt,
+}
+
+#[derive(serde::Deserialize)]
+struct RecordedAt {
+    recorded_at: UtcTimestamp,
+}
+
+/// Idempotency keys of the receipts `retention` removes.
+fn override_receipts(
+    read: &redb::ReadTransaction,
+    retention: OverrideRetention,
+) -> Result<Vec<String>, ReferenceError> {
+    let recent = retention.marks.receipts.max(retention.others.receipts);
+    let commits = read
+        .open_table(COMMITS)
+        .map_err(|_| ReferenceError::Unavailable)?;
+    let mut receipts = Vec::new();
+    for entry in commits.iter().map_err(|_| ReferenceError::Unavailable)? {
+        let (key, value) = entry.map_err(|_| ReferenceError::Unavailable)?;
+        let time: ReceiptTime = decode(value.value())?;
+        if time.result.recorded_at >= recent {
+            continue;
+        }
+        let committed: CommittedReferenceCommand = decode(value.value())?;
+        if retention.removes_receipt(&committed.result) {
+            receipts.push(key.value().to_owned());
+        }
+    }
+    Ok(receipts)
 }
 
 fn bond_at(

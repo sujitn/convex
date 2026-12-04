@@ -23,6 +23,7 @@ use crate::{
     cache::ValuationCache,
     context::*,
     market_ingestion::{IngestionOutcome, IngestionPolicy, MarketDataAssembler},
+    market_overrides::LevelOverride,
     pricing_router::{PricingInput, PricingRouter},
     BuiltCurve,
 };
@@ -97,8 +98,8 @@ fn curve_measure(measure: &str) -> bool {
 }
 /// The configured curves one valuation reads: a callable's discount curve on HW1F trees,
 /// a floating rate note's discount and reference curves, and another bond's discount and
-/// swap curves when it asks for a spread or curve-risk measure, or its discount curve
-/// when its rule's `method` prices a level over it. A callable on its workouts reads
+/// swap curves when it asks for a spread or curve-risk measure, or the one its rule's
+/// `method` prices a level over. A callable on its workouts reads
 /// none. No snapshot valuation reads the government curve: a G-spread reads the
 /// benchmark set's quotes.
 pub(crate) fn read_curve_ids<'c>(
@@ -113,10 +114,14 @@ pub(crate) fn read_curve_ids<'c>(
         curves.frn_reference_curve.as_ref()
     } else if measures.iter().any(|m| curve_measure(m.as_str())) {
         curves.swap_curve.as_ref()
-    } else if method.is_some_and(PricingMethod::reads_discount_curve) {
-        None
     } else {
-        return Vec::new();
+        // Only the curve the level stage reads the bond's level over, if any.
+        return method
+            .and_then(PricingMethod::level_curve)
+            .and_then(|curve| curve.of(Some(&curves.discount_curve), curves.swap_curve.as_ref()))
+            .map(|id| id.as_str())
+            .into_iter()
+            .collect();
     };
     std::iter::once(&curves.discount_curve)
         .chain(second)
@@ -531,6 +536,9 @@ pub(crate) struct IngestedQuotes {
     /// The last list a Live selection resolved, so the next looks only at what may have
     /// changed. None before the first, and after a capacity overflow.
     last: Option<LiveList>,
+    /// The overrides standing in for their keys' quotes, and the first one's expiry.
+    overrides: HashMap<QuoteKey, LevelOverride>,
+    next_override_expiry: Option<UtcTimestamp>,
 }
 
 /// One Live selection's last entries, in snapshot order, and when each may next change
@@ -645,7 +653,51 @@ impl IngestedQuotes {
             entries: HashMap::new(),
             changed: HashSet::new(),
             last: None,
+            overrides: HashMap::new(),
+            next_override_expiry: None,
         })
+    }
+    /// Put each level in place of its key's quote, or let the quote apply again.
+    pub(crate) fn set_overrides(
+        &mut self,
+        levels: impl IntoIterator<Item = (QuoteKey, Option<LevelOverride>)>,
+    ) {
+        for (key, level) in levels {
+            let replaced = self.overrides.remove(&key).is_some();
+            if level.is_none() && !replaced {
+                continue;
+            }
+            if let Some(level) = level {
+                self.overrides.insert(key.clone(), level);
+            }
+            self.entries.remove(&key);
+            if self.last.is_some() {
+                self.changed.insert(key);
+            }
+        }
+        self.next_override_expiry = self
+            .overrides
+            .values()
+            .map(|level| level.applied.expires_at)
+            .min();
+    }
+    /// When the first override expires.
+    pub(crate) fn next_override_expiry(&self) -> Option<UtcTimestamp> {
+        self.next_override_expiry
+    }
+    /// Let the quotes of overrides expired by `capture_ms` apply again.
+    fn expire_overrides(&mut self, capture_ms: i64) {
+        let expired = |at: UtcTimestamp| at.datetime().timestamp_millis() <= capture_ms;
+        if !self.next_override_expiry.is_some_and(expired) {
+            return;
+        }
+        let ended: Vec<_> = self
+            .overrides
+            .iter()
+            .filter(|(_, level)| expired(level.applied.expires_at))
+            .map(|(key, _)| (key.clone(), None))
+            .collect();
+        self.set_overrides(ended);
     }
     /// Apply one event at the capture time it was accepted under. A duplicate or
     /// out-of-order event changes neither its key's state nor its delivery, so its entry
@@ -700,6 +752,7 @@ impl IngestedQuotes {
         epoch: u64,
         capture_ms: i64,
     ) -> Vec<SharedQuote> {
+        self.expire_overrides(capture_ms);
         let current = self.last.take().filter(|last| {
             last.epoch == epoch
                 && capture_ms >= last.capture_ms
@@ -744,21 +797,37 @@ impl IngestedQuotes {
     fn resolve(&mut self, requirement: &QuoteRequirement, capture_ms: i64) -> SharedQuote {
         let key = &requirement.key;
         let current = self.entries.get(key).filter(|entry| {
+            // An entry from an override stands until the override changes.
             same_requirement(&entry.requirement, requirement)
-                && entry
-                    .image
-                    .as_ref()
-                    .is_none_or(|image| self.assembler.state(key, capture_ms) == Some(image.state))
+                && (entry.market_override.is_some()
+                    || entry.image.as_ref().is_none_or(|image| {
+                        self.assembler.state(key, capture_ms) == Some(image.state)
+                    }))
         });
         if let Some(entry) = current {
             return entry.clone();
         }
         let mut requirement = requirement.clone();
         requirement.fields.sort();
-        let entry = SharedQuote::new(SnapshotQuote {
-            delivery_watermark: self.delivered.get(key).cloned(),
-            image: self.assembler.snapshot(key, capture_ms),
-            requirement,
+        // An override sets one field, so it stands in only for a quote of that field alone:
+        // one quote's fields never come from two sources.
+        let level = self
+            .overrides
+            .get(key)
+            .filter(|level| requirement.fields == [level.field]);
+        let entry = SharedQuote::new(match level {
+            Some(level) => SnapshotQuote {
+                delivery_watermark: Some(level.image.watermark.clone()),
+                image: Some(level.image.clone()),
+                market_override: Some(level.applied.clone()),
+                requirement,
+            },
+            None => SnapshotQuote {
+                delivery_watermark: self.delivered.get(key).cloned(),
+                image: self.assembler.snapshot(key, capture_ms),
+                market_override: None,
+                requirement,
+            },
         });
         self.entries.insert(key.clone(), entry.clone());
         entry
@@ -1237,6 +1306,7 @@ impl SnapshotValuator {
             .map(|observation| QuoteInput {
                 field: quoted_field,
                 observation: observation.clone(),
+                market_override: selected[0].market_override.clone(),
             });
         let mark = quote_input
             .as_ref()
@@ -1345,7 +1415,9 @@ impl SnapshotValuator {
                     reference,
                     quoted,
                     spec.settlement_date.date(),
-                    discount.as_ref(),
+                    read_by
+                        .level_curve()
+                        .and_then(|curve| curve.of(discount.as_ref(), benchmark.as_ref())),
                     &self.benchmark_yield_cache,
                 )
             });
@@ -2361,6 +2433,7 @@ mod tests {
             let mut requirement = requirement.clone();
             requirement.fields.sort();
             let uncached = SnapshotQuote {
+                market_override: None,
                 delivery_watermark: ingested.delivered.get(&requirement.key).cloned(),
                 image: ingested.assembler.snapshot(&requirement.key, capture_ms),
                 requirement,

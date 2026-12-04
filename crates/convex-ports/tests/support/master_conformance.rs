@@ -1,5 +1,8 @@
 //! Portable behavioral scenarios for the authoritative reference master.
 use convex_core::contracts::*;
+use convex_ports::market_data_set::{MarketDataSetDefinition, SetPurpose};
+use convex_ports::market_override::{MarketOverride, OverrideReason, OverrideTarget};
+use convex_ports::quote_event::{QuoteUnit, QuoteValue};
 use convex_ports::reference_data::BondReferenceData;
 use convex_ports::reference_master::*;
 use convex_ports::reference_repository::*;
@@ -2286,4 +2289,238 @@ pub async fn the_largest_curve_definition_commits(repository: Arc<dyn ReferenceR
         )
         .await
         .unwrap();
+}
+
+fn desk_close_set(expected: Option<u64>, purpose: SetPurpose) -> MasterChange {
+    MasterChange {
+        expected_version: expected.map(version),
+        definition: MasterDefinition::MarketDataSet(Box::new(MarketDataSetDefinition {
+            set_id: ReferenceDataId::new("DESK").unwrap(),
+            purpose,
+            cutoff_utc_seconds: 75_600,
+            effective: EffectiveInterval {
+                from: time("2026-01-01T00:00:00Z"),
+                until: None,
+            },
+            provenance: ReferenceProvenance {
+                source: SourceId::new("fixture").unwrap(),
+                evidence_reference: "fixture".into(),
+            },
+        })),
+    }
+}
+
+/// A desk mark of a bond's spread, in force from `from` until `until`.
+fn mark(expected: Option<u64>, bond: &str, level: &str, from: &str, until: &str) -> MasterChange {
+    MasterChange {
+        expected_version: expected.map(version),
+        definition: MasterDefinition::MarketOverride(Box::new(MarketOverride {
+            set_id: ReferenceDataId::new("DESK").unwrap(),
+            target: OverrideTarget::BondLevel {
+                instrument_id: InstrumentId::new(bond).unwrap(),
+            },
+            value: QuoteValue {
+                value: level.parse().unwrap(),
+                unit: QuoteUnit::SpreadBasisPoints,
+            },
+            reason: OverrideReason::DeskMark,
+            note: None,
+            proposed_by: "trader".into(),
+            approved_by: "trader".into(),
+            proposal_version: None,
+            effective: EffectiveInterval {
+                from: time(from),
+                until: Some(time(until)),
+            },
+            provenance: ReferenceProvenance {
+                source: SourceId::new("fixture").unwrap(),
+                evidence_reference: "fixture".into(),
+            },
+        })),
+    }
+}
+
+/// An override needs its set and its bond, ends at its expiry, and stays ended when a later
+/// version shortens it. Retention removes superseded marks and their receipts only.
+pub async fn market_overrides_expire_and_prune(repository: Arc<dyn ReferenceRepository>) {
+    let (start, end) = ("2026-12-01T09:00:00Z", "2026-12-04T21:00:00Z");
+    let commit = |key: &'static str, changes: Vec<MasterChange>, at: &'static str| {
+        let repository = repository.clone();
+        async move {
+            repository
+                .commit(&command(key, vec![], changes), time(at))
+                .await
+        }
+    };
+    for (key, changes) in [
+        ("no-set", vec![mark(None, "T-MARKED", "50", start, end)]),
+        (
+            "no-bond",
+            vec![
+                desk_close_set(None, SetPurpose::DeskClose),
+                mark(None, "T-MARKED", "50", start, end),
+            ],
+        ),
+        (
+            "scenario",
+            vec![
+                desk_close_set(None, SetPurpose::Scenario),
+                mark(None, "T-MARKED", "50", start, end),
+            ],
+        ),
+    ] {
+        let outcome = commit(key, changes, start).await;
+        assert!(
+            matches!(outcome, Err(ReferenceError::InvalidInput(_))),
+            "{key}: {outcome:?}"
+        );
+    }
+    seed(&repository, "T-MARKED").await;
+    // The bond is stored now, so only the set's purpose refuses the mark.
+    let control = vec![
+        desk_close_set(None, SetPurpose::Control),
+        mark(None, "T-MARKED", "50", start, end),
+    ];
+    assert_eq!(
+        commit("control", control, start).await,
+        Err(ReferenceError::InvalidInput(
+            "the desk marks bonds' levels in its own sets"
+        ))
+    );
+    let set = vec![desk_close_set(None, SetPurpose::DeskClose)];
+    commit("the-set", set, start).await.unwrap();
+    // A set keeps its purpose, so a desk's marks never become a control set's.
+    let repurposed = commit(
+        "repurposed",
+        vec![desk_close_set(Some(1), SetPurpose::Control)],
+        start,
+    )
+    .await;
+    assert!(matches!(repurposed, Err(ReferenceError::InvalidInput(_))));
+
+    let first = mark(None, "T-MARKED", "50", start, end);
+    let key = first.definition.key();
+    commit("first", vec![first], start).await.unwrap();
+    let in_force = |at: &'static str| {
+        let (repository, key) = (repository.clone(), key.clone());
+        async move {
+            repository
+                .get_master_at(&key, lookup(at, "2026-12-09T00:00:00Z"))
+                .await
+                .unwrap()
+                .is_some()
+        }
+    };
+    assert!(in_force("2026-12-03T12:00:00Z").await);
+    assert!(!in_force(end).await, "an override ends at its expiry");
+    // Withdrawn on the 2nd, it stays withdrawn, though its first version ran to the 4th.
+    let withdrawn = mark(Some(1), "T-MARKED", "50", start, "2026-12-02T09:00:00Z");
+    commit("withdrawn", vec![withdrawn], "2026-12-02T09:00:00Z")
+        .await
+        .unwrap();
+    assert!(!in_force("2026-12-03T12:00:00Z").await);
+
+    // Two overrides of the same bond that the desk did not mark, the second in force.
+    for (key, expected, level) in [("stale", 2, "51"), ("staler", 3, "52")] {
+        let mut change = mark(Some(expected), "T-MARKED", level, start, end);
+        let MasterDefinition::MarketOverride(held) = &mut change.definition else {
+            unreachable!("a mark is an override");
+        };
+        held.reason = OverrideReason::StaleSource;
+        commit(key, vec![change], "2026-12-02T10:00:00Z")
+            .await
+            .unwrap();
+    }
+
+    // Marks are kept for less time than other overrides, which have more to explain.
+    let kept_since = |at| KeptSince {
+        versions: time(at),
+        receipts: time(at),
+    };
+    let retention = OverrideRetention {
+        marks: kept_since("2026-12-03T00:00:00Z"),
+        others: kept_since("2026-12-02T00:00:00Z"),
+    };
+    assert_eq!(
+        repository.prune_overrides(retention).await.unwrap(),
+        PrunedOverrides {
+            versions: 2,
+            receipts: 2
+        }
+    );
+    assert_eq!(
+        repository.prune_overrides(retention).await.unwrap(),
+        PrunedOverrides::default()
+    );
+    let kept = repository.get_master(&key).await.unwrap().unwrap();
+    assert_eq!(kept.version, version(4));
+    for (superseded, is_kept) in [(1, false), (2, false), (3, true)] {
+        let record = repository.get_master_version(&key, version(superseded));
+        assert_eq!(record.await.unwrap().is_some(), is_kept, "{superseded}");
+    }
+    // The marks' receipts go, and the other overrides' and the set's stay.
+    for (key, is_kept) in [
+        ("first", false),
+        ("withdrawn", false),
+        ("stale", true),
+        ("the-set", true),
+    ] {
+        let receipt = repository.get_commit(&RequestId::new(key).unwrap()).await;
+        assert_eq!(receipt.unwrap().is_some(), is_kept, "{key}");
+    }
+}
+
+/// A shift is set only on a curve supplied as zero rates or spreads, and can still be ended
+/// once its curve is supplied otherwise.
+pub async fn only_a_curve_of_zero_rates_is_shifted(repository: Arc<dyn ReferenceRepository>) {
+    let shift = |expected, until| {
+        let mut change = mark(expected, "T-MARKED", "5", "2026-12-01T09:00:00Z", until);
+        let MasterDefinition::MarketOverride(held) = &mut change.definition else {
+            unreachable!("a mark is an override");
+        };
+        held.reason = OverrideReason::StaleSource;
+        held.target = OverrideTarget::CurveShift {
+            curve_id: CurveId::new("D.OIS").unwrap(),
+        };
+        change
+    };
+    let supplied_as = |expected, measure: &str| {
+        let keys = ["0", "50"].map(|years| format!("curve_value:D.OIS/{measure}:t{years}"));
+        define(expected, zero_curve("D.OIS", &[&keys[0], &keys[1]], &[]))
+    };
+    let at = time("2026-12-01T09:00:00Z");
+    let mut resources = vec![desk_close_set(None, SetPurpose::DeskClose)];
+    for measure in [
+        CurveValueMeasure::ZeroRate,
+        CurveValueMeasure::DiscountFactor,
+    ] {
+        resources.extend(["0", "50"].map(|years| curve_value("D.OIS", measure, years)));
+    }
+    let resources = command("shift-resources", vec![], resources);
+    repository.commit(&resources, at).await.unwrap();
+
+    let (sooner, later) = ("2026-12-02T21:00:00Z", "2026-12-04T21:00:00Z");
+    for (key, change, is_accepted) in [
+        ("factors", supplied_as(None, "discount_factor"), true),
+        ("shifted-factors", shift(None, later), false),
+        ("rates", supplied_as(Some(1), "zero_rate"), true),
+        ("shifted-rates", shift(None, sooner), true),
+        (
+            "factors-again",
+            supplied_as(Some(2), "discount_factor"),
+            true,
+        ),
+        ("extended", shift(Some(1), later), false),
+        ("ended", shift(Some(1), "2026-12-01T10:00:00Z"), true),
+    ] {
+        let command = command(key, vec![], vec![change]);
+        match repository.commit(&command, at).await {
+            Ok(_) => assert!(is_accepted, "{key}"),
+            Err(refusal) => {
+                let reason = "a shifted curve is supplied as zero rates or zero spreads";
+                assert_eq!(refusal, ReferenceError::InvalidInput(reason), "{key}");
+                assert!(!is_accepted, "{key}");
+            }
+        }
+    }
 }

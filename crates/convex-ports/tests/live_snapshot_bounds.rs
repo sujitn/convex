@@ -155,6 +155,7 @@ fn largest_quote(n: usize, at_ms: i64, quality: QuoteQuality) -> SharedQuote {
             max_age_ms: 86_400_000,
             quoted_by: None,
         },
+        market_override: None,
         delivery_watermark: Some(event.clone()),
         image: Some(QuoteSnapshot {
             fields: FIELDS

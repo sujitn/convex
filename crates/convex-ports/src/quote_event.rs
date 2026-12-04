@@ -16,6 +16,7 @@ use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 
 use crate::market_data_keys::{MarketDataKey, ObservationKey, ObservationSide};
+use crate::market_override::AppliedOverride;
 use crate::{market_data::StreamError, TraitError};
 
 /// Maximum fields in one image or delta.
@@ -454,6 +455,9 @@ pub struct QuoteInput {
     pub field: QuoteField,
     /// Its value, exact with its unit, its source and receipt times, and its sequence.
     pub observation: FieldObservation,
+    /// The override the value came from: a manual quote in place of the source's own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub market_override: Option<AppliedOverride>,
 }
 
 /// Last retained quote with explicit status. Only Live is admitted to the current graph.

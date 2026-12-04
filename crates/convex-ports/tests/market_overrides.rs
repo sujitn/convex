@@ -1,0 +1,261 @@
+//! Overrides, market data sets, approval policies and proposals validate on their own, and
+//! an approval rule says who may approve.
+use convex_core::contracts::*;
+use convex_ports::access::{IdentityKind, Role};
+use convex_ports::approval::*;
+use convex_ports::market_data_set::*;
+use convex_ports::market_override::*;
+use convex_ports::quote_event::QuoteField;
+use convex_ports::reference_master::{MasterDefinition, MasterKind};
+use convex_ports::reference_repository::ReferenceError;
+use serde_json::{json, Value};
+
+const FROM: &str = "2026-12-01T09:00:00Z";
+const PROPOSER: &str = "sha256:proposer";
+const APPROVER: &str = "sha256:approver";
+
+fn at(text: &str) -> UtcTimestamp {
+    UtcTimestamp::parse(text).unwrap()
+}
+
+/// An override of `target` at `value` in `unit`, for an hour, committed in one step.
+fn market_override(target: Value, value: &str, unit: &str) -> MarketOverride {
+    serde_json::from_value(json!({
+        "set_id": "DESK", "target": target, "value": {"value": value, "unit": unit},
+        "reason": "stale_source", "proposed_by": PROPOSER, "approved_by": PROPOSER,
+        "effective": {"from": FROM, "until": "2026-12-01T10:00:00Z"},
+        "provenance": {"source": "approvals-api", "evidence_reference": "unit-test"},
+    }))
+    .unwrap()
+}
+
+fn bond_level(value: &str, unit: &str) -> MarketOverride {
+    let target = json!({"kind": "bond_level", "instrument_id": "BOND-001"});
+    market_override(target, value, unit)
+}
+
+fn refused(result: Result<(), ReferenceError>) -> &'static str {
+    match result {
+        Err(ReferenceError::InvalidInput(reason)) => reason,
+        other => panic!("expected a refusal, got {other:?}"),
+    }
+}
+
+#[test]
+fn a_bonds_level_replaces_the_field_its_unit_names() {
+    for (value, unit, field) in [
+        ("98.5", "price_per100", QuoteField::MidPrice),
+        ("0.0525", "yield_decimal", QuoteField::MidYield),
+        ("125", "spread_basis_points", QuoteField::MidSpread),
+    ] {
+        let level = bond_level(value, unit);
+        level.validate().unwrap();
+        assert_eq!(level.level_field(), Some(field), "{unit}");
+    }
+    let shift = json!({"kind": "curve_shift", "curve_id": "D.OIS"});
+    let shift = |value, unit| market_override(shift.clone(), value, unit);
+    shift("5", "spread_basis_points").validate().unwrap();
+    assert_eq!(
+        refused(shift("0.0005", "yield_decimal").validate()),
+        "a curve shift is in basis points"
+    );
+}
+
+#[test]
+fn an_override_ends_within_thirty_days() {
+    let lasting = |until: Option<&str>| {
+        let mut level = bond_level("98.5", "price_per100");
+        level.effective.until = until.map(at);
+        level.validate()
+    };
+    assert_eq!(refused(lasting(None)), "an override has an expiry");
+    lasting(Some("2026-12-31T09:00:00Z")).unwrap();
+    assert_eq!(
+        refused(lasting(Some("2026-12-31T09:00:00.000001Z"))),
+        "an override lasts at most thirty days"
+    );
+}
+
+#[test]
+fn only_a_proposed_override_has_another_approver() {
+    let mut level = bond_level("98.5", "price_per100");
+    level.approved_by = APPROVER.into();
+    assert_eq!(
+        refused(level.validate()),
+        "an override committed in one step is approved by its proposer"
+    );
+    level.proposal_version = Some(Version::new(1).unwrap());
+    level.validate().unwrap();
+    level.note = Some(String::new());
+    assert_eq!(
+        refused(level.validate()),
+        "an override's note is 1 to 1,024 bytes of text"
+    );
+}
+
+#[test]
+fn a_sets_cutoff_is_a_time_of_day() {
+    let set = |cutoff: u32| -> MarketDataSetDefinition {
+        serde_json::from_value(json!({
+            "set_id": "DESK", "purpose": "desk_close", "cutoff_utc_seconds": cutoff,
+            "effective": {"from": FROM, "until": null},
+            "provenance": {"source": "desk", "evidence_reference": "unit-test"},
+        }))
+        .unwrap()
+    };
+    set(86_399).validate().unwrap();
+    assert_eq!(
+        refused(set(86_400).validate()),
+        "a market data set's cutoff is a time of day"
+    );
+}
+
+/// The defaults: the desk's marks apply at once, a control set takes two controllers, and
+/// any other set two traders. A book's limits take any second risk manager.
+#[test]
+fn each_scope_has_a_default_rule() {
+    let marks = ApprovalRule::default_for(ApprovalScope::DeskMarks);
+    assert!(marks.commits_at_once(IdentityKind::Human));
+    assert!(marks.commits_at_once(IdentityKind::Service));
+    for (purpose, role) in [
+        (SetPurpose::Live, Role::Trader),
+        (SetPurpose::DeskClose, Role::Trader),
+        (SetPurpose::Control, Role::Controller),
+    ] {
+        let rule = ApprovalRule::default_for(ApprovalScope::Purpose(purpose));
+        assert_eq!((rule.proposer_role, rule.approver_role), (role, role));
+        assert!(!rule.commits_at_once(IdentityKind::Human), "{purpose:?}");
+    }
+}
+
+#[test]
+fn an_approval_is_refused_by_subject_identity_and_time() {
+    let rule = ApprovalRule {
+        max_open_seconds: Some(3_600),
+        ..ApprovalRule::POLICIES
+    };
+    let refusal =
+        |approver, identity, when| rule.refusal(PROPOSER, at(FROM), approver, identity, at(when));
+    let human = IdentityKind::Human;
+    assert_eq!(
+        refusal(PROPOSER, human, FROM),
+        Some(ApprovalRefusal::SelfApproval)
+    );
+    assert_eq!(
+        refusal(APPROVER, IdentityKind::Service, FROM),
+        Some(ApprovalRefusal::NotHuman)
+    );
+    assert_eq!(
+        refusal(APPROVER, human, "2026-12-01T10:00:00.000001Z"),
+        Some(ApprovalRefusal::Expired)
+    );
+    // In time at its limit, at the proposal's own instant, and by a clock that stepped back.
+    for when in ["2026-12-01T10:00:00Z", FROM, "2026-12-01T08:59:59Z"] {
+        assert_eq!(refusal(APPROVER, human, when), None, "{when}");
+    }
+}
+
+#[test]
+fn a_policy_governs_overrides_and_leaves_control_sets_to_controllers() {
+    let policy = |kind, scope, role| ApprovalPolicyDefinition {
+        governs: ApprovalPolicyKey {
+            governed_kind: kind,
+            scope,
+        },
+        rule: ApprovalRule {
+            proposer_role: role,
+            approver_role: role,
+            ..ApprovalRule::POLICIES
+        },
+        effective: bond_level("98.5", "price_per100").effective,
+        provenance: bond_level("98.5", "price_per100").provenance,
+    };
+    let overrides = MasterKind::MarketOverride;
+    let control = ApprovalScope::Purpose(SetPurpose::Control);
+    policy(overrides, control, Role::Controller)
+        .validate()
+        .unwrap();
+    assert_eq!(
+        refused(policy(overrides, control, Role::Trader).validate()),
+        "a control set's changes are proposed and approved by controllers"
+    );
+    assert_eq!(
+        refused(policy(MasterKind::Book, ApprovalScope::DeskMarks, Role::Trader).validate()),
+        "an approval policy governs market overrides"
+    );
+    // A role no override route admits would leave the change to nobody.
+    let marks = ApprovalScope::DeskMarks;
+    assert_eq!(
+        refused(policy(overrides, marks, Role::RiskManager).validate()),
+        "overrides are proposed and approved by traders or controllers"
+    );
+    assert_eq!(
+        refused(policy(overrides, marks, Role::Controller).validate()),
+        "the desk's marks are proposed by traders"
+    );
+    // One subject would commit what another role was to approve.
+    let live = ApprovalScope::Purpose(SetPurpose::Live);
+    let mut unapproved = policy(overrides, live, Role::Trader);
+    unapproved.rule.approver_role = Role::Controller;
+    unapproved.validate().unwrap();
+    unapproved.rule.needs_second_subject = false;
+    assert_eq!(
+        refused(unapproved.validate()),
+        "a change one subject commits is proposed and approved by one role"
+    );
+    let mut endless = policy(overrides, ApprovalScope::DeskMarks, Role::Trader);
+    endless.rule.max_open_seconds = Some(MAX_PROPOSAL_OPEN_SECONDS + 1);
+    assert_eq!(
+        refused(endless.validate()),
+        "a proposal stays open for at most thirty days"
+    );
+}
+
+#[test]
+fn a_proposal_ends_exactly_when_it_is_closed() {
+    let level = bond_level("98.5", "price_per100");
+    let mut proposal = ProposalDefinition {
+        base_version: None,
+        change: Box::new(MasterDefinition::MarketOverride(Box::new(level.clone()))),
+        proposed_by: PROPOSER.into(),
+        closed: None,
+        effective: level.effective,
+        provenance: level.provenance.clone(),
+    };
+    let reason = "a proposal ends exactly when it is closed";
+    assert_eq!(refused(proposal.validate()), reason);
+    proposal.effective.until = None;
+    proposal.validate().unwrap();
+    proposal.closed = Some(ProposalClosure::Withdrawn {
+        by: PROPOSER.into(),
+    });
+    assert_eq!(refused(proposal.validate()), reason);
+    proposal.effective.until = Some(at("2026-12-01T10:00:00Z"));
+    proposal.validate().unwrap();
+    // Its change is checked whole, as it would be on its own.
+    let mut unexplained = level;
+    unexplained.provenance.evidence_reference = String::new();
+    let mut invalid = proposal.clone();
+    *invalid.change = MasterDefinition::MarketOverride(Box::new(unexplained));
+    assert!(invalid.validate().is_err());
+    // A proposal changes only what approval policies govern, never another proposal.
+    *proposal.change = MasterDefinition::Proposal(Box::new(proposal.clone()));
+    assert_eq!(
+        refused(proposal.validate()),
+        "a proposal changes a market override or an approval policy"
+    );
+}
+
+/// Price verification is independent of the desk.
+#[test]
+fn a_trader_is_never_a_controller() {
+    assert!(Role::duties_are_segregated(&[Role::Reader, Role::Trader]));
+    assert!(Role::duties_are_segregated(&[
+        Role::Operator,
+        Role::Controller
+    ]));
+    assert!(!Role::duties_are_segregated(&[
+        Role::Controller,
+        Role::Trader
+    ]));
+}

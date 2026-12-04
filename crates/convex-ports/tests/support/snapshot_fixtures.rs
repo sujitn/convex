@@ -157,6 +157,7 @@ pub fn content() -> SnapshotContent {
         }]),
         quotes: vec![SnapshotQuote {
             requirement: quote_requirement(),
+            market_override: None,
             delivery_watermark: Some(event.clone()),
             image: Some(QuoteSnapshot {
                 watermark: event,

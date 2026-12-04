@@ -204,7 +204,7 @@ async fn calculate_by_router(
         &request.method,
         request.level,
         request.settlement_date,
-        Some(&curves.discount),
+        curves.level_curve(Some(&request.method)),
     )?;
     let maturity_date = bond
         .maturity_date

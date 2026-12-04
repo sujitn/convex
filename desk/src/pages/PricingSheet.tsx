@@ -155,10 +155,12 @@ export function PricingSheet() {
 
   const post = useCallback<PostMark>(
     async (instrumentId, field, level) => {
-      const reply = await call<{ receive_time_ms: number }>('/api/v1/market/levels', {
+      const reply = await call<{ receive_time_ms: number; proposed?: number }>('/api/v1/market/levels', {
         method: 'POST',
         body: { source: deskSource, levels: [{ instrument_id: instrumentId, field, level }] },
       })
+      // A mark awaiting approval is not in force, so the sheet keeps showing the one that is.
+      if (reply.data.proposed) throw new Error('the mark awaits a second trader')
       return reply.data.receive_time_ms
     },
     [call, deskSource],

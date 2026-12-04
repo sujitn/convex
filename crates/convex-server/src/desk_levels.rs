@@ -1,39 +1,45 @@
 //! The desk's levels: `POST /api/v1/market/levels` marks the level of a bond quoted by a
 //! yield or a spread, and `GET /api/v1/market/levels` reads every mark back.
 //!
-//! A mark is a `manual` quote on the desk's level source, the source the Live plan reads
-//! those bonds' levels from. The quote ingress owns that source: it refuses a feed's event
-//! on it, and stamps each mark's session, sequence and times under the lock that orders
-//! every quote, so two pages marking at once cannot interleave. A Live runtime keeps no
-//! quote across a restart, and neither does the ingress, so the marks it reads back are
-//! the levels the runtime holds.
+//! A mark is an override of its bond's level in the server's override set, from its commit
+//! until the set's next cutoff, so it survives a restart. The Live plan reads those bonds'
+//! levels from the desk's source, which the quote ingress refuses a feed's event on.
 #![forbid(unsafe_code)]
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+// Internal early-return errors are the finished HTTP response itself.
+#![allow(clippy::result_large_err)]
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use axum::extract::rejection::JsonRejection;
 use axum::extract::State;
+use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::{Extension, Json};
-use convex_core::contracts::{ExactDecimal, UtcTimestamp};
+use chrono::NaiveTime;
+use convex_core::contracts::{self, ExactDecimal, RequestId, UtcTimestamp};
 use convex_core::ids::InstrumentId;
 use convex_engine::level_pricing::check_level;
-use convex_engine::ports::quote_event::{
-    FieldUpdate, QuoteChange, QuoteEvent, QuoteEventKind, QuoteField, QuoteKey, QuoteQuality,
-    QuoteValue,
+use convex_engine::ports::market_data_set::MarketDataSetId;
+use convex_engine::ports::market_override::{MarketOverrideKey, OverrideReason, OverrideTarget};
+use convex_engine::ports::quote_event::{QuoteField, QuoteValue};
+use convex_engine::ports::reference_master::{
+    EffectiveInterval, MasterDefinition, MasterKey, ReferenceLookup,
 };
-use convex_engine::ports::reference_master::ReferenceLookup;
+use convex_engine::ports::reference_repository::{ReferenceError, ReferenceRepository};
 use convex_engine::ports::snapshot::QuoteRequirement;
 use serde::{Deserialize, Serialize};
 
+use crate::access::AccessContext;
+use crate::approvals::{is_open_proposal, submit, Replacement};
+use crate::book_close::next_due;
 use crate::error::ApiError;
 use crate::handlers::AppState;
-use crate::market::{accepted, ingress_error, rejected, QuoteIngress, RowError, MAX_BATCH};
-
-/// The session every mark of this process is sent in.
-const DESK_SESSION: &str = "desk";
+use crate::limits::current;
+use crate::market::{ingress_error, rejected, QuoteIngress, RowError, MAX_BATCH};
+use crate::market_overrides::{in_force, new_override};
+use crate::reference::{now, reference_error};
 
 /// Why a plan cannot take the desk's levels.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -46,26 +52,33 @@ pub enum DeskLevelsError {
     NotALevel(String),
 }
 
-/// The desk's level source and the level field of each bond the plan reads from it.
+/// The desk's level source, the set its marks are saved in, and the level field of each
+/// bond the plan reads from it.
 pub struct DeskLevels {
     source: String,
+    set_id: MarketDataSetId,
     fields: HashMap<InstrumentId, QuoteField>,
     /// The same bonds in instrument id order, as they are read back.
     order: Vec<InstrumentId>,
 }
 
-/// A mark as the ingress queued it, its level as sent.
+/// A mark in force, its level as sent.
 #[derive(Debug, Clone, Serialize)]
-pub(crate) struct DeskMark {
+struct DeskMark {
     level: ExactDecimal,
     marked_at: UtcTimestamp,
+    expires_at: Option<UtcTimestamp>,
 }
 
 impl DeskLevels {
     /// The bonds of the plan whose quotes come from `source`, each read by one yield or
     /// spread field. A plan with none, or with another quote on it, is refused: a typo
     /// would otherwise mark nothing, and a price on the source is not the desk's level.
-    pub fn from_plan(source: &str, quotes: &[QuoteRequirement]) -> Result<Self, DeskLevelsError> {
+    pub fn from_plan(
+        source: &str,
+        set_id: MarketDataSetId,
+        quotes: &[QuoteRequirement],
+    ) -> Result<Self, DeskLevelsError> {
         let mut fields = HashMap::new();
         for quote in quotes.iter().filter(|quote| quote.key.source == source) {
             let instrument_id = quote.key.instrument_id.clone();
@@ -82,6 +95,7 @@ impl DeskLevels {
         order.sort_by(|a, b| a.as_str().cmp(b.as_str()));
         Ok(Self {
             source: source.into(),
+            set_id,
             fields,
             order,
         })
@@ -92,43 +106,14 @@ impl DeskLevels {
         &self.source
     }
 
-    /// The mark `level` as the desk's quote, numbered `sequence` and observed `at`.
-    pub(crate) fn quote(&self, level: &DeskLevel, sequence: u64, at_ms: i64) -> QuoteEvent {
-        QuoteEvent {
-            binding_version: None,
-            schema_version: 1,
-            key: QuoteKey {
-                instrument_id: level.instrument_id.clone(),
-                source: self.source.clone(),
-            },
-            session: DESK_SESSION.into(),
-            sequence,
-            source_time_ms: at_ms,
-            receive_time_ms: at_ms,
-            quality: QuoteQuality::Manual,
-            entitled: true,
-            entitlement_tags: Vec::new(),
-            evidence_reference: None,
-            event: QuoteEventKind::Image {
-                fields: vec![QuoteChange {
-                    field: level.field,
-                    update: FieldUpdate::Set(QuoteValue {
-                        value: level.level.decimal(),
-                        unit: level.field.unit(),
-                    }),
-                }],
-            },
-        }
-    }
-}
-
-impl DeskMark {
-    /// The mark `level` records once queued at `marked_at`.
-    pub(crate) fn queued(level: &DeskLevel, marked_at: UtcTimestamp) -> Self {
-        Self {
-            level: level.level,
-            marked_at,
-        }
+    /// The override a mark of `instrument_id` is saved as.
+    fn override_key(&self, instrument_id: &InstrumentId) -> Result<MarketOverrideKey, Response> {
+        let instrument_id = contracts::InstrumentId::new(instrument_id.as_str())
+            .map_err(|_| ApiError::invalid("invalid instrument id").into_response())?;
+        Ok(MarketOverrideKey {
+            set_id: self.set_id.clone(),
+            target: OverrideTarget::BondLevel { instrument_id },
+        })
     }
 }
 
@@ -154,12 +139,14 @@ pub(crate) struct DeskLevel {
     level: ExactDecimal,
 }
 
-/// Mark the desk's levels for the Live runtime. 202 means queued, not yet priced: each
-/// bond's result arrives on the WebSocket. Each level is checked against its bond's rule
+/// Mark the desk's levels for the Live runtime. 202 means saved, not yet priced: each
+/// bond's result arrives on the WebSocket. Where the desk's marks need a second subject,
+/// 202 means proposed, and `proposed` counts them. Each level is checked against its bond's rule
 /// in force now: a bond the desk does not quote, a field other than its rule's, or a
 /// level outside its method's range refuses the whole batch with 422 `QUOTES_REJECTED`.
 pub(crate) async fn post_levels(
     State(state): State<Arc<AppState>>,
+    ctx: Option<Extension<AccessContext>>,
     ingress: Option<Extension<Arc<QuoteIngress>>>,
     payload: Result<Json<DeskLevelBatch>, JsonRejection>,
 ) -> Response {
@@ -211,10 +198,90 @@ pub(crate) async fn post_levels(
     if let Err(error) = rejected(rows) {
         return ingress_error(error);
     }
-    match ingress.mark_desk(&batch.levels) {
-        Ok(receipt) => accepted(receipt),
-        Err(error) => ingress_error(error),
+    // A mark is saved to be priced, so a server whose runtime is not running refuses it.
+    if let Err(error) = ingress.require_runtime() {
+        return ingress_error(error);
     }
+    save_marks(&state, &ctx, desk, &batch.levels)
+        .await
+        .unwrap_or_else(|response| response)
+}
+
+/// Save `levels` as overrides in the desk's set in one command, each until the set's next
+/// cutoff. A mark replaces whatever its bond's override was, so pages marking at once
+/// cannot refuse each other.
+async fn save_marks(
+    state: &AppState,
+    ctx: &Option<Extension<AccessContext>>,
+    desk: &DeskLevels,
+    levels: &[DeskLevel],
+) -> Result<Response, Response> {
+    let repo: &dyn ReferenceRepository = state.engine.reference_repository().as_ref();
+    let mut writes = state.approval_writes.lock().await;
+    let set = current(repo, MasterKey::MarketDataSet(desk.set_id.clone()))
+        .await
+        .map_err(reference_error)?;
+    let Some(MasterDefinition::MarketDataSet(set)) = set.map(|record| record.definition) else {
+        return Err(reference_error(ReferenceError::NotFound));
+    };
+    let from = now().map_err(reference_error)?;
+    let cutoff = NaiveTime::from_num_seconds_from_midnight_opt(set.cutoff_utc_seconds, 0)
+        .ok_or_else(|| reference_error(ReferenceError::Unavailable))?;
+    let until = UtcTimestamp::from_datetime(next_due(from.datetime(), cutoff))
+        .map_err(|_| reference_error(ReferenceError::Unavailable))?;
+    let effective = EffectiveInterval {
+        from,
+        until: Some(until),
+    };
+    let mut changes = Vec::with_capacity(levels.len());
+    for level in levels {
+        let key = desk.override_key(&level.instrument_id)?;
+        let replaced = current(repo, MasterKey::MarketOverride(key.clone()))
+            .await
+            .map_err(reference_error)?;
+        let value = QuoteValue {
+            value: level.level.decimal(),
+            unit: level.field.unit(),
+        };
+        let mark = new_override(key, value, OverrideReason::DeskMark, effective)
+            .map_err(reference_error)?;
+        changes.push(Replacement {
+            definition: MasterDefinition::MarketOverride(Box::new(mark)),
+            replaced,
+        });
+    }
+    // A mark is absolute, so a retry marks the same level again and needs no key of its own:
+    // this one only has to be new.
+    let replaced = changes.first().and_then(|change| change.replaced.as_ref());
+    let replaced = replaced.map_or(0, |record| record.version.get());
+    let key = format!(
+        "desk-marks:{}:{replaced}",
+        from.datetime().timestamp_micros()
+    );
+    let key = RequestId::new(key).map_err(|_| reference_error(ReferenceError::Unavailable))?;
+    let records = submit(state, ctx, &mut writes, key, changes).await?;
+    let first = records
+        .first()
+        .ok_or_else(|| reference_error(ReferenceError::Unavailable))?;
+    let (saved_at, proposed) = (first.recorded_at, is_open_proposal(first));
+    let receipt = MarkReceipt {
+        accepted: if proposed { 0 } else { records.len() },
+        receive_time_ms: saved_at.datetime().timestamp_millis(),
+        proposed: proposed.then_some(records.len()),
+    };
+    Ok((StatusCode::ACCEPTED, Json(receipt)).into_response())
+}
+
+/// `POST /api/v1/market/levels` reply.
+#[derive(Serialize)]
+struct MarkReceipt {
+    /// Levels saved, which the runtime prices after this returns.
+    accepted: usize,
+    /// When they were saved, as each priced quote carries it.
+    receive_time_ms: i64,
+    /// Levels awaiting approval, where the desk's marks need it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    proposed: Option<usize>,
 }
 
 /// Why `level` is refused, if it is: a bond the plan does not read from the desk, a field
@@ -269,7 +336,7 @@ async fn refusal(
 struct MarkedBond<'a> {
     instrument_id: &'a InstrumentId,
     field: QuoteField,
-    mark: Option<&'a DeskMark>,
+    mark: Option<DeskMark>,
 }
 
 #[derive(Serialize)]
@@ -278,27 +345,63 @@ struct DeskLevelsReply<'a> {
     levels: Vec<MarkedBond<'a>>,
 }
 
-/// `GET /api/v1/market/levels`: the desk's source and each bond's last mark in this
-/// process, in instrument id order, `null` before its first.
-pub(crate) async fn get_levels(ingress: Option<Extension<Arc<QuoteIngress>>>) -> Response {
-    let Some((ingress, desk)) = ingress
+/// `GET /api/v1/market/levels`: the desk's source and each bond's mark in force, in
+/// instrument id order, `null` without one.
+pub(crate) async fn get_levels(
+    State(state): State<Arc<AppState>>,
+    ingress: Option<Extension<Arc<QuoteIngress>>>,
+) -> Response {
+    let Some(desk) = ingress
         .as_ref()
-        .and_then(|Extension(ingress)| Some((ingress, ingress.desk_levels()?)))
+        .and_then(|Extension(ingress)| ingress.desk_levels())
     else {
         return ApiError::unavailable("this server takes no desk levels").into_response();
     };
-    let marks = match ingress.desk_marks() {
-        Ok(marks) => marks,
-        Err(error) => return ingress_error(error),
+    let repo: &dyn ReferenceRepository = state.engine.reference_repository().as_ref();
+    let held = match now() {
+        Ok(at) => {
+            in_force(
+                repo,
+                &MarketOverrideKey::bond_level_prefix(&desk.set_id),
+                at,
+            )
+            .await
+        }
+        Err(error) => Err(error),
     };
+    let held = match held {
+        Ok(held) => held,
+        Err(error) => return reference_error(error),
+    };
+    let mut marks: HashMap<&str, (QuoteField, DeskMark)> = held
+        .iter()
+        .filter_map(|record| {
+            let MasterDefinition::MarketOverride(held) = &record.definition else {
+                return None;
+            };
+            let OverrideTarget::BondLevel { instrument_id } = &held.target else {
+                return None;
+            };
+            let mark = DeskMark {
+                level: ExactDecimal::new(held.value.value),
+                marked_at: record.recorded_at,
+                expires_at: held.effective.until,
+            };
+            Some((instrument_id.as_str(), (held.level_field()?, mark)))
+        })
+        .collect();
     let levels = desk
         .order
         .iter()
         .filter_map(|instrument_id| {
+            let field = *desk.fields.get(instrument_id)?;
+            let mark = marks.remove(instrument_id.as_str());
             Some(MarkedBond {
                 instrument_id,
-                field: *desk.fields.get(instrument_id)?,
-                mark: marks.get(instrument_id),
+                field,
+                mark: mark
+                    .filter(|(marked, _)| *marked == field)
+                    .map(|(_, mark)| mark),
             })
         })
         .collect();

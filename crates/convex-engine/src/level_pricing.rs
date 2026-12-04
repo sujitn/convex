@@ -24,7 +24,7 @@ use convex_analytics::{
         government_curve, price_from_level, BenchmarkTenor, BondCurves, GSpreadBenchmark,
     },
     dto::GovernmentCurveSpec,
-    spreads::{GovernmentBenchmark, GovernmentCurve, SecurityId, Sovereign},
+    spreads::{GovernmentBenchmark, GovernmentCurve, ParParAssetSwap, SecurityId, Sovereign},
 };
 use convex_bonds::prelude::{Bond, FixedRateBond};
 use convex_bonds::types::Tenor;
@@ -49,8 +49,8 @@ use crate::curve_builder::BuiltCurve;
 use crate::perpetual_valuation::PerpetualValuation;
 use crate::ports::{
     level_pricing::{
-        is_level_priced, is_quoted_two_way, tenor_months, BenchmarkSecurity, PricingMethod,
-        ResolvedPricingRule, TenorBasis, WIDTH_NEEDS_TWO_WAY,
+        is_level_priced, is_plain_bullet, is_quoted_two_way, tenor_months, BenchmarkSecurity,
+        PricingMethod, ResolvedPricingRule, TenorBasis, WIDTH_NEEDS_TWO_WAY,
     },
     quote_event::{QuoteField, QuoteInput},
     reference_data::BondReferenceData,
@@ -490,17 +490,17 @@ impl BenchmarkYieldCache {
 
 /// Price `input` for `bond` under its rule, if it has one. With no rule the bond is quoted
 /// by price, and a price is taken as given; under a rule a level is priced through
-/// `price_from_level`. `discount` is the configuration's discount curve, which a Z-spread
-/// reads. A level or a set on anything but a fixed bullet is refused.
+/// `price_from_level`. `level_curve` is the configured curve the rule's method reads a level
+/// over ([`PricingMethod::level_curve`]). A level or a set on anything but a fixed bullet is refused.
 pub fn price_under_rule(
     bond: &BondReferenceData,
     in_force: Option<&PricingRuleInForce>,
     input: QuotedInput,
     settlement: Date,
-    discount: Option<&BuiltCurve>,
+    level_curve: Option<&BuiltCurve>,
     yields: &BenchmarkYieldCache,
 ) -> Result<RulePricing, LevelError> {
-    price_sized(bond, in_force, input, None, settlement, discount, yields)
+    price_sized(bond, in_force, input, None, settlement, level_curve, yields)
 }
 
 /// A trade's size and its client's tier: the size picks the bucket of the rule's width
@@ -522,7 +522,7 @@ pub(crate) fn price_sized(
     input: QuotedInput,
     size: Option<TradeSize>,
     settlement: Date,
-    discount: Option<&BuiltCurve>,
+    level_curve: Option<&BuiltCurve>,
     yields: &BenchmarkYieldCache,
 ) -> Result<RulePricing, LevelError> {
     let Some(in_force) = in_force else {
@@ -549,7 +549,7 @@ pub(crate) fn price_sized(
         in_force.rule.tenor_basis,
         input,
         settlement,
-        discount,
+        level_curve,
         yields,
     )?;
     // A bond quoted by price whose rule sets no width takes the configuration's width, as
@@ -573,7 +573,7 @@ pub fn price_by_method(
     method: &PricingMethod,
     level: Decimal,
     settlement: Date,
-    discount: Option<&BuiltCurve>,
+    level_curve: Option<&BuiltCurve>,
     yields: &BenchmarkYieldCache,
 ) -> Result<RulePricing, LevelError> {
     let benchmarks = in_force
@@ -587,7 +587,7 @@ pub fn price_by_method(
         in_force.map_or(TenorBasis::Maturity, |in_force| in_force.rule.tenor_basis),
         QuotedInput::quoted_by(method, level),
         settlement,
-        discount,
+        level_curve,
         yields,
     )
 }
@@ -615,7 +615,7 @@ pub fn price_in_snapshot(
     reference: &ResolvedBondReference,
     quoted: Decimal,
     settlement: Date,
-    discount: Option<&BuiltCurve>,
+    level_curve: Option<&BuiltCurve>,
     yields: &BenchmarkYieldCache,
 ) -> Result<RulePricing, LevelError> {
     let bond = reference
@@ -639,7 +639,7 @@ pub fn price_in_snapshot(
         rule.tenor_basis,
         QuotedInput::quoted_by(&rule.method, quoted),
         settlement,
-        discount,
+        level_curve,
         yields,
     )
 }
@@ -737,7 +737,7 @@ fn price_with_rule(
     tenor_basis: TenorBasis,
     input: QuotedInput,
     settlement: Date,
-    discount: Option<&BuiltCurve>,
+    level_curve: Option<&BuiltCurve>,
     yields: &BenchmarkYieldCache,
 ) -> Result<RulePricing, LevelError> {
     if (method.is_level() || benchmarks.is_some()) && !is_level_priced(bond) {
@@ -777,7 +777,7 @@ fn price_with_rule(
                 level,
                 width,
                 settlement,
-                discount,
+                level_curve,
                 benchmarks.as_deref(),
             )?;
             (
@@ -831,7 +831,7 @@ fn level_to_clean_price(
     level: Decimal,
     width: Option<QuoteWidth>,
     settlement: Date,
-    discount: Option<&BuiltCurve>,
+    level_curve: Option<&BuiltCurve>,
     benchmarks: Option<&[PricedBenchmark<'_>]>,
 ) -> Result<(Decimal, Option<BenchmarkYield>, Option<TwoWay>), LevelError> {
     // The level is checked before the bond is built.
@@ -860,12 +860,30 @@ fn level_to_clean_price(
             None,
         ),
         PricingMethod::ZSpread {} => {
-            let discount = discount
+            let discount = level_curve
                 .ok_or_else(|| refused("a Z-spread needs the configuration's discount curve"))?;
             (
                 spread(SpreadType::ZSpread),
                 BondCurves {
                     discount: Some(discount),
+                    ..Default::default()
+                },
+                None,
+            )
+        }
+        PricingMethod::AssetSwapPar {} => {
+            if !is_plain_bullet(bond) {
+                return Err(refused(
+                    "an asset swap spread quotes only a fixed-coupon bond with no sinks",
+                ));
+            }
+            let swap = level_curve.ok_or_else(|| {
+                refused("an asset swap spread needs the configuration's swap curve")
+            })?;
+            (
+                spread(SpreadType::AssetSwapPar),
+                BondCurves {
+                    swap: Some(swap),
                     ..Default::default()
                 },
                 None,
@@ -915,6 +933,15 @@ fn level_to_clean_price(
         }
     };
     let clean_price = |mark: &Mark| {
+        // The library's level route prices no asset swap spread; its own inverse does.
+        if let (Mark::Spread { value, .. }, Some(swap), PricingMethod::AssetSwapPar {}) =
+            (mark, curves.swap, method)
+        {
+            let priced = with_fixed_cash!(&fixed, bond => {
+                ParParAssetSwap::new(swap).implied_price(bond, *value, settlement)
+            });
+            return Ok(priced.map_err(analytics_error)?.as_percentage());
+        }
         let priced = with_fixed_cash!(&fixed, bond => price_from_level(
             bond, settlement, mark, frequency, &curves,
         ))
@@ -935,7 +962,9 @@ pub fn check_level(method: &PricingMethod, level: Decimal) -> Result<(), LevelEr
     let (range, unit) = match method {
         PricingMethod::Price {} => return Err(quoted_by_price()),
         PricingMethod::Yield {} => (YIELD_LEVEL_RANGE, "a decimal yield"),
-        PricingMethod::ZSpread {} | PricingMethod::BenchmarkSpread { .. } => {
+        PricingMethod::ZSpread {}
+        | PricingMethod::AssetSwapPar {}
+        | PricingMethod::BenchmarkSpread { .. } => {
             (SPREAD_LEVEL_RANGE_BPS, "basis points of spread")
         }
         PricingMethod::DiscountMargin {} => {

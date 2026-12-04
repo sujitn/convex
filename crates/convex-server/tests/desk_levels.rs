@@ -60,6 +60,17 @@ async fn marks(server: &Running) -> Value {
         .1
 }
 
+/// The bond as the desk's levels read it back.
+async fn marked_bond(server: &Running) -> Value {
+    let levels = marks(server).await;
+    let bonds = levels["levels"].as_array().unwrap();
+    bonds
+        .iter()
+        .find(|bond| bond["instrument_id"] == BOND)
+        .unwrap()
+        .clone()
+}
+
 /// A Live record's clean price mid, when it carries one.
 fn clean_price(record: &Value) -> Option<&str> {
     record["result"]["results"]["clean_price_mid"]["value"]["value"].as_str()
@@ -122,6 +133,11 @@ async fn a_desk_mark_prices_its_bond_and_a_nudge_reprices_it() {
                 "receive_time_ms": receipt["receive_time_ms"],
                 "sequence": 1,
             },
+            "market_override": {
+                "set_id": OVERRIDE_SET,
+                "version": 1,
+                "expires_at": marked_bond(&server).await["mark"]["expires_at"],
+            },
         }),
         "{record}"
     );
@@ -150,34 +166,51 @@ async fn a_desk_mark_prices_its_bond_and_a_nudge_reprices_it() {
         ticked["quote_input"]["observation"]["value"]["value"],
         "126.5"
     );
-    let after = marks(&server).await;
-    let marked = after["levels"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|level| level["instrument_id"] == BOND)
-        .unwrap();
-    assert_eq!(marked["mark"]["level"], "126.5", "{after}");
+    let marked = marked_bond(&server).await;
+    assert_eq!(marked["mark"]["level"], "126.5", "{marked}");
     assert!(marked["mark"]["marked_at"].is_string());
 
-    // A restart holds no level, and the first mark after it prices the bond again.
+    // A restart keeps the mark, which prices the bond with no mark after it.
     server.stop().await;
     let server = Running::start(config).await;
-    assert!(marks(&server).await["levels"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .all(|level| level["mark"].is_null()));
+    assert_eq!(marked_bond(&server).await, marked);
     price_treasuries(&server, &keys, 3, "99.25").await;
-    let (status, _) = mark(
-        &server,
-        json!({"source": DESK, "levels": [spread(BOND, "126.5")]}),
-    )
-    .await;
-    assert_eq!(status, StatusCode::ACCEPTED);
     let restarted = record_after(&server, BOND, 0).await;
     assert_eq!(clean_price(&restarted), Some(at_126.as_str()));
-    assert_eq!(restarted["quote_input"]["observation"]["sequence"], 1);
+    assert_eq!(restarted["quote_input"]["market_override"]["version"], 2);
+    server.stop().await;
+    drop(dir);
+}
+
+/// A feed's price is replaced while an override is in force, and applies again after it.
+#[tokio::test]
+async fn an_expired_override_stops_applying() {
+    let (dir, _, server, keys) = desk_server().await;
+    let treasury = keys.treasuries[0].instrument_id.as_str().to_owned();
+    let quoted = |record: &Value| record["quote_input"]["observation"]["value"]["value"].clone();
+    let before = record_after(&server, &treasury, 0).await;
+    assert_eq!(quoted(&before), "99.25", "{before}");
+
+    let expires_at = chrono::Utc::now() + chrono::Duration::seconds(3);
+    let body = json!({
+        "set_id": OVERRIDE_SET,
+        "target": {"kind": "bond_level", "instrument_id": treasury},
+        "value": {"value": "98", "unit": "price_per100"},
+        "reason": "source_error",
+        "expires_at": expires_at.to_rfc3339_opts(chrono::SecondsFormat::Micros, true),
+    });
+    server.put("/api/v1/market/overrides", &body).await;
+    let overridden = record_after(&server, &treasury, revision(&before)).await;
+    assert_eq!(quoted(&overridden), "98", "{overridden}");
+    let applied = &overridden["quote_input"]["market_override"];
+    assert_eq!(applied["set_id"], OVERRIDE_SET);
+
+    // The feed quotes nothing new: the expiry alone lets its last price apply.
+    let after = record_after(&server, &treasury, revision(&overridden)).await;
+    assert!(chrono::Utc::now() >= expires_at);
+    assert_eq!(quoted(&after), "99.25", "{after}");
+    assert!(after["quote_input"].get("market_override").is_none());
+    assert_eq!(clean_price(&after), clean_price(&before));
     server.stop().await;
     drop(dir);
 }
