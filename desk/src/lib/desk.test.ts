@@ -333,7 +333,7 @@ describe('marks read back', () => {
     ],
   })
   const [row] = sheetRows(rules, [], read('125'))
-  it("take another page's mark, and none after a restart", () => {
+  it("take another page's mark, and none once it expires", () => {
     expect(withMarks([row!], read('130', '2026-11-22T12:00:05.000Z'), new Set())[0]!.mark?.level).toBe('130')
     expect(withMarks([row!], read(null), new Set())[0]!.mark).toBeNull()
   })

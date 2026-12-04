@@ -240,6 +240,7 @@ definition it imported, or an observable changed since, is refused then.
 - one resolved value per key, with its source, quality, source time and revision, and
   where the values came from: a market data set version, the Live snapshot, or values
   supplied directly;
+- the [market overrides](MARKET-OVERRIDES.md) to apply, if any;
 - the reference date, and the instant on it the curves are built for;
 - a stamp: the library version label every curve carries, the record version, the
   recording time, provenance and freshness budget.
@@ -252,7 +253,8 @@ Each record names what it was built from in `input_versions`:
 
 - the curve definition version;
 - the group version;
-- the market data set version, when the values came from one.
+- the market data set version, when the values came from one;
+- each market override applied.
 
 Its source time is the latest among its values and its dependencies'. Its quality is
 the worst among them. An invalid value builds no curve.
@@ -328,5 +330,4 @@ identities in its access scope, so a 1,024-node definition commits and lists.
 
 Definitions are built from supplied values until market data sets arrive. The Live
 runtime still prices from stored curves, and Live calibration from streamed observations
-follows with rebuild triggers. Overrides, signed-off sets, rules and the definition
-editor come later.
+follows with rebuild triggers. Signed-off sets, rules and the definition editor come later.

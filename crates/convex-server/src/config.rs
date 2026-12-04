@@ -167,6 +167,9 @@ pub struct ServerConfig {
     /// source, written only through `POST /api/v1/market/levels`. Unset, that route
     /// takes no level.
     pub desk_level_source: Option<String>,
+    /// The market data set whose overrides a Live runtime prices its bonds from. The desk's
+    /// levels are saved in it, so `desk_level_source` needs it.
+    pub override_set: Option<String>,
     /// The limit monitor's settings.
     pub limits: LimitSettings,
     /// Book settings.
@@ -191,6 +194,7 @@ impl Default for ServerConfig {
             admin_ui_dir: None,
             desk_ui_dir: None,
             desk_level_source: None,
+            override_set: None,
             limits: LimitSettings::default(),
             books: BookSettings::default(),
         }
@@ -230,6 +234,8 @@ pub struct EffectiveConfig<'a> {
     pub desk_ui_dir: Option<&'static str>,
     /// The desk's level source; an identity, not a path.
     pub desk_level_source: Option<&'a str>,
+    /// The market data set overrides are read from; an identity, not a path.
+    pub override_set: Option<&'a str>,
     /// The limit monitor's settings.
     pub limits: LimitSettings,
     /// The scheduled close time, once valid.
@@ -392,6 +398,7 @@ impl ServerConfig {
                 "CONVEX_ADMIN_UI_DIR" => candidate.admin_ui_dir = Some(value),
                 "CONVEX_DESK_UI_DIR" => candidate.desk_ui_dir = Some(value),
                 "CONVEX_DESK_LEVEL_SOURCE" => candidate.desk_level_source = Some(value),
+                "CONVEX_OVERRIDE_SET" => candidate.override_set = Some(value),
                 "CONVEX_LIMITS_CLEAR_HOLD_SECONDS" => {
                     candidate.limits.clear_hold_seconds =
                         value.parse().map_err(|_| ConfigError::InvalidValue {
@@ -450,6 +457,20 @@ impl ServerConfig {
                 ConfigError::InvalidValue {
                     field: "desk_level_source",
                     expected: "a quote source id",
+                }
+            })?;
+            if self.override_set.is_none() {
+                return Err(ConfigError::Unsupported {
+                    field: "desk_level_source",
+                    reason: "the desk's levels are saved in override_set, which is not set",
+                });
+            }
+        }
+        if let Some(set) = &self.override_set {
+            convex_core::contracts::ReferenceDataId::new(set).map_err(|_| {
+                ConfigError::InvalidValue {
+                    field: "override_set",
+                    expected: "a market data set id",
                 }
             })?;
         }
@@ -670,6 +691,10 @@ impl ServerConfig {
                 .desk_level_source
                 .as_deref()
                 .filter(|id| convex_core::contracts::SourceId::new(*id).is_ok()),
+            override_set: self
+                .override_set
+                .as_deref()
+                .filter(|id| convex_core::contracts::ReferenceDataId::new(*id).is_ok()),
             limits: self.limits,
             books: BookSettings {
                 close_time_utc: self

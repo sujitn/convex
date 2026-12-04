@@ -5,8 +5,11 @@ use std::sync::Arc;
 use axum::routing::{get, post};
 use axum::Router;
 
+use convex_engine::ports::approval::ApprovalPolicyKey;
+use convex_engine::ports::market_override::MarketOverrideKey;
 use convex_engine::PricingEngine;
 
+use crate::approvals;
 use crate::book_close;
 use crate::books;
 use crate::handlers::{self, AppState};
@@ -51,6 +54,7 @@ pub(crate) fn app_state(
         engine,
         ws_state: WebSocketState::new(),
         limit_writes: tokio::sync::Mutex::new(()),
+        approval_writes: Default::default(),
         observations: crate::observations::ObservationBoard::default(),
     })
 }
@@ -76,6 +80,30 @@ pub(crate) fn router_over(state: Arc<AppState>, websocket_enabled: bool) -> Rout
         .route(
             "/api/v1/market/levels",
             get(crate::desk_levels::get_levels).post(crate::desk_levels::post_levels),
+        )
+        .route(
+            "/api/v1/market/overrides",
+            get(crate::market_overrides::get_overrides).put(crate::market_overrides::put_override),
+        )
+        .route(
+            "/api/v1/market/overrides/approve",
+            post(approvals::approve::<MarketOverrideKey>),
+        )
+        .route(
+            "/api/v1/market/overrides/withdraw",
+            post(approvals::withdraw::<MarketOverrideKey>),
+        )
+        .route(
+            "/api/v1/approval-policies",
+            get(approvals::get_policies).put(approvals::put_policy),
+        )
+        .route(
+            "/api/v1/approval-policies/approve",
+            post(approvals::approve::<ApprovalPolicyKey>),
+        )
+        .route(
+            "/api/v1/approval-policies/withdraw",
+            post(approvals::withdraw::<ApprovalPolicyKey>),
         )
         .route(
             "/api/v1/rfqs",

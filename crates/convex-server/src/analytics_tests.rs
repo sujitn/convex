@@ -36,6 +36,7 @@ fn cancelled_waiter_retains_both_admissions_until_blocking_work_finishes() {
                 engine,
                 ws_state: WebSocketState::new(),
                 limit_writes: tokio::sync::Mutex::new(()),
+                approval_writes: Default::default(),
                 observations: crate::observations::ObservationBoard::default(),
             });
             // Occupy the sole blocking thread. The real calculation queues after

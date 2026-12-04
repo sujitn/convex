@@ -8,6 +8,8 @@ use async_trait::async_trait;
 use tracing::warn;
 
 use convex_engine::ports::config::EngineConfig;
+use convex_engine::ports::market_data_set::{MarketDataSetId, SetPurpose};
+use convex_engine::ports::reference_master::{MasterDefinition, MasterKey};
 use convex_engine::ports::runtime::{PublishedValuation, ResultPublisher};
 use convex_engine::ports::snapshot::{MarketSnapshot, SnapshotRepository};
 use convex_engine::ports::TraitError;
@@ -81,17 +83,21 @@ pub async fn compose(config: ServerConfig) -> Result<Composition, StartupError> 
     let builder = PricingEngineBuilder::new()
         .with_config(EngineConfig::default())
         .with_storage(storage.clone());
-    // Desk levels are quotes a Live runtime reads, so they need one.
-    if config.desk_level_source.is_some()
-        && !plan
-            .as_ref()
-            .is_some_and(|plan| plan.mode == RuntimeMode::Live)
-    {
-        return Err(ConfigError::Unsupported {
-            field: "desk_level_source",
-            reason: "desk levels reach only a Live runtime",
+    // Desk levels and overrides are read by a Live runtime, so they need one.
+    let live = plan
+        .as_ref()
+        .is_some_and(|plan| plan.mode == RuntimeMode::Live);
+    for (field, set) in [
+        ("desk_level_source", &config.desk_level_source),
+        ("override_set", &config.override_set),
+    ] {
+        if set.is_some() && !live {
+            return Err(ConfigError::Unsupported {
+                field,
+                reason: "only a Live runtime reads it",
+            }
+            .into());
         }
-        .into());
     }
     let (builder, ingress) = match plan {
         Some(plan) => {
@@ -213,10 +219,15 @@ async fn with_runtime(
     durable: Durable,
 ) -> Result<(PricingEngineBuilder, Option<Arc<QuoteIngress>>), StartupError> {
     let live = plan.mode == RuntimeMode::Live;
+    let override_set = match &config.override_set {
+        Some(set_id) => Some(override_set(storage, set_id).await?),
+        None => None,
+    };
     let desk_levels = config
         .desk_level_source
         .as_deref()
-        .map(|source| DeskLevels::from_plan(source, &plan.assembly.quotes))
+        .zip(override_set.clone())
+        .map(|(source, set_id)| DeskLevels::from_plan(source, set_id, &plan.assembly.quotes))
         .transpose()
         .map_err(stage("desk_level_source"))?;
     // Live quotes arrive only through the HTTP ingress, scoped to the plan's quote keys;
@@ -255,7 +266,10 @@ async fn with_runtime(
         snapshots.clone(),
         capabilities,
     ));
-    let mut builder = builder;
+    let mut builder = match override_set {
+        Some(set_id) => builder.with_override_set(set_id),
+        None => builder,
+    };
     if let Some(active) = cases
         .active(&plan.assembly.configuration.id)
         .await
@@ -295,6 +309,30 @@ async fn with_runtime(
             input,
         });
     Ok((builder, ingress))
+}
+
+/// The configured override set, which must be one the desk owns: a control set's prices are
+/// verified independently of the desk's, and a scenario takes no override.
+async fn override_set(
+    storage: &convex_engine::ports::storage::StorageAdapter,
+    set_id: &str,
+) -> Result<MarketDataSetId, StartupError> {
+    let set_id = MarketDataSetId::new(set_id).map_err(stage("override_set"))?;
+    let set = storage
+        .bonds
+        .get_master(&MasterKey::MarketDataSet(set_id.clone()))
+        .await
+        .map_err(stage("override_set"))?;
+    match set.map(|record| record.definition) {
+        Some(MasterDefinition::MarketDataSet(set))
+            if matches!(set.purpose, SetPurpose::Live | SetPurpose::DeskClose) =>
+        {
+            Ok(set_id)
+        }
+        _ => Err(stage("override_set")(
+            "override_set names no live or desk close market data set",
+        )),
+    }
 }
 
 /// Live market snapshots are not stored. The Live runtime never publishes one, and

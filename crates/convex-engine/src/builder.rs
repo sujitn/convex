@@ -15,6 +15,7 @@ pub struct PricingEngineBuilder {
     runtime: Option<crate::runtime::RuntimeServices>,
     configurations: Option<Arc<crate::configuration::ConfigurationUseCases>>,
     demo: bool,
+    override_set: Option<convex_ports::market_data_set::MarketDataSetId>,
 }
 
 impl PricingEngineBuilder {
@@ -26,6 +27,7 @@ impl PricingEngineBuilder {
             runtime: None,
             configurations: None,
             demo: false,
+            override_set: None,
         }
     }
 
@@ -38,6 +40,15 @@ impl PricingEngineBuilder {
     /// Set the storage adapter.
     pub fn with_storage(mut self, storage: Arc<StorageAdapter>) -> Self {
         self.storage = Some(storage);
+        self
+    }
+
+    /// Price the Live runtime's bonds from this market data set's overrides of their levels.
+    pub fn with_override_set(
+        mut self,
+        set_id: convex_ports::market_data_set::MarketDataSetId,
+    ) -> Self {
+        self.override_set = Some(set_id);
         self
     }
 
@@ -90,6 +101,7 @@ impl PricingEngineBuilder {
         let mut engine = PricingEngine::new(config, storage);
         engine.configurations = self.configurations;
         engine.request = request;
+        engine.override_set = self.override_set;
         engine.runtime = crate::runtime::RuntimeController::new(
             self.runtime,
             self.demo,

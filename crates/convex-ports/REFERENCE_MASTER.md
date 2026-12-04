@@ -132,16 +132,17 @@ kind. Conformance: `books_page_in_order_and_version_with_compare_and_set` and
 README, "Books and portfolios".
 
 Each kind declares how a dated read selects among its versions
-(`MasterKind::version_selection`). Books, pricing rules, benchmark sets, observables and
-source bindings take the newest version started by the instant (`NewestStarted`): a version replaces every
-earlier one from its start, so one with an end date retires the resource from that end,
-and one recorded later for a past interval ends every version after it, so a correction
-of history restates the current version after it. A rule's or set's end may be later
-than its commit; a running Live runtime, which pins rules and sets with the references,
-applies it at its next activation whose cutoff is after the end. Nothing wakes it at the
-end itself. A rule version that has ended by its commit is checked only for its bond's
-identity, so a rule can be ended after its bond is deleted or changed. An identifier
-mapping is the newest assertion known at the cutoff, whatever its interval
+(`MasterKind::version_selection`). Books, pricing rules, benchmark sets, observables,
+source bindings, curve definitions, curve groups, market data sets, market overrides and
+approval policies take the newest version started by the instant (`NewestStarted`): a
+version replaces every earlier one from its start, so one with an end date retires the
+resource from that end, and one recorded later for a past interval ends every version
+after it, so a correction of history restates the current version after it. A rule's or
+set's end may be later than its commit; a running Live runtime, which pins rules and sets
+with the references, applies it at its next activation whose cutoff is after the end.
+Nothing wakes it at the end itself. A rule version that has ended by its commit is checked
+only for its bond's identity, so a rule can be ended after its bond is deleted or changed.
+An identifier mapping is the newest assertion known at the cutoff, whatever its interval
 (`NewestKnown`); other kinds take the newest version whose interval holds the instant
 (`NewestHolding`). Conformance: `a_bounded_pricing_rule_or_benchmark_set_version_ends_it`
 and `a_pricing_rule_can_be_ended_after_its_bond_is_deleted`.

@@ -1,7 +1,6 @@
 //! A synthetic market for a desk demo. Once a tick it moves credit spreads, and every tenth
 //! tick Treasury yields and the curves with them; it posts each priced bond's new mid as a
-//! quote, shifts each desk mark by the same moves, and publishes each SOFR fixing once it
-//! falls due.
+//! quote, and publishes each SOFR fixing once it falls due.
 //!
 //! ```text
 //! convex-feed-sim --server http://127.0.0.1:8080 --feed feed.json [--interval-ms 1000] \
@@ -15,17 +14,14 @@
 //! bond's spread over the curve moves with credit, not rates. Moving rates every tenth tick,
 //! not each, keeps the store to one revision of a curve in ten ticks. A priced bond's mid is
 //! its opening price moved by its modified duration times the rates move plus its credit
-//! beta times the credit move, posted as a `live` image on the feed's source. A desk mark is
-//! read back and moved by the tick's change (a spread by its credit beta times the credit
-//! change; a yield by the rates change and its credit beta times the credit change), so a
-//! trader's own mark is kept and moves with the market. A fixing for each SIFMA business day is published as its rate index
-//! says, the business days later and the hour (UTC) the feed file gives. `--ticks` stops
+//! beta times the credit move, posted as a `live` image on the feed's source. The desk's marks
+//! are the traders' to move. A fixing for each SIFMA business day is published as its rate
+//! index says, the business days later and the hour (UTC) the feed file gives. `--ticks` stops
 //! after that many; 0 runs until stopped. Each stdout line is one JSON event: `started`,
 //! `moved` each minute of ticks, `fixing`, and `stopped`.
 //!
 //! Under required access the identity, whose token is read from `CONVEX_SIM_TOKEN`, needs
-//! to post quotes on the feed's source, mark the desk's levels, write curves, and publish
-//! fixings.
+//! to post quotes on the feed's source, write curves, and publish fixings.
 #![forbid(unsafe_code)]
 
 #[path = "simulation/draws.rs"]
@@ -35,7 +31,6 @@ mod draws;
 #[allow(dead_code)] // The feed takes no list argument and opens no stream.
 mod server_client;
 
-use std::collections::HashMap;
 use std::process::ExitCode;
 use std::time::Duration;
 
@@ -57,7 +52,7 @@ use draws::Draws;
 use reqwest::{Method, StatusCode};
 use rust_decimal::prelude::FromPrimitive;
 use rust_decimal::Decimal;
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use serde_json::json;
 use server_client::{send_until_answered, Arguments, ServerClient};
 use tokio::time::MissedTickBehavior;
@@ -82,10 +77,7 @@ const MAX_QUOTE_BATCH: usize = 256;
 struct FeedPlan {
     /// The source its quotes are posted on.
     source: String,
-    /// The desk's source, whose marks it moves.
-    level_source: String,
     prices: Vec<PricedBond>,
-    levels: Vec<MarkedBond>,
     /// The curves the rates move shifts, as the seed recorded them.
     curves: Vec<SnapshotCurveRecipe>,
     fixings: FixingPlan,
@@ -102,22 +94,6 @@ struct PricedBond {
     credit_beta: f64,
 }
 
-/// A bond the desk marks.
-#[derive(Deserialize)]
-struct MarkedBond {
-    instrument_id: String,
-    field: MarkField,
-    credit_beta: f64,
-}
-
-/// What a desk mark is: a spread in basis points, or a decimal yield.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
-#[serde(rename_all = "snake_case")]
-enum MarkField {
-    MidSpread,
-    MidYield,
-}
-
 /// The index whose fixings are published, when, and the last already published.
 #[derive(Deserialize)]
 struct FixingPlan {
@@ -129,22 +105,11 @@ struct FixingPlan {
     publication_hour_utc: u32,
 }
 
-/// Rates and credit, each in basis points: where the market stands from the open, or a
-/// move.
+/// Rates and credit, each in basis points: where the market stands from the open.
 #[derive(Debug, Default, Clone, Copy)]
 struct RatesAndCredit {
     rates: f64,
     credit: f64,
-}
-
-impl RatesAndCredit {
-    /// The move from `earlier` to this level.
-    fn since(self, earlier: Self) -> Self {
-        Self {
-            rates: self.rates - earlier.rates,
-            credit: self.credit - earlier.credit,
-        }
-    }
 }
 
 /// A curve the rates move shifts: its recipe at the open, and the revision last posted.
@@ -233,8 +198,7 @@ async fn run() -> Result<(), String> {
     let mut last_fixing = plan.fixings.last_observation;
     println!(
         "{}",
-        json!({"event": "started", "session": session, "prices": plan.prices.len(),
-               "levels": plan.levels.len()})
+        json!({"event": "started", "session": session, "prices": plan.prices.len()})
     );
     let mut timer = tokio::time::interval(interval);
     // Each tick posts absolute levels, so a tick missed after a stall needs no catch-up.
@@ -245,24 +209,12 @@ async fn run() -> Result<(), String> {
         tick += 1;
         market.step(&mut draws);
         let is_rates_tick = tick % RATES_EVERY_TICKS == 0;
-        let level = RatesAndCredit {
-            rates: if is_rates_tick {
-                market.level.rates
-            } else {
-                posted.rates
-            },
-            ..market.level
-        };
-        let moved = level.since(posted);
-        posted = level;
-        // The marks are read first, so the curves, the prices and the moved marks are posted
-        // back to back and the runtime values a tick's moves together.
-        let marks = read_marks(&server).await?;
+        posted.credit = market.level.credit;
         if is_rates_tick {
-            post_curves(&server, &mut curves, level.rates).await?;
+            posted.rates = market.level.rates;
+            post_curves(&server, &mut curves, posted.rates).await?;
         }
-        post_prices(&server, &plan, &session, tick, level).await?;
-        move_marks(&server, &plan, &marks, moved).await?;
+        post_prices(&server, &plan, &session, tick, posted).await?;
         last_fixing = publish_due_fixings(&server, &plan.fixings, last_fixing).await?;
         if tick % REPORT_EVERY == 0 {
             println!(
@@ -354,66 +306,6 @@ async fn post_curves(
     Ok(())
 }
 
-/// The desk's marks now, by bond; a bond not yet marked has none.
-async fn read_marks(server: &ServerClient) -> Result<HashMap<String, Decimal>, String> {
-    #[derive(Deserialize)]
-    struct Mark {
-        level: Decimal,
-    }
-    #[derive(Deserialize)]
-    struct Marked {
-        instrument_id: String,
-        mark: Option<Mark>,
-    }
-    #[derive(Deserialize)]
-    struct Marks {
-        levels: Vec<Marked>,
-    }
-    let response =
-        send_until_answered(server.request(Method::GET, "/api/v1/market/levels")).await?;
-    let marks: Marks = response
-        .error_for_status()
-        .map_err(|error| format!("the desk's marks could not be read: {error}"))?
-        .json()
-        .await
-        .map_err(|error| format!("the desk's marks are unreadable: {error}"))?;
-    Ok(marks
-        .levels
-        .into_iter()
-        .filter_map(|bond| Some((bond.instrument_id, bond.mark?.level)))
-        .collect())
-}
-
-/// Move each desk mark in `marks` by the tick's change; a bond not yet marked stays unmarked.
-async fn move_marks(
-    server: &ServerClient,
-    plan: &FeedPlan,
-    marks: &HashMap<String, Decimal>,
-    moved: RatesAndCredit,
-) -> Result<(), String> {
-    let mut levels = Vec::new();
-    for bond in &plan.levels {
-        let Some(mark) = marks.get(&bond.instrument_id) else {
-            continue;
-        };
-        let level = moved_mark(bond, *mark, moved)?;
-        levels.push(
-            json!({"instrument_id": bond.instrument_id, "field": bond.field,
-                           "level": level.to_string()}),
-        );
-    }
-    if levels.is_empty() {
-        return Ok(());
-    }
-    let response = send_until_answered(
-        server
-            .request(Method::POST, "/api/v1/market/levels")
-            .json(&json!({"source": plan.level_source, "levels": levels})),
-    )
-    .await?;
-    answered(response, "marks").await
-}
-
 /// Publish each business day's fixing after `last` that is due; the last one published.
 async fn publish_due_fixings(
     server: &ServerClient,
@@ -502,18 +394,6 @@ fn moved_recipe(recipe: &CurveRecipe, rates_bp: f64) -> Result<CurveRecipe, Stri
     })
 }
 
-/// A desk `mark` moved by a tick's change: a spread by its credit beta times the credit move,
-/// in basis points; a yield also by the rates move, as a decimal.
-fn moved_mark(bond: &MarkedBond, mark: Decimal, moved: RatesAndCredit) -> Result<Decimal, String> {
-    let spread_move = bond.credit_beta * moved.credit;
-    match bond.field {
-        MarkField::MidSpread => Ok((mark + decimal(spread_move)?).round_dp(2)),
-        MarkField::MidYield => {
-            Ok((mark + decimal((moved.rates + spread_move) / 10_000.0)?).round_dp(6))
-        }
-    }
-}
-
 /// The business day's fixing after `last`, and when it is published: its rate index's
 /// business days later, at its hour (UTC).
 fn next_fixing(last: Date, fixings: &FixingPlan) -> Result<(Date, chrono::DateTime<Utc>), String> {
@@ -579,7 +459,10 @@ mod tests {
             .map(|_| {
                 let before = market.level;
                 market.step(&mut draws);
-                market.level.since(before)
+                RatesAndCredit {
+                    rates: market.level.rates - before.rates,
+                    credit: market.level.credit - before.credit,
+                }
             })
             .collect();
         let covariance = moves
@@ -599,14 +482,6 @@ mod tests {
             instrument_id: "BOND".into(),
             price: Decimal::from(100),
             modified_duration,
-            credit_beta,
-        }
-    }
-
-    fn marked(field: MarkField, credit_beta: f64) -> MarkedBond {
-        MarkedBond {
-            instrument_id: "BOND".into(),
-            field,
             credit_beta,
         }
     }
@@ -635,24 +510,6 @@ mod tests {
             moved_price(&priced(5.0, 0.0), fallen).unwrap(),
             Decimal::new(1005, 1)
         );
-    }
-
-    #[test]
-    fn a_spread_moves_with_credit_and_a_yield_with_rates_too() {
-        let moved = RatesAndCredit {
-            rates: 2.0,
-            credit: -1.5,
-        };
-        // A spread of 125 bp at a beta of 2 tightens 3 bp; rates do not move it.
-        let spread = moved_mark(
-            &marked(MarkField::MidSpread, 2.0),
-            Decimal::from(125),
-            moved,
-        );
-        assert_eq!(spread.unwrap(), Decimal::from(122));
-        // A yield of 7% moves by 2 - 2 × 1.5 = -1 bp, as a decimal.
-        let yielded = moved_mark(&marked(MarkField::MidYield, 2.0), Decimal::new(7, 2), moved);
-        assert_eq!(yielded.unwrap(), Decimal::new(699, 4));
     }
 
     /// The demo's discount curve as its seed records it: discount factors at 0 and 50 years.

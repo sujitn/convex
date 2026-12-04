@@ -36,6 +36,9 @@ enum OwnRoute {
     Closes,
     /// Books, whose routes start each snapshot at its commit time.
     Books,
+    /// Market overrides, approval policies and proposals, whose routes apply the approval
+    /// rules.
+    Approvals,
 }
 
 impl OwnRoute {
@@ -48,6 +51,9 @@ impl OwnRoute {
             | MasterKind::LimitAcknowledgements => Some(Self::Limits),
             MasterKind::BookClose => Some(Self::Closes),
             MasterKind::Book => Some(Self::Books),
+            MasterKind::MarketOverride | MasterKind::ApprovalPolicy | MasterKind::Proposal => {
+                Some(Self::Approvals)
+            }
             MasterKind::IssuerScope
             | MasterKind::Calculation
             | MasterKind::Entity
@@ -63,7 +69,8 @@ impl OwnRoute {
             | MasterKind::Observable
             | MasterKind::SourceBinding
             | MasterKind::CurveDefinition
-            | MasterKind::CurveGroup => None,
+            | MasterKind::CurveGroup
+            | MasterKind::MarketDataSet => None,
         }
     }
 
@@ -78,6 +85,7 @@ impl OwnRoute {
             Self::Limits => crate::limits::limits_route_required(),
             Self::Closes => crate::book_close::close_route_required(),
             Self::Books => crate::books::books_route_required(),
+            Self::Approvals => crate::approvals::approval_route_required(),
         }
     }
 }

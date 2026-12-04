@@ -69,6 +69,9 @@ pub enum PricingMethod {
     },
     /// A constant spread, in basis points, over the configuration's discount curve.
     ZSpread {},
+    /// A par-par asset swap spread, in basis points, over the configuration's swap curve, for
+    /// a fixed-coupon bond with no sinks.
+    AssetSwapPar {},
     /// A floating rate note's discount margin, in basis points: the constant spread over
     /// the frozen projection of its index (the configuration's `frn_reference_curve`),
     /// discounted on the configuration's discount curve.
@@ -91,6 +94,7 @@ impl PricingMethod {
             Self::Yield {} => "yield",
             Self::BenchmarkSpread { .. } => "benchmark_spread",
             Self::ZSpread {} => "z_spread",
+            Self::AssetSwapPar {} => "asset_swap_par",
             Self::DiscountMargin {} => "discount_margin",
             Self::Oas {} => "oas",
         }
@@ -103,6 +107,7 @@ impl PricingMethod {
             Self::Yield {} => QuoteField::MidYield,
             Self::BenchmarkSpread { .. }
             | Self::ZSpread {}
+            | Self::AssetSwapPar {}
             | Self::DiscountMargin {}
             | Self::Oas {} => QuoteField::MidSpread,
         }
@@ -122,7 +127,8 @@ impl PricingMethod {
 
     /// Whether a rule quoting this way, against a benchmark set when `names_benchmark_set`,
     /// applies to `bond`: a fixed bullet or a sinking-fund bond ([`is_level_priced`]) by
-    /// every method but a discount margin or an OAS; a perpetual by price or yield to worst,
+    /// every method but a discount margin or an OAS, and an asset swap spread only a bullet;
+    /// a perpetual by price or yield to worst,
     /// its G-spread over a set; any other bond by price with no set; a callable valued on
     /// its workouts by its yield to worst too; a floating rate note by its discount margin,
     /// and a callable the HW1F model values ([`is_oas_callable`]) by its OAS, each with no
@@ -134,6 +140,7 @@ impl PricingMethod {
                 is_quoted_against_set(bond) || (!names_benchmark_set && is_workout_callable(bond))
             }
             Self::BenchmarkSpread { .. } | Self::ZSpread {} => is_level_priced(bond),
+            Self::AssetSwapPar {} => is_plain_bullet(bond),
             Self::DiscountMargin {} => {
                 !names_benchmark_set && bond.bond_type == BondType::FloatingRate
             }
@@ -148,14 +155,19 @@ impl PricingMethod {
             Self::Yield {} => QuoteBasis::Yield,
             Self::BenchmarkSpread { .. }
             | Self::ZSpread {}
+            | Self::AssetSwapPar {}
             | Self::DiscountMargin {}
             | Self::Oas {} => QuoteBasis::Spread,
         }
     }
 
-    /// Whether pricing a level this way reads the configuration's discount curve.
-    pub fn reads_discount_curve(&self) -> bool {
-        matches!(self, Self::ZSpread {})
+    /// The configured curve the level stage reads a level quoted this way over, if any.
+    pub fn level_curve(&self) -> Option<LevelCurve> {
+        match self {
+            Self::ZSpread {} => Some(LevelCurve::Discount),
+            Self::AssetSwapPar {} => Some(LevelCurve::Swap),
+            _ => None,
+        }
     }
 
     /// Validate the method with the set it is quoted against: a benchmark spread names
@@ -171,8 +183,28 @@ impl PricingMethod {
             Self::Price {}
             | Self::Yield {}
             | Self::ZSpread {}
+            | Self::AssetSwapPar {}
             | Self::DiscountMargin {}
             | Self::Oas {} => Ok(()),
+        }
+    }
+}
+
+/// A curve role of the configuration that a spread is quoted over.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LevelCurve {
+    /// Its discount curve.
+    Discount,
+    /// Its swap curve.
+    Swap,
+}
+
+impl LevelCurve {
+    /// This role's curve, of the configuration's two.
+    pub fn of<T>(self, discount: Option<T>, swap: Option<T>) -> Option<T> {
+        match self {
+            Self::Discount => discount,
+            Self::Swap => swap,
         }
     }
 }

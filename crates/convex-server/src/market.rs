@@ -9,7 +9,7 @@
 #![forbid(unsafe_code)]
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use async_trait::async_trait;
@@ -26,7 +26,7 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::broadcast;
 use tracing::warn;
 
-use crate::desk_levels::{DeskLevel, DeskLevels, DeskMark};
+use crate::desk_levels::DeskLevels;
 use crate::error::ApiError;
 
 /// Events per request.
@@ -39,8 +39,7 @@ const MAX_ROW_ERRORS: usize = 64;
 /// While the clock is further behind, every batch is refused with 503.
 pub const MAX_CLOCK_STEP_MS: i64 = 5_000;
 
-/// The Live runtime's only quote source, fed by [`QuoteIngress::submit`] and, for the
-/// desk's levels, by the desk level route.
+/// The Live runtime's only quote source, fed by [`QuoteIngress::submit`].
 pub struct QuoteIngress {
     keys: HashSet<QuoteKey>,
     /// The desk's level source, which only the desk level route writes.
@@ -51,11 +50,6 @@ pub struct QuoteIngress {
 struct Queue {
     sender: broadcast::Sender<QuoteEvent>,
     clock: ReceiptClock,
-    /// The last sequence of a desk mark. An image is taken at any higher sequence, so one
-    /// counter numbers every desk bond's quotes.
-    desk_sequence: u64,
-    /// Each desk bond's last mark queued by this process.
-    desk_marks: HashMap<InstrumentId, DeskMark>,
 }
 
 /// Server receipt times that never step back. While the wall clock is behind the last
@@ -176,14 +170,12 @@ impl QuoteIngress {
             queue: Mutex::new(Queue {
                 sender,
                 clock: ReceiptClock::default(),
-                desk_sequence: 0,
-                desk_marks: HashMap::new(),
             }),
         }
     }
 
     /// Reserve the desk's level source for the desk level route: a feed's event on it is
-    /// refused, so the ingress alone numbers that source's quotes.
+    /// refused, so the desk's marks are that source's only levels.
     pub fn with_desk_levels(mut self, desk: DeskLevels) -> Self {
         self.desk = Some(desk);
         self
@@ -192,6 +184,11 @@ impl QuoteIngress {
     /// The desk's level source and its bonds, when this server takes desk levels.
     pub(crate) fn desk_levels(&self) -> Option<&DeskLevels> {
         self.desk.as_ref()
+    }
+
+    /// Refuse while no runtime is subscribed.
+    pub(crate) fn require_runtime(&self) -> Result<(), IngressError> {
+        self.admit().map(|_| ())
     }
 
     /// The queue, once a runtime is subscribed to it.
@@ -255,47 +252,6 @@ impl QuoteIngress {
         }
         rejected(rows)?;
         queue.send(events, now)
-    }
-
-    /// Queue the desk's marks as one batch, or none of them. Each is a `manual` image of
-    /// its bond's level field on the desk's source, numbered and stamped under the queue
-    /// lock: a mark is observed when it is received, so its source time is its receipt
-    /// time. The caller has checked each mark against the plan and the bond's rule.
-    pub(crate) fn mark_desk(&self, levels: &[DeskLevel]) -> Result<Receipt, IngressError> {
-        let desk = self.desk.as_ref().ok_or(IngressError::Unavailable(
-            "this server takes no desk levels",
-        ))?;
-        if levels.is_empty() || levels.len() > MAX_BATCH {
-            return Err(IngressError::Batch);
-        }
-        let mut queue = self.admit()?;
-        let now = queue.clock.stamp(wall_clock_ms())?;
-        let marked_at =
-            timestamp(now).ok_or(IngressError::Unavailable("server clock is out of range"))?;
-        let first = queue.desk_sequence + 1;
-        let quotes = levels
-            .iter()
-            .zip(first..)
-            .map(|(level, sequence)| desk.quote(level, sequence, now))
-            .collect();
-        let receipt = queue.send(quotes, now)?;
-        queue.desk_sequence += levels.len() as u64;
-        for level in levels {
-            queue.desk_marks.insert(
-                level.instrument_id.clone(),
-                DeskMark::queued(level, marked_at),
-            );
-        }
-        Ok(receipt)
-    }
-
-    /// Each desk bond's last mark queued by this process.
-    pub(crate) fn desk_marks(&self) -> Result<HashMap<InstrumentId, DeskMark>, IngressError> {
-        let queue = self
-            .queue
-            .lock()
-            .map_err(|_| IngressError::Unavailable("quote ingress is unavailable"))?;
-        Ok(queue.desk_marks.clone())
     }
 }
 

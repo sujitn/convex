@@ -1,55 +1,10 @@
 //! Bounded, independent authorization policy. No token claims confer local roles.
 
 use super::{AccessError, VerifiedIdentity};
+pub use convex_engine::ports::access::{IdentityKind, Role};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
-/// Identity classification assigned by the operator, never inferred from a username.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum IdentityKind {
-    /// Interactive identity.
-    Human,
-    /// Workload identity.
-    Service,
-}
-/// Closed initial role set. A role never grants a resource wildcard implicitly.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Role {
-    /// Read data/results within grants.
-    Reader,
-    /// Calculate and submit/cancel scoped jobs.
-    Analyst,
-    /// Edit reference/curve data.
-    ReferenceWriter,
-    /// Edit scoped portfolios.
-    BookWriter,
-    /// Inspect configuration and operations, and stage, activate and roll back configuration.
-    Operator,
-    /// Propose, approve and withdraw changes to scoped books' limits. Reading
-    /// limits and their status needs `Reader` or `Analyst`, as other book reads do.
-    RiskManager,
-    /// Quote or pass clients' requests for quote on scoped books, mark the desk's
-    /// levels, and take a desk close of a scoped book.
-    Trader,
-    /// Send clients' requests for quote and their outcomes: a venue's adapter or its
-    /// simulator, never a person quoting.
-    RfqSource,
-}
-impl Role {
-    /// Every role; a grant holds each at most once.
-    pub const ALL: [Self; 8] = [
-        Self::Reader,
-        Self::Analyst,
-        Self::ReferenceWriter,
-        Self::BookWriter,
-        Self::Operator,
-        Self::RiskManager,
-        Self::Trader,
-        Self::RfqSource,
-    ];
-}
 /// Capabilities checked identically at HTTP, WS and future job admission.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Action {
@@ -77,6 +32,8 @@ pub enum Action {
     LimitWrite,
     /// Mark the desk's levels.
     LevelWrite,
+    /// Propose, approve or withdraw a market override; its approval policy names the role.
+    OverrideWrite,
     /// Take a desk close of a book.
     BookClose,
     /// Quote or pass a client's request for quote.
@@ -110,6 +67,7 @@ impl Action {
             Self::Operate | Self::ConfigurationWrite => roles.contains(&Role::Operator),
             Self::LimitWrite => roles.contains(&Role::RiskManager),
             Self::LevelWrite | Self::BookClose | Self::RfqRespond => roles.contains(&Role::Trader),
+            Self::OverrideWrite => roles.iter().any(|role| role.overrides_market_data()),
             Self::RfqIngest => roles.contains(&Role::RfqSource),
         }
     }
@@ -314,6 +272,7 @@ impl PolicyDocument {
                 || grant.valid_until <= 0
                 || grant.valid_until > self.valid_until
                 || grant.roles.len() > Role::ALL.len()
+                || !Role::duties_are_segregated(&grant.roles)
                 || grant.data.len() > 6
                 || grant.token_scopes.is_empty()
                 || grant.token_scopes.len() > 32

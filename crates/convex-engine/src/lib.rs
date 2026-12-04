@@ -65,6 +65,7 @@ pub mod floating_valuation;
 pub mod level_pricing;
 pub mod limits;
 pub mod market_ingestion;
+mod market_overrides;
 pub mod optional_valuation;
 pub mod perpetual_valuation;
 pub mod portfolio_analytics;
@@ -110,6 +111,18 @@ pub struct PricingCurves {
     pub discount: BuiltCurve,
     /// Configured swap benchmark, when the configuration names one.
     pub benchmark: Option<BuiltCurve>,
+}
+
+impl PricingCurves {
+    /// The curve `method` quotes a level over, if it reads one.
+    pub fn level_curve(
+        &self,
+        method: Option<&ports::level_pricing::PricingMethod>,
+    ) -> Option<&BuiltCurve> {
+        method?
+            .level_curve()?
+            .of(Some(&self.discount), self.benchmark.as_ref())
+    }
 }
 
 /// The most curve sets one request context resolves. Each set is the roots a product
@@ -284,6 +297,8 @@ pub struct PricingEngine {
     /// The master keys of each committed reference command, for observers such as the
     /// limit monitor.
     commits: tokio::sync::broadcast::Sender<ReferenceCommitNotice>,
+    /// The market data set whose overrides the Live runtime applies.
+    override_set: Option<ports::market_data_set::MarketDataSetId>,
     /// Benchmark yields shared by request-time level quotes.
     benchmark_yield_cache: level_pricing::BenchmarkYieldCache,
 }
@@ -315,6 +330,7 @@ impl PricingEngine {
             configurations: None,
             request: None,
             commits: tokio::sync::broadcast::channel(COMMIT_NOTICES).0,
+            override_set: None,
             benchmark_yield_cache: Default::default(),
         }
     }
@@ -781,14 +797,14 @@ impl PricingEngine {
         in_force: Option<&level_pricing::PricingRuleInForce>,
         input: level_pricing::QuotedInput,
         settlement: convex_core::Date,
-        discount: Option<&BuiltCurve>,
+        level_curve: Option<&BuiltCurve>,
     ) -> Result<level_pricing::RulePricing, level_pricing::LevelError> {
         level_pricing::price_under_rule(
             bond,
             in_force,
             input,
             settlement,
-            discount,
+            level_curve,
             &self.benchmark_yield_cache,
         )
     }
@@ -803,7 +819,7 @@ impl PricingEngine {
         input: level_pricing::QuotedInput,
         size: level_pricing::TradeSize,
         settlement: convex_core::Date,
-        discount: Option<&BuiltCurve>,
+        level_curve: Option<&BuiltCurve>,
     ) -> Result<level_pricing::RulePricing, level_pricing::LevelError> {
         level_pricing::price_sized(
             bond,
@@ -811,7 +827,7 @@ impl PricingEngine {
             input,
             Some(size),
             settlement,
-            discount,
+            level_curve,
             &self.benchmark_yield_cache,
         )
     }
@@ -827,7 +843,7 @@ impl PricingEngine {
         method: &ports::level_pricing::PricingMethod,
         level: rust_decimal::Decimal,
         settlement: convex_core::Date,
-        discount: Option<&BuiltCurve>,
+        level_curve: Option<&BuiltCurve>,
     ) -> Result<level_pricing::RulePricing, level_pricing::LevelError> {
         level_pricing::price_by_method(
             bond,
@@ -835,7 +851,7 @@ impl PricingEngine {
             method,
             level,
             settlement,
-            discount,
+            level_curve,
             &self.benchmark_yield_cache,
         )
     }
@@ -984,9 +1000,9 @@ impl PricingEngine {
 }
 
 /// Admit a reference command before any repository commits it: each perpetual it writes
-/// must build as the library's perpetual, and each curve definition must decode into the
-/// library's construction and read keys it can use. Every writer that commits reference
-/// data calls this first.
+/// must build as the library's perpetual, each curve definition must decode into the
+/// library's construction and read keys it can use, and each bond level it overrides must be
+/// one its bond's rule quotes. Every writer that commits reference data calls this first.
 pub async fn admit_reference_command(
     command: &ports::reference_repository::ReferenceCommand,
     reference: &dyn ports::reference_repository::ReferenceRepository,
@@ -1000,6 +1016,7 @@ pub async fn admit_reference_command(
         return Ok(());
     }
     perpetual_valuation::admit_perpetuals(command)?;
+    market_overrides::admit_bond_levels(command, reference).await?;
     curve_instances::admit_curve_definitions(command, reference).await
 }
 

@@ -150,7 +150,11 @@ then compile, stage and activate it there, and set the server's `configuration_i
 spread, and how old one may be, such as a trading day. A server whose
 `desk_level_source` names the same source takes the desk's marks through
 `POST /api/v1/market/levels` and refuses a feed's quote on it (see the server's
-README).
+README). Marks are saved as overrides of the server's `override_set`, which stand until
+they expire, so `max_age_ms` does not apply to them.
+
+A bond whose rule quotes it by an asset swap spread needs the pricing configuration's
+swap curve; compile refuses one without it.
 
 At the cutoff, compile:
 - takes the universe from the live positions of 1 to 64 books (at most 4,096

@@ -102,7 +102,8 @@ No token claim grants a local role, and no role grants data/resources implicitly
 | book_writer | Portfolio/position mutations |
 | operator | Runtime/dependency and configuration inspection; configuration staging, activation and rollback |
 | risk_manager | Book limit changes (`LimitWrite`): propose, approve and withdraw, and acknowledge a breach or withdraw an acknowledgement. Reading limits, their status and their acknowledgements needs `reader` or `analyst` |
-| trader | Desk level marks (`LevelWrite`), desk closes of a book (`BookClose`), and quoting or passing clients' requests for quote (`RfqRespond`) |
+| trader | Desk level marks (`LevelWrite`), market overrides outside control sets (`OverrideWrite`), desk closes of a book (`BookClose`), and quoting or passing clients' requests for quote (`RfqRespond`) |
+| controller | Market overrides of control sets (`OverrideWrite`). An access policy granting one identity both this role and `trader` is refused |
 | rfq_source | Sending clients' requests for quote and their outcomes (`RfqIngest`): a venue's adapter or its simulator |
 
 Combine roles deliberately. `reference_writer` does not automatically include `reader`; `operator` does not authorize a calculation or grant market data. The separate data classes are `reference`, `market`, `results`, `books`, `configuration`, `operations`. Resource namespaces are instrument, curve, book, ETF, source and configuration. v1 `portfolio_id` maps exactly to the book namespace; the present portfolio store remains volatile and does not establish authoritative financial books.
@@ -118,6 +119,9 @@ Combine roles deliberately. `reference_writer` does not automatically include `r
 | Runtime result resync | Whole instruments/curves/sources and reference/market/results; the current endpoint returns the entire selected runtime |
 | Live quote ingress | Instrument and source of every event; market data; `reference_writer` |
 | Desk levels (`POST /api/v1/market/levels`) | Instrument of every level and the source the body names; market data; `trader`. Reading the marks back (`GET`) lists every desk-quoted bond, so it needs whole instrument and source grants, as runtime results do |
+| Market overrides (`PUT /api/v1/market/overrides`, `.../approve`, `.../withdraw`) | `trader` or `controller`, as the set's [approval policy](../../docs/MARKET-OVERRIDES.md#approval-policies) says; market data and the bond, curve or observable the body names. Approving needs a different subject where the policy says so. Reading a set (`GET`) lists every override in it, so it needs whole instrument, curve and observable grants |
+| Approval policies (`/api/v1/approval-policies`, `.../approve`, `.../withdraw`) | `operator`, configuration data and the configuration ID `approval-policies`. A second operator, who must be a person, approves a change |
+| Overrides, approval policies and their proposals on the generic reference routes | 403 `APPROVAL_ROUTE_REQUIRED` |
 | Portfolio/position operations | Book ID and every instrument in input/returned content; nested batches are checked before dispatch |
 | Portfolio analytics stream | Book plus whole underlying instrument/curve/source grants and market/results/books |
 | Book limit reads (set, version, proposal, status, records) | Book ID, books data and every instrument the book holds or a limit names, because a set or status names instruments in fields the response scan does not read; status and records also need reference, market and results data. History summaries name no instrument and need the book only. Each record also needs every instrument it names (a `face` limit's instrument, or the position that set its status, and each instrument its reason lists), which the book may no longer hold; a record naming one the caller cannot read is left out of the page and counted in `withheld`, not refused, and the cursor passes it |

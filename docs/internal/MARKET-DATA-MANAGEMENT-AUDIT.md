@@ -1,6 +1,6 @@
 # Market data management: audit and proposal
 
-**Status:** Phase 0. Decisions approved 2 December 2026, five of them amended (§7). No feature code has been written.
+**Status:** Phases 1 to 3 built. Decisions approved 2 December 2026, five of them amended (§7).
 **Audited at:** `main` 5080665a, 2 December 2026.
 
 This note covers how curves, quotes, desk marks, overrides, approvals and calendars
@@ -649,6 +649,24 @@ Accepted, and refused at build with a typed `Unsupported` until the masters exis
 - futures, which need clearing rules, a fixing manifest and a convexity source;
 - CDS, which needs a CDS convention;
 - bond levels, which are not yet built into cash helpers.
+
+**What Phase 3 built, where it differs from the proposal.**
+
+- An override's key is its set and its target, not an id, so two overrides of one target
+  cannot conflict. An override names one market data key; the selector over many keys moves
+  to Phase 4, with the sets it selects from.
+- A quote names the override it was priced from (`market_override`). It gains no `source` or
+  `quality`, so stored records still decode.
+- A set's cutoff is a time of day in UTC, and the server setting that names the set is
+  `override_set`.
+- Closes pin no override versions yet, so retention checks no close. It keeps superseded desk
+  marks for 1 day and their receipts for 10 minutes, and other superseded overrides for 7 days
+  and their receipts for 1 day. Phase 4 pins sets and revisits this.
+- The bound of 1,000,000 versions is reached by 12 marks a second all day, or 28 a second
+  through a ten-hour day. Every reference write is then refused until marks are a day old.
+- Overrides of observations, nodes and curves apply to curves built from definitions. Live
+  still prices from stored curves.
+- The MCP tools (§5.3) are not built.
 
 **What this means for Live pricing on calibrated curves.** Today Live prices only from
 stored native recipes.

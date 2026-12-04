@@ -220,6 +220,30 @@ impl ReferenceRepository for MemoryReferenceRepository {
         Ok(books.into_iter().take(limit).cloned().collect())
     }
 
+    async fn prune_overrides(
+        &self,
+        retention: OverrideRetention,
+    ) -> Result<PrunedOverrides, ReferenceError> {
+        let mut guard = self
+            .state
+            .write()
+            .map_err(|_| ReferenceError::Unavailable)?;
+        let state = &mut *guard;
+        let (versions, receipts) = (state.master_history.len(), state.commits.len());
+        let current = &state.master_current;
+        state.master_history.retain(|(key, version), record| {
+            !retention.removes_version(record)
+                || current.get(key).is_none_or(|held| held.version == *version)
+        });
+        state
+            .commits
+            .retain(|_, entry| !retention.removes_receipt(&entry.result));
+        Ok(PrunedOverrides {
+            versions: versions - state.master_history.len(),
+            receipts: receipts - state.commits.len(),
+        })
+    }
+
     async fn list_masters(
         &self,
         kind: MasterKind,

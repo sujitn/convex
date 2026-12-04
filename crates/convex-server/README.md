@@ -217,7 +217,8 @@ These process settings require a restart. Versioned quantitative/integration/pol
 | bonds_file | CONVEX_BONDS_FILE | Rejected: file provider composition is not implemented |
 | admin_ui_dir | CONVEX_ADMIN_UI_DIR | Optional built admin app served at `/admin`; must hold `index.html` |
 | desk_ui_dir | CONVEX_DESK_UI_DIR | Optional built desk app served at `/desk`; must hold `index.html` |
-| desk_level_source | CONVEX_DESK_LEVEL_SOURCE | Optional, Live only: the plan's level source, written only through [`/api/v1/market/levels`](#desk-levels) |
+| desk_level_source | CONVEX_DESK_LEVEL_SOURCE | Optional, Live only: the plan's level source, written only through [`/api/v1/market/levels`](#desk-levels). Needs `override_set` |
+| override_set | CONVEX_OVERRIDE_SET | Optional, Live only: the market data set whose [overrides](../../docs/MARKET-OVERRIDES.md) the runtime prices, and which the desk's marks are saved in. It must exist at startup, with purpose `live` or `desk_close` |
 | limits.clear_hold_seconds | CONVEX_LIMITS_CLEAR_HOLD_SECONDS | Integer 0–300; default 5. How long the [limit monitor](#the-monitor) waits before recording a change to a less severe status; 0 records every change at once |
 | limits.record_retention_days | CONVEX_LIMITS_RECORD_RETENTION_DAYS | Integer 8–3,650; unset by default, which keeps every limit and RFQ record. How long the [limit monitor](#retention) keeps them before pruning them |
 | books.close_time_utc | CONVEX_BOOKS_CLOSE_TIME_UTC | Optional UTC time of day, `HH:MM` or `HH:MM:SS`: the server takes a [close](#desk-closes-and-pl-since-the-close) of each watched book then, Monday to Friday. Unset takes none; refused in replay |
@@ -524,6 +525,8 @@ names the bond and its method:
   named by its tenor (`{"kind": "benchmark_spread", "tenor": "10Y"}`). Both yields are
   compounded semi-annually, so a Treasury's is its street yield;
 - `z_spread`, basis points over the configuration's discount curve;
+- `asset_swap_par`, for a fixed bullet only: a par-par asset swap spread in basis points
+  over the configuration's swap curve;
 - `discount_margin`, for a floating rate note only: basis points over the frozen
   projection of its index (the configuration's `frn_reference_curve`), discounted on the
   configuration's discount curve;
@@ -563,6 +566,7 @@ refused with 400 if:
 - a rule quotes a bond other than a fixed bullet or a sinking-fund bond by `z_spread` or
   `benchmark_spread`, or against a set (a perpetual may name a set, quoted by `price` or
   `yield`);
+- a rule quotes a bond other than a fixed bullet by `asset_swap_par`;
 - a rule quotes a bond other than a floating rate note by `discount_margin`, or by `oas`
   a bond other than a callable with European or Bermudan fixed-price calls, none
   make-whole, and no other embedded terms;
@@ -897,21 +901,24 @@ every snapshot.
 
 With `desk_level_source` set, the desk marks the levels of the bonds the Live plan reads
 from that source, the configuration's `levels.source`. The two are separate settings,
-so they must name the same source.
+so they must name the same source. `override_set` names the market data set the marks are
+saved in.
 
 ```json
 {"source": "desk",
  "levels": [{"instrument_id": "BOND-001", "field": "mid_spread", "level": "125.5"}]}
 ```
 
-- **A mark is a quote.** `POST /api/v1/market/levels` queues each level as a `manual`
-  image of the bond's one field on the desk's source, which the runtime judges as the
-  desk's own mark (`Valid`). 202 means queued: the bond's result arrives on the stream.
+- **A mark is saved.** `POST /api/v1/market/levels` saves each level as a
+  [market override](../../docs/MARKET-OVERRIDES.md) of its bond, in force until the set's
+  next weekday cutoff. It survives a restart. The runtime prices it as the desk's own mark
+  (`Valid`), whatever its age. 202 means saved: the bond's result arrives on the stream.
   A level is absolute, so a retry marks the same level again.
-- **One writer.** The quote ingress owns the desk's source: it refuses a feed's event on
-  it (422, row code `DESK_LEVEL_SOURCE`), and numbers and stamps each mark under the lock
-  that orders every quote, in one session for the process, so two pages marking at once
-  cannot interleave.
+- **Approval.** Marks apply at once by default. Where an approval policy needs a second
+  trader, 202 answers `accepted: 0` and `proposed` with the number waiting.
+- **One writer.** The quote ingress refuses a feed's event on the desk's source (422, row
+  code `DESK_LEVEL_SOURCE`). Marks are saved one batch at a time, so two pages marking at
+  once cannot interleave.
 - **Checked against the rule in force.** Each level must be for a bond the plan reads
   from the desk (`NOT_DESK_QUOTED`), in its rule's field, `mid_yield` for a decimal
   yield or `mid_spread` for basis points (`WRONG_LEVEL_FIELD`), and within its method's
@@ -921,12 +928,10 @@ so they must name the same source.
   string, another source, no level or more than 256, or a bond twice. **413** for a body
   over the request bound. **503** when the server takes no desk levels.
 - **Reading back.** `GET /api/v1/market/levels` lists every bond the desk quotes, in
-  instrument id order, with its `field` and its last `mark` (`level` as sent and
-  `marked_at`), `null` before the first. A Live runtime keeps no quote across a restart,
-  and neither does the route, so after a restart every mark is `null` and the bonds wait
-  for the desk's next.
-- **Startup** refuses `desk_level_source` without a Live runtime, a source the plan reads
-  no level from, and one it reads anything else from, such as a price.
+  instrument id order, with its `field` and its `mark` in force (`level` as sent,
+  `marked_at` and `expires_at`), `null` without one.
+- **Startup** refuses `desk_level_source` without a Live runtime or an `override_set`, a
+  source the plan reads no level from, and one it reads anything else from, such as a price.
 - **Access.** A mark needs the `trader` role (`LevelWrite`) on market data, scoped to each
   bond and to the source the body names, as a feed's quote is. Reading the marks back lists every
   desk-quoted bond, so it needs `MarketRead` with wildcard grants on instruments and
@@ -959,7 +964,7 @@ others" for a stored bond. It is read-only and stores nothing.
 
 - **Any method, whatever the rule quotes.** `method` is a rule's method, and `level` is
   in its unit: a clean price per 100 for `price`, a decimal yield for `yield`, basis
-  points for `z_spread`, `benchmark_spread`, `discount_margin` and `oas`. A spread-quoted
+  points for `z_spread`, `asset_swap_par`, `benchmark_spread`, `discount_margin` and `oas`. A spread-quoted
   bond can be calculated from a yield, and a bond with no rule from a yield or a
   Z-spread.
 - **The same stage and context as a quote.** The level is priced as
@@ -1814,8 +1819,7 @@ BMS simulators `following` first once they follow their books, the feed `started
   Once a tick it moves rates and credit, two mean-reverting walks in basis points with
   credit correlated to rates, and posts each priced bond's mid (its opening price moved by
   its modified duration over the rates move and its credit beta times the credit move) as
-  a `live` image on the feed's source. It reads the desk's marks back and moves each by the
-  tick's change, so a trader's own mark is kept and moves with the market, and publishes
+  a `live` image on the feed's source. It leaves the desk's marks alone, and publishes
   each SIFMA business day's fixing as its rate index says (the business days later and the
   hour, UTC, the feed file gives) through `POST /api/v1/analytics/fixings`. The feed file
   names the instruments, their opening prices, durations and credit betas, and the index;

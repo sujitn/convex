@@ -223,7 +223,7 @@ pub fn excess_expiry(at: UtcTimestamp, expires_at: UtcTimestamp) -> Result<(), R
 }
 
 /// Whether `expires_at` is after `at`, and at most `seconds` after it.
-fn lasts_at_most(at: UtcTimestamp, expires_at: UtcTimestamp, seconds: i64) -> bool {
+pub(crate) fn lasts_at_most(at: UtcTimestamp, expires_at: UtcTimestamp, seconds: i64) -> bool {
     matches!(
         (expires_at.datetime() - at.datetime()).num_nanoseconds(),
         Some(span) if span > 0 && span <= seconds * 1_000_000_000
@@ -232,7 +232,7 @@ fn lasts_at_most(at: UtcTimestamp, expires_at: UtcTimestamp, seconds: i64) -> bo
 
 /// Whether `text` is 1 to `max` bytes, not blank, without control characters other than
 /// line feeds.
-fn free_text(text: &str, max: usize) -> bool {
+pub(crate) fn free_text(text: &str, max: usize) -> bool {
     !text.trim().is_empty()
         && text.len() <= max
         && !text.chars().any(|c| c.is_control() && c != '\n')

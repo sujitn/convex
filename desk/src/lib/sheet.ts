@@ -8,7 +8,14 @@ import { addDecimal } from './decimal'
 /** A level's quote field: a decimal yield, or basis points of spread or margin. */
 export type LevelField = 'mid_yield' | 'mid_spread'
 
-export type MethodKind = 'price' | 'yield' | 'benchmark_spread' | 'z_spread' | 'discount_margin' | 'oas'
+export type MethodKind =
+  | 'price'
+  | 'yield'
+  | 'benchmark_spread'
+  | 'z_spread'
+  | 'asset_swap_par'
+  | 'discount_margin'
+  | 'oas'
 
 /** How a bond is quoted, as its rule names it. */
 export interface PricingMethod {
@@ -67,7 +74,7 @@ export interface SheetRow {
   tick: Tick | null
 }
 
-/** The rule's method as a column label: `Price`, `Yield`, `Sprd 10Y`, `Z`, `DM`, `OAS`. */
+/** The rule's method as a column label: `Price`, `Yield`, `Sprd 10Y`, `Z`, `ASW`, `DM`, `OAS`. */
 export function methodLabel(method: PricingMethod): string {
   switch (method.kind) {
     case 'price':
@@ -78,6 +85,8 @@ export function methodLabel(method: PricingMethod): string {
       return `Sprd ${method.tenor ?? ''}`.trim()
     case 'z_spread':
       return 'Z'
+    case 'asset_swap_par':
+      return 'ASW'
     case 'discount_margin':
       return 'DM'
     case 'oas':
@@ -216,7 +225,7 @@ export function withHeldMarks(built: SheetRow[], current: SheetRow[], unread: Re
 /**
  * `rows` with the desk's marks as read back, except the bonds the read may not reflect:
  * a mark of this page in flight, or taken after the read was issued. Every other bond
- * takes the read's mark, none included, as after a restart.
+ * takes the read's mark, none included, as once it expires.
  */
 export function withMarks(rows: SheetRow[], desk: DeskLevels, unread: ReadonlySet<string>): SheetRow[] {
   const marks = new Map(desk.levels.map((level) => [level.instrument_id, level]))

@@ -26,6 +26,8 @@
 #![warn(missing_docs)]
 #![warn(clippy::all)]
 
+pub mod access;
+pub mod approval;
 pub mod book_close;
 pub mod calibration;
 pub mod config;
@@ -41,6 +43,8 @@ pub mod level_pricing;
 pub mod limits;
 pub mod market_data;
 pub mod market_data_keys;
+pub mod market_data_set;
+pub mod market_override;
 pub mod output;
 pub mod quote_event;
 pub mod reference_data;

@@ -352,6 +352,9 @@ pub async fn level_live_setup(
     level_live_setup_from(dependents, None).await
 }
 
+/// The market data set a level setup saves the desk's marks in.
+pub const OVERRIDE_SET: &str = "DESK-CLOSE";
+
 /// [`level_live_setup`] with the bonds' spreads read from `level_source` when named, and
 /// the Treasuries' prices from the feed's source.
 pub async fn level_live_setup_from(
@@ -422,6 +425,18 @@ pub async fn level_live_setup_from(
         }),
     );
     let at = fixture::time("2025-06-01T00:00:00Z");
+    // A mark expires at the set's next cutoff, so it is half a day from the test.
+    let seconds_today = chrono::Utc::now().timestamp().rem_euclid(86_400);
+    let override_set = master(
+        "market_data_set",
+        json!({
+            "set_id": OVERRIDE_SET,
+            "purpose": "desk_close",
+            "cutoff_utc_seconds": (seconds_today + 43_200) % 86_400,
+            "effective": effective,
+            "provenance": provenance,
+        }),
+    );
     s.storage
         .bonds
         .commit(
@@ -433,7 +448,7 @@ pub async fn level_live_setup_from(
                         bond: Box::new(note.clone()),
                     })
                     .collect(),
-                master_changes: vec![set],
+                master_changes: vec![set, override_set],
             },
             at,
         )
@@ -481,7 +496,8 @@ pub async fn level_live_setup_from(
         treasuries.push(quote.key.clone());
         plan.assembly.quotes.push(quote);
     }
-    let (dir, database, live) = live_config(s, &plan);
+    let (dir, database, mut live) = live_config(s, &plan);
+    live.override_set = level_source.map(|_| OVERRIDE_SET.into());
     (dir, database, live, LevelKeys { bonds, treasuries })
 }
 

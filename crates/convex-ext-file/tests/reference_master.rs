@@ -123,3 +123,9 @@ async fn the_largest_curve_definition_commits() {
     ))
     .await;
 }
+
+#[tokio::test]
+async fn market_overrides_expire_and_prune() {
+    conformance::market_overrides_expire_and_prune(Arc::new(MemoryReferenceRepository::default()))
+        .await;
+}

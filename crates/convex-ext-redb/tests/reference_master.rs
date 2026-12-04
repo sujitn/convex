@@ -269,3 +269,9 @@ async fn the_largest_curve_definition_commits() {
     let (_dir, repo) = repository();
     conformance::the_largest_curve_definition_commits(repo).await;
 }
+
+#[tokio::test]
+async fn market_overrides_expire_and_prune() {
+    let (_dir, repo) = repository();
+    conformance::market_overrides_expire_and_prune(repo).await;
+}

@@ -42,12 +42,11 @@ a port already in use. Each process logs to the work directory's `logs/`.
    the Treasury's street yield plus the spread, the yield from the seed's own
    street-convention price, so a wrong convention fails the launch.
 3. **The server** in the demo profile, serving the desk app, with the desk's levels on
-   source `desk`.
+   source `desk`, saved in the `DESK-CLOSE` market data set.
 4. **The feed** (`convex-feed-sim`): once a second it moves credit spreads, and every
    10 seconds Treasury yields with the discount and SOFR curves, each curve posted as a
-   new revision shifted by the same move. It posts each priced bond's mid, shifts each
-   desk mark by the same moves (a trader's own mark is kept and moves with the market),
-   and publishes each SOFR fixing when it falls due.
+   new revision shifted by the same move. It posts each priced bond's mid and publishes
+   each SOFR fixing when it falls due. It leaves the desk's marks alone.
 5. **Once every bond is valued**, each book's limits (market value, DV01, CS01, a key
    rate, issuer and rating concentration, face) and a close of each book, so P&L starts
    at zero.
@@ -56,8 +55,8 @@ a port already in use. Each process logs to the work directory's `logs/`.
 
 ## What to look at
 
-- **Pricing sheet** (`/desk/sheet`): every bond repricing as the feed moves. Nudge a
-  bond's level with `+` and `−`; the feed keeps moving it from there.
+- **Pricing sheet** (`/desk/sheet`): bonds repricing as the feed moves. Nudge a
+  bond's level with `+` and `−`; it stays there until you move it again.
 - **RFQ blotter** (`/desk/rfqs`): requests arriving with a price off the desk's levels and
   a check against the book's limits. `S` sends, `A` adjusts, `P` passes. A done trade
   changes the book.

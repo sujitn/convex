@@ -387,6 +387,36 @@ fn requirement(
                 req.action = LevelWrite;
             }
         }
+        // Overrides and their approval, scoped by the bond, curve or observable the body
+        // names; the approval policy names the role. A read lists a whole set, so it needs
+        // wildcard grants. Replies name nothing the request did not.
+        "/api/v1/market/overrides"
+        | "/api/v1/market/overrides/approve"
+        | "/api/v1/market/overrides/withdraw" => {
+            req.data = vec![D::Market];
+            req.inspect_output_resources = false;
+            if read {
+                req.action = MarketRead;
+                req.body_required = false;
+                req.resources.extend([
+                    Resource::new(R::Instrument, "*"),
+                    Resource::new(R::Curve, "*"),
+                    Resource::new(R::Observable, "*"),
+                ]);
+            } else {
+                req.action = OverrideWrite;
+            }
+        }
+        "/api/v1/approval-policies"
+        | "/api/v1/approval-policies/approve"
+        | "/api/v1/approval-policies/withdraw" => {
+            req.action = if read { Operate } else { ConfigurationWrite };
+            req.data = vec![D::Configuration];
+            req.body_required = !read;
+            req.inspect_output_resources = false;
+            req.resources
+                .push(Resource::new(R::Configuration, "approval-policies"));
+        }
         // Clients' requests for quote. Reading them needs the book: each handler also
         // checks each request's book and bond, and leaves out what the caller cannot read.
         // A source sends requests and outcomes: the handler checks each request's source,

@@ -101,6 +101,8 @@ the changes that matter when you upgrade.
 
 ### Web apps
 
+- **The desk app takes the par asset swap method,** and says when a mark awaits a second
+  trader. The admin reference screen lists market data sets.
 - **The admin reference screen lists observables and source bindings,** and the pricing
   rules and benchmark sets it had left out. A market data key labels its observable, and
   the key with its source labels a binding.
@@ -448,6 +450,17 @@ the changes that matter when you upgrade.
 
 ### convex-server
 
+- **Market overrides and approval.** `PUT /api/v1/market/overrides` sets a value in place of
+  an observed one until it expires, and `/api/v1/approval-policies` says which changes need
+  a second person. New roles and codes are in
+  [MARKET-OVERRIDES.md](docs/MARKET-OVERRIDES.md) and [ACCESS.md](crates/convex-server/ACCESS.md).
+- **Desk marks survive a restart.** `POST /api/v1/market/levels` saves each mark as an
+  override until its set's next weekday cutoff. `GET` gives each mark's `expires_at`.
+- **Breaking: `desk_level_source` needs `override_set`** (`CONVEX_OVERRIDE_SET`), a stored
+  market data set with purpose `live` or `desk_close`.
+- **Breaking: an access policy cannot grant one identity both `trader` and `controller`.**
+- **`convex-feed-sim` leaves the desk's marks alone.** Its feed file drops `level_source` and
+  `levels`.
 - **A large document of up to 65,536 distinct identities passes its access scope**, so a
   1,024-node curve definition commits through `POST /api/v1/reference/transactions` and
   lists through `GET /api/v1/reference/masters/curve_definition`. The bound covers
@@ -506,8 +519,7 @@ the changes that matter when you upgrade.
   and the RFQ and BMS simulators, after activating the configuration under a fixture that
   asserts every bond's opening quote. See `deploy/desk/README.md`.
 - **`convex-feed-sim`**: a synthetic market that moves rates and credit together, posts
-  priced bonds' mids, moves the desk's marks with the market and publishes SOFR fixings as
-  they fall due.
+  priced bonds' mids and publishes SOFR fixings as they fall due.
 - **`convex-config` validates against the database's fixings.** It validated with none,
   so a document holding a floating rate note with a fixing due by a fixture's cutoff
   could not be validated, staged or activated offline (`INVALID_FIXTURE_INPUTS`).
@@ -898,6 +910,15 @@ the changes that matter when you upgrade.
 
 ### convex-engine
 
+- **The Live runtime prices market overrides** of one set
+  (`PricingEngineBuilder::with_override_set`). An override stands in for its bond's quote
+  until it expires, whatever the quote's age.
+- **Breaking: `InstanceRequest` gains `overrides`.** A curve build applies overrides of an
+  observation or a node, and a parallel shift of a curve supplied as zero rates or spreads.
+- **A bond can be quoted by a par asset swap spread** over the configured swap curve. Compile
+  refuses such a rule when the configuration has none.
+- **Breaking:** the level stage takes the curve the rule's method reads (`level_curve`) where
+  it took the discount curve.
 - **Curve instances** (`curve_instances`). `build_curve_instances` builds a group's curve
   definitions and one set of resolved values into the records pricing reads: one
   calibration capture, fitted and sealed, for its calibrated curves and the native curves
@@ -1164,6 +1185,15 @@ the changes that matter when you upgrade.
 
 ### convex-ports
 
+- **Market data sets, overrides, approval policies and proposals** (`market_data_set`,
+  `market_override`, `approval`) are master kinds. One `ApprovalRule` covers overrides,
+  policies and a book's limits. `Role` and `IdentityKind` move here from the server
+  (`access`).
+- **`ReferenceRepository::prune_overrides`** removes superseded override versions. The
+  default answers `Unsupported`; both adapters implement it.
+- **Breaking:** `PricingMethod` gains `AssetSwapPar`, and `level_curve` replaces
+  `reads_discount_curve`. `QuoteInput` and `SnapshotQuote` gain `market_override`, omitted
+  when absent.
 - **Curve definitions and groups** (`curve_definition`): `CurveDefinition` (curve, currency,
   the library's construction as its JSON, a `CurveForm`, an optional origin, nodes and
   `depends_on`) and `CurveGroupDefinition`, as the `curve_definition` and `curve_group`
