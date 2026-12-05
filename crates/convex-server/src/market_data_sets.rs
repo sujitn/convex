@@ -144,23 +144,15 @@ async fn live_values(
     // A key selected through two chains is missing already.
     chains.retain(|key, _| !image.missing.contains(key));
     let rules = rules_in_force(repo, at).await.map_err(reference_error)?;
-    let at_ms = at.datetime().timestamp_millis();
-    for (key, fallback) in chains {
-        let value = state
-            .observations
-            .resolve(&key, fallback, &rules, at_ms)
-            .map_err(crate::market::ingress_error)?;
-        match value {
-            Some(value) => {
-                image.observations.insert(key, value);
-            }
-            None => {
-                image.missing.insert(key);
-            }
-        }
-    }
-    // Nothing read above is later than this.
-    let as_of = now().map_err(reference_error)?;
+    // The set is frozen at the instant its chains are read: each value is aged at it, and
+    // nothing read is later than it.
+    let read = state
+        .observations
+        .read_chains(chains, &rules)
+        .map_err(crate::market::ingress_error)?;
+    image.observations = read.observations;
+    image.missing.extend(read.missing);
+    let as_of = read.read_at;
     image.overrides = overrides_in_force(repo, &set.set_id, as_of).await?;
     Ok(SetValues {
         image,

@@ -49,6 +49,12 @@ describe('edit commands', () => {
       },
     }
     expect(masterLabel(binding)).toBe('ois:USD.SOFR:5Y · rates-feed')
+    const rule = (selector: object) => ({
+      ...calendar,
+      definition: { kind: 'market_data_rule', definition: { selector, max_age_ms: 500 } },
+    })
+    expect(masterLabel(rule({ source: 'rates-feed' }))).toBe('every observable · rates-feed')
+    expect(masterLabel(rule({ market_data_key: 'ois:USD.SOFR:5Y' }))).toBe('ois:USD.SOFR:5Y · every source')
   })
   it('update a bond at the version its ETag names', () => {
     expect(etagVersion('"7"')).toBe(7)

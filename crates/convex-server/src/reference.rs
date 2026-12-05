@@ -169,6 +169,10 @@ pub(crate) async fn import_reference(
     }
 }
 
+/// The longest identity a listed master has: a source binding's or a market data rule's,
+/// two 128-byte identifiers and the separator between them.
+const MAX_MASTER_CURSOR_BYTES: usize = 257;
+
 /// Master listing page: identities strictly after `after`, at most `limit` (default 100).
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -195,7 +199,7 @@ pub(crate) async fn list_masters(
             ))
         }
     };
-    if page.after.as_ref().is_some_and(|after| after.len() > 256) {
+    if page.after.as_ref().map_or(0, String::len) > MAX_MASTER_CURSOR_BYTES {
         return reference_error(ReferenceError::InvalidInput("invalid master cursor"));
     }
     let limit = page.limit.unwrap_or(100);

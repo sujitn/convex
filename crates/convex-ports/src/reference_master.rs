@@ -1381,6 +1381,23 @@ pub struct MasterRecord {
     pub definition: MasterDefinition,
 }
 
+impl MasterRecord {
+    /// Whether `lookup` may select this version: known by its cutoff and admitted by its
+    /// kind's [`VersionSelection`] at its instant. The newest such version is selected.
+    #[must_use]
+    pub fn is_selectable_at(&self, lookup: ReferenceLookup) -> bool {
+        if self.recorded_at > lookup.known_at {
+            return false;
+        }
+        let effective = self.definition.effective();
+        match self.definition.kind().version_selection() {
+            VersionSelection::NewestKnown => true,
+            VersionSelection::NewestStarted => effective.from <= lookup.as_of,
+            VersionSelection::NewestHolding => effective.contains(lookup.as_of),
+        }
+    }
+}
+
 /// Resolution identifies the assertion and target version, including entity mappings.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -2436,16 +2453,7 @@ pub fn select_master_at(
         if n >= MAX_REFERENCE_VERSIONS {
             return Err(ReferenceError::CapacityExceeded);
         }
-        if record.recorded_at > lookup.known_at {
-            continue;
-        }
-        let effective = record.definition.effective();
-        let applicable = match record.definition.kind().version_selection() {
-            VersionSelection::NewestKnown => true,
-            VersionSelection::NewestStarted => effective.from <= lookup.as_of,
-            VersionSelection::NewestHolding => effective.contains(lookup.as_of),
-        };
-        if applicable
+        if record.is_selectable_at(lookup)
             && selected
                 .as_ref()
                 .is_none_or(|old| record.version > old.version)

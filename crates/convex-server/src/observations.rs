@@ -16,7 +16,7 @@
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use std::collections::hash_map::Entry;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use axum::extract::rejection::{JsonRejection, QueryRejection};
@@ -77,8 +77,8 @@ pub(crate) async fn rules_in_force(
     };
     let mut rules = Vec::new();
     for record in records_under(repository, MasterKind::MarketDataRule, "").await? {
-        // Before the newest version starts, an earlier one may be in force.
-        let record = if record.definition.effective().from <= at {
+        // Where the newest version is not yet known or started, an earlier one may be in force.
+        let record = if record.is_selectable_at(lookup) {
             select_master_at([record], lookup)?
         } else {
             repository
@@ -333,19 +333,20 @@ impl ObservationBoard {
         })
     }
 
-    /// The last observation of `key` from each source, or only `source`'s, at `now_ms`,
-    /// each aged by its rule in `rules`, ordered by source.
+    /// The last observation of `key` from each source, or only `source`'s, ordered by source.
+    /// Each is aged by its rule in `rules` at an instant taken under the board's lock, so no
+    /// value read was received after it.
     pub fn read(
         &self,
         key: &MarketDataKey,
         source: Option<&SourceId>,
         rules: &RulesInForce,
-        now_ms: i64,
     ) -> Result<Vec<QuoteSnapshot<ObservationKey>>, IngressError> {
         let board = self.lock()?;
         let Some(assembler) = &board.assembler else {
             return Ok(Vec::new());
         };
+        let now_ms = board.clock.read_at(wall_clock_ms());
         let snapshot =
             |held: &ObservationKey| assembler.snapshot_within(held, now_ms, rules.max_age_ms(held));
         if let Some(source) = source {
@@ -363,28 +364,54 @@ impl ObservationBoard {
         Ok(keys.into_iter().filter_map(snapshot).collect())
     }
 
-    /// `key`'s value at `now_ms` through `fallback`, each source's aged by its rule in
-    /// `rules`; none where the chain gives none.
-    pub fn resolve(
+    /// Each key's value through its chain in `chains`, each source's aged by its rule in
+    /// `rules`, all at one instant taken under the board's lock.
+    pub fn read_chains(
         &self,
-        key: &MarketDataKey,
-        fallback: &FallbackPolicy,
+        chains: BTreeMap<MarketDataKey, &FallbackPolicy>,
         rules: &RulesInForce,
-        now_ms: i64,
-    ) -> Result<Option<ResolvedObservation>, IngressError> {
+    ) -> Result<ChainValues, IngressError> {
         let board = self.lock()?;
-        let Some(assembler) = &board.assembler else {
-            return Ok(None);
+        let read_at = crate::reference::now()
+            .map_err(|_| IngressError::Unavailable("server clock is out of range"))?;
+        let now_ms = read_at.datetime().timestamp_millis();
+        let mut values = ChainValues {
+            read_at,
+            observations: BTreeMap::new(),
+            missing: BTreeSet::new(),
         };
-        Ok(resolve_through(fallback, |source| {
-            let held = ObservationKey {
-                market_data_key: key.clone(),
-                source: source.clone(),
-            };
-            let snapshot = assembler.snapshot_within(&held, now_ms, rules.max_age_ms(&held))?;
-            resolve_observation(&snapshot)
-        }))
+        for (key, fallback) in chains {
+            let value = board.assembler.as_ref().and_then(|assembler| {
+                resolve_through(fallback, |source| {
+                    let held = ObservationKey {
+                        market_data_key: key.clone(),
+                        source: source.clone(),
+                    };
+                    let max_age_ms = rules.max_age_ms(&held);
+                    resolve_observation(&assembler.snapshot_within(&held, now_ms, max_age_ms)?)
+                })
+            });
+            match value {
+                Some(value) => {
+                    values.observations.insert(key, value);
+                }
+                None => {
+                    values.missing.insert(key);
+                }
+            }
+        }
+        Ok(values)
     }
+}
+
+/// What a set's fallback chains read at one instant.
+pub struct ChainValues {
+    /// The instant each value was aged at. No value read was received after it.
+    pub read_at: UtcTimestamp,
+    /// Each key's value, where its chain gave one.
+    pub observations: BTreeMap<MarketDataKey, ResolvedObservation>,
+    /// The keys whose chain gave none.
+    pub missing: BTreeSet<MarketDataKey>,
 }
 
 /// `POST /api/v1/market/observations` body. Each event's `receive_time_ms` is replaced
@@ -459,10 +486,9 @@ pub(crate) async fn get_observations(
         Ok(rules) => rules,
         Err(error) => return crate::reference::reference_error(error),
     };
-    let at_ms = at.datetime().timestamp_millis();
     match state
         .observations
-        .read(&query.market_data_key, query.source.as_ref(), &rules, at_ms)
+        .read(&query.market_data_key, query.source.as_ref(), &rules)
     {
         Ok(observations) => Json(ObservationsReply {
             market_data_key: &query.market_data_key,
