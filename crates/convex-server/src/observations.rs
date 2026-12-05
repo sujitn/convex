@@ -268,8 +268,7 @@ impl ObservationBoard {
         }
         // The clock commits are stamped with: one truncated to the millisecond would miss a
         // definition committed earlier in it.
-        let known_at = crate::reference::now()
-            .map_err(|_| IngressError::Unavailable("server clock is out of range"))?;
+        let known_at = server_clock()?;
         let refusals = admissions(repository, &events, known_at).await?;
         let rules = rules_in_force(repository, known_at)
             .await
@@ -346,7 +345,11 @@ impl ObservationBoard {
         let Some(assembler) = &board.assembler else {
             return Ok(Vec::new());
         };
-        let now_ms = board.clock.read_at(wall_clock_ms());
+        let now_ms = board
+            .clock
+            .read_at(server_clock()?)
+            .datetime()
+            .timestamp_millis();
         let snapshot =
             |held: &ObservationKey| assembler.snapshot_within(held, now_ms, rules.max_age_ms(held));
         if let Some(source) = source {
@@ -365,15 +368,15 @@ impl ObservationBoard {
     }
 
     /// Each key's value through its chain in `chains`, each source's aged by its rule in
-    /// `rules`, all at one instant taken under the board's lock.
+    /// `rules`, all at one instant taken under the board's lock, so no value read was
+    /// received after it.
     pub fn read_chains(
         &self,
         chains: BTreeMap<MarketDataKey, &FallbackPolicy>,
         rules: &RulesInForce,
     ) -> Result<ChainValues, IngressError> {
         let board = self.lock()?;
-        let read_at = crate::reference::now()
-            .map_err(|_| IngressError::Unavailable("server clock is out of range"))?;
+        let read_at = board.clock.read_at(server_clock()?);
         let now_ms = read_at.datetime().timestamp_millis();
         let mut values = ChainValues {
             read_at,
@@ -402,6 +405,11 @@ impl ObservationBoard {
         }
         Ok(values)
     }
+}
+
+/// The server clock, to the nanosecond, as reference commits are stamped.
+fn server_clock() -> Result<UtcTimestamp, IngressError> {
+    crate::reference::now().map_err(|_| IngressError::Unavailable("server clock is out of range"))
 }
 
 /// What a set's fallback chains read at one instant.
@@ -503,14 +511,30 @@ pub(crate) async fn get_observations(
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+    use convex_engine::ports::market_data_rules::FallbackExhaustion;
     use convex_engine::ports::reference_repository::ReferenceCommand;
     use serde_json::json;
+
+    const KEY: &str = "curve_value:D.OIS/zero_rate:t5";
+
+    /// A `feed` image of [`KEY`] observed and received at `source_time_ms`.
+    fn image(source_time_ms: i64) -> ObservationEvent {
+        serde_json::from_value(json!({
+            "schema_version": 2, "key": {"market_data_key": KEY, "source": "feed"},
+            "binding_version": 1, "session": "feed/A", "sequence": 1,
+            "source_time_ms": source_time_ms, "receive_time_ms": source_time_ms,
+            "quality": "live", "entitled": true, "entitlement_tags": [],
+            "evidence_reference": null,
+            "event": {"kind": "image", "fields": [{"field": "mid",
+                "update": {"action": "set", "value": {"value": "0.03", "unit": "decimal_rate"}}}]}
+        }))
+        .unwrap()
+    }
 
     /// An event may be posted in the millisecond its definition commits: the commit is
     /// known by then, though it was recorded part-way through that millisecond.
     #[tokio::test]
     async fn an_event_is_admitted_in_the_millisecond_its_definition_commits() {
-        const KEY: &str = "curve_value:D.OIS/zero_rate:t5";
         let effective = json!({"from": "2026-01-01T00:00:00Z", "until": null});
         let provenance = json!({"source": "fixture", "evidence_reference": "same-millisecond"});
         let command: ReferenceCommand = serde_json::from_value(json!({
@@ -537,20 +561,40 @@ mod tests {
                 .commit(&command, crate::reference::now().unwrap())
                 .await
                 .unwrap();
-            let event: ObservationEvent = serde_json::from_value(json!({
-                "schema_version": 2, "key": {"market_data_key": KEY, "source": "feed"},
-                "binding_version": 1, "session": "feed/A", "sequence": 1,
-                "source_time_ms": wall_clock_ms() - 1_000, "receive_time_ms": 0,
-                "quality": "live", "entitled": true, "entitlement_tags": [],
-                "evidence_reference": null,
-                "event": {"kind": "image", "fields": [{"field": "mid",
-                    "update": {"action": "set", "value": {"value": "0.03", "unit": "decimal_rate"}}}]}
-            }))
-            .unwrap();
             ObservationBoard::default()
-                .submit(&repository, vec![event])
+                .submit(&repository, vec![image(wall_clock_ms() - 1_000)])
                 .await
                 .unwrap();
         }
+    }
+
+    /// After the clock steps back behind the last receipt, a set still reads that receipt
+    /// as fresh and is frozen no earlier than it.
+    #[test]
+    fn a_set_is_read_no_earlier_than_the_last_receipt() {
+        let observations = ObservationBoard::default();
+        let received_ms = wall_clock_ms() + 3_000;
+        {
+            let mut board = observations.lock().unwrap();
+            board
+                .assembler()
+                .unwrap()
+                .ingest(image(received_ms), received_ms);
+            board.clock.taken(received_ms);
+        }
+        let fallback = FallbackPolicy {
+            sources: vec![SourceId::new("feed").unwrap()],
+            when_exhausted: FallbackExhaustion::LeaveMissing,
+        };
+        let key = MarketDataKey::new(KEY).unwrap();
+        let read = observations
+            .read_chains(
+                BTreeMap::from([(key.clone(), &fallback)]),
+                &RulesInForce::default(),
+            )
+            .unwrap();
+        assert_eq!(read.read_at.datetime().timestamp_millis(), received_ms);
+        assert!(read.observations.contains_key(&key));
+        assert!(read.missing.is_empty());
     }
 }
