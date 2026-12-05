@@ -1,7 +1,8 @@
 //! Curves a Live server builds from the observations of the market data set it reads: a
 //! posted observation moves a bond's spread over the curve, and its result names the curve
 //! version it read; a group that cannot be built leaves the others' bonds priced; a commit
-//! of a curve's definition builds its group again.
+//! of a curve's definition builds its group again; and once no group is in force, the bond
+//! is valued again without its curve.
 #[path = "support/live_server.rs"]
 mod live_server;
 #[path = "../../convex-engine/tests/support/runtime_setup.rs"]
@@ -153,5 +154,28 @@ async fn a_posted_observation_moves_the_bond_on_a_new_curve_version() {
     server.commit("redefined", vec![redefined]).await;
     let (_, third_version) = priced_after(&server, Some(second_version)).await;
     assert!(third_version > second_version);
+
+    // Once no group the set selects is in force, nothing builds, yet the bond is valued again
+    // at once: its curve is not read.
+    let until = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+    let retired: Vec<Value> = resources()
+        .into_iter()
+        .filter(|change| change["definition"]["kind"] == "curve_group")
+        .map(|mut change| {
+            change["expected_version"] = json!(1);
+            change["definition"]["definition"]["effective"]["until"] = json!(until);
+            change
+        })
+        .collect();
+    assert_eq!(retired.len(), 2);
+    server.commit("retired", retired).await;
+    server
+        .wait_for_result(|record| {
+            let result = &record["result"];
+            (result["provenance"]["subject"]["instrument_id"] == BOND
+                && result["status"] != "Complete")
+                .then_some(())
+        })
+        .await;
     server.stop().await;
 }

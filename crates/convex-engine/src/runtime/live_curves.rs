@@ -178,7 +178,7 @@ pub(super) struct LiveCurves {
     reread_at: Option<UtcTimestamp>,
     groups: BTreeMap<ReferenceDataId, Group>,
     /// The curves of each group the set selects that left force: none is read until the
-    /// group is in force and built again.
+    /// group is in force and built again, even where a group in force builds it too.
     out_of_force: BTreeMap<ReferenceDataId, BTreeSet<CurveId>>,
     /// The version of the last build's curves.
     version: u64,
@@ -283,20 +283,22 @@ impl LiveCurves {
         }
     }
 
-    /// Read again what is due at `now`, and build each group due. The instant the values were
-    /// read at, when a group was built: no curve built is recorded after it.
+    /// Read again what is due at `now`, and build each group due. The instant to value again
+    /// at: the instant the values were read at where a group was built, as no curve built is
+    /// recorded after it; else `now` where the selection changed; else none.
     pub(super) async fn build_due(
         &mut self,
         now: UtcTimestamp,
     ) -> Result<Option<UtcTimestamp>, RuntimeError> {
-        if self.reread_at.is_none_or(|at| at <= now) {
-            self.reread(now).await;
-        }
+        let reselected_at = match self.reread_at {
+            Some(at) if at > now => None,
+            _ => self.reread(now).await.then_some(now),
+        };
         let Some(selection) = self.selection.as_ref() else {
-            return Ok(None);
+            return Ok(reselected_at);
         };
         if !self.groups.values().any(|group| group.is_due(now)) {
-            return Ok(None);
+            return Ok(reselected_at);
         }
         let read = match self
             .observations
@@ -308,7 +310,7 @@ impl LiveCurves {
                 for group in self.groups.values_mut().filter(|group| group.is_due(now)) {
                     group.due = Some(after(now, RETRY));
                 }
-                return Ok(None);
+                return Ok(reselected_at);
             }
         };
         let read_at = read.read_at;
@@ -371,8 +373,9 @@ impl LiveCurves {
         Ok(Some(read_at))
     }
 
-    /// Read the selection at `now`. Where it changed, every group is built again.
-    async fn reread(&mut self, now: UtcTimestamp) {
+    /// Read the selection at `now`. Where it changed, every group is built again. Whether it
+    /// changed: a failed read is no change.
+    async fn reread(&mut self, now: UtcTimestamp) -> bool {
         let read = Selection::read(self.reference.as_ref(), &self.set_id, now);
         let read = match tokio::time::timeout(IO_BUDGET, read).await {
             Ok(read) => read.map_err(|error| error.to_string()),
@@ -383,7 +386,7 @@ impl LiveCurves {
             Err(reason) => {
                 tracing::warn!("Live curves could not read the market data set: {reason}");
                 self.reread_at = Some(after(now, RETRY));
-                return;
+                return false;
             }
         };
         let refresh = after(now, SELECTION_REFRESH);
@@ -394,7 +397,7 @@ impl LiveCurves {
                 .map_or(refresh, |change| change.min(refresh)),
         );
         if selection == self.selection {
-            return;
+            return false;
         }
         let mut groups = BTreeMap::new();
         for (group_id, in_force) in selection.iter().flat_map(|s| &s.chains.groups) {
@@ -425,18 +428,23 @@ impl LiveCurves {
         self.groups = groups;
         self.out_of_force = out_of_force;
         self.selection = selection;
+        true
     }
 
     /// Where a tick reads `curve_id` from.
     fn source(&self, curve_id: &CurveId) -> CurveSource<'_> {
+        if self
+            .out_of_force
+            .values()
+            .any(|curves| curves.contains(curve_id))
+        {
+            return CurveSource::Missing;
+        }
         let mut holders = self
             .groups
             .values()
             .filter(|group| group.curves.contains(curve_id));
         match (holders.next(), holders.next()) {
-            (None, _) if self.out_of_force.values().any(|c| c.contains(curve_id)) => {
-                CurveSource::Missing
-            }
             (None, _) => CurveSource::Stored,
             (Some(group), None) => match group.built.as_ref().map(|built| &built.curves) {
                 // Until its first build, a group's curves are read as stored.
@@ -877,12 +885,19 @@ mod tests {
             .unwrap();
         assert_eq!(ids_of(&read), ["D.OIS", "D.GOV"]);
 
-        // A curve of a group the set selects that left force is not read.
+        // A curve of a group the set selects that left force is not read, even where a group
+        // in force builds it too.
         live.out_of_force.insert(
             ReferenceDataId::new("GOV").unwrap(),
-            BTreeSet::from([CurveId::new("D.GOV").unwrap()]),
+            BTreeSet::from([
+                CurveId::new("D.GOV").unwrap(),
+                CurveId::new("D.OIS").unwrap(),
+            ]),
         );
-        let read = live.read(&ids(&["D.GOV"]), known_at).await.unwrap();
+        let read = live
+            .read(&ids(&["D.GOV", "D.OIS"]), known_at)
+            .await
+            .unwrap();
         assert!(read.is_empty());
         live.out_of_force.clear();
 

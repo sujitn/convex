@@ -867,14 +867,14 @@ impl Actor {
         live.quotes.set_overrides(read);
         self.revalue(at).await
     }
-    /// Build the Live curves due now, and value again with them at the instant their values
-    /// were read.
+    /// Build the Live curves due now, and value again where the curves a tick reads changed:
+    /// at the instant their values were read, or now where only the selection changed.
     async fn build_curves(&mut self) -> Result<(), RuntimeError> {
         let Some(curves) = self.live_curves.as_mut() else {
             return Ok(());
         };
         match curves.build_due(wall_clock()?).await? {
-            Some(read_at) => self.revalue(read_at).await,
+            Some(revalue_at) => self.revalue(revalue_at).await,
             None => Ok(()),
         }
     }
@@ -1117,13 +1117,9 @@ impl Actor {
                         return Ok(());
                     }
                 }
-                // A due build runs before the next command or quote values on the old curves.
+                // A due build, and a notice that may make one due, run before the next command
+                // or quote values on the old curves.
                 _ = or_never(curves_due.map(until_wall_clock)) => { self.build_curves().await?; }
-                command = rx.recv() => match command { Some(command) => self.process_command(command).await?, None => { self.flush_outbox().await?; return Ok(()); } },
-                _ = tokio::time::sleep_until(deadline), if self.data_deadline.is_some() => { self.expire_data().await?; }
-                bonds = or_never(overrides.as_mut().map(LevelOverrideReader::changed)) => {
-                    if let Some(overrides) = &overrides { self.apply_overrides(overrides, bonds).await?; }
-                }
                 signal = curve_signals.next() => {
                     if let Some(curves) = self.live_curves.as_mut() {
                         let now = wall_clock()?;
@@ -1131,6 +1127,11 @@ impl Actor {
                         // A burst of notices asks for one build.
                         while let Some(signal) = curve_signals.queued() { curves.note(signal, now); }
                     }
+                }
+                command = rx.recv() => match command { Some(command) => self.process_command(command).await?, None => { self.flush_outbox().await?; return Ok(()); } },
+                _ = tokio::time::sleep_until(deadline), if self.data_deadline.is_some() => { self.expire_data().await?; }
+                bonds = or_never(overrides.as_mut().map(LevelOverrideReader::changed)) => {
+                    if let Some(overrides) = &overrides { self.apply_overrides(overrides, bonds).await?; }
                 }
                 event = self.next_event(), if !source_finished => {
                     match event {

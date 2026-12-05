@@ -344,11 +344,13 @@ it.
 
 A group that cannot be built has no curves until it builds again: a node without a value,
 for example. Only the bonds priced on its curves fail. A curve two selected groups define
-has none either, nor does a group the set still selects once it leaves force. Until a
-group is first built, its curves are read from the store. A curve is read only where every
-curve it is built on is read from the same place, so a snapshot never holds one curve
-twice: a stored curve built on a curve a group builds is not read, and neither is a built
-curve built on one that two groups define.
+has none either, nor does any curve of a group the set still selects once that group
+leaves force, even one a group in force defines too. The runtime values again at once
+when curves are lost this way, as it does after a build. Until a group is first built, its
+curves are read from the store. A curve is read only where every curve it is built on is
+read from the same place, so a snapshot never holds one curve twice: a stored curve built
+on a curve a group builds is not read, and neither is a built curve built on one that two
+groups define.
 
 A projection curve built Live cannot value a floating rate note while a fixing observed
 before the curve starts is still unpublished: Friday's SOFR over a weekend, or yesterday's
