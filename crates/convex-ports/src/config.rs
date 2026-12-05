@@ -7,39 +7,73 @@ use std::time::Duration;
 // UPDATE FREQUENCY
 // =============================================================================
 
-/// Update frequency for calculation nodes.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+/// When work reruns: on each change of what it reads, at most once per interval, on a fixed
+/// interval, only when asked, once a day, or on a cron schedule. Times are UTC.
+///
+/// A variant with no fields is written with braces so that, like the others, it refuses an
+/// unknown field.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum UpdateFrequency {
-    /// Recalculate immediately on any input change.
-    #[default]
-    Immediate,
+    /// On each change of what it reads.
+    Immediate {},
 
-    /// Recalculate at most once per interval (debounce).
+    /// On a change, at most once per interval.
     Throttled {
-        /// Minimum interval between calculations
-        interval: Duration,
+        /// The least time between two runs, 1 to 86,400,000 milliseconds.
+        interval_ms: u64,
     },
 
-    /// Recalculate on fixed schedule regardless of input changes.
+    /// On a fixed interval, whatever changed.
     Interval {
-        /// Fixed interval
-        interval: Duration,
+        /// The time between two runs, 1 to 86,400,000 milliseconds.
+        interval_ms: u64,
     },
 
-    /// Only recalculate when explicitly requested.
-    OnDemand,
+    /// Only when asked.
+    OnDemand {},
 
-    /// Recalculate once per day at specified time.
+    /// Once a day.
     EndOfDay {
-        /// Time in HH:MM:SS format
-        time: String,
+        /// The time of day, in seconds after midnight UTC.
+        utc_seconds: u32,
     },
 
-    /// Recalculate on cron schedule.
+    /// On a cron schedule in UTC, with a seconds field, of at most 256 characters.
     Scheduled {
-        /// Cron expression
-        cron: String,
+        /// The schedule, parsed when it is read.
+        cron: cron::Schedule,
     },
+}
+
+impl Default for UpdateFrequency {
+    fn default() -> Self {
+        Self::Immediate {}
+    }
+}
+
+impl UpdateFrequency {
+    /// The longest interval: one day.
+    pub const MAX_INTERVAL_MS: u64 = 86_400_000;
+
+    /// Validate the bounds a type does not hold: an interval of 1 millisecond to a day, a
+    /// time of day, and a schedule of at most 256 characters.
+    pub fn validate(&self) -> Result<(), &'static str> {
+        match self {
+            Self::Throttled { interval_ms } | Self::Interval { interval_ms }
+                if *interval_ms == 0 || *interval_ms > Self::MAX_INTERVAL_MS =>
+            {
+                Err("an update interval is 1 to 86,400,000 milliseconds")
+            }
+            Self::EndOfDay { utc_seconds } if *utc_seconds >= 86_400 => {
+                Err("an end-of-day update is at a time of day")
+            }
+            Self::Scheduled { cron } if cron.source().len() > 256 => {
+                Err("an update schedule has at most 256 characters")
+            }
+            _ => Ok(()),
+        }
+    }
 }
 
 // =============================================================================
@@ -65,82 +99,10 @@ pub struct NodeConfig {
 impl Default for NodeConfig {
     fn default() -> Self {
         Self {
-            frequency: UpdateFrequency::Immediate,
+            frequency: UpdateFrequency::Immediate {},
             priority: 0,
             publish: true,
             stale_threshold: None,
-        }
-    }
-}
-
-impl NodeConfig {
-    /// Config for liquid bond prices.
-    pub fn bond_price_liquid() -> Self {
-        Self {
-            frequency: UpdateFrequency::Immediate,
-            priority: 100,
-            publish: true,
-            stale_threshold: Some(Duration::from_secs(60)),
-        }
-    }
-
-    /// Config for illiquid bond prices.
-    pub fn bond_price_illiquid() -> Self {
-        Self {
-            frequency: UpdateFrequency::Throttled {
-                interval: Duration::from_secs(1),
-            },
-            priority: 50,
-            publish: true,
-            stale_threshold: Some(Duration::from_secs(300)),
-        }
-    }
-
-    /// Config for ETF iNAV.
-    pub fn etf_inav() -> Self {
-        Self {
-            frequency: UpdateFrequency::Interval {
-                interval: Duration::from_secs(15),
-            },
-            priority: 200,
-            publish: true,
-            stale_threshold: Some(Duration::from_secs(30)),
-        }
-    }
-
-    /// Config for ETF NAV.
-    pub fn etf_nav() -> Self {
-        Self {
-            frequency: UpdateFrequency::EndOfDay {
-                time: "16:00:00".to_string(),
-            },
-            priority: 200,
-            publish: true,
-            stale_threshold: None,
-        }
-    }
-
-    /// Config for portfolio analytics.
-    pub fn portfolio() -> Self {
-        Self {
-            frequency: UpdateFrequency::Throttled {
-                interval: Duration::from_secs(5),
-            },
-            priority: 150,
-            publish: true,
-            stale_threshold: Some(Duration::from_secs(60)),
-        }
-    }
-
-    /// Config for risk metrics.
-    pub fn risk_metrics() -> Self {
-        Self {
-            frequency: UpdateFrequency::Interval {
-                interval: Duration::from_secs(60),
-            },
-            priority: 100,
-            publish: true,
-            stale_threshold: Some(Duration::from_secs(120)),
         }
     }
 }
@@ -226,7 +188,14 @@ impl Default for EngineConfig {
             sharding: ShardingConfig::default(),
             default_bond_config: NodeConfig::default(),
             default_curve_config: NodeConfig::default(),
-            default_etf_config: NodeConfig::etf_inav(),
+            default_etf_config: NodeConfig {
+                frequency: UpdateFrequency::Interval {
+                    interval_ms: 15_000,
+                },
+                priority: 200,
+                publish: true,
+                stale_threshold: Some(Duration::from_secs(30)),
+            },
             metrics_enabled: true,
             metrics_prefix: "convex".to_string(),
             max_concurrent_calcs: 4,

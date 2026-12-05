@@ -16,6 +16,7 @@ convex-core = { workspace = true }
 
 # Trait definitions only - NO runtime deps (no reqwest, sqlx, redis, ...)
 async-trait = "0.1"
+cron = { version = "0.17", features = ["serde"] } # typed update schedules
 serde = { workspace = true }
 serde_json = { workspace = true, features = ["float_roundtrip", "raw_value"] }
 sha2 = "0.10.9"

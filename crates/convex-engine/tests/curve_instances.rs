@@ -1097,6 +1097,7 @@ fn a_multi_curve_rates_group_calibrates_from_its_definitions() {
             .iter()
             .map(|definition| definition.definition.curve_id.clone())
             .collect(),
+        rebuild: Default::default(),
         effective: effective(),
         provenance: provenance(),
     };
@@ -1724,6 +1725,7 @@ fn a_build_refuses_a_malformed_group_and_an_unadmitted_definition() {
     let group = CurveGroupDefinition {
         group_id: ReferenceDataId::new("TWICE").unwrap(),
         curves: vec![one.definition.curve_id.clone(); 2],
+        rebuild: Default::default(),
         effective: effective(),
         provenance: provenance(),
     };
@@ -2359,6 +2361,7 @@ fn a_curve_reads_as_many_overrides_as_its_record_names() {
     let group = CurveGroupDefinition {
         group_id: ReferenceDataId::new("USD").unwrap(),
         curves: vec![curve_id.clone()],
+        rebuild: Default::default(),
         effective: effective(),
         provenance: provenance(),
     };

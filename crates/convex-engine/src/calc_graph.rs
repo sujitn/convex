@@ -1712,10 +1712,10 @@ fn earliest(left: Option<Instant>, right: Option<Instant>) -> Option<Instant> {
 fn frequency_ready(frequency: &UpdateFrequency, state: &NodeState, now: Instant) -> bool {
     state.forced
         || match frequency {
-            UpdateFrequency::Immediate => true,
-            UpdateFrequency::Throttled { interval } => state
-                .last_calc
-                .is_none_or(|time| now.saturating_duration_since(time) >= *interval),
+            UpdateFrequency::Immediate {} => true,
+            UpdateFrequency::Throttled { interval_ms } => state.last_calc.is_none_or(|time| {
+                now.saturating_duration_since(time) >= Duration::from_millis(*interval_ms)
+            }),
             _ => false,
         }
 }
@@ -1744,26 +1744,10 @@ fn validate_spec(node: &NodeSpec) -> Result<(), GraphError> {
     {
         return Err(GraphError::InvalidNode("invalid node staleness threshold"));
     }
-    match &node.config.frequency {
-        UpdateFrequency::Throttled { interval } | UpdateFrequency::Interval { interval }
-            if interval.is_zero() || *interval > Duration::from_secs(86_400) =>
-        {
-            Err(GraphError::InvalidNode("invalid update interval"))
-        }
-        UpdateFrequency::Scheduled { cron }
-            if cron.is_empty() || cron.len() > 256 || cron.parse::<cron::Schedule>().is_err() =>
-        {
-            Err(GraphError::InvalidNode("invalid schedule length"))
-        }
-        UpdateFrequency::EndOfDay { time }
-            if time.is_empty()
-                || time.len() > 64
-                || chrono::NaiveTime::parse_from_str(time, "%H:%M:%S").is_err() =>
-        {
-            Err(GraphError::InvalidNode("invalid end-of-day time length"))
-        }
-        _ => Ok(()),
-    }
+    node.config
+        .frequency
+        .validate()
+        .map_err(GraphError::InvalidNode)
 }
 fn validate_value(id: &NodeId, value: &NodeValue) -> Result<(), GraphError> {
     let valid = match (id, value) {
