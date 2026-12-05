@@ -732,6 +732,12 @@ third holds Live calibration.
 - Built curves are held in memory (finding 6). Request-time pricing and curve queries read the
   stored recipes, so the desk demo's feed still posts them, moved with the same values it
   observes.
+- A projection curve built Live cannot value a floating rate note while a fixing observed
+  before the curve starts is unpublished: over a weekend, or before the day's publication.
+  The library forecasts that fixing from the curve and refuses a date before its start. The
+  desk demo therefore builds only its discount curve; its SOFR curve stays stored. Live
+  calibration meets this directly with a calibrated SOFR curve, so the next PR decides how
+  such a fixing is valued.
 
 **What this means for Live pricing on calibrated curves.** Live builds native curves from its
 set's observations; a calibrated group fails with that reason.

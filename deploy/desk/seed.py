@@ -17,10 +17,12 @@ curves and the fixings. `generate` writes, into a work directory:
 and returns what the launcher sets up once the server runs: the desk's opening marks and
 the bonds the RFQ simulator trades.
 
-The Live runtime builds the discount and SOFR curves from the feed's observations of their
-nodes, through the desk's market data set; each definition is read off the stored recipe, so
-on the launch's date the two are the same curve. Request-time pricing and curve queries read
-the stored recipes, which the feed moves with the observations.
+The Live runtime builds the discount curve from the feed's observations of its nodes,
+through the desk's market data set; its definition is read off the stored recipe. The SOFR
+curve stays stored: a projection curve built on the day cannot forecast a fixing observed
+before it starts and not yet published, such as Friday's over a weekend, so the floaters
+would fail. Request-time pricing and curve queries read the stored recipes, which the feed
+moves with the observations.
 
 The activation fixture asserts each bond's quote back (a clean price, a yield to worst, a
 discount margin, a sinker's price times its factor), except a bond on a spread to a
@@ -46,7 +48,8 @@ FEED_SOURCE = 'desk-feed'
 LEVEL_SOURCE = 'desk'
 SET_ID = 'UST-OTR'
 OVERRIDE_SET = 'DESK-CLOSE'  # the market data set the desk's marks are saved in, and its curves built from
-CURVE_GROUP = 'USD'  # the group of the discount and SOFR curves
+CURVE_GROUP = 'USD'  # the group of the curves the Live runtime builds
+BUILT_CURVES = ('D.OIS',)  # the SOFR projection stays stored; see the module's docstring
 INDEX_ID = 'USD.SOFR'  # the projection recipe's index, which the rate index names
 FIXING_SOURCE = 'demo-administrator'
 FIXING_LAG_DAYS = 1  # published the next business day,
@@ -596,17 +599,16 @@ def references(universe: Universe, recorded: str, curve_masters: list, cutoff_ut
 
 
 def showcase_inputs(recorded: datetime) -> tuple[list, dict, list]:
-    """The showcase's discount and SOFR projection recipes, recorded fresh and starting on
-    the launch's date, its pricing configuration as `DESK-USD`, which also projects floaters
-    on SOFR, and the market data keys of those two curves' nodes, each bound to the feed's
-    source, in force from the same time."""
+    """The showcase's discount and SOFR projection recipes, recorded fresh, its pricing
+    configuration as `DESK-USD`, which also projects floaters on SOFR, and the market data
+    keys of those two curves' nodes, each bound to the feed's source, in force from the same
+    time."""
     showcase = json.loads((ROOT / 'deploy/showcase/seed.json').read_text())
     curves = []
     for curve in showcase['curves']:
         if curve['curve_id'] in ('D.OIS', 'P.SOFR'):
             fresh = copy.deepcopy(curve)
             fresh['source_time'] = fresh['recorded_at'] = stamp(recorded)
-            fresh['recipe']['reference_date'] = recorded.date().isoformat()
             curves.append(fresh)
     curve_ids = {curve['curve_id'] for curve in curves}
     command, = (r['command'] for r in showcase['references']
@@ -642,7 +644,7 @@ class ObservedNode(NamedTuple):
 
 
 def curve_definitions(curves: list, keys: list, recorded: str) -> tuple[list, list]:
-    """A definition of each stored curve, read off its recipe: one node for each node of
+    """A definition of each of `curves`, read off its stored recipe: one node for each node of
     the recipe, at the market data key observing it, and a discount factor of 1 at the
     origin as the definition's own. With the group that builds them, in force from
     `recorded`; and the nodes the feed observes."""
@@ -733,7 +735,8 @@ def generate(work: Path, now: datetime | None = None) -> Launch:
     settlement = business_day_on_or_after(now.date())
     universe = build(settlement)
     curves, pricing, keys = showcase_inputs(recorded_at)
-    curve_masters, observed = curve_definitions(curves, keys, recorded)
+    built = [curve for curve in curves if curve['curve_id'] in BUILT_CURVES]
+    curve_masters, observed = curve_definitions(built, keys, recorded)
     fixings = sofr_fixings(settlement, recorded)
     # The set's day ends at the launch's time of day, so the opening marks outlast the run.
     cutoff_utc_seconds = now.hour * 3600 + now.minute * 60 + now.second

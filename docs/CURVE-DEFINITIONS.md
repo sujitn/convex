@@ -345,6 +345,12 @@ has none either. Until a group is first built, its curves are read from the stor
 stored curve built on a curve a group builds would hold that curve twice, so then no
 stored curve is read.
 
+A projection curve built Live cannot value a floating rate note while a fixing observed
+before the curve starts is still unpublished: Friday's SOFR over a weekend, or yesterday's
+before its publication hour. The note fails then, since the library forecasts that fixing
+from the curve and refuses a date before its start. The desk demo builds only its discount
+curve for this reason.
+
 Built curves are held in memory, not stored, so a restart builds them again.
 Request-time pricing and `GET /api/v1/curves` read the stored recipes. A Live result's
 curves are therefore not those a supplied snapshot is checked against under an

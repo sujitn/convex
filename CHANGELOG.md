@@ -455,7 +455,7 @@ the changes that matter when you upgrade.
   `POST /api/v1/market/observations`, again on the group's `rebuild` trigger, and prices on
   them. Each result names the version of each curve it read. A group that cannot be built
   fails only the bonds on its curves. `convex-feed-sim` observes the curves' nodes, and the
-  desk demo prices Live on curves built from them. See
+  desk demo prices Live on a discount curve built from them. See
   [Live curves](docs/CURVE-DEFINITIONS.md#live-curves).
 - **Market data rules and source fallback.** A `market_data_rule` says how old an observable's
   values may be, for one source, every source or every observable, before they are stale. A
