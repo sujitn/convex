@@ -18,6 +18,7 @@ const SOURCE: &str = "rates-feed";
 const ONE_YEAR: &str = "curve_value:USD-FIXTURE/zero_rate:t1";
 const TEN_YEAR: &str = "curve_value:USD-FIXTURE/zero_rate:t10";
 const OTHER: &str = "curve_value:D.OTHER/zero_rate:t5";
+const ELSEWHERE: &str = "curve_value:D.ELSEWHERE/zero_rate:t2";
 
 /// `curve_id`'s zero rates at each of `nodes`, all required, observed from [`SOURCE`], and
 /// its group `group_id`.
@@ -97,21 +98,26 @@ fn resources() -> Vec<Value> {
     changes
 }
 
+/// The version of the bond's curve that `result` names, if it is the bond's.
+fn curve_version(result: &Value) -> Option<u64> {
+    if result["provenance"]["subject"]["instrument_id"] != BOND {
+        return None;
+    }
+    result["provenance"]["input_versions"]
+        .as_array()?
+        .iter()
+        .find(|input| input["kind"] == "curve" && input["id"] == "USD-FIXTURE")?["version"]
+        .as_u64()
+}
+
 /// The bond's first result over its curve at a version other than `previous`: its Z-spread
 /// and the version it names.
 async fn priced_after(server: &Running, previous: Option<u64>) -> (f64, u64) {
     server
         .wait_for_result(|record| {
             let result = &record["result"];
-            if result["provenance"]["subject"]["instrument_id"] != BOND {
-                return None;
-            }
+            let version = curve_version(result)?;
             let spread = result["results"]["z_spread_mid"]["value"]["value"].as_f64()?;
-            let version = result["provenance"]["input_versions"]
-                .as_array()?
-                .iter()
-                .find(|input| input["kind"] == "curve" && input["id"] == "USD-FIXTURE")?["version"]
-                .as_u64()?;
             (Some(version) != previous).then_some((spread, version))
         })
         .await
@@ -154,6 +160,35 @@ async fn a_posted_observation_moves_the_bond_on_a_new_curve_version() {
     server.commit("redefined", vec![redefined]).await;
     let (_, third_version) = priced_after(&server, Some(second_version)).await;
     assert!(third_version > second_version);
+
+    // An override of a curve no group builds asks for no build: a quote valued after it is
+    // committed reads the same curve version.
+    let elsewhere: Vec<Value> = group("ELSEWHERE", "D.ELSEWHERE", &[(ELSEWHERE, "2")])
+        .into_iter()
+        .filter(|change| change["definition"]["kind"] != "curve_group")
+        .collect();
+    server.commit("elsewhere-curve", elsewhere).await;
+    let shift = json!({
+        "set_id": OVERRIDE_SET, "target": {"kind": "curve_shift", "curve_id": "D.ELSEWHERE"},
+        "value": {"value": "10", "unit": "spread_basis_points"},
+        "reason": "price_verification", "note": "no group builds it",
+        "expires_at": (chrono::Utc::now() + chrono::Duration::hours(1))
+            .to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+    });
+    server.put("/api/v1/market/overrides", &shift).await;
+    let prices = live_server::images(&[fixture::quote_requirement().key], 2, "99.5");
+    assert_eq!(
+        server.post_quotes(prices).await.status(),
+        StatusCode::ACCEPTED
+    );
+    let version = server
+        .wait_for_result(|record| {
+            (record["quote_input"]["observation"]["sequence"] == 2)
+                .then(|| curve_version(&record["result"]))
+                .flatten()
+        })
+        .await;
+    assert_eq!(version, third_version);
 
     // Once no group the set selects is in force, nothing builds, yet the bond is valued again
     // at once: its curve is not read.

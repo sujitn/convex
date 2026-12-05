@@ -289,6 +289,30 @@ impl ChainSelection {
     pub fn is_aged_by(&self, selector: &RuleSelector) -> bool {
         is_aged_by(&self.chains, selector)
     }
+
+    /// Whether an override of `target` moves a value a group in force reads: an observable
+    /// one of its curves reads, or one of its curves. A bond's level is the runtime's quote,
+    /// not a curve's input.
+    pub fn is_moved_by(&self, target: &OverrideTarget) -> bool {
+        match target {
+            OverrideTarget::Observation { market_data_key } => self.reads(market_data_key),
+            OverrideTarget::CurveNode { curve_id, .. }
+            | OverrideTarget::CurveShift { curve_id } => self.builds(curve_id),
+            OverrideTarget::BondLevel { .. } => false,
+        }
+    }
+
+    /// Whether a curve of a group in force reads `key`.
+    pub fn reads(&self, key: &MarketDataKey) -> bool {
+        self.groups.values().any(|group| group.reads(key))
+    }
+
+    /// Whether a group in force builds `curve_id`.
+    pub fn builds(&self, curve_id: &CurveId) -> bool {
+        self.groups
+            .values()
+            .any(|group| group.curve_ids().contains(curve_id))
+    }
 }
 
 /// Whether a rule under `selector` can age a value one of `chains` reads: one of the

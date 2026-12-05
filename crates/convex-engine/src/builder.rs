@@ -46,7 +46,8 @@ impl PricingEngineBuilder {
     }
 
     /// The market data set the Live runtime reads: it prices its bonds from the set's
-    /// overrides of their levels, and builds the curves the set's groups define.
+    /// overrides of their levels, and builds the curves the set's groups define. A runtime
+    /// whose plan pins no curve needs an observation source to build them from.
     pub fn with_market_data_set_id(
         mut self,
         set_id: convex_ports::market_data_set::MarketDataSetId,
@@ -100,7 +101,18 @@ impl PricingEngineBuilder {
             ));
         }
         if let Some(runtime) = &self.runtime {
-            runtime.plan.validate()?;
+            let plan = &runtime.plan;
+            plan.validate()?;
+            if self.market_data_set_id.is_some()
+                && self.observations.is_none()
+                && crate::curve_resolution::reads_stored_curves(plan.mode, &plan.assembly)
+            {
+                return Err(EngineError::ConfigError(
+                    "a Live runtime that reads a market data set and pins no curve needs an \
+                     observation source to build the set's curves from"
+                        .into(),
+                ));
+            }
         }
         if !(1..=64).contains(&config.max_concurrent_calcs) {
             return Err(EngineError::ConfigError(

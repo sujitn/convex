@@ -48,7 +48,7 @@ struct Selection {
     chains: ChainSelection,
     /// What each group's observables pin, by group.
     references: BTreeMap<ReferenceDataId, PinnedReferences>,
-    /// The set's overrides of observations, nodes and curves, by target.
+    /// The set's overrides of the observables and curves its groups in force read, by target.
     overrides: BTreeMap<OverrideTarget, OverrideVersion>,
 }
 
@@ -76,11 +76,10 @@ impl Selection {
         for (group_id, group) in &chains.groups {
             references.insert(group_id.clone(), group.references(reference).await?);
         }
-        // A bond's level is the runtime's quote, not a curve's input.
         let overrides = overrides_in_force(reference, set_id, at)
             .await?
             .into_iter()
-            .filter(|held| !matches!(held.definition.target, OverrideTarget::BondLevel { .. }))
+            .filter(|held| chains.is_moved_by(&held.definition.target))
             .map(|held| (held.definition.target.clone(), held))
             .collect();
         Ok(Some(Self {
@@ -261,23 +260,14 @@ impl LiveCurves {
         let is_group_out = !chains.groups_not_in_force.is_empty();
         match key {
             MasterKey::MarketOverride(held) => {
-                held.set_id == self.set_id
-                    && !matches!(held.target, OverrideTarget::BondLevel { .. })
+                held.set_id == self.set_id && chains.is_moved_by(&held.target)
             }
             MasterKey::CurveGroup(group_id) => {
                 chains.groups.contains_key(group_id)
                     || chains.groups_not_in_force.contains(group_id)
             }
-            MasterKey::CurveDefinition(curve_id) => {
-                is_group_out
-                    || chains
-                        .groups
-                        .values()
-                        .any(|group| group.curve_ids().contains(curve_id))
-            }
-            MasterKey::Observable(key) => {
-                is_group_out || chains.groups.values().any(|group| group.reads(key))
-            }
+            MasterKey::CurveDefinition(curve_id) => is_group_out || chains.builds(curve_id),
+            MasterKey::Observable(key) => is_group_out || chains.reads(key),
             MasterKey::MarketDataRule(selector) => chains.is_aged_by(selector),
             _ => false,
         }

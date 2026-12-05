@@ -327,8 +327,9 @@ A group is built:
   the millisecond after its oldest field outlives the rule's limit. A heartbeat in
   sequence changes no value;
 - when what it is built from changes: the set, one of its groups, their definitions or
-  observables, a rule for an observable or source its chains read, or one of the set's
-  overrides, committed or coming into or out of force.
+  observables, a rule for an observable or source its chains read, or the set's override
+  of an observable or curve a group in force reads, committed or coming into or out of
+  force.
 
 An `on_demand` group is built only when the runtime starts, at midnight UTC and when what
 it is built from changes. There is no route that asks for a build.

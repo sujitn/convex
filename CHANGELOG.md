@@ -933,7 +933,8 @@ the changes that matter when you upgrade.
 ### convex-engine
 
 - **`PricingEngineBuilder::with_observation_source`** gives a Live runtime the observations
-  it builds its set's curves from. `market_data_sets` gains `ChainSelection`,
+  it builds its set's curves from. A runtime that reads a set and pins no curve is refused
+  without one. `market_data_sets` gains `ChainSelection`,
   `rules_in_force`, `overrides_in_force`, `override_records_in_force` and `records_under`,
   which the server used privately.
 - **Breaking:** a result names each curve it read by its version alone. The curve's own

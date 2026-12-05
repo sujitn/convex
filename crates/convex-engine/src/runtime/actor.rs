@@ -1,4 +1,5 @@
 //! Single writer for accepted events, exact dependency recovery, result/outbox state and input health.
+use super::live_curves::{CurveSignal, CurveSignals};
 use super::*;
 use crate::market_overrides::LevelOverrideReader;
 use convex_core::contracts::InstrumentId;
@@ -6,6 +7,9 @@ use convex_core::contracts::InstrumentId;
 const LIVE_RESERVATION: u64 = 1 << 20;
 /// Live quotes one tick admits: the capacity of the server's HTTP ingress queue.
 const LIVE_BATCH_EVENTS: usize = 1024;
+/// Curve signals taken in one turn: enough for any burst of notices, yet a stream of them
+/// never holds back a command.
+const CURVE_SIGNALS_PER_TURN: usize = 256;
 /// Live market state lives only in this process; ticks and snapshots are not stored.
 /// Storage holds counter ceilings reserved ahead of use, so a restarted process
 /// continues above every revision and generation it may already have published.
@@ -72,7 +76,7 @@ pub(super) struct Actor {
     /// place of the stored curves its groups define.
     live_curves: Option<super::live_curves::LiveCurves>,
     /// What the Live curves follow; the input loop holds it.
-    curve_signals: super::live_curves::CurveSignals,
+    curve_signals: CurveSignals,
 }
 impl Actor {
     pub(super) async fn restore(
@@ -867,6 +871,23 @@ impl Actor {
         live.quotes.set_overrides(read);
         self.revalue(at).await
     }
+    /// Take `first` and the curve signals already queued, at most [`CURVE_SIGNALS_PER_TURN`] of
+    /// them, into account: a burst of notices asks for one build.
+    fn note_curve_signals(
+        &mut self,
+        first: Option<CurveSignal>,
+        signals: &mut CurveSignals,
+    ) -> Result<(), RuntimeError> {
+        let Some(curves) = self.live_curves.as_mut() else {
+            return Ok(());
+        };
+        let now = wall_clock()?;
+        let queued = std::iter::from_fn(|| signals.queued()).take(CURVE_SIGNALS_PER_TURN);
+        for signal in first.into_iter().chain(queued) {
+            curves.note(signal, now);
+        }
+        Ok(())
+    }
     /// Build the Live curves due now, and value again where the curves a tick reads changed:
     /// at the instant their values were read, or now where only the selection changed.
     async fn build_curves(&mut self) -> Result<(), RuntimeError> {
@@ -1117,22 +1138,22 @@ impl Actor {
                         return Ok(());
                     }
                 }
-                // A due build, and a notice that may make one due, run before the next command
-                // or quote values on the old curves.
+                // A due build runs before the next command or quote values on the old curves.
                 _ = or_never(curves_due.map(until_wall_clock)) => { self.build_curves().await?; }
-                signal = curve_signals.next() => {
-                    if let Some(curves) = self.live_curves.as_mut() {
-                        let now = wall_clock()?;
-                        curves.note(signal, now);
-                        // A burst of notices asks for one build.
-                        while let Some(signal) = curve_signals.queued() { curves.note(signal, now); }
+                command = rx.recv() => match command {
+                    Some(command) => {
+                        // The notices already queued, and the build they make due, come first.
+                        self.note_curve_signals(None, &mut curve_signals)?;
+                        self.build_curves().await?;
+                        self.process_command(command).await?;
                     }
-                }
-                command = rx.recv() => match command { Some(command) => self.process_command(command).await?, None => { self.flush_outbox().await?; return Ok(()); } },
+                    None => { self.flush_outbox().await?; return Ok(()); }
+                },
                 _ = tokio::time::sleep_until(deadline), if self.data_deadline.is_some() => { self.expire_data().await?; }
                 bonds = or_never(overrides.as_mut().map(LevelOverrideReader::changed)) => {
                     if let Some(overrides) = &overrides { self.apply_overrides(overrides, bonds).await?; }
                 }
+                signal = curve_signals.next() => { self.note_curve_signals(Some(signal), &mut curve_signals)?; }
                 event = self.next_event(), if !source_finished => {
                     match event {
                         Ok(event) => {
