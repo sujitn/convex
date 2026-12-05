@@ -4,16 +4,23 @@ Everything here is fictional and labelled demo: the issuers, the bonds, the book
 curves and the fixings. `generate` writes, into a work directory:
 
   seed.json       the `convex-core-inputs` file: reference data (bonds and their masters,
-                  pricing rules, the Treasury benchmark set, the books), curve recipes,
-                  SOFR fixings through the last weekday and the pricing configuration
+                  pricing rules, the Treasury benchmark set, the books, the curves'
+                  definitions and the desk's market data set), curve recipes, SOFR fixings
+                  through the last weekday and the pricing configuration
   selection.json  the `convex-config compile` selection: the books, quote sources, measures
                   and client tiers, settling on the launch's settlement date
   fixtures.json   one activation fixture: a quote for every bond and the value each must
   events.jsonl    give exactly; and its events as the replay file
-  feed.json       the feed's instruments, opening prices, sensitivities, curves and fixings
+  feed.json       the feed's instruments, opening prices, sensitivities, curves, the
+                  observed curve nodes and fixings
 
 and returns what the launcher sets up once the server runs: the desk's opening marks and
 the bonds the RFQ simulator trades.
+
+The Live runtime builds the discount and SOFR curves from the feed's observations of their
+nodes, through the desk's market data set; each definition is read off the stored recipe, so
+on the launch's date the two are the same curve. Request-time pricing and curve queries read
+the stored recipes, which the feed moves with the observations.
 
 The activation fixture asserts each bond's quote back (a clean price, a yield to worst, a
 discount margin, a sinker's price times its factor), except a bond on a spread to a
@@ -38,7 +45,8 @@ CONFIG_ID = 'DESK-USD'
 FEED_SOURCE = 'desk-feed'
 LEVEL_SOURCE = 'desk'
 SET_ID = 'UST-OTR'
-OVERRIDE_SET = 'DESK-CLOSE'  # the market data set the desk's marks are saved in
+OVERRIDE_SET = 'DESK-CLOSE'  # the market data set the desk's marks are saved in, and its curves built from
+CURVE_GROUP = 'USD'  # the group of the discount and SOFR curves
 INDEX_ID = 'USD.SOFR'  # the projection recipe's index, which the rate index names
 FIXING_SOURCE = 'demo-administrator'
 FIXING_LAG_DAYS = 1  # published the next business day,
@@ -543,10 +551,10 @@ LIMITS = {
 # The files
 # ---------------------------------------------------------------------------------------
 
-def references(universe: Universe, recorded: str, market_data_keys: list, cutoff_utc_seconds: int) -> list:
+def references(universe: Universe, recorded: str, curve_masters: list, cutoff_utc_seconds: int) -> list:
     """The reference commands: masters, bonds, rules with the benchmark set, books, the
-    curves' market data keys, and the desk's market data set, whose marks end at
-    `cutoff_utc_seconds` each weekday."""
+    curves' market data keys, definitions and group, and the desk's market data set, which
+    reads the group from the feed and whose marks end at `cutoff_utc_seconds` each weekday."""
     held = {position.instrument_id for _, positions in BOOKS.values() for position in positions}
     unheld = {b['instrument_id'] for b in universe.bonds} - held - set(universe.benchmark_ids)
     assert not unheld, f'every bond is held or a benchmark: {unheld}'
@@ -572,13 +580,15 @@ def references(universe: Universe, recorded: str, market_data_keys: list, cutoff
         'provenance': PROVENANCE}) for book_id, (name, positions) in BOOKS.items()]
     market_data_set = master('market_data_set', {
         'set_id': OVERRIDE_SET, 'purpose': 'desk_close', 'cutoff_utc_seconds': cutoff_utc_seconds,
+        'observations': [{'curve_group_id': CURVE_GROUP,
+                          'fallback': {'sources': [FEED_SOURCE], 'when_exhausted': 'leave_missing'}}],
         'effective': EFFECTIVE, 'provenance': PROVENANCE})
     commands = [
         ('demo-masters', [], entities + [calendar, rate_index] + conventions),
         ('demo-bonds', [{'kind': 'create', 'bond': b} for b in universe.bonds], []),
         ('demo-rules', [], universe.rules + [universe.benchmark_set]),
         ('demo-books', [], books),
-        ('demo-market-data-keys', [], market_data_keys),
+        ('demo-curve-definitions', [], curve_masters),
         ('demo-market-data-set', [], [market_data_set]),
     ]
     return [{'recorded_at': recorded, 'command': {'idempotency_key': key, 'changes': changes, 'master_changes': masters}}
@@ -586,27 +596,33 @@ def references(universe: Universe, recorded: str, market_data_keys: list, cutoff
 
 
 def showcase_inputs(recorded: datetime) -> tuple[list, dict, list]:
-    """The showcase's discount and SOFR projection recipes, recorded fresh, its pricing
-    configuration as `DESK-USD`, which also projects floaters on SOFR, and the market data
-    keys and bindings of those two curves' nodes, in force from the same time."""
+    """The showcase's discount and SOFR projection recipes, recorded fresh and starting on
+    the launch's date, its pricing configuration as `DESK-USD`, which also projects floaters
+    on SOFR, and the market data keys of those two curves' nodes, each bound to the feed's
+    source, in force from the same time."""
     showcase = json.loads((ROOT / 'deploy/showcase/seed.json').read_text())
     curves = []
     for curve in showcase['curves']:
         if curve['curve_id'] in ('D.OIS', 'P.SOFR'):
             fresh = copy.deepcopy(curve)
             fresh['source_time'] = fresh['recorded_at'] = stamp(recorded)
+            fresh['recipe']['reference_date'] = recorded.date().isoformat()
             curves.append(fresh)
     curve_ids = {curve['curve_id'] for curve in curves}
     command, = (r['command'] for r in showcase['references']
                 if r['command']['idempotency_key'] == 'showcase-market-data-keys')
     selected = {change['definition']['definition']['market_data_key'] for change in command['master_changes']
                 if change['definition']['kind'] == 'observable'
-                and change['definition']['definition']['kind']['curve_id'] in curve_ids}
+                and change['definition']['definition']['kind'].get('curve_id') in curve_ids}
     keys = []
     for change in command['master_changes']:
         if change['definition']['definition']['market_data_key'] in selected:
             fresh = copy.deepcopy(change)
-            fresh['definition']['definition']['effective'] = {'from': stamp(recorded), 'until': None}
+            definition = fresh['definition']['definition']
+            definition['effective'] = {'from': stamp(recorded), 'until': None}
+            if fresh['definition']['kind'] == 'source_binding':
+                definition['source'] = FEED_SOURCE
+                definition['external']['namespace'] = FEED_SOURCE
             keys.append(fresh)
     assert INDEX_ID in {c['recipe']['role'].get('index_id') for c in curves}, 'the projection recipe names the index'
     recorded_ms = int(recorded.timestamp() * 1000)
@@ -614,6 +630,53 @@ def showcase_inputs(recorded: datetime) -> tuple[list, dict, list]:
     pricing.update(config_id=CONFIG_ID, description='Desk demo: synthetic USD bonds', created_at=recorded_ms, updated_at=recorded_ms)
     pricing['analytics_curves']['frn_reference_curve'] = 'P.SOFR'
     return curves, pricing, keys
+
+
+class ObservedNode(NamedTuple):
+    """A curve node the feed observes: its market data key, the curve and tenor it moves
+    with, and the unit its value is posted in."""
+    market_data_key: str
+    curve_id: str
+    tenor: float
+    unit: str
+
+
+def curve_definitions(curves: list, keys: list, recorded: str) -> tuple[list, list]:
+    """A definition of each stored curve, read off its recipe: one node for each node of
+    the recipe, at the market data key observing it, and a discount factor of 1 at the
+    origin as the definition's own. With the group that builds them, in force from
+    `recorded`; and the nodes the feed observes."""
+    observables = {(d['kind']['curve_id'], float(d['schedule']['years'])): d
+                   for d in (change['definition']['definition'] for change in keys
+                             if change['definition']['kind'] == 'observable')}
+    effective = {'from': recorded, 'until': None}
+    masters, observed = [], []
+    for curve in curves:
+        recipe = curve['recipe']
+        origin, nodes = None, []
+        for node in recipe['source']['Nodes']:
+            tenor = float(node['pillar']['Tenor'])
+            observable = observables.get((curve['curve_id'], tenor))
+            if observable is None:
+                assert recipe['representation'] == 'DiscountFactors' and tenor == 0 and node['quote']['value'] == 1, \
+                    f'{curve["curve_id"]} node at {tenor}Y is observed'
+                origin = {'value': '1', 'pillar': 'model_time'}
+                continue
+            nodes.append({'label': f'{node["pillar"]["Tenor"]}Y', 'market_data_key': observable['market_data_key'],
+                          'side': 'mid', 'date_rule': {'kind': 'model_time'}, 'required': True})
+            observed.append(ObservedNode(observable['market_data_key'], curve['curve_id'], tenor, observable['unit']))
+        definition = {
+            'curve_id': curve['curve_id'], 'currency': recipe['currency'], 'form': {'kind': 'nodes'},
+            'construction': {field: recipe[field] for field in
+                             ('role', 'time_basis', 'representation', 'interpolation', 'extrapolation', 'calibration')},
+            'nodes': nodes, 'depends_on': [], 'effective': effective, 'provenance': PROVENANCE}
+        if origin:
+            definition['origin'] = origin
+        masters.append(master('curve_definition', definition))
+    masters.append(master('curve_group', {'group_id': CURVE_GROUP, 'curves': [c['curve_id'] for c in curves],
+                                          'rebuild': {'kind': 'immediate'}, 'effective': effective,
+                                          'provenance': PROVENANCE}))
+    return keys + masters, observed
 
 
 def sofr_fixings(settlement: date, recorded: str) -> list:
@@ -638,14 +701,16 @@ def opening_events(universe: Universe, now: datetime) -> list:
             for q in universe.quotes]
 
 
-def feed_plan(universe: Universe, curves: list, last_fixing: str) -> dict:
-    """The feed's priced bonds, the curves it moves with rates, and the index whose fixings it
-    publishes."""
+def feed_plan(universe: Universe, curves: list, observed: list, last_fixing: str) -> dict:
+    """The feed's priced bonds, the curves it moves with rates and the nodes of them it
+    observes, and the index whose fixings it publishes."""
     return {
         'source': FEED_SOURCE,
         'prices': [{'instrument_id': q.instrument_id, 'price': q.value, 'modified_duration': q.modified_duration,
                     'credit_beta': q.credit_beta} for q in universe.quotes if q.source == FEED_SOURCE],
         'curves': curves,
+        'observed_nodes': [{'market_data_key': node.market_data_key, 'curve_id': node.curve_id, 'tenor': node.tenor,
+                            'unit': node.unit, 'binding_version': 1} for node in observed],
         'fixings': {'index_id': INDEX_ID, 'source': FIXING_SOURCE, 'rate': str(SOFR), 'last_observation': last_fixing,
                     'publication_lag_business_days': FIXING_LAG_DAYS, 'publication_hour_utc': FIXING_HOUR_UTC},
     }
@@ -668,10 +733,11 @@ def generate(work: Path, now: datetime | None = None) -> Launch:
     settlement = business_day_on_or_after(now.date())
     universe = build(settlement)
     curves, pricing, keys = showcase_inputs(recorded_at)
+    curve_masters, observed = curve_definitions(curves, keys, recorded)
     fixings = sofr_fixings(settlement, recorded)
     # The set's day ends at the launch's time of day, so the opening marks outlast the run.
     cutoff_utc_seconds = now.hour * 3600 + now.minute * 60 + now.second
-    seed = {'schema_version': 1, 'references': references(universe, recorded, keys, cutoff_utc_seconds), 'curves': curves,
+    seed = {'schema_version': 1, 'references': references(universe, recorded, curve_masters, cutoff_utc_seconds), 'curves': curves,
             'fixings': fixings, 'pricing_configs': [pricing]}
     cutoff = stamp(now)
     selection = {
@@ -686,7 +752,7 @@ def generate(work: Path, now: datetime | None = None) -> Launch:
     fixtures = [{'id': 'demo-opening-quotes', 'as_of': cutoff, 'known_at': cutoff, 'events': events,
                  'expected': [{'instrument_id': q.instrument_id, 'measure': q.expected_measure, 'value': float(q.expected_value),
                                'tolerance': 1e-8} for q in universe.quotes]}]
-    feed = feed_plan(universe, curves, max(f['key']['observation_date'] for f in fixings))
+    feed = feed_plan(universe, curves, observed, max(f['key']['observation_date'] for f in fixings))
 
     work.mkdir(parents=True, exist_ok=True)
     for name, content in [('seed.json', seed), ('selection.json', selection), ('fixtures.json', fixtures), ('feed.json', feed)]:
