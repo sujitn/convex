@@ -9,16 +9,19 @@
 #![forbid(unsafe_code)]
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
-use convex_core::contracts::SourceId;
+use convex_core::contracts::{SourceId, UtcTimestamp};
 use serde::{Deserialize, Serialize};
 
 use crate::curve_definition::AtCommit;
 use crate::market_data_keys::{MarketDataKey, ObservationKey};
+use crate::market_data_set::ResolvedObservation;
 use crate::reference_master::{
     EffectiveInterval, MasterDefinition, MasterKey, MasterRecord, ReferenceProvenance,
 };
 use crate::reference_repository::{ReferenceCommit, ReferenceError};
+use crate::TraitError;
 
 /// Longest age limit a rule sets, in milliseconds: one day, the limit where no rule applies.
 pub const MAX_RULE_AGE_MS: i64 = 86_400_000;
@@ -187,6 +190,36 @@ pub(crate) fn validate_rule_links(
 
 fn invalid(reason: &'static str) -> ReferenceError {
     ReferenceError::InvalidInput(reason)
+}
+
+/// What fallback chains read at one instant.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChainValues {
+    /// The instant each value was aged at. No value read was received after it.
+    pub read_at: UtcTimestamp,
+    /// Each key's value, where its chain gave one.
+    pub observations: BTreeMap<MarketDataKey, ResolvedObservation>,
+    /// The keys whose chain gave none.
+    pub missing: BTreeSet<MarketDataKey>,
+}
+
+/// The observables whose held values changed, in one admitted batch.
+pub type ObservationNotice = Arc<[MarketDataKey]>;
+
+/// The observations held in memory: each source's last value of each observable. Curves
+/// built from definitions read their values here.
+pub trait ObservationSource: Send + Sync {
+    /// Each key's value through its chain in `chains`, each source's aged by its rule in
+    /// `rules`, all at one instant, so no value read was received after it.
+    fn read_chains(
+        &self,
+        chains: &BTreeMap<MarketDataKey, FallbackPolicy>,
+        rules: &RulesInForce,
+    ) -> Result<ChainValues, TraitError>;
+
+    /// A notice of each batch that changes a held value, from now on. A receiver that falls
+    /// behind is told it lagged, and must read every key again.
+    fn subscribe(&self) -> tokio::sync::broadcast::Receiver<ObservationNotice>;
 }
 
 #[cfg(test)]

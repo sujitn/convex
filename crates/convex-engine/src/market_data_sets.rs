@@ -8,7 +8,7 @@
 #![forbid(unsafe_code)]
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use convex_core::contracts::{
@@ -19,15 +19,18 @@ use convex_ports::curve_definition::CurveGroupDefinition;
 use convex_ports::market_data_keys::{
     MarketDataKey, ObservableDefinition, ObservationKey, ObservationSide,
 };
-use convex_ports::market_data_rules::{FallbackExhaustion, FallbackPolicy, MAX_MARKET_DATA_RULES};
-use convex_ports::market_data_set::{
-    DatedMarketDataSet, FrozenLevel, MarketDataSetImage, OverrideVersion, ResolvedObservation,
+use convex_ports::market_data_rules::{
+    FallbackExhaustion, FallbackPolicy, RulesInForce, MAX_MARKET_DATA_RULES,
 };
-use convex_ports::market_override::OverrideTarget;
+use convex_ports::market_data_set::{
+    DatedMarketDataSet, FrozenLevel, MarketDataSetDefinition, MarketDataSetId, MarketDataSetImage,
+    OverrideVersion, ResolvedObservation,
+};
+use convex_ports::market_override::{MarketOverrideKey, OverrideTarget};
 use convex_ports::quote_event::{DataState, QuoteSnapshot};
 use convex_ports::reference_master::{
-    ConventionSettings, LegRate, MasterDefinition, MasterKey, MasterKind, ReferenceLookup,
-    ReferencePin,
+    select_master_at, ConventionSettings, LegRate, MasterDefinition, MasterKey, MasterKind,
+    MasterRecord, ReferenceLookup, ReferencePin,
 };
 use convex_ports::reference_repository::{
     ReferenceCommand, ReferenceError, ReferenceRepository, MAX_REFERENCE_PAGE,
@@ -45,7 +48,7 @@ const SET_CURVES_MODEL: &str = "curve-definitions-v1";
 const SET_CURVES_MAX_AGE_MS: i64 = 86_400_000;
 
 /// One curve group in force at one lookup, with its curves and what they read.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GroupInForce {
     group: CurveGroupDefinition,
     version: Version,
@@ -151,6 +154,143 @@ impl GroupInForce {
         }
         Ok(read)
     }
+}
+
+/// What a set reads its observations through at one instant: each curve group it selects
+/// that is in force, each key's fallback chain, and the rules each value is aged by.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChainSelection {
+    /// The selected curve groups in force, with the chain each reads through.
+    pub groups: BTreeMap<ReferenceDataId, (GroupInForce, FallbackPolicy)>,
+    /// The selected curve groups not in force.
+    pub groups_not_in_force: BTreeSet<ReferenceDataId>,
+    /// Each observed key's fallback chain.
+    pub chains: BTreeMap<MarketDataKey, FallbackPolicy>,
+    /// The keys two curve groups select through different chains. No chain reads them.
+    pub conflicting: BTreeSet<MarketDataKey>,
+    /// The rules each value is aged by.
+    pub rules: RulesInForce,
+}
+
+impl ChainSelection {
+    /// What `set` selects at `at`.
+    pub async fn read(
+        reference: &dyn ReferenceRepository,
+        set: &MarketDataSetDefinition,
+        at: UtcTimestamp,
+    ) -> Result<Self, ReferenceError> {
+        let lookup = ReferenceLookup {
+            as_of: at,
+            known_at: at,
+        };
+        let mut groups = BTreeMap::new();
+        let mut groups_not_in_force = BTreeSet::new();
+        let mut chains = BTreeMap::new();
+        let mut conflicting = BTreeSet::new();
+        for selector in &set.observations {
+            let group_id = &selector.curve_group_id;
+            let Some(group) = GroupInForce::read(reference, group_id, lookup).await? else {
+                groups_not_in_force.insert(group_id.clone());
+                continue;
+            };
+            for key in group.observed_keys() {
+                let other = chains.insert(key.clone(), selector.fallback.clone());
+                if other.is_some_and(|other| other != selector.fallback) {
+                    conflicting.insert(key.clone());
+                }
+            }
+            groups.insert(group_id.clone(), (group, selector.fallback.clone()));
+        }
+        chains.retain(|key, _| !conflicting.contains(key));
+        Ok(Self {
+            groups,
+            groups_not_in_force,
+            chains,
+            conflicting,
+            rules: rules_in_force(reference, at).await?,
+        })
+    }
+}
+
+/// Every current record of `kind` whose identity starts with `prefix`.
+pub async fn records_under(
+    reference: &dyn ReferenceRepository,
+    kind: MasterKind,
+    prefix: &str,
+) -> Result<Vec<MasterRecord>, ReferenceError> {
+    let mut records = Vec::new();
+    let mut after = prefix.to_owned();
+    loop {
+        let page = reference
+            .list_masters(kind, Some(&after), MAX_REFERENCE_PAGE)
+            .await?;
+        let full = page.len() == MAX_REFERENCE_PAGE;
+        for record in page {
+            let key = record.definition.key().storage_key();
+            let identity = key.split_once('/').map(|(_, id)| id.to_owned());
+            match identity.filter(|identity| identity.starts_with(prefix)) {
+                Some(identity) => after = identity,
+                None => return Ok(records),
+            }
+            records.push(record);
+        }
+        if !full {
+            return Ok(records);
+        }
+    }
+}
+
+/// The market data rules in force at `at`.
+pub async fn rules_in_force(
+    reference: &dyn ReferenceRepository,
+    at: UtcTimestamp,
+) -> Result<RulesInForce, ReferenceError> {
+    let lookup = ReferenceLookup {
+        as_of: at,
+        known_at: at,
+    };
+    let mut rules = Vec::new();
+    for record in records_under(reference, MasterKind::MarketDataRule, "").await? {
+        // Where the newest version is not yet known or started, an earlier one may be in force.
+        let record = if record.is_selectable_at(lookup) {
+            select_master_at([record], lookup)?
+        } else {
+            reference
+                .get_master_at(&record.definition.key(), lookup)
+                .await?
+        };
+        if let Some(MasterDefinition::MarketDataRule(rule)) = record.map(|record| record.definition)
+        {
+            rules.push(*rule);
+        }
+    }
+    Ok(rules.into_iter().collect())
+}
+
+/// Every override of `set_id` that has not ended by `at`, in target order.
+pub async fn overrides_in_force(
+    reference: &dyn ReferenceRepository,
+    set_id: &MarketDataSetId,
+    at: UtcTimestamp,
+) -> Result<Vec<OverrideVersion>, ReferenceError> {
+    let prefix = MarketOverrideKey::set_prefix(set_id);
+    let records = records_under(reference, MasterKind::MarketOverride, &prefix).await?;
+    let mut overrides: Vec<OverrideVersion> = records
+        .into_iter()
+        .filter_map(|record| match record.definition {
+            MasterDefinition::MarketOverride(definition)
+                if !definition.effective.has_ended_by(at) =>
+            {
+                Some(OverrideVersion {
+                    version: record.version,
+                    definition: *definition,
+                })
+            }
+            _ => None,
+        })
+        .collect();
+    overrides.sort_by(|a, b| a.definition.target.cmp(&b.definition.target));
+    Ok(overrides)
 }
 
 /// Each bond's level as its Live result read it, whatever came of the valuation. A bond whose

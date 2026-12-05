@@ -428,7 +428,9 @@ impl CurveGroupDefinition {
         if self.curves.iter().collect::<BTreeSet<_>>().len() != self.curves.len() {
             return Err(invalid("a curve group names each curve once"));
         }
-        self.rebuild.validate().map_err(ReferenceError::InvalidInput)
+        self.rebuild
+            .validate()
+            .map_err(ReferenceError::InvalidInput)
     }
 }
 

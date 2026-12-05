@@ -20,6 +20,7 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::{Extension, Json};
 use convex_core::contracts::{RequestId, SourceId, UtcTimestamp, Version};
+use convex_engine::market_data_sets::records_under;
 use convex_engine::ports::access::Role;
 use convex_engine::ports::approval::{
     ApprovalPolicyDefinition, ApprovalPolicyKey, ApprovalRefusal, ApprovalRule, ApprovalScope,
@@ -37,9 +38,7 @@ use crate::handlers::AppState;
 use crate::limits::{after, commit, commit_time, conflict, current, different_payload};
 use crate::market_data_sets::market_data_set;
 use crate::market_overrides::within_set_bound;
-use crate::reference::{
-    expected_version, key, now, page_cursor, reference_error, with_reference_version,
-};
+use crate::reference::{expected_version, key, now, reference_error, with_reference_version};
 
 /// How long a superseded desk mark is kept. A desk re-marks its bonds all day, and the
 /// repository holds a million versions.
@@ -657,30 +656,4 @@ pub(crate) async fn open_proposals(
     let mut proposals = records_under(repo, MasterKind::Proposal, prefix).await?;
     proposals.retain(is_open_proposal);
     Ok(proposals)
-}
-
-/// Every current record of `kind` whose identity starts with `prefix`.
-pub(crate) async fn records_under(
-    repo: &dyn ReferenceRepository,
-    kind: MasterKind,
-    prefix: &str,
-) -> Result<Vec<MasterRecord>, ReferenceError> {
-    let mut records = Vec::new();
-    let mut after = prefix.to_owned();
-    loop {
-        let page = repo
-            .list_masters(kind, Some(&after), MAX_REFERENCE_PAGE)
-            .await?;
-        let full = page.len() == MAX_REFERENCE_PAGE;
-        for record in page {
-            match page_cursor(&record).filter(|identity| identity.starts_with(prefix)) {
-                Some(identity) => after = identity,
-                None => return Ok(records),
-            }
-            records.push(record);
-        }
-        if !full {
-            return Ok(records);
-        }
-    }
 }

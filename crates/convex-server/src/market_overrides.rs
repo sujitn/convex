@@ -26,10 +26,11 @@ use convex_engine::ports::reference_repository::{ReferenceError, ReferenceReposi
 use serde::{Deserialize, Serialize};
 
 use crate::access::AccessContext;
-use crate::approvals::{open_proposals, put, records_under};
+use crate::approvals::{open_proposals, put};
 use crate::handlers::AppState;
 use crate::limits::conflict;
 use crate::reference::{now, reference_error};
+use convex_engine::market_data_sets::records_under;
 
 /// Overrides in force in one set, other than the desk's marks of its own bonds.
 const MAX_SET_OVERRIDES: usize = 4_096;

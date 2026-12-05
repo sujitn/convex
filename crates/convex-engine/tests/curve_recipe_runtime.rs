@@ -52,7 +52,9 @@ async fn actual_runtime_capture_value_and_restart_retain_complete_recipe_lineage
                 && v.version.get() == 17
         })
     };
-    assert!(built_from(&snapshot.content().curve_recipes[0].input_versions));
+    assert!(built_from(
+        &snapshot.content().curve_recipes[0].input_versions
+    ));
     assert!(!built_from(lineage));
     let context = setup
         .plan
