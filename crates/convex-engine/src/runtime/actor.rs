@@ -238,7 +238,11 @@ impl Actor {
             services.snapshots.clone(),
         );
         // A Live runtime that reads stored curves builds those its set's groups define.
-        let live_curves = match (&stored_curves, &engine.override_set, &engine.observations) {
+        let live_curves = match (
+            &stored_curves,
+            &engine.market_data_set_id,
+            &engine.observations,
+        ) {
             (Some(store), Some(set_id), Some(observations)) => {
                 Some(super::live_curves::LiveCurves::new(
                     engine.storage.bonds.clone(),
@@ -254,7 +258,7 @@ impl Actor {
             .as_ref()
             .map(|curves| curves.signals(engine.subscribe_reference_commits()))
             .unwrap_or_default();
-        let overrides = engine.override_set.clone().map(|set_id| {
+        let overrides = engine.market_data_set_id.clone().map(|set_id| {
             LevelOverrideReader::new(
                 engine.storage.bonds.clone(),
                 set_id,

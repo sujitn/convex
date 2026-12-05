@@ -1,7 +1,7 @@
 //! The desk's levels: `POST /api/v1/market/levels` marks the level of a bond quoted by a
 //! yield or a spread, and `GET /api/v1/market/levels` reads every mark back.
 //!
-//! A mark is an override of its bond's level in the server's override set, from its commit
+//! A mark is an override of its bond's level in the server's market data set, from its commit
 //! until the set's next cutoff, so it survives a restart. The Live plan reads those bonds'
 //! levels from the desk's source, which the quote ingress refuses a feed's event on.
 #![forbid(unsafe_code)]

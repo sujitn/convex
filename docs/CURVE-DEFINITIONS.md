@@ -312,8 +312,8 @@ returns none, and the snapshot reports every configured curve missing.
 ## Live curves
 
 A Live runtime whose plan pins no curve reads its curves at each tick. With a market data
-set named (`override_set` in the server's settings, the set a desk close freezes), it builds
-each curve group the set selects from the observations posted to
+set named (by `market_data_set_id` in the server's settings; a desk close freezes it), it
+builds each curve group the set selects from the observations posted to
 `POST /api/v1/market/observations`, each read through its fallback chain under the
 [rules](MARKET-DATA-RULES.md) in force, with the set's [overrides](MARKET-OVERRIDES.md) of
 observations, nodes and curves applied. Every other curve is read from the store.

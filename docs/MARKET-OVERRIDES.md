@@ -47,8 +47,8 @@ the earlier one.
 
 ### Bonds in the Live runtime
 
-A server's [`override_set`](../crates/convex-server/README.md) names the set its Live runtime
-reads. A `bond_level` override in that set stands in for the bond's quote:
+A server's [`market_data_set_id`](../crates/convex-server/README.md) names the set its
+Live runtime reads. A `bond_level` override in that set stands in for the bond's quote:
 
 - It must be in the unit the bond's pricing rule quotes, and within its method's range. A
   price for a bond quoted by its spread is refused. A `control` set takes any unit.
@@ -77,8 +77,8 @@ definitions.
 
 ## Desk marks
 
-`POST /api/v1/market/levels` saves each mark as a `bond_level` override in `override_set`,
-until the set's next weekday cutoff. See the server's
+`POST /api/v1/market/levels` saves each mark as a `bond_level` override in the set
+`market_data_set_id` names, until the set's next weekday cutoff. See the server's
 [desk levels](../crates/convex-server/README.md#desk-levels).
 
 ## Setting an override

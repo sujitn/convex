@@ -52,8 +52,8 @@ every version stays readable. Freezing unchanged values writes nothing.
 
 ## Book closes
 
-Where the server's [`override_set`](../crates/convex-server/README.md) is a `desk_close` set,
-each [book close](../crates/convex-server/README.md#desk-closes-and-pl-since-the-close):
+Where the server's [`market_data_set_id`](../crates/convex-server/README.md) names a
+`desk_close` set, each [book close](../crates/convex-server/README.md#desk-closes-and-pl-since-the-close):
 
 1. reads the current Live results and values the book from them;
 2. freezes the set from the same results;
@@ -68,7 +68,7 @@ date's set was signed off freezes a new version, which needs its own sign-off.
 The scheduled closes of one day read the results once, so they all pin one version. If the
 set cannot be frozen, the close is refused. A sign-off never blocks a close.
 
-With no `override_set`, or a `live` one, a close pins no set.
+With no `market_data_set_id`, or one naming a `live` set, a close pins no set.
 
 ## Routes
 

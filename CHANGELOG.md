@@ -451,7 +451,7 @@ the changes that matter when you upgrade.
 ### convex-server
 
 - **A Live runtime builds its curves from observations.** Where its plan pins no curve, it
-  builds each curve group its `override_set` selects from the observations posted to
+  builds each curve group of the set `market_data_set_id` names from the observations posted to
   `POST /api/v1/market/observations`, again on the group's `rebuild` trigger, and prices on
   them. Each result names the version of each curve it read. A group that cannot be built
   fails only the bonds on its curves. `convex-feed-sim` observes the curves' nodes, and the
@@ -463,8 +463,9 @@ the changes that matter when you upgrade.
   leaves it missing, or takes a stale value, when none holds a fresh one. **Breaking:** a set's
   `observations` selector names `fallback` in place of `source`. See
   [MARKET-DATA-RULES.md](docs/MARKET-DATA-RULES.md).
-- **A book's close can be read back to its levels.** Where `override_set` names a desk close
-  set, each close freezes that set's values and names the version in `market_data_set`.
+- **A book's close can be read back to its levels.** Where `market_data_set_id` names a desk
+  close set, each close freezes that set's values and names the version in
+  `market_data_set`.
   Frozen sets are signed off, copied into control sets and built into curves through
   `/api/v1/market/sets`. See [MARKET-DATA-SETS.md](docs/MARKET-DATA-SETS.md).
 - **The scheduled closes of one day value one reading of the Live results.** Each book read
@@ -475,8 +476,9 @@ the changes that matter when you upgrade.
   [MARKET-OVERRIDES.md](docs/MARKET-OVERRIDES.md) and [ACCESS.md](crates/convex-server/ACCESS.md).
 - **Desk marks survive a restart.** `POST /api/v1/market/levels` saves each mark as an
   override until its set's next weekday cutoff. `GET` gives each mark's `expires_at`.
-- **Breaking: `desk_level_source` needs `override_set`** (`CONVEX_OVERRIDE_SET`), a stored
-  market data set with purpose `live` or `desk_close`.
+- **Breaking: `desk_level_source` needs `market_data_set_id`**
+  (`CONVEX_MARKET_DATA_SET_ID`), naming a stored market data set with purpose `live` or
+  `desk_close`.
 - **Breaking: an access policy cannot grant one identity both `trader` and `controller`.**
 - **`CONVEX_CONFIGURATION_ID` is read.** It was refused as an unknown variable.
 - **`convex-feed-sim` leaves the desk's marks alone.** Its feed file drops `level_source` and
@@ -937,6 +939,8 @@ the changes that matter when you upgrade.
 - **Breaking:** a result names each curve it read by its version alone. The curve's own
   inputs, such as its definition, group and calendars, stay on its record.
 - **Breaking:** `GroupInForce::build` takes the reference date its curves start on.
+- **`MarketDataAssembler::stale_from_ms`** gives the first millisecond a held value is
+  stale under an age limit, by the rule `state_within` ages it with.
 - **`market_data_sets`** freezes a set's values and builds a curve group from them.
 - **Breaking:** `ResolvedObservation` and `OverrideVersion` move from `curve_instances` to
   `convex_ports::market_data_set`. A curve built from a set names it in its inputs as
@@ -944,7 +948,7 @@ the changes that matter when you upgrade.
 - **Breaking:** `build_curve_instances` applies every override in `InstanceRequest::overrides`,
   and the caller reads those in force. It dropped the others itself before.
 - **The Live runtime prices market overrides** of one set
-  (`PricingEngineBuilder::with_override_set`). An override stands in for its bond's quote
+  (`PricingEngineBuilder::with_market_data_set_id`). An override stands in for its bond's quote
   until it expires, whatever the quote's age.
 - **Breaking: `InstanceRequest` gains `overrides`.** A curve build applies overrides of an
   observation or a node, and a parallel shift of a curve supplied as zero rates or spreads.
@@ -1228,6 +1232,7 @@ the changes that matter when you upgrade.
 - **`ObservationSource`** is the port a Live runtime reads observations through: each
   chain's values under the rules in force, and a notice of each change.
 - **`MasterKey::page_cursor`** is the identity `list_masters` pages after.
+- **`RulesInForce::retain`** keeps the rules whose selector a predicate accepts.
 - **A market data set frozen for a business date** is a master kind, `dated_market_data_set`.
   Its values are one `MarketDataSetImage` in a `MarketDataSetStore`.
 - **Breaking:** `StorageAdapter` gains `market_data_sets`, `MarketDataSetDefinition` gains

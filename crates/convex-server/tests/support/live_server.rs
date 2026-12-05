@@ -487,7 +487,7 @@ pub async fn level_live_setup_from(
     let at = fixture::time("2025-06-01T00:00:00Z");
     // A mark expires at the set's next cutoff, so it is half a day from the test.
     let seconds_today = chrono::Utc::now().timestamp().rem_euclid(86_400);
-    let override_set = master(
+    let desk_set = master(
         "market_data_set",
         json!({
             "set_id": OVERRIDE_SET,
@@ -508,7 +508,7 @@ pub async fn level_live_setup_from(
                         bond: Box::new(note.clone()),
                     })
                     .collect(),
-                master_changes: vec![set, override_set],
+                master_changes: vec![set, desk_set],
             },
             at,
         )
@@ -557,7 +557,7 @@ pub async fn level_live_setup_from(
         plan.assembly.quotes.push(quote);
     }
     let (dir, database, mut live) = live_config(s, &plan);
-    live.override_set = level_source.map(|_| OVERRIDE_SET.into());
+    live.market_data_set_id = level_source.map(|_| OVERRIDE_SET.into());
     (dir, database, live, LevelKeys { bonds, treasuries })
 }
 
@@ -594,7 +594,7 @@ pub async fn built_curve_live_setup() -> (tempfile::TempDir, ServerConfig) {
         .await
         .unwrap();
     let (dir, _, mut live) = live_config(s, &plan);
-    live.override_set = Some(OVERRIDE_SET.into());
+    live.market_data_set_id = Some(OVERRIDE_SET.into());
     (dir, live)
 }
 

@@ -15,7 +15,7 @@ pub struct PricingEngineBuilder {
     runtime: Option<crate::runtime::RuntimeServices>,
     configurations: Option<Arc<crate::configuration::ConfigurationUseCases>>,
     demo: bool,
-    override_set: Option<convex_ports::market_data_set::MarketDataSetId>,
+    market_data_set_id: Option<convex_ports::market_data_set::MarketDataSetId>,
     observations: Option<Arc<dyn convex_ports::market_data_rules::ObservationSource>>,
 }
 
@@ -28,7 +28,7 @@ impl PricingEngineBuilder {
             runtime: None,
             configurations: None,
             demo: false,
-            override_set: None,
+            market_data_set_id: None,
             observations: None,
         }
     }
@@ -45,12 +45,13 @@ impl PricingEngineBuilder {
         self
     }
 
-    /// Price the Live runtime's bonds from this market data set's overrides of their levels.
-    pub fn with_override_set(
+    /// The market data set the Live runtime reads: it prices its bonds from the set's
+    /// overrides of their levels, and builds the curves the set's groups define.
+    pub fn with_market_data_set_id(
         mut self,
         set_id: convex_ports::market_data_set::MarketDataSetId,
     ) -> Self {
-        self.override_set = Some(set_id);
+        self.market_data_set_id = Some(set_id);
         self
     }
 
@@ -113,7 +114,7 @@ impl PricingEngineBuilder {
         let mut engine = PricingEngine::new(config, storage);
         engine.configurations = self.configurations;
         engine.request = request;
-        engine.override_set = self.override_set;
+        engine.market_data_set_id = self.market_data_set_id;
         engine.observations = self.observations;
         engine.runtime = crate::runtime::RuntimeController::new(
             self.runtime,

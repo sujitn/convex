@@ -230,7 +230,7 @@ pub(crate) async fn freeze_desk_close(
     frozen_by: Option<String>,
 ) -> Result<Option<MasterRecord>, Response> {
     let repo: &dyn ReferenceRepository = state.engine.reference_repository().as_ref();
-    let Some(set_id) = state.engine.override_set() else {
+    let Some(set_id) = state.engine.market_data_set_id() else {
         return Ok(None);
     };
     let set = market_data_set(repo, set_id).await?;
