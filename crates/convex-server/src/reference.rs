@@ -12,7 +12,7 @@ use convex_core::ids::InstrumentId;
 use convex_core::Currency;
 use convex_engine::ports::reference_data::{BondReferenceData, BondType, IssuerType};
 use convex_engine::ports::reference_master::{
-    ExternalIdentifier, MasterChange, MasterKind, MasterRecord, ReferenceLookup,
+    ExternalIdentifier, MasterChange, MasterKind, ReferenceLookup,
 };
 use convex_engine::ports::reference_repository::*;
 use convex_engine::ports::storage::{BondFilter, Pagination};
@@ -213,17 +213,11 @@ pub(crate) async fn list_masters(
             let next = (items.len() == limit)
                 .then(|| items.last())
                 .flatten()
-                .and_then(page_cursor);
+                .and_then(|record| record.definition.key().page_cursor());
             Json(serde_json::json!({"kind": kind, "items": items, "next": next})).into_response()
         }
         Err(error) => reference_error(error),
     }
-}
-
-/// The cursor of the page after `record`: its identifier within its kind.
-pub(crate) fn page_cursor(record: &MasterRecord) -> Option<String> {
-    let key = record.definition.key().storage_key();
-    key.split_once('/').map(|(_, id)| id.to_owned())
 }
 
 #[derive(Deserialize)]

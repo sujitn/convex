@@ -324,8 +324,9 @@ A group is built:
 - on its `rebuild` trigger;
 - at each midnight UTC;
 - when an `immediate` or `throttled` group's value goes stale under its rule;
-- when what it is built from changes: the set, a group or definition, an observable, a
-  rule, or one of the set's overrides, committed or coming into or out of force.
+- when what it is built from changes: the set, one of its groups, their definitions or
+  observables, a rule, or one of the set's overrides, committed or coming into or out of
+  force.
 
 An `on_demand` group is built only when the runtime starts, at midnight UTC and when what
 it is built from changes. There is no route that asks for a build.

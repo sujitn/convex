@@ -99,7 +99,9 @@ pub(crate) async fn every_master<T>(
         if page.len() < MAX_REFERENCE_PAGE {
             return Ok(picked);
         }
-        let cursor = page.last().and_then(crate::reference::page_cursor);
+        let cursor = page
+            .last()
+            .and_then(|record| record.definition.key().page_cursor());
         after = Some(cursor.ok_or(ReferenceError::Unsupported(
             "a record without a page cursor",
         ))?);

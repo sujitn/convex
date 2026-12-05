@@ -993,6 +993,13 @@ impl MasterKey {
         }
     }
 
+    /// Its identity within its kind: the storage key without the kind, which
+    /// `list_masters` pages after.
+    pub fn page_cursor(&self) -> Option<String> {
+        let key = self.storage_key();
+        key.split_once('/').map(|(_, identity)| identity.to_owned())
+    }
+
     /// Stable storage key; not a query language or vendor ID.
     pub fn storage_key(&self) -> String {
         match self {

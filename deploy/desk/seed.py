@@ -634,15 +634,6 @@ def showcase_inputs(recorded: datetime) -> tuple[list, dict, list]:
     return curves, pricing, keys
 
 
-class ObservedNode(NamedTuple):
-    """A curve node the feed observes: its market data key, the curve and tenor it moves
-    with, and the unit its value is posted in."""
-    market_data_key: str
-    curve_id: str
-    tenor: float
-    unit: str
-
-
 def curve_definitions(curves: list, keys: list, recorded: str) -> tuple[list, list]:
     """A definition of each of `curves`, read off its stored recipe: one node for each node of
     the recipe, at the market data key observing it, and a discount factor of 1 at the
@@ -666,7 +657,9 @@ def curve_definitions(curves: list, keys: list, recorded: str) -> tuple[list, li
                 continue
             nodes.append({'label': f'{node["pillar"]["Tenor"]}Y', 'market_data_key': observable['market_data_key'],
                           'side': 'mid', 'date_rule': {'kind': 'model_time'}, 'required': True})
-            observed.append(ObservedNode(observable['market_data_key'], curve['curve_id'], tenor, observable['unit']))
+            # The feed posts each node's value against the first version of its binding.
+            observed.append({'market_data_key': observable['market_data_key'], 'curve_id': curve['curve_id'],
+                             'tenor': tenor, 'unit': observable['unit'], 'binding_version': 1})
         definition = {
             'curve_id': curve['curve_id'], 'currency': recipe['currency'], 'form': {'kind': 'nodes'},
             'construction': {field: recipe[field] for field in
@@ -711,8 +704,7 @@ def feed_plan(universe: Universe, curves: list, observed: list, last_fixing: str
         'prices': [{'instrument_id': q.instrument_id, 'price': q.value, 'modified_duration': q.modified_duration,
                     'credit_beta': q.credit_beta} for q in universe.quotes if q.source == FEED_SOURCE],
         'curves': curves,
-        'observed_nodes': [{'market_data_key': node.market_data_key, 'curve_id': node.curve_id, 'tenor': node.tenor,
-                            'unit': node.unit, 'binding_version': 1} for node in observed],
+        'observed_nodes': observed,
         'fixings': {'index_id': INDEX_ID, 'source': FIXING_SOURCE, 'rate': str(SOFR), 'last_observation': last_fixing,
                     'publication_lag_business_days': FIXING_LAG_DAYS, 'publication_hour_utc': FIXING_HOUR_UTC},
     }

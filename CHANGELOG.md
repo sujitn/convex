@@ -932,8 +932,8 @@ the changes that matter when you upgrade.
 
 - **`PricingEngineBuilder::with_observation_source`** gives a Live runtime the observations
   it builds its set's curves from. `market_data_sets` gains `ChainSelection`,
-  `rules_in_force`, `overrides_in_force` and `records_under`, which the server used
-  privately.
+  `rules_in_force`, `overrides_in_force`, `override_records_in_force` and `records_under`,
+  which the server used privately.
 - **Breaking:** a result names each curve it read by its version alone. The curve's own
   inputs, such as its definition, group and calendars, stay on its record.
 - **Breaking:** `GroupInForce::build` takes the reference date its curves start on.
@@ -1227,6 +1227,7 @@ the changes that matter when you upgrade.
   `immediate`.
 - **`ObservationSource`** is the port a Live runtime reads observations through: each
   chain's values under the rules in force, and a notice of each change.
+- **`MasterKey::page_cursor`** is the identity `list_masters` pages after.
 - **A market data set frozen for a business date** is a master kind, `dated_market_data_set`.
   Its values are one `MarketDataSetImage` in a `MarketDataSetStore`.
 - **Breaking:** `StorageAdapter` gains `market_data_sets`, `MarketDataSetDefinition` gains

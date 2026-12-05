@@ -14,27 +14,25 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use chrono::{DateTime, Days, NaiveTime, TimeDelta, Utc};
-use convex_core::contracts::{CurveId, ModelId, ReferenceDataId, SourceId, UtcTimestamp, Version};
+use convex_core::contracts::{CurveId, ReferenceDataId, UtcTimestamp, Version};
 use convex_core::Date;
 use convex_ports::config::UpdateFrequency;
 use convex_ports::market_data_keys::{MarketDataKey, ObservationKey};
-use convex_ports::market_data_rules::{
-    ChainValues, ObservationNotice, ObservationSource, RulesInForce,
-};
-use convex_ports::market_data_set::{MarketDataSetId, OverrideVersion};
+use convex_ports::market_data_rules::{ObservationNotice, ObservationSource, RulesInForce};
+use convex_ports::market_data_set::{MarketDataSetId, OverrideVersion, ResolvedObservation};
 use convex_ports::market_override::OverrideTarget;
 use convex_ports::reference_master::{MasterDefinition, MasterKey, ReferenceLookup};
 use convex_ports::reference_repository::{ReferenceError, ReferenceRepository};
 use convex_ports::snapshot::SnapshotCurveRecipe;
 use convex_ports::storage::CurveStore;
 use convex_ports::TraitError;
-use tokio::sync::broadcast::{error::RecvError, Receiver};
+use tokio::sync::broadcast::error::{RecvError, TryRecvError};
+use tokio::sync::broadcast::Receiver;
 
-use super::RuntimeError;
-use crate::curve_instances::{InstanceStamp, ObservationOrigin, ResolvedObservations};
+use super::{RuntimeError, IO_BUDGET};
+use crate::curve_instances::{ObservationOrigin, ResolvedObservations};
 use crate::market_data_sets::{
-    overrides_in_force, ChainSelection, PinnedReferences, DEFINED_CURVES_MAX_AGE_MS,
-    DEFINED_CURVES_MODEL,
+    defined_curves_stamp, overrides_in_force, ChainSelection, PinnedReferences,
 };
 use crate::ReferenceCommitNotice;
 
@@ -75,7 +73,7 @@ impl Selection {
         };
         let chains = ChainSelection::read(reference, &set, at).await?;
         let mut references = BTreeMap::new();
-        for (group_id, (group, _)) in &chains.groups {
+        for (group_id, group) in &chains.groups {
             references.insert(group_id.clone(), group.references(reference).await?);
         }
         // A bond's level is the runtime's quote, not a curve's input.
@@ -112,10 +110,8 @@ impl Selection {
 struct Built {
     /// The instant its values were read at.
     at: UtcTimestamp,
-    /// Its curves, or why it has none.
-    curves: Result<Vec<SnapshotCurveRecipe>, String>,
-    /// The first instant one of the values it read goes stale.
-    stale_at: Option<UtcTimestamp>,
+    /// Its curves; none where the build failed.
+    curves: Option<Vec<SnapshotCurveRecipe>>,
 }
 
 /// One group the set selects.
@@ -141,15 +137,15 @@ impl Group {
         self.due = Some(self.due.map_or(at, |due| due.min(at)));
     }
 
-    /// When it is built next after `built`: at the next UTC date, on its trigger's schedule,
-    /// and, for an input-driven trigger, when a value it read goes stale.
-    fn next_build(&self, built: &Built) -> Option<UtcTimestamp> {
-        let at = built.at;
+    /// When it is built next after a build at `at` whose values go stale at `stale_at`: at
+    /// the next UTC date, on its trigger's schedule, and, for an input-driven trigger, when a
+    /// value it read goes stale.
+    fn next_build(&self, at: UtcTimestamp, stale_at: Option<UtcTimestamp>) -> Option<UtcTimestamp> {
         let scheduled = match &self.rebuild {
-            UpdateFrequency::Immediate {} => built.stale_at,
-            UpdateFrequency::Throttled { interval_ms } => built
-                .stale_at
-                .map(|stale_at| stale_at.max(after(at, millis(*interval_ms)))),
+            UpdateFrequency::Immediate {} => stale_at,
+            UpdateFrequency::Throttled { interval_ms } => {
+                stale_at.map(|stale_at| stale_at.max(after(at, millis(*interval_ms))))
+            }
             UpdateFrequency::Interval { interval_ms } => Some(after(at, millis(*interval_ms))),
             UpdateFrequency::EndOfDay { utc_seconds } => next_time_of_day(at, *utc_seconds),
             UpdateFrequency::Scheduled { cron } => cron
@@ -160,11 +156,17 @@ impl Group {
         };
         [next_date(at), scheduled].into_iter().flatten().min()
     }
+
+    fn is_due(&self, now: UtcTimestamp) -> bool {
+        self.due.is_some_and(|due| due <= now)
+    }
 }
 
 /// The curves the Live runtime builds from the set it reads.
 pub(super) struct LiveCurves {
     reference: Arc<dyn ReferenceRepository>,
+    /// Where every curve no group builds is read.
+    store: Arc<dyn CurveStore>,
     set_id: MarketDataSetId,
     /// The date the runtime's bonds settle on. A curve starts on the date it is read, or on
     /// this date where that is earlier: a runtime that runs past its settlement date still
@@ -182,12 +184,14 @@ pub(super) struct LiveCurves {
 impl LiveCurves {
     pub(super) fn new(
         reference: Arc<dyn ReferenceRepository>,
+        store: Arc<dyn CurveStore>,
         set_id: MarketDataSetId,
         settlement_date: Date,
         observations: Arc<dyn ObservationSource>,
     ) -> Self {
         Self {
             reference,
+            store,
             set_id,
             settlement_date,
             observations,
@@ -195,6 +199,14 @@ impl LiveCurves {
             reread_at: None,
             groups: BTreeMap::new(),
             version: 0,
+        }
+    }
+
+    /// What the curves follow: changed observations, and `commits`, the reference commits.
+    pub(super) fn signals(&self, commits: Receiver<ReferenceCommitNotice>) -> CurveSignals {
+        CurveSignals {
+            observations: Some(self.observations.subscribe()),
+            commits: Some(commits),
         }
     }
 
@@ -223,7 +235,47 @@ impl LiveCurves {
                     group.input_changed(now);
                 }
             }
-            CurveSignal::Reference => self.reread_at = None,
+            CurveSignal::Committed(keys) => {
+                if keys.iter().any(|key| self.builds_from(key)) {
+                    self.reread_at = None;
+                }
+            }
+            CurveSignal::CommitsLagged => self.reread_at = None,
+        }
+    }
+
+    /// Whether the groups may be built from a record under `key`. A group not in force may
+    /// come into force with any curve or observable.
+    fn builds_from(&self, key: &MasterKey) -> bool {
+        if let MasterKey::MarketDataSet(set_id) = key {
+            return *set_id == self.set_id;
+        }
+        let Some(selection) = &self.selection else {
+            return false;
+        };
+        let chains = &selection.chains;
+        let is_group_out = !chains.groups_not_in_force.is_empty();
+        match key {
+            MasterKey::MarketOverride(held) => {
+                held.set_id == self.set_id
+                    && !matches!(held.target, OverrideTarget::BondLevel { .. })
+            }
+            MasterKey::CurveGroup(group_id) => {
+                chains.groups.contains_key(group_id)
+                    || chains.groups_not_in_force.contains(group_id)
+            }
+            MasterKey::CurveDefinition(curve_id) => {
+                is_group_out
+                    || chains
+                        .groups
+                        .values()
+                        .any(|group| group.curve_ids().contains(curve_id))
+            }
+            MasterKey::Observable(key) => {
+                is_group_out || chains.groups.values().any(|group| group.reads(key))
+            }
+            MasterKey::MarketDataRule(_) => true,
+            _ => false,
         }
     }
 
@@ -236,15 +288,12 @@ impl LiveCurves {
         if self.reread_at.is_none_or(|at| at <= now) {
             self.reread(now).await;
         }
-        let due: Vec<ReferenceDataId> = self
-            .groups
-            .iter()
-            .filter(|(_, group)| group.due.is_some_and(|due| due <= now))
-            .map(|(group_id, _)| group_id.clone())
-            .collect();
-        let Some(selection) = self.selection.as_ref().filter(|_| !due.is_empty()) else {
+        let Some(selection) = self.selection.as_ref() else {
             return Ok(None);
         };
+        if !self.groups.values().any(|group| group.is_due(now)) {
+            return Ok(None);
+        }
         let read = match self
             .observations
             .read_chains(&selection.chains.chains, &selection.chains.rules)
@@ -252,15 +301,14 @@ impl LiveCurves {
             Ok(read) => read,
             Err(error) => {
                 tracing::warn!("Live curves could not read observations: {error}");
-                for group_id in &due {
-                    if let Some(group) = self.groups.get_mut(group_id) {
-                        group.due = Some(after(now, RETRY));
-                    }
+                for group in self.groups.values_mut().filter(|group| group.is_due(now)) {
+                    group.due = Some(after(now, RETRY));
                 }
                 return Ok(None);
             }
         };
-        let read_at_ms = u64::try_from(read.read_at.datetime().timestamp_millis())
+        let read_at = read.read_at;
+        let read_at_ms = u64::try_from(read_at.datetime().timestamp_millis())
             .map_err(|_| RuntimeError::Configuration("observations read before 1970"))?;
         self.version = self
             .version
@@ -268,25 +316,21 @@ impl LiveCurves {
             .ok_or(RuntimeError::CapacityExceeded)?
             .max(read_at_ms);
         let version = Version::new(self.version).map_err(|_| RuntimeError::CapacityExceeded)?;
-        let stamp = InstanceStamp {
-            label: format!("{}/live/{}", self.set_id, version.get()),
-            version,
-            recorded_at: read.read_at,
-            source: SourceId::new(self.set_id.as_str())
-                .map_err(|_| RuntimeError::Configuration("a set ID is a source token"))?,
-            model_id: ModelId::new(DEFINED_CURVES_MODEL)
-                .map_err(|_| RuntimeError::Configuration("invalid construction revision"))?,
-            max_age_ms: DEFINED_CURVES_MAX_AGE_MS,
-        };
+        let label = format!("{}/live/{}", self.set_id, version.get());
+        let stamp = defined_curves_stamp(&self.set_id, label, version, read_at)
+            .ok_or(RuntimeError::Configuration("a set ID is a source token"))?;
+        let reference_date = Date::from(read_at.datetime().date_naive()).min(self.settlement_date);
         let values = ResolvedObservations {
             origin: ObservationOrigin::LiveSnapshot,
-            values: read.observations.clone(),
+            values: read.observations,
         };
-        for group_id in due {
-            let (Some((in_force, _)), Some(references), Some(group)) = (
-                selection.chains.groups.get(&group_id),
-                selection.references.get(&group_id),
-                self.groups.get_mut(&group_id),
+        for (group_id, group) in self.groups.iter_mut() {
+            if !group.is_due(now) {
+                continue;
+            }
+            let (Some(in_force), Some(references)) = (
+                selection.chains.groups.get(group_id),
+                selection.references.get(group_id),
             ) else {
                 continue;
             };
@@ -298,31 +342,37 @@ impl LiveCurves {
                         references,
                         &values,
                         &selection.overrides,
-                        Date::from(read.read_at.datetime().date_naive()).min(self.settlement_date),
-                        read.read_at,
+                        reference_date,
+                        read_at,
                         &stamp,
                     )
                     .map(|instances| instances.recipes)
                     .map_err(|error| error.to_string())
             };
-            if let Err(reason) = &curves {
-                tracing::warn!("Live curve group {group_id} was not built: {reason}");
-            }
-            let built = Built {
-                at: read.read_at,
+            let curves = curves
+                .inspect_err(|reason| {
+                    tracing::warn!("Live curve group {group_id} was not built: {reason}");
+                })
+                .ok();
+            let stale_at = stale_at(
+                &group.keys,
+                &values.values,
+                read_at,
+                &selection.chains.rules,
+            );
+            group.due = group.next_build(read_at, stale_at);
+            group.built = Some(Built {
+                at: read_at,
                 curves,
-                stale_at: stale_at(&group.keys, &read, &selection.chains.rules),
-            };
-            group.due = group.next_build(&built);
-            group.built = Some(built);
+            });
         }
-        Ok(Some(read.read_at))
+        Ok(Some(read_at))
     }
 
     /// Read the selection at `now`. Where it changed, every group is built again.
     async fn reread(&mut self, now: UtcTimestamp) {
         let read = Selection::read(self.reference.as_ref(), &self.set_id, now);
-        let read = match tokio::time::timeout(super::IO_BUDGET, read).await {
+        let read = match tokio::time::timeout(IO_BUDGET, read).await {
             Ok(read) => read.map_err(|error| error.to_string()),
             Err(_) => Err("the read ran out of time".to_owned()),
         };
@@ -345,18 +395,15 @@ impl LiveCurves {
             return;
         }
         let mut groups = BTreeMap::new();
-        for (group_id, (in_force, _)) in selection.iter().flat_map(|s| &s.chains.groups) {
-            let mut group = self.groups.remove(group_id).unwrap_or(Group {
-                rebuild: UpdateFrequency::default(),
-                curves: BTreeSet::new(),
-                keys: BTreeSet::new(),
-                built: None,
-                due: None,
-            });
-            group.rebuild = in_force.rebuild().clone();
-            group.curves = in_force.curve_ids().iter().cloned().collect();
-            group.keys = in_force.observed_keys().cloned().collect();
-            group.due = Some(now);
+        for (group_id, in_force) in selection.iter().flat_map(|s| &s.chains.groups) {
+            let built = self.groups.remove(group_id).and_then(|group| group.built);
+            let group = Group {
+                rebuild: in_force.rebuild().clone(),
+                curves: in_force.curve_ids().iter().cloned().collect(),
+                keys: in_force.observed_keys().cloned().collect(),
+                built,
+                due: Some(now),
+            };
             groups.insert(group_id.clone(), group);
         }
         self.groups = groups;
@@ -374,20 +421,19 @@ impl LiveCurves {
             (Some(group), None) => match group.built.as_ref().map(|built| &built.curves) {
                 // Until its first build, a group's curves are read as stored.
                 None => CurveSource::Stored,
-                Some(Ok(curves)) => CurveSource::Built(curves),
-                Some(Err(_)) => CurveSource::Missing,
+                Some(Some(curves)) => CurveSource::Built(curves),
+                Some(None) => CurveSource::Missing,
             },
             (Some(_), Some(_)) => CurveSource::Missing,
         }
     }
 
     /// The curve records a tick reads for `required` at `known_at`: each built curve with
-    /// the curves it depends on, and from `store` each curve no group has built. Where a
+    /// the curves it depends on, and from the store each curve no group has built. Where a
     /// stored curve depends on one a group builds, or cannot build, no stored curve is read,
     /// so a snapshot never holds one curve twice.
     pub(super) async fn read(
         &self,
-        store: &dyn CurveStore,
         required: &[CurveId],
         known_at: UtcTimestamp,
     ) -> Result<Vec<SnapshotCurveRecipe>, TraitError> {
@@ -418,7 +464,12 @@ impl LiveCurves {
                 records.push(record.clone());
             }
         }
-        let read = crate::curve_resolution::live_curve_records(store, &stored, known_at).await?;
+        if stored.is_empty() {
+            return Ok(records);
+        }
+        let read =
+            crate::curve_resolution::live_curve_records(self.store.as_ref(), &stored, known_at)
+                .await?;
         if read
             .iter()
             .all(|record| matches!(self.source(&record.curve_id), CurveSource::Stored))
@@ -439,16 +490,17 @@ enum CurveSource<'a> {
     Missing,
 }
 
-/// The first instant after the read that one of `keys`' values in `read` goes stale under its
-/// rule. A value read stale already asks for nothing more.
+/// The first instant after `read_at` that one of `keys`' values in `observations` goes
+/// stale under its rule. A value read stale already asks for nothing more.
 fn stale_at(
     keys: &BTreeSet<MarketDataKey>,
-    read: &ChainValues,
+    observations: &BTreeMap<MarketDataKey, ResolvedObservation>,
+    read_at: UtcTimestamp,
     rules: &RulesInForce,
 ) -> Option<UtcTimestamp> {
     keys.iter()
         .filter_map(|key| {
-            let value = read.observations.get(key)?;
+            let value = observations.get(key)?;
             let held = ObservationKey {
                 market_data_key: key.clone(),
                 source: value.source.clone(),
@@ -456,7 +508,7 @@ fn stale_at(
             let max_age = TimeDelta::milliseconds(rules.max_age_ms(&held));
             Some(after(value.source_time, max_age))
         })
-        .filter(|stale_at| *stale_at > read.read_at)
+        .filter(|stale_at| *stale_at > read_at)
         .min()
 }
 
@@ -464,32 +516,23 @@ fn stale_at(
 pub(super) enum CurveSignal {
     /// Values of these observables changed.
     Observations(ObservationNotice),
-    /// Changes were missed: any value may have changed.
+    /// Observation changes were missed: any value may have changed.
     ObservationsLagged,
-    /// A record the groups are built from may have changed.
-    Reference,
+    /// Records under these keys were committed.
+    Committed(ReferenceCommitNotice),
+    /// Commits were missed: any record may have changed.
+    CommitsLagged,
 }
 
-/// The notices the Live curves follow: changed observations, and reference commits.
+/// The notices the Live curves follow: changed observations, and reference commits. With
+/// neither, it never gives a signal.
+#[derive(Default)]
 pub(super) struct CurveSignals {
-    set_id: MarketDataSetId,
     observations: Option<Receiver<ObservationNotice>>,
     commits: Option<Receiver<ReferenceCommitNotice>>,
 }
 
 impl CurveSignals {
-    pub(super) fn new(
-        set_id: MarketDataSetId,
-        observations: Receiver<ObservationNotice>,
-        commits: Receiver<ReferenceCommitNotice>,
-    ) -> Self {
-        Self {
-            set_id,
-            observations: Some(observations),
-            commits: Some(commits),
-        }
-    }
-
     /// The next signal; never, once both senders are gone.
     pub(super) async fn next(&mut self) -> CurveSignal {
         loop {
@@ -500,31 +543,33 @@ impl CurveSignals {
                     Err(RecvError::Closed) => self.observations = None,
                 },
                 commit = recv(&mut self.commits) => match commit {
-                    Ok(keys) if keys.iter().any(|key| self.builds_from(key)) => {
-                        return CurveSignal::Reference;
-                    }
-                    Ok(_) => {}
-                    Err(RecvError::Lagged(_)) => return CurveSignal::Reference,
+                    Ok(keys) => return CurveSignal::Committed(keys),
+                    Err(RecvError::Lagged(_)) => return CurveSignal::CommitsLagged,
                     Err(RecvError::Closed) => self.commits = None,
                 },
             }
         }
     }
 
-    /// Whether the groups may be built from a record under `key`.
-    fn builds_from(&self, key: &MasterKey) -> bool {
-        match key {
-            MasterKey::MarketDataSet(set_id) => *set_id == self.set_id,
-            MasterKey::MarketOverride(held) => {
-                held.set_id == self.set_id
-                    && !matches!(held.target, OverrideTarget::BondLevel { .. })
+    /// A signal already queued, without waiting.
+    pub(super) fn queued(&mut self) -> Option<CurveSignal> {
+        if let Some(observations) = &mut self.observations {
+            match observations.try_recv() {
+                Ok(keys) => return Some(CurveSignal::Observations(keys)),
+                Err(TryRecvError::Lagged(_)) => return Some(CurveSignal::ObservationsLagged),
+                Err(TryRecvError::Closed) => self.observations = None,
+                Err(TryRecvError::Empty) => {}
             }
-            MasterKey::CurveGroup(_)
-            | MasterKey::CurveDefinition(_)
-            | MasterKey::Observable(_)
-            | MasterKey::MarketDataRule(_) => true,
-            _ => false,
         }
+        if let Some(commits) = &mut self.commits {
+            match commits.try_recv() {
+                Ok(keys) => return Some(CurveSignal::Committed(keys)),
+                Err(TryRecvError::Lagged(_)) => return Some(CurveSignal::CommitsLagged),
+                Err(TryRecvError::Closed) => self.commits = None,
+                Err(TryRecvError::Empty) => {}
+            }
+        }
+        None
     }
 }
 
@@ -573,7 +618,8 @@ fn next_time_of_day(time: UtcTimestamp, utc_seconds: u32) -> Option<UtcTimestamp
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
-    use convex_core::contracts::DataQuality;
+    use convex_core::contracts::{DataQuality, ModelId, SourceId};
+    use convex_ports::market_data_rules::ChainValues;
 
     fn time(text: &str) -> UtcTimestamp {
         UtcTimestamp::parse(text).unwrap()
@@ -589,19 +635,19 @@ mod tests {
         }
     }
 
-    fn built_at(at: &str, stale_at: Option<&str>) -> Built {
+    fn built(curves: Option<Vec<SnapshotCurveRecipe>>) -> Built {
         Built {
-            at: time(at),
-            curves: Ok(Vec::new()),
-            stale_at: stale_at.map(time),
+            at: time("2026-12-07T10:00:00Z"),
+            curves,
         }
     }
 
     /// The instant `rebuild` builds again after a build at 10:00 that goes stale at
     /// `stale_at`, when one is named.
     fn next(rebuild: UpdateFrequency, stale_at: Option<&str>) -> UtcTimestamp {
-        let built = built_at("2026-12-07T10:00:00Z", stale_at);
-        group(rebuild, &[]).next_build(&built).unwrap()
+        group(rebuild, &[])
+            .next_build(time("2026-12-07T10:00:00Z"), stale_at.map(time))
+            .unwrap()
     }
 
     #[test]
@@ -661,7 +707,7 @@ mod tests {
         );
         throttled.input_changed(now);
         assert_eq!(throttled.due, Some(now), "never built, so built at once");
-        throttled.built = Some(built_at("2026-12-07T10:00:00Z", None));
+        throttled.built = Some(built(Some(Vec::new())));
         throttled.due = Some(time("2026-12-08T00:00:00Z"));
         throttled.input_changed(now);
         assert_eq!(throttled.due, Some(time("2026-12-07T10:01:00Z")));
@@ -719,10 +765,10 @@ mod tests {
             source_time: time("2026-12-07T10:00:00Z"),
             recorded_at: time("2026-12-07T10:00:00Z"),
             source: SourceId::new("DESK").unwrap(),
-            model_id: ModelId::new(DEFINED_CURVES_MODEL).unwrap(),
+            model_id: ModelId::new("curve-definitions-v1").unwrap(),
             input_versions: Vec::new(),
             quality: DataQuality::Valid,
-            max_age_ms: DEFINED_CURVES_MAX_AGE_MS,
+            max_age_ms: 86_400_000,
             recipe,
         }
     }
@@ -750,6 +796,7 @@ mod tests {
         let known_at = time("2026-12-07T11:00:00Z");
         let mut live = LiveCurves::new(
             Arc::new(convex_ext_file::MemoryReferenceRepository::default()),
+            store.clone(),
             MarketDataSetId::new("DESK").unwrap(),
             Date::from_ymd(2026, 12, 7).unwrap(),
             Arc::new(NoObservations),
@@ -759,10 +806,7 @@ mod tests {
             &["P.SOFR", "D.OIS", "SHARED"],
         );
         let mut eur = group(UpdateFrequency::Immediate {}, &["D.ESTR"]);
-        eur.built = Some(Built {
-            curves: Err("curve D.ESTR node 1Y has no value".into()),
-            ..built_at("2026-12-07T10:00:00Z", None)
-        });
+        eur.built = Some(built(None));
         let also = group(UpdateFrequency::Immediate {}, &["SHARED"]);
         for (group_id, group) in [("USD", usd), ("EUR", eur), ("ALSO", also)] {
             live.groups
@@ -772,10 +816,7 @@ mod tests {
 
         // Until its group is built, a curve is read as stored; a failed group's curve, and
         // one two groups define, have no record.
-        let read = live
-            .read(store.as_ref(), &required, known_at)
-            .await
-            .unwrap();
+        let read = live.read(&required, known_at).await.unwrap();
         assert_eq!(ids_of(&read), ["D.OIS", "D.GOV"]);
         assert_eq!(read[0].version, Version::new(1).unwrap());
 
@@ -784,23 +825,14 @@ mod tests {
             .groups
             .get_mut(&ReferenceDataId::new("USD").unwrap())
             .unwrap();
-        usd.built = Some(Built {
-            curves: Ok(vec![
-                record("D.OIS", 2, &[]),
-                record("P.SOFR", 2, &["D.OIS"]),
-            ]),
-            ..built_at("2026-12-07T10:00:00Z", None)
-        });
-        let read = live
-            .read(store.as_ref(), &required, known_at)
-            .await
-            .unwrap();
+        usd.built = Some(built(Some(vec![
+            record("D.OIS", 2, &[]),
+            record("P.SOFR", 2, &["D.OIS"]),
+        ])));
+        let read = live.read(&required, known_at).await.unwrap();
         assert_eq!(ids_of(&read), ["D.OIS", "D.GOV"]);
         assert_eq!(read[0].version, Version::new(2).unwrap());
-        let read = live
-            .read(store.as_ref(), &ids(&["P.SOFR"]), known_at)
-            .await
-            .unwrap();
+        let read = live.read(&ids(&["P.SOFR"]), known_at).await.unwrap();
         assert_eq!(ids_of(&read), ["P.SOFR", "D.OIS"]);
 
         // A stored curve built on a built one would hold that curve twice, so no stored
@@ -810,11 +842,7 @@ mod tests {
             .await
             .unwrap();
         let read = live
-            .read(
-                store.as_ref(),
-                &ids(&["D.OIS", "D.VIEW", "D.GOV"]),
-                known_at,
-            )
+            .read(&ids(&["D.OIS", "D.VIEW", "D.GOV"]), known_at)
             .await
             .unwrap();
         assert_eq!(ids_of(&read), ["D.OIS"]);

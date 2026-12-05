@@ -6,10 +6,9 @@ mod live_server;
 #[path = "../../convex-engine/tests/support/runtime_setup.rs"]
 mod support;
 
-use live_server::{built_curve_live_setup, Running, OVERRIDE_SET};
-use reqwest::{Method, StatusCode};
+use live_server::{built_curve_live_setup, master_change as change, Running, OVERRIDE_SET};
+use reqwest::StatusCode;
 use serde_json::{json, Value};
-use std::time::Duration;
 use support::fixture;
 
 const BOND: &str = "BOND-001";
@@ -17,12 +16,6 @@ const SOURCE: &str = "rates-feed";
 const ONE_YEAR: &str = "curve_value:USD-FIXTURE/zero_rate:t1";
 const TEN_YEAR: &str = "curve_value:USD-FIXTURE/zero_rate:t10";
 const OTHER: &str = "curve_value:D.OTHER/zero_rate:t5";
-
-fn change(expected: Option<u64>, kind: &str, mut definition: Value) -> Value {
-    definition["effective"] = json!({"from": "2025-01-01T00:00:00Z", "until": null});
-    definition["provenance"] = json!({"source": "desk", "evidence_reference": "live-curves"});
-    json!({"expected_version": expected, "definition": {"kind": kind, "definition": definition}})
-}
 
 /// `curve_id`'s zero rates at each of `nodes`, all required, observed from [`SOURCE`], and
 /// its group `group_id`.
@@ -102,77 +95,31 @@ fn resources() -> Vec<Value> {
     changes
 }
 
-/// Post [`SOURCE`]'s image of each key at its rate, observed now, as `sequence`.
-async fn observe(server: &Running, sequence: u64, rates: &[(&str, &str)]) {
-    let events: Vec<Value> = rates
-        .iter()
-        .map(|(key, rate)| {
-            json!({
-                "schema_version": 2,
-                "key": {"market_data_key": key, "source": SOURCE},
-                "binding_version": 1, "session": format!("{SOURCE}/A"), "sequence": sequence,
-                "source_time_ms": chrono::Utc::now().timestamp_millis(),
-                "receive_time_ms": 0, "quality": "live", "entitled": true,
-                "entitlement_tags": [], "evidence_reference": null,
-                "event": {"kind": "image", "fields": [{"field": "mid", "update":
-                    {"action": "set", "value": {"value": rate, "unit": "decimal_rate"}}}]},
-            })
-        })
-        .collect();
-    let body = json!({ "events": events });
-    let path = "/api/v1/market/observations";
-    let (status, body) = server.send(Method::POST, path, Some(&body)).await;
-    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
-}
-
 /// The bond's first result over its curve at a version other than `previous`: its Z-spread
 /// and the version it names.
 async fn priced_after(server: &Running, previous: Option<u64>) -> (f64, u64) {
-    tokio::time::timeout(Duration::from_secs(10), async {
-        loop {
-            let (_, page) = server
-                .send(Method::GET, "/api/v1/runtime/results", None)
-                .await;
-            let priced = page["results"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .find_map(|record| {
-                    let result = &record["result"];
-                    if result["provenance"]["subject"]["instrument_id"] != BOND {
-                        return None;
-                    }
-                    let spread = result["results"]["z_spread_mid"]["value"]["value"].as_f64()?;
-                    let version = result["provenance"]["input_versions"]
-                        .as_array()?
-                        .iter()
-                        .find(|input| input["kind"] == "curve" && input["id"] == "USD-FIXTURE")?
-                        ["version"]
-                        .as_u64()?;
-                    (Some(version) != previous).then_some((spread, version))
-                });
-            if let Some(priced) = priced {
-                return priced;
+    server
+        .wait_for_result(|record| {
+            let result = &record["result"];
+            if result["provenance"]["subject"]["instrument_id"] != BOND {
+                return None;
             }
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
-    })
-    .await
-    .unwrap()
+            let spread = result["results"]["z_spread_mid"]["value"]["value"].as_f64()?;
+            let version = result["provenance"]["input_versions"]
+                .as_array()?
+                .iter()
+                .find(|input| input["kind"] == "curve" && input["id"] == "USD-FIXTURE")?["version"]
+                .as_u64()?;
+            (Some(version) != previous).then_some((spread, version))
+        })
+        .await
 }
 
 #[tokio::test]
 async fn a_posted_observation_moves_the_bond_on_a_new_curve_version() {
     let (_dir, config) = built_curve_live_setup().await;
     let server = Running::start(config).await;
-    let transaction = json!({
-        "idempotency_key": "live-curves", "changes": [], "master_changes": resources(),
-    });
-    let path = "/api/v1/reference/transactions";
-    let (status, body) = server
-        .send_with(Method::POST, path, "live-curves", None, Some(&transaction))
-        .await;
-    assert_eq!(status, StatusCode::OK, "{body}");
+    server.commit("live-curves", resources()).await;
     let prices = live_server::images(&[fixture::quote_requirement().key], 1, "99.25");
     assert_eq!(
         server.post_quotes(prices).await.status(),
@@ -180,9 +127,11 @@ async fn a_posted_observation_moves_the_bond_on_a_new_curve_version() {
     );
 
     // `OTHER`'s node is never observed, so it is never built; the bond's group is.
-    observe(&server, 1, &[(ONE_YEAR, "0.04"), (TEN_YEAR, "0.04")]).await;
+    let observed = [(ONE_YEAR, "0.04"), (TEN_YEAR, "0.04")];
+    server.observe(SOURCE, 1, 0, &observed).await;
     let (first_spread, first_version) = priced_after(&server, None).await;
-    observe(&server, 2, &[(ONE_YEAR, "0.05"), (TEN_YEAR, "0.05")]).await;
+    let observed = [(ONE_YEAR, "0.05"), (TEN_YEAR, "0.05")];
+    server.observe(SOURCE, 2, 0, &observed).await;
     let (second_spread, second_version) = priced_after(&server, Some(first_version)).await;
 
     // Each build is a version later than the last; at one price, higher rates narrow the

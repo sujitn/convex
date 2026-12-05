@@ -46,9 +46,27 @@ use crate::curve_instances::{
 };
 
 /// The construction revision recorded with each curve built from definitions.
-pub(crate) const DEFINED_CURVES_MODEL: &str = "curve-definitions-v1";
+const DEFINED_CURVES_MODEL: &str = "curve-definitions-v1";
 /// The freshness budget of a curve built from definitions: one day.
-pub(crate) const DEFINED_CURVES_MAX_AGE_MS: i64 = 86_400_000;
+const DEFINED_CURVES_MAX_AGE_MS: i64 = 86_400_000;
+
+/// The stamp of the curves `set_id`'s groups build at `version`, recorded at `recorded_at`
+/// under `label`; none where the set ID is not a source token.
+pub(crate) fn defined_curves_stamp(
+    set_id: &MarketDataSetId,
+    label: String,
+    version: Version,
+    recorded_at: UtcTimestamp,
+) -> Option<InstanceStamp> {
+    Some(InstanceStamp {
+        label,
+        version,
+        recorded_at,
+        source: SourceId::new(set_id.as_str()).ok()?,
+        model_id: ModelId::new(DEFINED_CURVES_MODEL).ok()?,
+        max_age_ms: DEFINED_CURVES_MAX_AGE_MS,
+    })
+}
 
 /// Each resource a group's observables pin, at its pinned version: rates conventions, rate
 /// indices and calendars.
@@ -120,6 +138,11 @@ impl GroupInForce {
             .iter()
             .filter(|(_, observable)| observable.kind.is_observed())
             .map(|(key, _)| key)
+    }
+
+    /// Whether one of its curves reads `key`.
+    pub fn reads(&self, key: &MarketDataKey) -> bool {
+        self.observables.contains_key(key)
     }
 
     /// Its curves.
@@ -208,8 +231,8 @@ impl GroupInForce {
 /// that is in force, each key's fallback chain, and the rules each value is aged by.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ChainSelection {
-    /// The selected curve groups in force, with the chain each reads through.
-    pub groups: BTreeMap<ReferenceDataId, (GroupInForce, FallbackPolicy)>,
+    /// The selected curve groups in force.
+    pub groups: BTreeMap<ReferenceDataId, GroupInForce>,
     /// The selected curve groups not in force.
     pub groups_not_in_force: BTreeSet<ReferenceDataId>,
     /// Each observed key's fallback chain.
@@ -247,7 +270,7 @@ impl ChainSelection {
                     conflicting.insert(key.clone());
                 }
             }
-            groups.insert(group_id.clone(), (group, selector.fallback.clone()));
+            groups.insert(group_id.clone(), group);
         }
         chains.retain(|key, _| !conflicting.contains(key));
         Ok(Self {
@@ -274,8 +297,7 @@ pub async fn records_under(
             .await?;
         let full = page.len() == MAX_REFERENCE_PAGE;
         for record in page {
-            let key = record.definition.key().storage_key();
-            let identity = key.split_once('/').map(|(_, id)| id.to_owned());
+            let identity = record.definition.key().page_cursor();
             match identity.filter(|identity| identity.starts_with(prefix)) {
                 Some(identity) => after = identity,
                 None => return Ok(records),
@@ -286,6 +308,20 @@ pub async fn records_under(
             return Ok(records);
         }
     }
+}
+
+/// Every override in force at `at` whose identity starts with `prefix`.
+pub async fn override_records_in_force(
+    reference: &dyn ReferenceRepository,
+    prefix: &str,
+    at: UtcTimestamp,
+) -> Result<Vec<MasterRecord>, ReferenceError> {
+    let mut records = records_under(reference, MasterKind::MarketOverride, prefix).await?;
+    records.retain(|record| {
+        matches!(&record.definition, MasterDefinition::MarketOverride(held)
+            if !held.effective.has_ended_by(at))
+    });
+    Ok(records)
 }
 
 /// The market data rules in force at `at`.
@@ -322,18 +358,14 @@ pub async fn overrides_in_force(
     at: UtcTimestamp,
 ) -> Result<Vec<OverrideVersion>, ReferenceError> {
     let prefix = MarketOverrideKey::set_prefix(set_id);
-    let records = records_under(reference, MasterKind::MarketOverride, &prefix).await?;
+    let records = override_records_in_force(reference, &prefix, at).await?;
     let mut overrides: Vec<OverrideVersion> = records
         .into_iter()
         .filter_map(|record| match record.definition {
-            MasterDefinition::MarketOverride(definition)
-                if !definition.effective.has_ended_by(at) =>
-            {
-                Some(OverrideVersion {
-                    version: record.version,
-                    definition: *definition,
-                })
-            }
+            MasterDefinition::MarketOverride(definition) => Some(OverrideVersion {
+                version: record.version,
+                definition: *definition,
+            }),
             _ => None,
         })
         .collect();
@@ -440,11 +472,14 @@ pub(crate) async fn admit_market_data_rules(
         let Some(last) = page.last().filter(|_| page.len() == MAX_REFERENCE_PAGE) else {
             return Ok(());
         };
-        let key = last.definition.key().storage_key();
-        let cursor = key.split_once('/').map(|(_, id)| id.to_owned());
-        after = Some(cursor.ok_or(ReferenceError::Unsupported(
-            "a record without a page cursor",
-        ))?);
+        after = Some(
+            last.definition
+                .key()
+                .page_cursor()
+                .ok_or(ReferenceError::Unsupported(
+                    "a record without a page cursor",
+                ))?,
+        );
     }
 }
 
@@ -547,15 +582,9 @@ impl SetCurves {
             .map(|held| (held.definition.target.clone(), held))
             .collect();
         let business_date = String::from(set.business_date);
-        let stamp = InstanceStamp {
-            label: format!("{}/{business_date}/{}", set.set_id, version.get()),
-            version,
-            recorded_at: set.frozen_at,
-            source: SourceId::new(set.set_id.as_str()).map_err(|_| ReferenceError::Unavailable)?,
-            model_id: ModelId::new(DEFINED_CURVES_MODEL)
-                .map_err(|_| ReferenceError::Unavailable)?,
-            max_age_ms: DEFINED_CURVES_MAX_AGE_MS,
-        };
+        let label = format!("{}/{business_date}/{}", set.set_id, version.get());
+        let stamp = defined_curves_stamp(&set.set_id, label, version, set.frozen_at)
+            .ok_or(ReferenceError::Unavailable)?;
         Ok(Self {
             group,
             references,
