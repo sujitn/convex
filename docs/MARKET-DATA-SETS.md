@@ -96,7 +96,9 @@ If a signed-off set is frozen again with other values, the new version is not si
 `corrects` names the signed-off version, which stays readable through `version=`.
 
 **Curves** are built from the definitions as they were known when the set was frozen, so one
-version always gives the same curves. They are not stored, and Live prices do not read them.
+version always gives the same curves. They are not stored, and Live prices do not read them:
+a Live runtime builds the set's groups from the observations as they arrive. See
+[Live curves](CURVE-DEFINITIONS.md#live-curves).
 
 All four routes need market data access and whole instrument, curve, observable and source
 grants.

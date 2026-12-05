@@ -178,6 +178,7 @@ newest version started:
 
 ```json
 {"group_id": "USD", "curves": ["D.OIS", "P.SOFR", "P.3M", "P.6M"],
+ "rebuild": {"kind": "throttled", "interval_ms": 1000},
  "effective": {"from": "2026-01-01T00:00:00Z", "until": null},
  "provenance": {"source": "desk", "evidence_reference": "groups"}}
 ```
@@ -185,6 +186,21 @@ newest version started:
 A group holds 1 to 64 curves, each named once, with at most 4,096 nodes between them,
 origins included. Its calibrated curves hold at most 128, since one capture fits them all.
 Every member's `depends_on` names members only. Curves are built in dependency order.
+
+`rebuild` says when a [Live runtime](#live-curves) builds the group again. Leave it out
+for `immediate`.
+
+| `kind` | Builds again |
+|---|---|
+| `immediate` | On each change of a value it reads |
+| `throttled` | On a change, at most once every `interval_ms` |
+| `interval` | Every `interval_ms` |
+| `end_of_day` | Once a day, at `utc_seconds` past midnight UTC |
+| `scheduled` | On a six-field `cron` schedule (seconds first), in UTC, of at most 256 characters |
+| `on_demand` | Only when what it is built from changes |
+
+An interval is 1 to 86,400,000 milliseconds. A trigger with a field it does not take is
+refused.
 
 ## What a commit refuses
 
@@ -293,6 +309,47 @@ refused as holding an unrequested recipe.
 A snapshot holds at most 64 curves, dependencies included. When a Live read needs more, it
 returns none, and the snapshot reports every configured curve missing.
 
+## Live curves
+
+A Live runtime whose plan pins no curve reads its curves at each tick. With a market data
+set named (`override_set` in the server's settings, the set a desk close freezes), it builds
+each curve group the set selects from the observations posted to
+`POST /api/v1/market/observations`, each read through its fallback chain under the
+[rules](MARKET-DATA-RULES.md) in force, with the set's [overrides](MARKET-OVERRIDES.md) of
+observations, nodes and curves applied. Every other curve is read from the store.
+
+A group is built:
+
+- when the runtime starts;
+- on its `rebuild` trigger;
+- at each midnight UTC;
+- when an `immediate` or `throttled` group's value goes stale under its rule;
+- when what it is built from changes: the set, a group or definition, an observable, a
+  rule, or one of the set's overrides, committed or coming into or out of force.
+
+An `on_demand` group is built only when the runtime starts, at midnight UTC and when what
+it is built from changes. There is no route that asks for a build.
+
+Each build is a new version of its curves: the millisecond of the read, or one past the
+last if later. Its records name the set as their source. A bond's result names each
+curve version it read, so a build that moves its price names the new version. The runtime
+values again at once, at the instant the values were read.
+
+A curve starts on the date its values were read, or on the runtime's settlement date where
+that is earlier: a runtime prices for one settlement date, so its curves never start after
+it.
+
+A group that cannot be built has no curves until it builds again: a node without a value,
+for example. Only the bonds priced on its curves fail. A curve two selected groups define
+has none either. Until a group is first built, its curves are read from the store. A
+stored curve built on a curve a group builds would hold that curve twice, so then no
+stored curve is read.
+
+Built curves are held in memory, not stored, so a restart builds them again.
+Request-time pricing and `GET /api/v1/curves` read the stored recipes. A Live result's
+curves are therefore not those a supplied snapshot is checked against under an
+activation. A calibrated group is not built in Live yet: it fails with that reason.
+
 ## Tests
 
 - **Stored-recipe fixtures** (`crates/convex-engine/tests/curve_instances.rs`).
@@ -314,6 +371,13 @@ returns none, and the snapshot reports every configured curve missing.
   calibrated curve. Each one the library cannot build yet passes engine admission under its
   role and is refused at build with its reason.
 - **Largest definitions.** Every form of supplied values builds at its most nodes.
+- **Live curves** (`crates/convex-server/tests/live_curves.rs`, and the runtime's unit
+  tests).
+  - A posted observation moves a bond's Z-spread, and its result names the new curve
+    version. A second group whose node is never observed leaves the bond priced.
+  - Each trigger's next build, and a stale value's build.
+  - A tick reads a built curve with the curves it is built on, a failed group's curve as
+    missing, and an unbuilt group's from the store.
 
 ## Bounds
 
@@ -332,6 +396,5 @@ identities in its access scope, so a 1,024-node definition commits and lists.
 
 ## Not covered yet
 
-Definitions are built from supplied values until market data sets arrive. The Live
-runtime still prices from stored curves, and Live calibration from streamed observations
-follows with rebuild triggers. Signed-off sets, rules and the definition editor come later.
+Live calibration, request-time pricing on built curves and the definition editor come
+later.

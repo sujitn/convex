@@ -82,6 +82,10 @@ The frozen value's `source` names the source it was read from. A source not in t
 never read. A key that two curve groups select through different chains has no value, because
 one key has one value.
 
+A [Live runtime](CURVE-DEFINITIONS.md#live-curves) reads the set it is named with through the
+same chains and rules each time it builds a group's curves. An `immediate` or `throttled` group
+builds again when a value it read goes stale under its rule, so its chain falls back then.
+
 Writing a set needs a grant for each source in its chains, as for any `source` a reference
 write names.
 
@@ -89,8 +93,8 @@ write names.
 
 - **No value is quarantined.** A value would be held for a trader's decision only once a rule
   checks the value itself, such as a range.
-- **Rules do not apply to bond quotes or the Live runtime.** Live still prices the stored
-  curves and its bonds' quotes, with their own limits.
+- **Rules do not apply to bond quotes.** A Live runtime reads its bonds' quotes with their own
+  limits.
 
 ## Bounds
 
