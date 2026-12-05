@@ -42,7 +42,7 @@ pub enum UpdateFrequency {
     /// On a cron schedule in UTC, with a seconds field, of at most 256 characters.
     Scheduled {
         /// The schedule, parsed when it is read.
-        cron: cron::Schedule,
+        cron: Box<cron::Schedule>,
     },
 }
 

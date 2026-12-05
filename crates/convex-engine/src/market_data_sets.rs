@@ -11,11 +11,14 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
+use convex_core::contracts::CurveId;
 use convex_core::contracts::{
     DataQuality, ExactDecimal, InstrumentId, ModelId, ReferenceDataId, SourceId, UtcTimestamp,
     Version,
 };
-use convex_ports::curve_definition::CurveGroupDefinition;
+use convex_core::Date;
+use convex_ports::config::UpdateFrequency;
+use convex_ports::curve_definition::{CurveForm, CurveGroupDefinition};
 use convex_ports::market_data_keys::{
     MarketDataKey, ObservableDefinition, ObservationKey, ObservationSide,
 };
@@ -42,10 +45,14 @@ use crate::curve_instances::{
     InstanceStamp, ObservationOrigin, ResolvedObservations,
 };
 
-/// The construction revision recorded with each curve built from a set.
-const SET_CURVES_MODEL: &str = "curve-definitions-v1";
-/// The freshness budget of a curve built from a set: its business day.
-const SET_CURVES_MAX_AGE_MS: i64 = 86_400_000;
+/// The construction revision recorded with each curve built from definitions.
+pub(crate) const DEFINED_CURVES_MODEL: &str = "curve-definitions-v1";
+/// The freshness budget of a curve built from definitions: one day.
+pub(crate) const DEFINED_CURVES_MAX_AGE_MS: i64 = 86_400_000;
+
+/// Each resource a group's observables pin, at its pinned version: rates conventions, rate
+/// indices and calendars.
+pub type PinnedReferences = BTreeMap<(MasterKey, Version), MasterDefinition>;
 
 /// One curve group in force at one lookup, with its curves and what they read.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -115,11 +122,51 @@ impl GroupInForce {
             .map(|(key, _)| key)
     }
 
+    /// Its curves.
+    pub fn curve_ids(&self) -> &[CurveId] {
+        &self.group.curves
+    }
+
+    /// When the Live runtime builds it again.
+    pub fn rebuild(&self) -> &UpdateFrequency {
+        &self.group.rebuild
+    }
+
+    /// Whether one of its curves is calibrated, so a build fits it.
+    pub fn is_calibrated(&self) -> bool {
+        self.definitions
+            .iter()
+            .any(|curve| curve.definition.form == CurveForm::Calibrated)
+    }
+
+    /// Build its curves from `observations` at `as_of`, on that date, with `overrides`
+    /// applied. A calibrated group is fitted here, so this can be blocking work.
+    pub fn build(
+        &self,
+        references: &PinnedReferences,
+        observations: &ResolvedObservations,
+        overrides: &BTreeMap<OverrideTarget, OverrideVersion>,
+        as_of: UtcTimestamp,
+        stamp: &InstanceStamp,
+    ) -> Result<CurveInstances, CurveInstanceError> {
+        build_curve_instances(InstanceRequest {
+            group: Some((&self.group, self.version)),
+            definitions: &self.definitions,
+            observables: &self.observables,
+            observations,
+            overrides,
+            references,
+            reference_date: Date::from(as_of.datetime().date_naive()),
+            as_of,
+            stamp,
+        })
+    }
+
     /// Every convention its observables pin, with the rate indices and calendars each pins.
-    async fn references(
+    pub async fn references(
         &self,
         reference: &dyn ReferenceRepository,
-    ) -> Result<BTreeMap<(MasterKey, Version), MasterDefinition>, ReferenceError> {
+    ) -> Result<PinnedReferences, ReferenceError> {
         let mut read = BTreeMap::new();
         let mut pinned: Vec<(MasterKey, Version)> = self
             .observables
@@ -468,7 +515,7 @@ pub enum SetCurvesError {
 #[derive(Debug)]
 pub struct SetCurves {
     group: GroupInForce,
-    references: BTreeMap<(MasterKey, Version), MasterDefinition>,
+    references: PinnedReferences,
     observations: ResolvedObservations,
     overrides: BTreeMap<OverrideTarget, OverrideVersion>,
     as_of: UtcTimestamp,
@@ -504,8 +551,9 @@ impl SetCurves {
             version,
             recorded_at: set.frozen_at,
             source: SourceId::new(set.set_id.as_str()).map_err(|_| ReferenceError::Unavailable)?,
-            model_id: ModelId::new(SET_CURVES_MODEL).map_err(|_| ReferenceError::Unavailable)?,
-            max_age_ms: SET_CURVES_MAX_AGE_MS,
+            model_id: ModelId::new(DEFINED_CURVES_MODEL)
+                .map_err(|_| ReferenceError::Unavailable)?,
+            max_age_ms: DEFINED_CURVES_MAX_AGE_MS,
         };
         Ok(Self {
             group,
@@ -526,17 +574,13 @@ impl SetCurves {
 
     /// Build the curves. A calibrated group is fitted here, so this is blocking work.
     pub fn build(&self) -> Result<CurveInstances, SetCurvesError> {
-        Ok(build_curve_instances(InstanceRequest {
-            group: Some((&self.group.group, self.group.version)),
-            definitions: &self.group.definitions,
-            observables: &self.group.observables,
-            observations: &self.observations,
-            overrides: &self.overrides,
-            references: &self.references,
-            reference_date: convex_core::Date::from(self.as_of.datetime().date_naive()),
-            as_of: self.as_of,
-            stamp: &self.stamp,
-        })?)
+        Ok(self.group.build(
+            &self.references,
+            &self.observations,
+            &self.overrides,
+            self.as_of,
+            &self.stamp,
+        )?)
     }
 }
 

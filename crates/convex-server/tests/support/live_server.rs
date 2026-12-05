@@ -501,6 +501,46 @@ pub async fn level_live_setup_from(
     (dir, database, live, LevelKeys { bonds, treasuries })
 }
 
+/// [`live_setup`] whose plan pins no curve, so its runtime reads each curve the groups of
+/// [`OVERRIDE_SET`] define as built from the observations posted, and any other as stored.
+/// The set is committed, selecting nothing, and named in the configuration. The runtime
+/// also computes the Z-spread, which reads the discount curve.
+pub async fn built_curve_live_setup() -> (tempfile::TempDir, ServerConfig) {
+    use convex_core::contracts::{MeasureId, RequestId};
+    use convex_engine::ports::reference_repository::ReferenceCommand;
+    let s = setup().await;
+    let mut plan = live_plan(&s);
+    plan.assembly.curves.clear();
+    plan.measures.push(MeasureId::new("z_spread_mid").unwrap());
+    // A built curve starts at the date it is built on, so the bond settles no earlier.
+    let today = chrono::Utc::now().date_naive().to_string();
+    plan.settlement_date = convex_core::contracts::BusinessDate::parse(&today).unwrap();
+    let set = serde_json::from_value(json!({
+        "expected_version": null,
+        "definition": {"kind": "market_data_set", "definition": {
+            "set_id": OVERRIDE_SET, "purpose": "live", "cutoff_utc_seconds": 0,
+            "effective": {"from": "2025-01-01T00:00:00Z", "until": null},
+            "provenance": {"source": "desk", "evidence_reference": "built-curve-setup"},
+        }},
+    }))
+    .unwrap();
+    s.storage
+        .bonds
+        .commit(
+            &ReferenceCommand {
+                idempotency_key: RequestId::new("built-curve-set").unwrap(),
+                changes: vec![],
+                master_changes: vec![set],
+            },
+            fixture::time("2025-06-01T00:00:00Z"),
+        )
+        .await
+        .unwrap();
+    let (dir, _, mut live) = live_config(s, &plan);
+    live.override_set = Some(OVERRIDE_SET.into());
+    (dir, live)
+}
+
 /// Stage and activate, in the database at `database` before the server opens it, the
 /// document of the Live plan beside it, over the stored pricing configuration, with
 /// `tiers` as its client tiers: request-time pricing and requests for quote resolve it,

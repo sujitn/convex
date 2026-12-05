@@ -136,7 +136,7 @@ impl Server {
         access: Arc<access::AccessControl>,
     ) -> Self {
         Self {
-            state: routes::app_state(engine.clone(), access.clone()),
+            state: routes::app_state(engine.clone(), access.clone(), Arc::default()),
             config,
             engine,
             access,
@@ -145,6 +145,16 @@ impl Server {
             limits: None,
             rfqs: None,
         }
+    }
+
+    /// Hold posted observations on `observations`, the board the engine's Live runtime
+    /// builds its curves from.
+    pub fn with_observation_board(
+        mut self,
+        observations: Arc<observations::ObservationBoard>,
+    ) -> Self {
+        self.state = routes::app_state(self.engine.clone(), self.access.clone(), observations);
+        self
     }
 
     /// Add core input assembly and durable results through existing backend ports.

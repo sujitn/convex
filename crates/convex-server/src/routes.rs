@@ -38,13 +38,14 @@ pub fn create_router_with_access(
     websocket_enabled: bool,
     access: Arc<crate::access::AccessControl>,
 ) -> Router {
-    router_over(app_state(engine, access), websocket_enabled)
+    router_over(app_state(engine, access, Arc::default()), websocket_enabled)
 }
 
-/// The routes' state over `engine` and `access`.
+/// The routes' state over `engine`, `access` and the observations held.
 pub(crate) fn app_state(
     engine: Arc<PricingEngine>,
     access: Arc<crate::access::AccessControl>,
+    observations: Arc<crate::observations::ObservationBoard>,
 ) -> Arc<AppState> {
     Arc::new(AppState {
         analytics_slots: Arc::new(tokio::sync::Semaphore::new(
@@ -55,7 +56,7 @@ pub(crate) fn app_state(
         ws_state: WebSocketState::new(),
         limit_writes: tokio::sync::Mutex::new(()),
         approval_writes: Default::default(),
-        observations: crate::observations::ObservationBoard::default(),
+        observations,
     })
 }
 

@@ -300,6 +300,8 @@ pub struct PricingEngine {
     commits: tokio::sync::broadcast::Sender<ReferenceCommitNotice>,
     /// The market data set whose overrides the Live runtime applies.
     override_set: Option<ports::market_data_set::MarketDataSetId>,
+    /// The observations the Live runtime builds its curves from.
+    observations: Option<Arc<dyn ports::market_data_rules::ObservationSource>>,
     /// Benchmark yields shared by request-time level quotes.
     benchmark_yield_cache: level_pricing::BenchmarkYieldCache,
 }
@@ -332,6 +334,7 @@ impl PricingEngine {
             request: None,
             commits: tokio::sync::broadcast::channel(COMMIT_NOTICES).0,
             override_set: None,
+            observations: None,
             benchmark_yield_cache: Default::default(),
         }
     }
