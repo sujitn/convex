@@ -54,6 +54,16 @@ fn effective() -> Value {
     json!({"from": "2026-01-01T00:00:00Z", "until": null})
 }
 
+/// Commit `changes` in one reference transaction.
+async fn commit(
+    router: &axum::Router,
+    key: &str,
+    changes: impl serde::Serialize,
+) -> (StatusCode, Value) {
+    let body = json!({"idempotency_key": key, "changes": [], "master_changes": changes});
+    call(router, "POST", "/api/v1/reference/transactions", Some(body)).await
+}
+
 fn create(kind: &str, definition: Value) -> Value {
     json!({"expected_version": null, "definition": {"kind": kind, "definition": definition}})
 }
@@ -189,17 +199,7 @@ async fn router() -> (support::Setup, axum::Router) {
         false,
         convex_server::access::AccessControl::local_development(),
     );
-    let (status, body) = call(
-        &router,
-        "POST",
-        "/api/v1/reference/transactions",
-        Some(json!({
-            "idempotency_key": "rates-resources",
-            "changes": [],
-            "master_changes": rates_resources(),
-        })),
-    )
-    .await;
+    let (status, body) = commit(&router, "rates-resources", rates_resources()).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     (setup, router)
 }
@@ -241,6 +241,55 @@ async fn an_observation_is_assembled_and_a_repeat_or_older_sequence_changes_noth
     // A crossed image is assembled as invalid and blocks the key until the next image.
     let (_, body) = observe(&router, vec![image(4, "0.0350", "0.0349")]).await;
     assert_eq!(outcomes(&body), ["invalid"]);
+}
+
+/// A value older than its rule's age limit is stale, in a post's outcome and in a read; a
+/// source the rule does not select keeps the one-day limit.
+#[tokio::test]
+async fn a_value_older_than_its_rules_age_limit_is_stale() {
+    let (_setup, router) = router().await;
+    let rule = create(
+        "market_data_rule",
+        json!({
+            "selector": {"market_data_key": KEY, "source": "rates-feed"},
+            "max_age_ms": 500,
+            "effective": effective(), "provenance": provenance()
+        }),
+    );
+    let (status, body) = commit(&router, "rule", vec![rule]).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    // The image was observed a second ago.
+    let (status, body) = observe(&router, vec![image(1, "0.0341", "0.0343")]).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    assert_eq!(outcomes(&body), ["applied"]);
+    assert_eq!(body["outcomes"][0]["state"], "stale");
+    let path = format!("/api/v1/market/observations?market_data_key={KEY}");
+    let (status, body) = call(&router, "GET", &path, None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["observations"][0]["state"], "stale", "{body}");
+}
+
+/// Each read of observations reads every rule, so a commit storing more than 4,096 is
+/// refused. A new version of a stored rule adds none.
+#[tokio::test]
+async fn a_commit_storing_more_than_4096_rules_is_refused() {
+    let (_setup, router) = router().await;
+    let rule = |expected_version: Option<u64>, n: usize| {
+        json!({"expected_version": expected_version, "definition": {"kind": "market_data_rule",
+            "definition": {"selector": {"source": format!("feed-{n:04}")}, "max_age_ms": 500,
+                "effective": effective(), "provenance": provenance()}}})
+    };
+    for batch in 0..16 {
+        let rules: Vec<_> = (batch * 256..(batch + 1) * 256)
+            .map(|n| rule(None, n))
+            .collect();
+        let (status, body) = commit(&router, &format!("rules-{batch}"), rules).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+    }
+    let (status, body) = commit(&router, "one-more", vec![rule(None, 4_096)]).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    let (status, body) = commit(&router, "a-new-version", vec![rule(Some(1), 0)]).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
 }
 
 /// Admission refuses the whole batch for any event it cannot read: no definition, no
@@ -339,23 +388,12 @@ async fn a_curve_definition_commits_only_when_admitted() {
     let direct = json!({"role": {"kind": "Discount", "collateral_currency": "USD"},
         "time_basis": "Act365Fixed", "representation": {"ZeroRates": {"compounding": "Continuous"}},
         "interpolation": "Linear", "extrapolation": "None", "calibration": "Direct"});
-    let commit = |key: &'static str, changes: Vec<Value>| {
-        let router = router.clone();
-        async move {
-            call(
-                &router,
-                "POST",
-                "/api/v1/reference/transactions",
-                Some(json!({"idempotency_key": key, "changes": [], "master_changes": changes})),
-            )
-            .await
-        }
-    };
     let supplied = vec![
         node("0Y", "curve_value:D.OIS/zero_rate:t0", "mid", None),
         node("50Y", "curve_value:D.OIS/zero_rate:t50", "mid", None),
     ];
     let (status, body) = commit(
+        &router,
         "curve-keys",
         vec![
             curve_value("0"),
@@ -370,6 +408,7 @@ async fn a_curve_definition_commits_only_when_admitted() {
     let mut unknown = direct.clone();
     unknown["weights"] = json!([1]);
     let (status, body) = commit(
+        &router,
         "unknown-construction",
         vec![definition("D.OTHER", unknown, "nodes", supplied)],
     )
@@ -377,6 +416,7 @@ async fn a_curve_definition_commits_only_when_admitted() {
     assert!(status.is_client_error(), "{status}: {body}");
     // Reference master: a supplied-value form cannot read an OIS rate.
     let (status, body) = commit(
+        &router,
         "wrong-kind",
         vec![definition(
             "D.OTHER",
@@ -401,6 +441,7 @@ async fn a_curve_definition_commits_only_when_admitted() {
         "history": {"unpublished": "Forecast", "final_only": true, "on_payment": "Include"},
         "controls": {"jacobian_step": 1e-6, "minimum_singular_ratio": 1e-10, "svd_iterations": 1000}});
     let (status, body) = commit(
+        &router,
         "calibrated",
         vec![definition(
             "D.FIT",

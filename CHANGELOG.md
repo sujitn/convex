@@ -450,6 +450,12 @@ the changes that matter when you upgrade.
 
 ### convex-server
 
+- **Market data rules and source fallback.** A `market_data_rule` says how old an observable's
+  values may be, for one source, every source or every observable, before they are stale. A
+  market data set reads each observable through a fallback chain of up to 8 sources, and
+  leaves it missing, or takes a stale value, when none holds a fresh one. **Breaking:** a set's
+  `observations` selector names `fallback` in place of `source`. See
+  [MARKET-DATA-RULES.md](docs/MARKET-DATA-RULES.md).
 - **A book's close can be read back to its levels.** Where `override_set` names a desk close
   set, each close freezes that set's values and names the version in `market_data_set`.
   Frozen sets are signed off, copied into control sets and built into curves through

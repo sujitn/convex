@@ -19,6 +19,7 @@ use crate::curve_definition::AtCommit;
 use crate::error::TraitError;
 use crate::limits::subject;
 use crate::market_data_keys::{MarketDataKey, ObservationSide};
+use crate::market_data_rules::FallbackPolicy;
 use crate::market_override::MarketOverride;
 use crate::quote_event::{QuoteInput, QuoteUnit};
 use crate::reference_master::{
@@ -61,14 +62,15 @@ impl SetPurpose {
     }
 }
 
-/// The observations a set holds: every key one group's curves read, from one source.
+/// The observations a set holds: every key one group's curves read, each from the first
+/// source in a fallback chain holding a value that is not stale.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ObservationSelector {
     /// The curve group.
     pub curve_group_id: ReferenceDataId,
-    /// The source read; another source's value never stands in for it.
-    pub source: SourceId,
+    /// The sources read, in order of preference. A source not in the chain is never read.
+    pub fallback: FallbackPolicy,
 }
 
 /// One market data set's definition.
@@ -92,7 +94,8 @@ pub struct MarketDataSetDefinition {
 
 impl MarketDataSetDefinition {
     /// Validate the definition on its own: its ID leaves room for a date and a version, its
-    /// cutoff is a time of day, and it names each curve group once.
+    /// cutoff is a time of day, it names each curve group once, and each fallback chain is
+    /// valid.
     pub fn validate(&self) -> Result<(), ReferenceError> {
         if self.set_id.as_str().len() > MAX_SET_ID_CHARACTERS {
             return Err(invalid("a market data set's ID has at most 96 characters"));
@@ -112,6 +115,9 @@ impl MarketDataSetDefinition {
             .collect();
         if groups.len() != self.observations.len() {
             return Err(invalid("a market data set names each curve group once"));
+        }
+        for selector in &self.observations {
+            selector.fallback.validate()?;
         }
         Ok(())
     }
@@ -310,8 +316,8 @@ pub struct MarketDataSetImage {
     pub levels: BTreeMap<InstrumentId, FrozenLevel>,
     /// Each selected key's value.
     pub observations: BTreeMap<MarketDataKey, ResolvedObservation>,
-    /// The selected keys with no value: the source held none it could use, or two curve groups
-    /// select the key from different sources.
+    /// The selected keys with no value: no source in the key's chain held one it could use,
+    /// or two curve groups select the key through different chains.
     pub missing: BTreeSet<MarketDataKey>,
     /// The selected curve groups not in force, none of whose observations are held.
     pub groups_not_in_force: BTreeSet<ReferenceDataId>,

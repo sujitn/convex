@@ -133,8 +133,9 @@ README, "Books and portfolios".
 
 Each kind declares how a dated read selects among its versions
 (`MasterKind::version_selection`). Books, pricing rules, benchmark sets, observables,
-source bindings, curve definitions, curve groups, market data sets, market overrides and
-approval policies take the newest version started by the instant (`NewestStarted`): a
+source bindings, curve definitions, curve groups, market data sets, market overrides,
+approval policies and market data rules take the newest version started by the instant
+(`NewestStarted`): a
 version replaces every earlier one from its start, so one with an end date retires the
 resource from that end, and one recorded later for a past interval ends every version
 after it, so a correction of history restates the current version after it. A rule's or
@@ -158,6 +159,13 @@ The `dated_market_data_set` kind is one business date's frozen values of a marke
 small record naming an image held outside the master. A desk close set holds its own values,
 and a control set copies a stored desk close. Conformance: `a_set_is_frozen_by_date`. See
 [MARKET-DATA-SETS.md](../../docs/MARKET-DATA-SETS.md).
+
+The `market_data_rule` kind is keyed by its selector: an observable, a source, both or
+neither, stored as `market_data_rule/{key}|{source}` with `*` for a part it leaves out. `*`
+is outside the token grammar, so one selector has one rule. A rule naming an observable needs
+it defined at commit, with values that arrive as observations. Conformance:
+`market_data_rules_select_observed_keys`. See
+[MARKET-DATA-RULES.md](../../docs/MARKET-DATA-RULES.md).
 
 The master also defines closed `futures`, `basket` and `cash_universe` master definitions
 and a futures mapping target. Exact reciprocal contract/basket revisions,

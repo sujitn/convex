@@ -86,6 +86,12 @@ impl ReceiptClock {
         Ok(self.last_receive_ms)
     }
 
+    /// The instant a read at `clock` ages held values at: the clock, or the last stamp
+    /// while the clock is behind it, so no value held was received after it.
+    pub(crate) fn read_at(&self, clock: UtcTimestamp) -> UtcTimestamp {
+        timestamp(self.last_receive_ms).map_or(clock, |last| clock.max(last))
+    }
+
     /// Record `now` as the last stamp of a batch that was taken.
     pub(crate) fn taken(&mut self, now: i64) {
         self.last_receive_ms = now;

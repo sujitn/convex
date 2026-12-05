@@ -206,7 +206,9 @@ takes a whole image.
 
 `GET /api/v1/market/observations?market_data_key=…[&source=…]` returns each source's last
 observation of the key, ordered by source, with every field's value, unit, source and
-receipt time and sequence, and the key's state. Observations are kept in memory only, as
+receipt time and sequence, and the key's state. A value is `stale` once older than its
+[market data rule's](MARKET-DATA-RULES.md) age limit, or one day where no rule applies, in a
+read and in a post's outcomes alike. Observations are kept in memory only, as
 Live quotes are: a restart starts empty and waits for images.
 
 Access: posting needs `CurveWrite` (the `reference_writer` role) on market data, scoped

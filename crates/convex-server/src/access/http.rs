@@ -743,6 +743,8 @@ fn resources_bounded(value: &serde_json::Value, book: bool) -> Result<Vec<Resour
                     if let Some(kind) = match key.as_str() {
                         "required_curves" => Some(ResourceKind::Curve),
                         "instrument_ids" => Some(ResourceKind::Instrument),
+                        // A fallback chain's; an ICMA quotation's `sources` are pins.
+                        "sources" if value.is_array() => Some(ResourceKind::Source),
                         _ => None,
                     } {
                         let ids = value.as_array().ok_or(AccessError::InvalidRequest)?;

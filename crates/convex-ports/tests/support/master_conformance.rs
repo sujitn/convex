@@ -1,5 +1,8 @@
 //! Portable behavioral scenarios for the authoritative reference master.
 use convex_core::contracts::*;
+use convex_ports::market_data_rules::{
+    FallbackExhaustion, FallbackPolicy, MarketDataRule, RuleSelector,
+};
 use convex_ports::market_data_set::{
     DatedMarketDataSet, DatedSetPin, MarketDataSetDefinition, ObservationSelector, SetPurpose,
 };
@@ -2617,7 +2620,10 @@ pub async fn a_set_is_frozen_by_date(repository: Arc<dyn ReferenceRepository>) {
     };
     definition.observations = vec![ObservationSelector {
         curve_group_id: ReferenceDataId::new("NO-GROUP").unwrap(),
-        source: SourceId::new("rates-feed").unwrap(),
+        fallback: FallbackPolicy {
+            sources: vec![SourceId::new("rates-feed").unwrap()],
+            when_exhausted: FallbackExhaustion::LeaveMissing,
+        },
     }];
     assert_eq!(
         commit("no-group", vec![selecting]).await,
@@ -2625,6 +2631,123 @@ pub async fn a_set_is_frozen_by_date(repository: Arc<dyn ReferenceRepository>) {
             "a market data set's curve group is defined"
         ))
     );
+}
+
+/// A rule names an observable whose values arrive as observations, with an age limit of at
+/// most a day; each selector has one rule, and a later version replaces it from its start.
+pub async fn market_data_rules_select_observed_keys(repository: Arc<dyn ReferenceRepository>) {
+    let at = time("2026-12-01T09:00:00Z");
+    let rule = |expected, key: Option<&str>, max_age_ms, from: &str| MasterChange {
+        expected_version: expected,
+        definition: MasterDefinition::MarketDataRule(Box::new(MarketDataRule {
+            selector: RuleSelector {
+                market_data_key: key.map(|key| MarketDataKey::new(key).unwrap()),
+                source: Some(SourceId::new("rates-feed").unwrap()),
+            },
+            max_age_ms,
+            effective: EffectiveInterval {
+                from: time(from),
+                until: None,
+            },
+            provenance: ReferenceProvenance {
+                source: SourceId::new("fixture").unwrap(),
+                evidence_reference: "fixture".into(),
+            },
+        })),
+    };
+    let zero_rate = curve_value("D.OIS", CurveValueMeasure::ZeroRate, "5");
+    let MasterDefinition::Observable(observed) = &zero_rate.definition else {
+        unreachable!("a curve value is an observable");
+    };
+    let observed_key = observed.market_data_key.as_str().to_owned();
+    let mut fixing = (**observed).clone();
+    fixing.market_data_key = MarketDataKey::new("fixing:USD.SOFR").unwrap();
+    fixing.kind = ObservableKind::Fixing {
+        index_id: IndexId::new("USD.SOFR").unwrap(),
+    };
+    fixing.schedule = None;
+    let mut resources = rates_resources(fixing.effective);
+    resources.push(zero_rate.clone());
+    resources.push(MasterChange {
+        expected_version: None,
+        definition: MasterDefinition::Observable(Box::new(fixing)),
+    });
+    let resources = command("rule-resources", vec![], resources);
+    repository.commit(&resources, at).await.unwrap();
+    let commit = |key: &'static str, change: MasterChange| {
+        let repository = repository.clone();
+        async move {
+            let command = command(key, vec![], vec![change]);
+            repository.commit(&command, at).await
+        }
+    };
+    let from = "2026-01-01T00:00:00Z";
+    for (key, change, reason) in [
+        (
+            "undefined",
+            rule(None, Some("curve_value:D.OIS/zero_rate:t7"), 500, from),
+            "a rule's observable is defined",
+        ),
+        (
+            "fixing",
+            rule(None, Some("fixing:USD.SOFR"), 500, from),
+            "a rule applies to an observable whose values arrive as observations",
+        ),
+        (
+            "too-old",
+            rule(None, None, 86_400_001, from),
+            "a rule's age limit is 1 to 86,400,000 milliseconds",
+        ),
+        (
+            "no-age",
+            rule(None, None, 0, from),
+            "a rule's age limit is 1 to 86,400,000 milliseconds",
+        ),
+    ] {
+        let outcome = commit(key, change).await;
+        assert_eq!(outcome, Err(ReferenceError::InvalidInput(reason)), "{key}");
+    }
+    commit("source-rule", rule(None, None, 500, from))
+        .await
+        .unwrap();
+    commit("key-rule", rule(None, Some(&observed_key), 250, from))
+        .await
+        .unwrap();
+    // The selector is the rule's identity: a second rule for it is a conflict.
+    let again = commit("source-rule-again", rule(None, None, 750, from)).await;
+    assert!(
+        matches!(again, Err(ReferenceError::Conflict(_))),
+        "{again:?}"
+    );
+    let later = "2026-12-02T00:00:00Z";
+    commit(
+        "source-rule-later",
+        rule(Some(version(1)), None, 750, later),
+    )
+    .await
+    .unwrap();
+    let key = MasterKey::MarketDataRule(RuleSelector {
+        market_data_key: None,
+        source: Some(SourceId::new("rates-feed").unwrap()),
+    });
+    let age_at = |as_of: &'static str| {
+        let repository = repository.clone();
+        let key = key.clone();
+        async move {
+            let lookup = lookup(as_of, "2026-12-01T09:00:00Z");
+            match repository.get_master_at(&key, lookup).await.unwrap() {
+                Some(MasterRecord {
+                    definition: MasterDefinition::MarketDataRule(rule),
+                    ..
+                }) => rule.max_age_ms,
+                other => panic!("{other:?}"),
+            }
+        }
+    };
+    assert_eq!(age_at("2026-12-01T12:00:00Z").await, 500);
+    assert_eq!(age_at("2026-12-03T00:00:00Z").await, 750);
+    let listed = repository.list_masters(MasterKind::MarketDataRule, None, 10);
+    assert_eq!(listed.await.unwrap().len(), 2);
 }
 
 /// A shift is set only on a curve supplied as zero rates or spreads, and can still be ended

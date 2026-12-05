@@ -112,7 +112,7 @@ Combine roles deliberately. `reference_writer` does not automatically include `r
 |---|---|
 | Exact bond reads/writes | Instrument ID and referenced source IDs; reference data; corresponding role |
 | Reference lists, identifier aliases/resolution, retained commit inspection | Whole instrument dataset; no unsafe post-pagination filtering |
-| Reference master mutation | Whole instrument dataset when `master_changes` is nonempty |
+| Reference master mutation | Whole instrument dataset when `master_changes` is nonempty; each source a definition names, a fallback chain's `sources` included |
 | Curves | Exact curve or whole curve dataset for lists; market data and whole source access |
 | v1 quotes/pricing and quote streams | Instrument plus reference/market/results; whole sources and curves because this API does not expose complete scoped dependency selection |
 | Supplied runtime valuation | All selected instrument, curve, source and calibration `InputVersion` dependencies; reference/market/results and any book in the payload |

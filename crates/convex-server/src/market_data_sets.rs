@@ -8,7 +8,7 @@
 // Internal early-return errors are the finished HTTP response itself.
 #![allow(clippy::result_large_err)]
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use axum::extract::rejection::{JsonRejection, QueryRejection};
@@ -20,10 +20,11 @@ use convex_core::contracts::{
     BusinessDate, ReferenceDataId, RequestId, SourceId, UtcTimestamp, Version,
 };
 use convex_engine::market_data_sets::{
-    control_image, levels_read, resolve_observation, GroupInForce, SetCurves, SetCurvesError,
+    control_image, levels_read, GroupInForce, SetCurves, SetCurvesError,
 };
 use convex_engine::ports::approval::{ApprovalRule, ApprovalScope};
 use convex_engine::ports::market_data_keys::MarketDataKey;
+use convex_engine::ports::market_data_rules::{FallbackPolicy, RulesInForce};
 use convex_engine::ports::market_data_set::{
     DatedMarketDataSet, DatedSetKey, DatedSetPin, MarketDataSetDefinition, MarketDataSetId,
     MarketDataSetImage, OverrideVersion, SetPurpose,
@@ -45,6 +46,7 @@ use crate::limits::{
     commit, commit_time, conflict, current, different_payload, read_master, retained,
 };
 use crate::market_overrides::in_force;
+use crate::observations::rules_in_force;
 use crate::reference::{expected_version, key, now, reference_error, with_reference_version};
 
 fn store_error(error: TraitError) -> Response {
@@ -105,6 +107,62 @@ struct SetValues {
     copied_from: Option<DatedSetPin>,
 }
 
+/// Most times a freeze reads its chains before it is refused.
+const MAX_CHAIN_READS: usize = 3;
+
+/// What a desk close reads its observations through at one instant.
+#[derive(PartialEq)]
+struct ChainSelection<'a> {
+    /// Each selected key's fallback chain.
+    chains: BTreeMap<MarketDataKey, &'a FallbackPolicy>,
+    /// The keys two curve groups select through different chains.
+    conflicting: BTreeSet<MarketDataKey>,
+    /// The selected curve groups not in force.
+    groups_not_in_force: BTreeSet<ReferenceDataId>,
+    /// The rules each value is aged by.
+    rules: RulesInForce,
+}
+
+impl<'a> ChainSelection<'a> {
+    /// What `set` selects at `at`.
+    async fn read(
+        repo: &dyn ReferenceRepository,
+        set: &'a MarketDataSetDefinition,
+        at: UtcTimestamp,
+    ) -> Result<Self, Response> {
+        let lookup = ReferenceLookup {
+            as_of: at,
+            known_at: at,
+        };
+        let mut chains = BTreeMap::new();
+        let mut conflicting = BTreeSet::new();
+        let mut groups_not_in_force = BTreeSet::new();
+        for selector in &set.observations {
+            let group = GroupInForce::read(repo, &selector.curve_group_id, lookup)
+                .await
+                .map_err(reference_error)?;
+            let Some(group) = group else {
+                groups_not_in_force.insert(selector.curve_group_id.clone());
+                continue;
+            };
+            for key in group.observed_keys() {
+                let other = chains.insert(key.clone(), &selector.fallback);
+                if other.is_some_and(|other| *other != selector.fallback) {
+                    conflicting.insert(key.clone());
+                }
+            }
+        }
+        chains.retain(|key, _| !conflicting.contains(key));
+        let rules = rules_in_force(repo, at).await.map_err(reference_error)?;
+        Ok(Self {
+            chains,
+            conflicting,
+            groups_not_in_force,
+            rules,
+        })
+    }
+}
+
 /// The desk close `set`'s values now: each bond's level as `results` read it, the
 /// observations it selects and its overrides in force.
 async fn live_values(
@@ -113,51 +171,37 @@ async fn live_values(
     results: &[Arc<PublishedValuation>],
 ) -> Result<SetValues, Response> {
     let repo: &dyn ReferenceRepository = state.engine.reference_repository().as_ref();
-    let at = now().map_err(reference_error)?;
-    let lookup = ReferenceLookup {
-        as_of: at,
-        known_at: at,
-    };
-    let mut image = MarketDataSetImage {
-        levels: levels_read(results, state.engine.runtime_quote_sources()),
-        ..MarketDataSetImage::default()
-    };
-    let mut sources: BTreeMap<MarketDataKey, &SourceId> = BTreeMap::new();
-    for selector in &set.observations {
-        let group = GroupInForce::read(repo, &selector.curve_group_id, lookup)
-            .await
-            .map_err(reference_error)?;
-        let Some(group) = group else {
-            let group_id = selector.curve_group_id.clone();
-            image.groups_not_in_force.insert(group_id);
-            continue;
-        };
-        for key in group.observed_keys() {
-            let other = sources.insert(key.clone(), &selector.source);
-            if other.is_some_and(|other| *other != selector.source) {
-                image.missing.insert(key.clone());
-            }
-        }
-    }
-    // A key selected from two sources is missing already.
-    sources.retain(|key, _| !image.missing.contains(key));
-    for (key, source) in sources {
-        let held = state
+    let mut selection = ChainSelection::read(repo, set, now().map_err(reference_error)?).await?;
+    let mut stable = None;
+    for _ in 0..MAX_CHAIN_READS {
+        // The set is frozen at the instant its chains are read: each value is aged at it,
+        // and nothing read is later than it.
+        let read = state
             .observations
-            .read(&key, Some(source), at.datetime().timestamp_millis())
+            .read_chains(&selection.chains, &selection.rules)
             .map_err(crate::market::ingress_error)?;
-        match held.first().and_then(resolve_observation) {
-            Some(value) => {
-                image.observations.insert(key, value);
-            }
-            None => {
-                image.missing.insert(key);
-            }
+        // Its groups and rules are those in force at that instant too.
+        let at_read = ChainSelection::read(repo, set, read.read_at).await?;
+        if at_read == selection {
+            stable = Some(read);
+            break;
         }
+        selection = at_read;
     }
-    // Nothing read above is later than this.
-    let as_of = now().map_err(reference_error)?;
-    image.overrides = overrides_in_force(repo, &set.set_id, as_of).await?;
+    let Some(read) = stable else {
+        let reason = "the set's curve groups or market data rules changed each time it was read";
+        return Err(ApiError::unavailable(reason).into_response());
+    };
+    let as_of = read.read_at;
+    let mut missing = selection.conflicting;
+    missing.extend(read.missing);
+    let image = MarketDataSetImage {
+        levels: levels_read(results, state.engine.runtime_quote_sources()),
+        observations: read.observations,
+        missing,
+        groups_not_in_force: selection.groups_not_in_force,
+        overrides: overrides_in_force(repo, &set.set_id, as_of).await?,
+    };
     Ok(SetValues {
         image,
         as_of,

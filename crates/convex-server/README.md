@@ -947,8 +947,9 @@ binding at that version, and its sides and units are the definition's; otherwise
 `OBSERVATIONS_REJECTED` lists the first 64 rows. 202 returns each event's outcome
 (`applied`, `duplicate`, `out_of_order`, `recovery_required`, `invalid`, `control`).
 `GET /api/v1/market/observations?market_data_key=…[&source=…]` reads each source's last
-value. Observations are kept in memory only, like Live quotes, and nothing prices from
-them yet. Posting needs `CurveWrite` on market data, scoped to each event's key
+value. A value is stale once older than its [market data rule's](../../docs/MARKET-DATA-RULES.md)
+age limit, or one day where no rule applies. Observations are kept in memory only, like Live
+quotes, and nothing prices from them yet. Posting needs `CurveWrite` on market data, scoped to each event's key
 (`observable`) and source; reading needs `MarketRead` on the key it names, and on the
 source when it names one; each source in the reply is checked as well.
 

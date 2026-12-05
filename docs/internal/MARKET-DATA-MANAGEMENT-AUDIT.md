@@ -677,7 +677,7 @@ Accepted, and refused at build with a typed `Unsupported` until the masters exis
   `dated_market_data_set`. It has no state field: a date with no record is open, and a record
   is signed off once it names who signed it.
 - A close freezes the desk's set and then commits. They are two commands: if the close fails,
-  the frozen version stays and nothing pins it.
+  the frozen version stays and that close does not pin it.
 - A set selects observations by curve group and one named source. Fallback between sources is
   Phase 5.
 - The image holds bond levels as the Live results read them, not as the ingress held them, so
@@ -693,6 +693,26 @@ Accepted, and refused at build with a typed `Unsupported` until the masters exis
   prices where a level had moved since.
 - Images are never pruned, orphans included.
 - The MCP tools (§5.3) are still not built.
+
+**What Phase 5 built so far, where it differs from the proposal.** Phase 5 is two PRs (decided
+5 December 2026). The first holds rules and fallback; the second holds rebuild triggers, the
+Live build and the feed simulator's observations.
+
+- A rule's key is its selector, not an id, so two rules for one selector cannot conflict, as an
+  override's key is its target. A selector names an observable, a source, both or neither,
+  and the most specific rule selecting an observation applies. A curve-group selector is not
+  built: a read of one key cannot tell which groups read it.
+- The only rule is max age (decided 5 December 2026). It replaces the board's fixed one-day
+  limit, which still applies where no rule does. A rule holds one age limit, not a list of
+  up to 64 checks.
+- No value is quarantined, so `QuarantineDecide` is not built. Max age marks a value stale and
+  never holds it. When a check of the value itself arrives, a trader decides: the observation
+  board belongs to no set, and a control set copies a desk close without reading the board
+  (decided 5 December 2026).
+- A set's selector names a `FallbackPolicy` in place of its one source. A stale source falls
+  through to the next, and `FallbackExhaustion` says whether an observable with no fresh value
+  is missing or takes the first stale one.
+- `CalibrationFailurePolicy` belongs with the rebuild triggers, in the second PR.
 
 **What this means for Live pricing on calibrated curves.** Today Live prices only from
 stored native recipes.

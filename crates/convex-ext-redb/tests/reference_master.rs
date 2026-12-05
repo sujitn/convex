@@ -287,3 +287,9 @@ async fn a_set_is_frozen_by_date() {
     let (_dir, repo) = repository();
     conformance::a_set_is_frozen_by_date(repo).await;
 }
+
+#[tokio::test]
+async fn market_data_rules_select_observed_keys() {
+    let (_dir, repo) = repository();
+    conformance::market_data_rules_select_observed_keys(repo).await;
+}

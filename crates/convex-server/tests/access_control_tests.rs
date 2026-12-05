@@ -1259,6 +1259,55 @@ async fn observations_need_the_writer_market_and_each_key_and_source_scope() {
     }
 }
 
+/// A market data set's writer needs a grant for each source in its fallback chains.
+#[tokio::test]
+async fn a_sets_writer_needs_each_source_in_its_fallback_chains() {
+    let issuer = IssuerFixture::start().await;
+    let mut document = policy();
+    let writer = &mut document.grants[1];
+    writer.roles.push(Role::ReferenceWriter);
+    // A master commit is scoped to every instrument.
+    writer
+        .resources
+        .insert(ResourceKind::Instrument, vec!["*".into()]);
+    // A definition's provenance names its source too.
+    writer.resources.insert(
+        ResourceKind::Source,
+        vec!["rates-feed".into(), "fixture".into()],
+    );
+    let router = captured_router(&issuer, document).await;
+    let set = |key: &str, sources: &[&str]| {
+        json!({"idempotency_key": key, "changes": [], "master_changes": [
+            {"expected_version": null, "definition": {"kind": "market_data_set", "definition": {
+                "set_id": "DESK", "purpose": "desk_close", "cutoff_utc_seconds": 0,
+                "observations": [{"curve_group_id": "USD-GOV", "fallback":
+                    {"sources": sources, "when_exhausted": "leave_missing"}}],
+                "effective": {"from": "2026-01-01T00:00:00Z", "until": null},
+                "provenance": {"source": "fixture", "evidence_reference": "access-test"},
+            }}},
+        ]})
+    };
+    // Admitted by access: the commit finds no such curve group.
+    for (key, sources, expected) in [
+        ("granted", &["rates-feed"][..], StatusCode::BAD_REQUEST),
+        (
+            "ungranted",
+            &["rates-feed", "other-feed"],
+            StatusCode::FORBIDDEN,
+        ),
+    ] {
+        let (status, _, body) = request(
+            router.clone(),
+            "POST",
+            "/api/v1/reference/transactions",
+            Some(SERVICE_TOKEN),
+            Some(set(key, sources)),
+        )
+        .await;
+        assert_eq!(status, expected, "{key}: {body}");
+    }
+}
+
 /// A read of observations is scoped by the key its query names, the source when it names
 /// one, and each source its reply holds. A key's `/` and `_` are identity bytes.
 #[tokio::test]

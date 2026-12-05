@@ -32,6 +32,7 @@ const KINDS = [
   'curve_definition',
   'curve_group',
   'market_data_set',
+  'market_data_rule',
 ] as const
 
 export function ReferencePage() {

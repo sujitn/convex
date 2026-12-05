@@ -54,6 +54,11 @@ export function bondEditCommand(bond: Json, version: number, key: string): Json 
 /** A master resource's own identity field, such as `calendar_id` or `mapping_id`. */
 export function masterLabel(record: MasterRecord): string {
   const definition = record.definition.definition
+  // A rule's identity is its selector, and a part it leaves out selects every one.
+  if (record.definition.kind === 'market_data_rule') {
+    const selector = definition.selector as { market_data_key?: string; source?: string }
+    return `${selector.market_data_key ?? 'every observable'} · ${selector.source ?? 'every source'}`
+  }
   // A market data key names an observable; a binding is that key on one source.
   if (typeof definition.market_data_key === 'string') {
     return typeof definition.source === 'string'

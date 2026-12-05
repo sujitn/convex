@@ -20,22 +20,32 @@ A frozen set holds:
 
 - **`levels`:** each bond's level as its Live result read it, with its source and any override
   it came from.
-- **`observations`:** the value of each observable the set selects, from one named source.
-- **`missing`:** each selected observable with no value. Its source reports a gap, an error or a
-  closed market, or two curve groups select it from different sources.
+- **`observations`:** the value of each observable the set selects, from the first source in its
+  [fallback chain](MARKET-DATA-RULES.md#fallback-chains) holding a usable value.
+- **`missing`:** each selected observable with no value. No source in its chain holds a usable
+  value, or two curve groups select it through different chains.
 - **`groups_not_in_force`:** each selected curve group not in force at the freeze. None of its
   observations are held.
 - **`overrides`:** the set's own overrides in force, copied whole. The override history is
   pruned, and the frozen copy is not.
 
-A set selects observations by curve group, in its `market_data_set` record:
+A set selects observations by curve group, each through a fallback chain of sources, in its
+`market_data_set` record:
 
 ```json
 {"set_id": "DESK-CLOSE", "purpose": "desk_close", "cutoff_utc_seconds": 75600,
- "observations": [{"curve_group_id": "USD-GOV", "source": "rates-feed"}],
+ "observations": [{"curve_group_id": "USD-GOV", "fallback": {
+     "sources": ["rates-feed"], "when_exhausted": "leave_missing"}}],
  "effective": {"from": "2026-01-01T00:00:00Z", "until": null},
  "provenance": {"source": "desk", "evidence_reference": "sets"}}
 ```
+
+A value older than its [market data rule's](MARKET-DATA-RULES.md) age limit is stale, and the
+chain moves on to its next source.
+
+A set is frozen at the instant its chains are read, with the curve groups, rules and overrides
+in force at that instant. Where a group or rule changes while the set is read, its chains are read
+again, at most three times in all.
 
 The business date is the UTC date of the values. A date is frozen again as a new version, and
 every version stays readable. Freezing unchanged values writes nothing.
@@ -115,6 +125,7 @@ signed off by anyone with the role and identity the policy names.
 | `SET_SIGNED_OFF` | 409 | Already signed off |
 | `CURVE_GROUP_NOT_IN_FORCE` | 422 | The group, or something it reads, was not in force at the freeze |
 | `SET_CURVES_NOT_BUILT` | 422 | A required value is missing, or the curves do not fit |
+| `UNAVAILABLE` | 503 | A curve group or rule changed each of the three times the chains were read |
 
 ## Bounds
 
@@ -123,6 +134,7 @@ signed off by anyone with the role and identity the policy names.
 | Values in one frozen set | 16,384 |
 | One frozen set, as JSON | 16 MiB |
 | Curve groups one set selects | 64 |
+| Sources in one fallback chain | 8 |
 | Characters in a set's ID | 96 |
 | Frozen sets one server stores | 100,000 |
 
