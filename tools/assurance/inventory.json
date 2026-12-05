@@ -7442,9 +7442,9 @@
     },
     {
       "path": "crates/convex-server/src/market_data_sets.rs",
-      "invariants": "Dated sets are written only here: frozen by a caller of the policy's proposing role or by a book's close, and signed off by its approving role. A desk close freezes each observable through its fallback chain, aged by the rules in force at the freeze; a key two curve groups select through different chains is missing. Unchanged values write nothing. New values over a signed-off version are not signed off and name the version they correct. A close pins the version frozen from the results it values, and the closes of one schedule run read the results once.",
-      "bounds": "One curve build holds one analytics slot. Images are never deleted.",
-      "failure_contract": "Typed refusals (APPROVAL_ROLE, SELF_APPROVAL, APPROVER_NOT_HUMAN, SET_SIGNED_OFF, VERSION_CONFLICT, CURVE_GROUP_NOT_IN_FORCE, SET_CURVES_NOT_BUILT), each before any write. A close whose set cannot be frozen is refused.",
+      "invariants": "Dated sets are written only here: frozen by a caller of the policy's proposing role or by a book's close, and signed off by its approving role. A desk close freezes each observable through its fallback chain at the instant the chains are read, with the curve groups, rules and overrides in force at that instant, each value aged by its rule; a key two curve groups select through different chains is missing. Unchanged values write nothing. New values over a signed-off version are not signed off and name the version they correct. A close pins the version frozen from the results it values, and the closes of one schedule run read the results once.",
+      "bounds": "One curve build holds one analytics slot. A freeze reads its chains at most three times. Images are never deleted.",
+      "failure_contract": "Typed refusals (APPROVAL_ROLE, SELF_APPROVAL, APPROVER_NOT_HUMAN, SET_SIGNED_OFF, VERSION_CONFLICT, CURVE_GROUP_NOT_IN_FORCE, SET_CURVES_NOT_BUILT), each before any write. A freeze whose groups or rules changed each time they were read is refused 503 UNAVAILABLE, before any write. A close whose set cannot be frozen is refused.",
       "tests": [
         "crates/convex-server/tests/market_data_sets.rs",
         "crates/convex-server/tests/market_overrides.rs"

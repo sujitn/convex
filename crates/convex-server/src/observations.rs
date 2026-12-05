@@ -372,7 +372,7 @@ impl ObservationBoard {
     /// received after it.
     pub fn read_chains(
         &self,
-        chains: BTreeMap<MarketDataKey, &FallbackPolicy>,
+        chains: &BTreeMap<MarketDataKey, &FallbackPolicy>,
         rules: &RulesInForce,
     ) -> Result<ChainValues, IngressError> {
         let board = self.lock()?;
@@ -396,10 +396,10 @@ impl ObservationBoard {
             });
             match value {
                 Some(value) => {
-                    values.observations.insert(key, value);
+                    values.observations.insert(key.clone(), value);
                 }
                 None => {
-                    values.missing.insert(key);
+                    values.missing.insert(key.clone());
                 }
             }
         }
@@ -589,7 +589,7 @@ mod tests {
         let key = MarketDataKey::new(KEY).unwrap();
         let read = observations
             .read_chains(
-                BTreeMap::from([(key.clone(), &fallback)]),
+                &BTreeMap::from([(key.clone(), &fallback)]),
                 &RulesInForce::default(),
             )
             .unwrap();

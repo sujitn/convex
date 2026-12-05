@@ -43,6 +43,10 @@ A set selects observations by curve group, each through a fallback chain of sour
 A value older than its [market data rule's](MARKET-DATA-RULES.md) age limit is stale, and the
 chain moves on to its next source.
 
+A set is frozen at the instant its chains are read, with the curve groups, rules and overrides
+in force at that instant. Where a group or rule changes while the set is read, its chains are read
+again, at most three times in all.
+
 The business date is the UTC date of the values. A date is frozen again as a new version, and
 every version stays readable. Freezing unchanged values writes nothing.
 
@@ -121,6 +125,7 @@ signed off by anyone with the role and identity the policy names.
 | `SET_SIGNED_OFF` | 409 | Already signed off |
 | `CURVE_GROUP_NOT_IN_FORCE` | 422 | The group, or something it reads, was not in force at the freeze |
 | `SET_CURVES_NOT_BUILT` | 422 | A required value is missing, or the curves do not fit |
+| `UNAVAILABLE` | 503 | A curve group or rule changed each of the three times the chains were read |
 
 ## Bounds
 
