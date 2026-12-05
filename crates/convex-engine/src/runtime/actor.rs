@@ -243,6 +243,7 @@ impl Actor {
                 super::live_curves::LiveCurves::new(
                     engine.storage.bonds.clone(),
                     set_id.clone(),
+                    services.plan.settlement_date.date(),
                     observations.clone(),
                 ),
                 super::live_curves::CurveSignals::new(
@@ -1352,8 +1353,7 @@ async fn changed_overrides(overrides: &mut Option<LevelOverrideReader>) -> Vec<I
     }
 }
 /// Read the curves of a plan that pins none at `request`'s cutoff: those the Live curves
-/// build, and the others from `store`. A stored curve that a group builds, or depends on, is
-/// not read, so the two never hold one curve twice.
+/// build, and the others from `store`.
 async fn read_curves(
     store: Option<&Arc<dyn convex_ports::storage::CurveStore>>,
     live: Option<&super::live_curves::LiveCurves>,
@@ -1362,24 +1362,19 @@ async fn read_curves(
     let Some(store) = store else {
         return Ok(());
     };
-    let (mut records, stored) = match live {
-        Some(live) => live.records(&request.required_curves),
-        None => (Vec::new(), request.required_curves.clone()),
-    };
+    let (required, known_at) = (&request.required_curves, request.known_at);
     // A re-marked curve reaches the stream at the next tick or data deadline.
-    let read = bounded(crate::curve_resolution::live_curve_records(
-        store.as_ref(),
-        &stored,
-        request.known_at,
-    ))
-    .await?;
-    let built = |record: &convex_ports::snapshot::SnapshotCurveRecipe| {
-        live.is_some_and(|live| live.builds(&record.curve_id))
+    request.curve_recipes = match live {
+        Some(live) => bounded(live.read(store.as_ref(), required, known_at)).await?,
+        None => {
+            bounded(crate::curve_resolution::live_curve_records(
+                store.as_ref(),
+                required,
+                known_at,
+            ))
+            .await?
+        }
     };
-    if !read.iter().any(built) {
-        records.extend(read);
-    }
-    request.curve_recipes = records;
     Ok(())
 }
 /// Stored Live image: counters a block ahead of use, without market state or results.

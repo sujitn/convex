@@ -139,13 +139,14 @@ impl GroupInForce {
             .any(|curve| curve.definition.form == CurveForm::Calibrated)
     }
 
-    /// Build its curves from `observations` at `as_of`, on that date, with `overrides`
-    /// applied. A calibrated group is fitted here, so this can be blocking work.
+    /// Build its curves from `observations` at `as_of`, starting on `reference_date`, with
+    /// `overrides` applied. A calibrated group is fitted here, so this can be blocking work.
     pub fn build(
         &self,
         references: &PinnedReferences,
         observations: &ResolvedObservations,
         overrides: &BTreeMap<OverrideTarget, OverrideVersion>,
+        reference_date: Date,
         as_of: UtcTimestamp,
         stamp: &InstanceStamp,
     ) -> Result<CurveInstances, CurveInstanceError> {
@@ -156,7 +157,7 @@ impl GroupInForce {
             observations,
             overrides,
             references,
-            reference_date: Date::from(as_of.datetime().date_naive()),
+            reference_date,
             as_of,
             stamp,
         })
@@ -572,12 +573,14 @@ impl SetCurves {
         })
     }
 
-    /// Build the curves. A calibrated group is fitted here, so this is blocking work.
+    /// Build the curves, starting on the date they are read at. A calibrated group is
+    /// fitted here, so this is blocking work.
     pub fn build(&self) -> Result<CurveInstances, SetCurvesError> {
         Ok(self.group.build(
             &self.references,
             &self.observations,
             &self.overrides,
+            Date::from(self.as_of.datetime().date_naive()),
             self.as_of,
             &self.stamp,
         )?)

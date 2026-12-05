@@ -512,9 +512,6 @@ pub async fn built_curve_live_setup() -> (tempfile::TempDir, ServerConfig) {
     let mut plan = live_plan(&s);
     plan.assembly.curves.clear();
     plan.measures.push(MeasureId::new("z_spread_mid").unwrap());
-    // A built curve starts at the date it is built on, so the bond settles no earlier.
-    let today = chrono::Utc::now().date_naive().to_string();
-    plan.settlement_date = convex_core::contracts::BusinessDate::parse(&today).unwrap();
     let set = serde_json::from_value(json!({
         "expected_version": null,
         "definition": {"kind": "market_data_set", "definition": {
