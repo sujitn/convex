@@ -1,0 +1,130 @@
+# Frozen market data sets
+
+A market data set can be frozen for a business date: its values are stored once and never
+change. A book's close pins the frozen set it was valued from, so every closing level can be
+read back later.
+
+This is the fourth phase of market data management, after
+[market overrides](MARKET-OVERRIDES.md). The
+[audit and plan](internal/MARKET-DATA-MANAGEMENT-AUDIT.md) lists the later phases.
+
+## What is frozen
+
+| Purpose | Frozen from |
+|---|---|
+| `desk_close` | The Live runtime's results and the observations the server holds |
+| `control` | A copy of a frozen desk close, with the control set's own overrides in place. The desk's overrides of observations and curves are not copied, only its bond levels |
+| `live`, `scenario` | Never |
+
+A frozen set holds:
+
+- **`levels`:** each bond's level as its Live result read it, with its source and any override
+  it came from.
+- **`observations`:** the value of each observable the set selects, from one named source.
+- **`missing`:** each selected observable with no value. Its source reports a gap, an error or a
+  closed market, or two curve groups select it from different sources.
+- **`groups_not_in_force`:** each selected curve group not in force at the freeze. None of its
+  observations are held.
+- **`overrides`:** the set's own overrides in force, copied whole. The override history is
+  pruned, and the frozen copy is not.
+
+A set selects observations by curve group, in its `market_data_set` record:
+
+```json
+{"set_id": "DESK-CLOSE", "purpose": "desk_close", "cutoff_utc_seconds": 75600,
+ "observations": [{"curve_group_id": "USD-GOV", "source": "rates-feed"}],
+ "effective": {"from": "2026-01-01T00:00:00Z", "until": null},
+ "provenance": {"source": "desk", "evidence_reference": "sets"}}
+```
+
+The business date is the UTC date of the values. A date is frozen again as a new version, and
+every version stays readable. Freezing unchanged values writes nothing.
+
+## Book closes
+
+Where the server's [`override_set`](../crates/convex-server/README.md) is a `desk_close` set,
+each [book close](../crates/convex-server/README.md#desk-closes-and-pl-since-the-close):
+
+1. reads the current Live results and values the book from them;
+2. freezes the set from the same results;
+3. names the frozen version in `market_data_set`.
+
+A close refused before step 2 freezes nothing. One that fails after it leaves the frozen version
+stored, and does not pin it.
+
+A close freezes the set whichever role its approval policy names. A close taken after the
+date's set was signed off freezes a new version, which needs its own sign-off.
+
+The scheduled closes of one day read the results once, so they all pin one version. If the
+set cannot be frozen, the close is refused. A sign-off never blocks a close.
+
+With no `override_set`, or a `live` one, a close pins no set.
+
+## Routes
+
+| Route | Does |
+|---|---|
+| `POST /api/v1/market/sets/freeze` | Freeze a set now |
+| `POST /api/v1/market/sets/sign-off` | Sign off one date's set |
+| `GET /api/v1/market/sets?set_id=&business_date=` | One date's record and values |
+| `GET /api/v1/market/sets/curves?set_id=&business_date=&curve_group_id=` | A curve group built from them |
+
+Both `GET`s read the current version, or the one `version=` names.
+
+**Freeze** a desk close with `{"set_id": "DESK-CLOSE"}`. A control set names the version it
+copies:
+
+```json
+{"set_id": "IPV",
+ "copy_of": {"set_id": "DESK-CLOSE", "business_date": "2026-12-04", "version": 2}}
+```
+
+**Sign off** with `{"set_id", "business_date"}`, and the version in `If-Match`. Both writes
+need `Idempotency-Key`.
+
+If a signed-off set is frozen again with other values, the new version is not signed off. Its
+`corrects` names the signed-off version, which stays readable through `version=`.
+
+**Curves** are built from the definitions as they were known when the set was frozen, so one
+version always gives the same curves. They are not stored, and Live prices do not read them.
+
+All four routes need market data access and whole instrument, curve, observable and source
+grants.
+
+## Who freezes and who signs off
+
+| Set | Freezes | Signs off |
+|---|---|---|
+| `desk_close` | trader | Another trader, who is a person |
+| `control` | controller | Another controller, who is a person |
+
+An [approval policy](MARKET-OVERRIDES.md#approval-policies) changes this for one purpose, with
+`"governed_kind": "dated_market_data_set"`. It sets no `max_open_seconds`, and
+`needs_second_subject` false lets whoever froze a set sign it off. A set the schedule froze may be
+signed off by anyone with the role and identity the policy names.
+
+## Refusals
+
+| Code | Status | Why |
+|---|---|---|
+| `APPROVAL_ROLE` | 403 | The policy names another role |
+| `SELF_APPROVAL` | 403 | The caller froze the set |
+| `APPROVER_NOT_HUMAN` | 403 | The policy needs a person |
+| `APPROVAL_ROUTE_REQUIRED` | 403 | A generic reference write named a frozen set |
+| `VERSION_CONFLICT` | 409 | `If-Match` is not the current version |
+| `SET_SIGNED_OFF` | 409 | Already signed off |
+| `CURVE_GROUP_NOT_IN_FORCE` | 422 | The group, or something it reads, was not in force at the freeze |
+| `SET_CURVES_NOT_BUILT` | 422 | A required value is missing, or the curves do not fit |
+
+## Bounds
+
+| Bound | Value |
+|---|---|
+| Values in one frozen set | 16,384 |
+| One frozen set, as JSON | 16 MiB |
+| Curve groups one set selects | 64 |
+| Characters in a set's ID | 96 |
+| Frozen sets one server stores | 100,000 |
+
+Frozen values are never deleted. Each close the desk takes by hand can store another copy of
+the set, so a desk that closes many books a day should use the schedule.

@@ -6,6 +6,7 @@
 //! - [`ConfigStore`]: Pricing configuration storage
 //! - [`crate::configuration::ConfigurationRepository`]: Audited staged settings and scoped overrides
 //! - [`AuditStore`]: Audit log storage
+//! - [`MarketDataSetStore`]: Frozen market data sets' values
 //!
 //! Storage implementations are EXTENSIONS (e.g., redb, PostgreSQL, Redis).
 
@@ -13,7 +14,9 @@ use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 
 use crate::error::TraitError;
+use crate::market_data_set::MarketDataSetImage;
 use crate::reference_data::BondReferenceData;
+use convex_core::contracts::SnapshotId;
 use convex_core::ids::*;
 
 // =============================================================================
@@ -1131,6 +1134,18 @@ pub struct StorageAdapter {
     pub configuration: Arc<dyn crate::configuration::ConfigurationRepository>,
     /// Audit store
     pub audit: Arc<dyn AuditStore>,
+    /// Frozen market data sets' values.
+    pub market_data_sets: Arc<dyn MarketDataSetStore>,
+}
+
+/// Frozen market data sets' values, each stored once under the digest of its content.
+#[async_trait]
+pub trait MarketDataSetStore: Send + Sync {
+    /// Store `image` and return its identity.
+    async fn save_image(&self, image: &MarketDataSetImage) -> Result<SnapshotId, TraitError>;
+
+    /// The image stored as `id`; corruption is never absence.
+    async fn image(&self, id: &SnapshotId) -> Result<Option<MarketDataSetImage>, TraitError>;
 }
 
 /// Validate persisted/replayed quantitative configuration without fetching current state.

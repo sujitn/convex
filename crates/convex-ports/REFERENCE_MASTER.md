@@ -142,8 +142,8 @@ set's end may be later than its commit; a running Live runtime, which pins rules
 with the references, applies it at its next activation whose cutoff is after the end.
 Nothing wakes it at the end itself. A rule version that has ended by its commit is checked
 only for its bond's identity, so a rule can be ended after its bond is deleted or changed.
-An identifier mapping is the newest assertion known at the cutoff, whatever its interval
-(`NewestKnown`); other kinds take the newest version whose interval holds the instant
+An identifier mapping, or a market data set frozen for a date, is the newest version known at
+the cutoff, whatever its interval (`NewestKnown`); other kinds take the newest version whose interval holds the instant
 (`NewestHolding`). Conformance: `a_bounded_pricing_rule_or_benchmark_set_version_ends_it`
 and `a_pricing_rule_can_be_ended_after_its_bond_is_deleted`.
 
@@ -153,6 +153,11 @@ instrument's under `rates`. Their commit checks and wire are in
 [MARKET-DATA-KEYS.md](../../docs/MARKET-DATA-KEYS.md). A floating rate note's rate-index
 pin is checked at commit to name a stored rate index version. Older binaries reject the
 new kinds. Conformance: `observables_and_bindings_link_to_their_resources`.
+
+The `dated_market_data_set` kind is one business date's frozen values of a market data set: a
+small record naming an image held outside the master. A desk close set holds its own values,
+and a control set copies a stored desk close. Conformance: `a_set_is_frozen_by_date`. See
+[MARKET-DATA-SETS.md](../../docs/MARKET-DATA-SETS.md).
 
 The master also defines closed `futures`, `basket` and `cash_universe` master definitions
 and a futures mapping target. Exact reciprocal contract/basket revisions,

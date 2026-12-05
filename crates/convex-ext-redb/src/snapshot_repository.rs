@@ -1,10 +1,13 @@
-//! Immutable content-addressed market and core snapshots. Additive schema 1 tables.
+//! Immutable content-addressed market and core snapshots, and frozen market data sets.
+//! Additive schema 1 tables.
 use crate::database::{begin_write, commit, database_error, MAX_RECORDS};
 use async_trait::async_trait;
 use convex_core::contracts::SnapshotId;
 use convex_ports::{
     core_workflow::CoreSnapshot,
+    market_data_set::MarketDataSetImage,
     snapshot::{MarketSnapshot, SnapshotRepository, MAX_SNAPSHOT_BYTES},
+    storage::MarketDataSetStore,
     TraitError,
 };
 use redb::{Database, ReadableDatabase, ReadableTable, ReadableTableMetadata, TableDefinition};
@@ -12,6 +15,7 @@ use std::sync::Arc;
 
 const MARKET_SNAPSHOTS: TableDefinition<&str, &[u8]> = TableDefinition::new("market_snapshots_v1");
 const CORE_SNAPSHOTS: TableDefinition<&str, &[u8]> = TableDefinition::new("core_snapshots_v1");
+const SET_IMAGES: TableDefinition<&str, &[u8]> = TableDefinition::new("market_data_set_images_v1");
 
 /// Each publication is one redb transaction: absent ids insert canonical bytes, exact
 /// retries succeed, and different content under a retained id is a conflict.
@@ -25,6 +29,7 @@ impl RedbSnapshotRepository {
         let write = begin_write(&db)?;
         write.open_table(MARKET_SNAPSHOTS).map_err(database_error)?;
         write.open_table(CORE_SNAPSHOTS).map_err(database_error)?;
+        write.open_table(SET_IMAGES).map_err(database_error)?;
         commit(write)?;
         Ok(Self { db })
     }
@@ -93,6 +98,29 @@ fn key(id: &SnapshotId) -> Result<&str, TraitError> {
         return Err(TraitError::InvalidInput("invalid snapshot content digest"));
     }
     Ok(id.as_str())
+}
+
+#[async_trait]
+impl MarketDataSetStore for RedbSnapshotRepository {
+    async fn save_image(&self, image: &MarketDataSetImage) -> Result<SnapshotId, TraitError> {
+        let bytes = image.canonical_bytes()?;
+        let id = MarketDataSetImage::id_of(&bytes)?;
+        self.insert(SET_IMAGES, &id, &bytes)?;
+        Ok(id)
+    }
+    async fn image(&self, id: &SnapshotId) -> Result<Option<MarketDataSetImage>, TraitError> {
+        let Some(bytes) = self.read(SET_IMAGES, id)? else {
+            return Ok(None);
+        };
+        if MarketDataSetImage::id_of(&bytes)? != *id {
+            return Err(TraitError::Conflict(
+                "market data set image differs from its identity",
+            ));
+        }
+        serde_json::from_slice(&bytes)
+            .map(Some)
+            .map_err(|_| TraitError::InvalidInput("corrupt market data set image"))
+    }
 }
 
 #[async_trait]

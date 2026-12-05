@@ -94,6 +94,7 @@ pub fn open_redb_storage(path: impl AsRef<Path>) -> Result<RedbStorage, TraitErr
         configs,
         configuration: Arc::new(RedbConfigurationRepository::new(db.clone())?),
         audit: Arc::new(RedbAuditStore::new(db)?),
+        market_data_sets: snapshots.clone(),
     };
     Ok(RedbStorage {
         storage,

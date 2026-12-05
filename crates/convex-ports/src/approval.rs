@@ -108,8 +108,8 @@ impl ApprovalRule {
         }
     }
 
-    /// The rule for overrides in `scope` where no policy is in force: a trader's marks
-    /// apply at once, a control set takes two controllers and any other set two traders.
+    /// The rule for changes in `scope` where no policy is in force: a trader's marks apply at
+    /// once, a control set takes two controllers and any other set two traders.
     #[must_use]
     pub const fn default_for(scope: ApprovalScope) -> Self {
         match scope {
@@ -183,12 +183,27 @@ pub struct ApprovalPolicyDefinition {
 }
 
 impl ApprovalPolicyDefinition {
-    /// Validate the policy on its own: it governs overrides, its roles are ones that may
-    /// override market data, a change one subject commits has one role, only traders propose
-    /// the desk's marks, and only controllers propose and approve a control set's changes.
+    /// Validate the policy on its own: it governs overrides or the sets frozen each day, its
+    /// roles are ones that may override market data, a change one subject commits has one
+    /// role, only traders propose the desk's marks, and only controllers propose and approve a
+    /// control set's changes.
     pub fn validate(&self) -> Result<(), ReferenceError> {
-        if self.governs.governed_kind != MasterKind::MarketOverride {
-            return Err(invalid("an approval policy governs market overrides"));
+        match (self.governs.governed_kind, self.governs.scope) {
+            (MasterKind::MarketOverride, _) => {}
+            (MasterKind::DatedMarketDataSet, ApprovalScope::Purpose(purpose))
+                if purpose.is_frozen_daily() =>
+            {
+                if self.rule.max_open_seconds.is_some() {
+                    return Err(invalid(
+                        "a frozen set awaits its sign-off without a time limit",
+                    ));
+                }
+            }
+            _ => {
+                return Err(invalid(
+                    "an approval policy governs market overrides, or desk close or control sets",
+                ))
+            }
         }
         if self
             .rule

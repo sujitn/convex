@@ -61,6 +61,7 @@ repository root after `python3 tools/fixtures.py materialize` (see
 - [Market data keys and source bindings](MARKET-DATA-KEYS.md): one key per observable, how each source is read, and rates observations
 - [Curve definitions and instances](CURVE-DEFINITIONS.md): curves as versioned definitions over keys, built each day from one set of values
 - [Market overrides and approval](MARKET-OVERRIDES.md): values set in place of observed ones, desk marks, and who approves them
+- [Frozen market data sets](MARKET-DATA-SETS.md): a business date's values, frozen, signed off and pinned by each book's close
 - [Calibration snapshots and replay](CALIBRATION-SNAPSHOT-REPLAY.md)
 
 ## Swaps

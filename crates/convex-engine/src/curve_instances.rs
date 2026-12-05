@@ -38,12 +38,14 @@ use convex_ports::curve_definition::{
 use convex_ports::market_data_keys::{
     MarketDataKey, ObservableDefinition, ObservableSchedule, ObservationSide,
 };
-use convex_ports::market_override::{MarketOverride, OverrideTarget};
+use convex_ports::market_data_set::{OverrideVersion, ResolvedObservation};
+use convex_ports::market_override::OverrideTarget;
 use convex_ports::quote_event::QuoteUnit;
 use convex_ports::reference_master::{MasterDefinition, MasterKey, ReferencePin};
 use convex_ports::reference_repository::{ReferenceCommand, ReferenceError, ReferenceRepository};
 use convex_ports::snapshot::SnapshotCurveRecipe;
 use convex_ports::TraitError;
+use serde::Serialize;
 
 /// Overrides one curve reads: its record names 256 inputs, of which its definition, its group
 /// and its market data set are three.
@@ -109,37 +111,6 @@ pub enum ObservationOrigin {
     Supplied,
 }
 
-/// One key's value from the one source used for it.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ResolvedObservation {
-    /// The source the value came from; a key's value is never composited.
-    pub source: SourceId,
-    /// The unit of every side, the observable's own.
-    pub unit: QuoteUnit,
-    /// Bid, if supplied.
-    pub bid: Option<ExactDecimal>,
-    /// Ask, if supplied.
-    pub ask: Option<ExactDecimal>,
-    /// Mid, if supplied.
-    pub mid: Option<ExactDecimal>,
-    /// The value's quality.
-    pub quality: DataQuality,
-    /// When the source observed it.
-    pub source_time: UtcTimestamp,
-    /// Its immutable revision, as its source numbers it.
-    pub revision: Version,
-}
-
-impl ResolvedObservation {
-    fn side(&self, side: ObservationSide) -> Option<ExactDecimal> {
-        match side {
-            ObservationSide::Bid => self.bid,
-            ObservationSide::Ask => self.ask,
-            ObservationSide::Mid => self.mid,
-        }
-    }
-}
-
 /// The values one build reads, keyed by market data key, and where they came from.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ResolvedObservations {
@@ -147,15 +118,6 @@ pub struct ResolvedObservations {
     pub origin: ObservationOrigin,
     /// One value per key.
     pub values: BTreeMap<MarketDataKey, ResolvedObservation>,
-}
-
-/// One market override version.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct OverrideVersion {
-    /// Its reference master version.
-    pub version: Version,
-    /// The override.
-    pub definition: MarketOverride,
 }
 
 /// One curve definition version.
@@ -196,8 +158,7 @@ pub struct InstanceRequest<'a> {
     pub observables: &'a BTreeMap<MarketDataKey, ObservableDefinition>,
     /// The values read.
     pub observations: &'a ResolvedObservations,
-    /// One market data set's overrides of them, by target. One that is not in force at
-    /// `as_of` does not apply.
+    /// The overrides that apply to them, by target. The caller reads those in force.
     pub overrides: &'a BTreeMap<OverrideTarget, OverrideVersion>,
     /// Each resource a definition or observable pins, at its pinned version: rates
     /// conventions, rate indices and calendars.
@@ -212,13 +173,6 @@ pub struct InstanceRequest<'a> {
 }
 
 impl<'a> InstanceRequest<'a> {
-    /// The override of `target` in force at the build's instant.
-    fn override_of(&self, target: &OverrideTarget) -> Option<&'a OverrideVersion> {
-        self.overrides
-            .get(target)
-            .filter(|held| held.definition.effective.contains(self.as_of))
-    }
-
     /// The override `node` of `curve` reads in place of its key's value: its own, or its
     /// key's.
     fn node_override(
@@ -226,20 +180,21 @@ impl<'a> InstanceRequest<'a> {
         curve: &CurveDefinition,
         node: &NodeDefinition,
     ) -> Option<&'a OverrideVersion> {
-        self.override_of(&OverrideTarget::CurveNode {
+        let of_node = OverrideTarget::CurveNode {
             curve_id: curve.curve_id.clone(),
             label: node.label.clone(),
-        })
-        .or_else(|| {
-            self.override_of(&OverrideTarget::Observation {
-                market_data_key: node.market_data_key.clone(),
-            })
-        })
+        };
+        let of_key = OverrideTarget::Observation {
+            market_data_key: node.market_data_key.clone(),
+        };
+        self.overrides
+            .get(&of_node)
+            .or_else(|| self.overrides.get(&of_key))
     }
 
     /// The shift of `curve`'s zero rates.
     fn shift(&self, curve: &CurveDefinition) -> Option<&'a OverrideVersion> {
-        self.override_of(&OverrideTarget::CurveShift {
+        self.overrides.get(&OverrideTarget::CurveShift {
             curve_id: curve.curve_id.clone(),
         })
     }
@@ -259,7 +214,7 @@ impl<'a> InstanceRequest<'a> {
 }
 
 /// What one build wrote: each curve once, as a recipe or in the capture.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct CurveInstances {
     /// Native curves, as curve store records, dependencies first.
     pub recipes: Vec<SnapshotCurveRecipe>,
@@ -578,12 +533,13 @@ impl NodeValue {
         })
     }
 
-    /// An approved value, observed when it took effect.
-    fn of_override(held: &OverrideVersion) -> Self {
+    /// An approved value, observed when it took effect. A control set's overrides are set
+    /// after the close it copies, so one is observed no later than the build's instant.
+    fn of_override(held: &OverrideVersion, as_of: UtcTimestamp) -> Self {
         Self {
             value: ExactDecimal::new(held.definition.value.value),
             unit: held.definition.value.unit,
-            source_time: held.definition.effective.from,
+            source_time: held.definition.effective.from.min(as_of),
             quality: DataQuality::Valid,
             revision: held.version,
         }
@@ -640,7 +596,7 @@ fn resolve_nodes<'a>(
                     "every key a node reads has its definition",
                 ))?;
         let supplied = match request.node_override(definition, node) {
-            Some(held) => Some(NodeValue::of_override(held)),
+            Some(held) => Some(NodeValue::of_override(held, request.as_of)),
             None => request
                 .observations
                 .values
@@ -897,7 +853,7 @@ fn input_versions(
     } = &request.observations.origin
     {
         inputs.push(InputVersion {
-            kind: id("market_data_set")?,
+            kind: id("dated_market_data_set")?,
             id: id(&format!(
                 "{}/{}",
                 set_id.as_str(),

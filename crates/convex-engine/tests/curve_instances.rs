@@ -15,6 +15,7 @@ use convex_curves::contracts::*;
 use convex_engine::curve_instances::*;
 use convex_ports::curve_definition::*;
 use convex_ports::market_data_keys::*;
+use convex_ports::market_data_set::{OverrideVersion, ResolvedObservation};
 use convex_ports::market_override::{MarketOverride, OverrideReason, OverrideTarget};
 use convex_ports::quote_event::{QuoteUnit as PortsUnit, QuoteValue};
 use convex_ports::reference_master::*;
@@ -1141,7 +1142,7 @@ fn a_multi_curve_rates_group_calibrates_from_its_definitions() {
         [
             ("curve_definition", "D.OIS", 1),
             ("curve_group", "USD", 2),
-            ("market_data_set", "USD-CLOSE/2026-10-07", 4)
+            ("dated_market_data_set", "USD-CLOSE/2026-10-07", 4)
         ]
     );
     // The fitted overnight projection's definition is an input too.
@@ -2196,7 +2197,6 @@ fn in_force(
     target: OverrideTarget,
     value: &str,
     unit: PortsUnit,
-    until: &str,
 ) -> (OverrideTarget, OverrideVersion) {
     let definition = MarketOverride {
         set_id: ReferenceDataId::new("DESK").unwrap(),
@@ -2212,7 +2212,7 @@ fn in_force(
         proposal_version: Some(Version::new(1).unwrap()),
         effective: EffectiveInterval {
             from: time("2026-10-07T09:00:00Z"),
-            until: Some(time(until)),
+            until: Some(time("2026-10-07T21:00:00Z")),
         },
         provenance: provenance(),
     };
@@ -2244,11 +2244,10 @@ fn overrides_in_force_replace_values_and_shift_zero_rates() {
     let build = |curve: &Taken,
                  definitions: &[DefinitionVersion],
                  observations: &ResolvedObservations,
-                 applied: &[(OverrideTarget, &str, PortsUnit)],
-                 until: &str| {
+                 applied: &[(OverrideTarget, &str, PortsUnit)]| {
         let overrides = applied
             .iter()
-            .map(|(target, value, unit)| in_force(target.clone(), value, *unit, until))
+            .map(|(target, value, unit)| in_force(target.clone(), value, *unit))
             .collect();
         build_curve_instances(InstanceRequest {
             group: None,
@@ -2306,14 +2305,7 @@ fn overrides_in_force_replace_values_and_shift_zero_rates() {
             .map(|input| input.id.to_string())
             .collect()
     };
-    let built = build(
-        &one,
-        &definition,
-        &observations,
-        &applied,
-        "2026-10-07T21:00:00Z",
-    )
-    .unwrap();
+    let built = build(&one, &definition, &observations, &applied).unwrap();
     assert_eq!(values(&built), [0.051, 0.046]);
     assert_eq!(
         read(&built),
@@ -2323,17 +2315,6 @@ fn overrides_in_force_replace_values_and_shift_zero_rates() {
             format!("DESK/observation/{}", nodes[1].market_data_key.as_str()),
         ]
     );
-    // At its expiry an override no longer applies.
-    let expired = build(
-        &one,
-        &definition,
-        &observations,
-        &applied,
-        "2026-10-07T12:00:00Z",
-    )
-    .unwrap();
-    assert_eq!(values(&expired), [0.041, 0.041]);
-    assert!(read(&expired).is_empty());
 
     // Discount factors are not shifted.
     let factors = showcase(0, "P.ONE");
@@ -2345,13 +2326,7 @@ fn overrides_in_force_replace_values_and_shift_zero_rates() {
         origin: ObservationOrigin::Supplied,
         values: factors.values.clone(),
     };
-    let refused = build(
-        &factors,
-        &definition,
-        &observations,
-        &applied[2..],
-        "2026-10-07T21:00:00Z",
-    );
+    let refused = build(&factors, &definition, &observations, &applied[2..]);
     assert!(matches!(
         refused,
         Err(CurveInstanceError::Unsupported {
@@ -2407,12 +2382,7 @@ fn a_curve_reads_as_many_overrides_as_its_record_names() {
                     curve_id: curve_id.clone(),
                     label: node.label.clone(),
                 };
-                in_force(
-                    target,
-                    "0.04",
-                    PortsUnit::DecimalRate,
-                    "2026-10-07T21:00:00Z",
-                )
+                in_force(target, "0.04", PortsUnit::DecimalRate)
             })
             .collect();
         build_curve_instances(InstanceRequest {

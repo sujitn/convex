@@ -93,6 +93,19 @@ pub(crate) fn router_over(state: Arc<AppState>, websocket_enabled: bool) -> Rout
             "/api/v1/market/overrides/withdraw",
             post(approvals::withdraw::<MarketOverrideKey>),
         )
+        .route("/api/v1/market/sets", get(crate::market_data_sets::get_set))
+        .route(
+            "/api/v1/market/sets/curves",
+            get(crate::market_data_sets::get_set_curves),
+        )
+        .route(
+            "/api/v1/market/sets/freeze",
+            post(crate::market_data_sets::post_freeze),
+        )
+        .route(
+            "/api/v1/market/sets/sign-off",
+            post(crate::market_data_sets::post_sign_off),
+        )
         .route(
             "/api/v1/approval-policies",
             get(approvals::get_policies).put(approvals::put_policy),

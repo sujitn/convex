@@ -387,9 +387,7 @@ pub(crate) async fn retained(
         .into_iter()
         .find(|record| record.definition.key() == *key)
         .map(Some)
-        .ok_or(ReferenceError::Conflict(
-            "idempotency key was used with a different payload",
-        ))
+        .ok_or_else(different_payload)
 }
 
 pub(crate) fn different_payload() -> ReferenceError {

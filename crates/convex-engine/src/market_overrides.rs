@@ -16,7 +16,7 @@ use convex_ports::market_override::{
 };
 use convex_ports::quote_event::{
     DataState, FieldObservation, FieldUpdate, QuoteChange, QuoteEvent, QuoteEventKind, QuoteField,
-    QuoteKey, QuoteQuality, QuoteSnapshot,
+    QuoteInput, QuoteKey, QuoteQuality, QuoteSnapshot,
 };
 use convex_ports::reference_master::{MasterDefinition, MasterKey, MasterRecord, ReferenceLookup};
 use convex_ports::reference_repository::{ReferenceCommand, ReferenceError, ReferenceRepository};
@@ -113,26 +113,17 @@ impl LevelOverride {
         let MasterDefinition::MarketOverride(held) = &record.definition else {
             return None;
         };
-        let until = held.effective.until.filter(|until| at < *until)?;
-        let field = held.level_field()?;
-        let at_ms = record.recorded_at.datetime().timestamp_millis();
-        let sequence = record.version.get();
-        let observation = FieldObservation {
-            value: held.value.clone(),
-            source_time_ms: at_ms,
-            receive_time_ms: at_ms,
-            sequence,
-        };
+        let QuoteInput {
+            field,
+            observation,
+            market_override,
+        } = held.level_quote(record.version, record.recorded_at)?;
         Some(Self {
-            applied: AppliedOverride {
-                set_id: held.set_id.clone(),
-                version: record.version,
-                expires_at: until,
-            },
+            applied: market_override.filter(|applied| at < applied.expires_at)?,
             recorded_at: record.recorded_at,
             field,
             image: QuoteSnapshot {
-                watermark: image_event(held, key, field, at_ms, sequence),
+                watermark: image_event(held, key, field, &observation),
                 fields: [(field, observation)].into(),
                 state: DataState::Manual,
             },
@@ -144,17 +135,16 @@ fn image_event(
     held: &MarketOverride,
     key: &QuoteKey,
     field: QuoteField,
-    at_ms: i64,
-    sequence: u64,
+    observation: &FieldObservation,
 ) -> QuoteEvent {
     QuoteEvent {
         schema_version: 1,
         key: key.clone(),
         binding_version: None,
         session: held.set_id.as_str().into(),
-        sequence,
-        source_time_ms: at_ms,
-        receive_time_ms: at_ms,
+        sequence: observation.sequence,
+        source_time_ms: observation.source_time_ms,
+        receive_time_ms: observation.receive_time_ms,
         quality: QuoteQuality::Manual,
         entitled: true,
         entitlement_tags: Vec::new(),

@@ -218,7 +218,7 @@ These process settings require a restart. Versioned quantitative/integration/pol
 | admin_ui_dir | CONVEX_ADMIN_UI_DIR | Optional built admin app served at `/admin`; must hold `index.html` |
 | desk_ui_dir | CONVEX_DESK_UI_DIR | Optional built desk app served at `/desk`; must hold `index.html` |
 | desk_level_source | CONVEX_DESK_LEVEL_SOURCE | Optional, Live only: the plan's level source, written only through [`/api/v1/market/levels`](#desk-levels). Needs `override_set` |
-| override_set | CONVEX_OVERRIDE_SET | Optional, Live only: the market data set whose [overrides](../../docs/MARKET-OVERRIDES.md) the runtime prices, and which the desk's marks are saved in. It must exist at startup, with purpose `live` or `desk_close` |
+| override_set | CONVEX_OVERRIDE_SET | Optional, Live only: the market data set whose [overrides](../../docs/MARKET-OVERRIDES.md) the runtime prices, and which the desk's marks are saved in. It must exist at startup, with purpose `live` or `desk_close`. Each book close [freezes](../../docs/MARKET-DATA-SETS.md) a `desk_close` set |
 | limits.clear_hold_seconds | CONVEX_LIMITS_CLEAR_HOLD_SECONDS | Integer 0–300; default 5. How long the [limit monitor](#the-monitor) waits before recording a change to a less severe status; 0 records every change at once |
 | limits.record_retention_days | CONVEX_LIMITS_RECORD_RETENTION_DAYS | Integer 8–3,650; unset by default, which keeps every limit and RFQ record. How long the [limit monitor](#retention) keeps them before pruning them |
 | books.close_time_utc | CONVEX_BOOKS_CLOSE_TIME_UTC | Optional UTC time of day, `HH:MM` or `HH:MM:SS`: the server takes a [close](#desk-closes-and-pl-since-the-close) of each watched book then, Monday to Friday. Unset takes none; refused in replay |
@@ -1574,7 +1574,10 @@ The close also names:
 - the book version it read;
 - the currency every value is in;
 - the runtime's settlement date;
-- the snapshots whose results it read, which pin the levels in force;
+- `market_data_set`: the [frozen set](../../docs/MARKET-DATA-SETS.md) holding the levels those
+  results read, where `override_set` names a desk close set;
+- the snapshots whose results it read. Live snapshots are not stored, so these only tell one
+  result's inputs from another's;
 - `curve_versions`: each curve and version those results read, from their provenance;
 - who took it: the desk subject, or the schedule.
 

@@ -1,6 +1,8 @@
 //! Portable behavioral scenarios for the authoritative reference master.
 use convex_core::contracts::*;
-use convex_ports::market_data_set::{MarketDataSetDefinition, SetPurpose};
+use convex_ports::market_data_set::{
+    DatedMarketDataSet, DatedSetPin, MarketDataSetDefinition, ObservationSelector, SetPurpose,
+};
 use convex_ports::market_override::{MarketOverride, OverrideReason, OverrideTarget};
 use convex_ports::quote_event::{QuoteUnit, QuoteValue};
 use convex_ports::reference_data::BondReferenceData;
@@ -2298,6 +2300,7 @@ fn desk_close_set(expected: Option<u64>, purpose: SetPurpose) -> MasterChange {
             set_id: ReferenceDataId::new("DESK").unwrap(),
             purpose,
             cutoff_utc_seconds: 75_600,
+            observations: Vec::new(),
             effective: EffectiveInterval {
                 from: time("2026-01-01T00:00:00Z"),
                 until: None,
@@ -2468,6 +2471,160 @@ pub async fn market_overrides_expire_and_prune(repository: Arc<dyn ReferenceRepo
         let receipt = repository.get_commit(&RequestId::new(key).unwrap()).await;
         assert_eq!(receipt.unwrap().is_some(), is_kept, "{key}");
     }
+}
+
+/// A set frozen for 1 December 2026, at 21:00 UTC.
+fn frozen_set(expected: Option<u64>, set: &str, copied_from: Option<DatedSetPin>) -> MasterChange {
+    MasterChange {
+        expected_version: expected.map(version),
+        definition: MasterDefinition::DatedMarketDataSet(Box::new(DatedMarketDataSet {
+            set_id: ReferenceDataId::new(set).unwrap(),
+            business_date: BusinessDate::parse("2026-12-01").unwrap(),
+            image_id: SnapshotId::new(format!("sha256:{}", "0".repeat(64))).unwrap(),
+            copied_from,
+            frozen_by: Some("trader".into()),
+            frozen_at: time("2026-12-01T21:00:00Z"),
+            signed_off_by: None,
+            corrects: None,
+            effective: EffectiveInterval {
+                from: time("2026-12-01T21:00:00Z"),
+                until: None,
+            },
+            provenance: ReferenceProvenance {
+                source: SourceId::new("fixture").unwrap(),
+                evidence_reference: "fixture".into(),
+            },
+        })),
+    }
+}
+
+/// A date's frozen set is a desk close's own values or a control set's copy of them, every
+/// version stays readable, and a set selects the observations of groups that exist.
+pub async fn a_set_is_frozen_by_date(repository: Arc<dyn ReferenceRepository>) {
+    let at = "2026-12-01T21:00:00Z";
+    let commit = |key: &'static str, changes: Vec<MasterChange>| {
+        let repository = repository.clone();
+        async move {
+            repository
+                .commit(&command(key, vec![], changes), time(at))
+                .await
+        }
+    };
+    let named = |set_id: &str, purpose| {
+        let mut set = desk_close_set(None, purpose);
+        let MasterDefinition::MarketDataSet(definition) = &mut set.definition else {
+            unreachable!("a set's definition");
+        };
+        definition.set_id = ReferenceDataId::new(set_id).unwrap();
+        set
+    };
+    let pin = |number: u64| DatedSetPin {
+        set_id: ReferenceDataId::new("DESK").unwrap(),
+        business_date: BusinessDate::parse("2026-12-01").unwrap(),
+        version: version(number),
+    };
+    let sets = vec![
+        desk_close_set(None, SetPurpose::DeskClose),
+        named("IPV", SetPurpose::Control),
+        named("SCENARIO", SetPurpose::Scenario),
+    ];
+    commit("sets", sets).await.unwrap();
+    for (key, change) in [
+        ("undefined", frozen_set(None, "NOWHERE", None)),
+        ("scenario", frozen_set(None, "SCENARIO", None)),
+        ("control-of-nothing", frozen_set(None, "IPV", None)),
+        ("missing-original", frozen_set(None, "IPV", Some(pin(1)))),
+        ("desk-copy", frozen_set(None, "DESK", Some(pin(1)))),
+    ] {
+        let outcome = commit(key, vec![change]).await;
+        assert!(
+            matches!(outcome, Err(ReferenceError::InvalidInput(_))),
+            "{key}: {outcome:?}"
+        );
+    }
+    commit("desk-close", vec![frozen_set(None, "DESK", None)])
+        .await
+        .unwrap();
+    let control = vec![frozen_set(None, "IPV", Some(pin(1)))];
+    commit("control", control).await.unwrap();
+    commit("refrozen", vec![frozen_set(Some(1), "DESK", None)])
+        .await
+        .unwrap();
+    // A sign-off signs the values already frozen, and no others.
+    let signed = |expected: Option<u64>, image: &str| {
+        let mut change = frozen_set(expected, "DESK", None);
+        let MasterDefinition::DatedMarketDataSet(set) = &mut change.definition else {
+            unreachable!("a frozen set");
+        };
+        set.image_id = SnapshotId::new(format!("sha256:{}", image.repeat(64))).unwrap();
+        set.signed_off_by = Some("controller".into());
+        vec![change]
+    };
+    assert_eq!(
+        commit("signed-other-values", signed(Some(2), "1")).await,
+        Err(ReferenceError::InvalidInput(
+            "a sign-off changes nothing else about the frozen set it signs"
+        ))
+    );
+    commit("signed", signed(Some(2), "0")).await.unwrap();
+    let key = pin(1).master_key();
+    assert_eq!(
+        repository.get_master(&key).await.unwrap().unwrap().version,
+        version(3)
+    );
+    let first = repository.get_master_version(&key, version(1)).await;
+    assert!(first.unwrap().is_some());
+    let dates = repository.list_masters(MasterKind::DatedMarketDataSet, None, 10);
+    assert_eq!(dates.await.unwrap().len(), 2);
+
+    // A book's close pins a stored version of a desk close.
+    let close = |set_id: &str, version: u64| -> MasterChange {
+        serde_json::from_value(serde_json::json!({
+            "expected_version": null,
+            "definition": {"kind": "book_close", "definition": {
+                "book_id": "BOOK", "close_date": "2026-12-01", "basis": "desk_close",
+                "taken_by": {"kind": "schedule"}, "book_version": 1, "currency": "USD",
+                "settlement_date": "2026-12-02", "snapshot_ids": ["snapshot-1"],
+                "market_data_set": {
+                    "set_id": set_id, "business_date": "2026-12-01", "version": version,
+                },
+                "curve_versions": [],
+                "positions": [{"instrument_id": "BOND", "quantity": "100", "unit": "face",
+                    "value": {"status": "valued", "instrument_version": 1,
+                              "clean_price_mid": "99.25", "accrued_interest": "0",
+                              "risk": {"kind": "unpublished"}}}],
+                "effective": {"from": at, "until": null},
+                "provenance": {"source": "fixture", "evidence_reference": "fixture"},
+            }},
+        }))
+        .unwrap()
+    };
+    for (key, change) in [
+        ("unfrozen-pin", close("DESK", 4)),
+        ("control-pin", close("IPV", 1)),
+    ] {
+        let outcome = commit(key, vec![change]).await;
+        assert!(
+            matches!(outcome, Err(ReferenceError::InvalidInput(_))),
+            "{key}: {outcome:?}"
+        );
+    }
+    commit("close", vec![close("DESK", 1)]).await.unwrap();
+
+    let mut selecting = desk_close_set(Some(1), SetPurpose::DeskClose);
+    let MasterDefinition::MarketDataSet(definition) = &mut selecting.definition else {
+        unreachable!("a set's definition");
+    };
+    definition.observations = vec![ObservationSelector {
+        curve_group_id: ReferenceDataId::new("NO-GROUP").unwrap(),
+        source: SourceId::new("rates-feed").unwrap(),
+    }];
+    assert_eq!(
+        commit("no-group", vec![selecting]).await,
+        Err(ReferenceError::InvalidInput(
+            "a market data set's curve group is defined"
+        ))
+    );
 }
 
 /// A shift is set only on a curve supplied as zero rates or spreads, and can still be ended

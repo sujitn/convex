@@ -34,6 +34,8 @@ pub enum Action {
     LevelWrite,
     /// Propose, approve or withdraw a market override; its approval policy names the role.
     OverrideWrite,
+    /// Freeze or sign off a market data set; its approval policy names the role.
+    SetWrite,
     /// Take a desk close of a book.
     BookClose,
     /// Quote or pass a client's request for quote.
@@ -67,7 +69,9 @@ impl Action {
             Self::Operate | Self::ConfigurationWrite => roles.contains(&Role::Operator),
             Self::LimitWrite => roles.contains(&Role::RiskManager),
             Self::LevelWrite | Self::BookClose | Self::RfqRespond => roles.contains(&Role::Trader),
-            Self::OverrideWrite => roles.iter().any(|role| role.overrides_market_data()),
+            Self::OverrideWrite | Self::SetWrite => {
+                roles.iter().any(|role| role.overrides_market_data())
+            }
             Self::RfqIngest => roles.contains(&Role::RfqSource),
         }
     }

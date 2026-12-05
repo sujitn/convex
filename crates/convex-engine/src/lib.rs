@@ -64,6 +64,7 @@ pub mod etf_pricing;
 pub mod floating_valuation;
 pub mod level_pricing;
 pub mod limits;
+pub mod market_data_sets;
 pub mod market_ingestion;
 mod market_overrides;
 pub mod optional_valuation;
@@ -452,6 +453,18 @@ impl PricingEngine {
         self.runtime.results_page(after, limit)
     }
 
+    /// The source each of the runtime plan's bonds is quoted from, by instrument ID.
+    pub fn runtime_quote_sources(
+        &self,
+    ) -> &std::collections::BTreeMap<String, convex_core::contracts::SourceId> {
+        self.runtime.quote_sources()
+    }
+
+    /// The market data set whose overrides the Live runtime prices, if any.
+    pub fn override_set(&self) -> Option<&ports::market_data_set::MarketDataSetId> {
+        self.override_set.as_ref()
+    }
+
     /// Settlement date of the composed runtime plan; every runtime result is valued for it.
     pub fn runtime_settlement_date(&self) -> Option<convex_core::contracts::BusinessDate> {
         self.runtime.settlement_date()
@@ -505,6 +518,11 @@ impl PricingEngine {
     /// The single durable curve owner.
     pub fn curve_store(&self) -> &Arc<dyn ports::storage::CurveStore> {
         &self.storage.curves
+    }
+
+    /// Frozen market data sets' values.
+    pub fn market_data_set_store(&self) -> &Arc<dyn ports::storage::MarketDataSetStore> {
+        &self.storage.market_data_sets
     }
 
     /// The configuration a request prices under when it names none: the one the

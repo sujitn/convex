@@ -14,7 +14,8 @@ This is the third phase of market data management, after
 ## Market data sets
 
 A `market_data_set` master record names a set, says what it is for, and says when its
-business day ends. It holds no market value.
+business day ends. It holds no market value: a business date's values are
+[frozen](MARKET-DATA-SETS.md) separately.
 
 ```json
 {"set_id": "DESK-CLOSE", "purpose": "desk_close", "cutoff_utc_seconds": 75600,
@@ -121,6 +122,8 @@ With no policy in force, each kind of change takes its default:
 | A desk mark | trader | — | No |
 | An override of a `live` or `desk_close` set | trader | trader | Yes |
 | An override of a `control` set | controller | controller | Yes |
+| A frozen `desk_close` set's [sign-off](MARKET-DATA-SETS.md) | trader | trader | Yes |
+| A frozen `control` set's sign-off | controller | controller | Yes |
 | An approval policy | operator | operator | Yes |
 
 Except for desk marks, the approver must be a person. A service may propose.
@@ -150,7 +153,7 @@ A book's limits keep their own routes and records, under the same kind of rule.
 | `SELF_APPROVAL` | 403 | The approver proposed the change |
 | `APPROVER_NOT_HUMAN` | 403 | The policy needs a person |
 | `APPROVAL_ROLE` | 403 | The policy names another role |
-| `APPROVAL_ROUTE_REQUIRED` | 403 | A generic reference write named an override, a policy or a proposal |
+| `APPROVAL_ROUTE_REQUIRED` | 403 | A generic reference write named an override, a frozen set, a policy or a proposal |
 | `VERSION_CONFLICT` | 409 | `If-Match` is not the current version |
 | `PROPOSAL_CLOSED` | 409 | Already approved or withdrawn |
 | `PROPOSAL_EXPIRED` | 409 | Open longer than its policy allows |

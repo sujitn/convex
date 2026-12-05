@@ -7,6 +7,8 @@ use convex_core::contracts::*;
 use convex_ext_redb::{open_redb_storage, RedbStorage};
 use convex_ports::{
     core_workflow::*,
+    market_data_keys::MarketDataKey,
+    market_data_set::MarketDataSetImage,
     reference_master::*,
     runtime::{PublishedValuation, ResultPublisher},
     snapshot::{SnapshotRepository, MAX_SNAPSHOT_BYTES},
@@ -16,6 +18,7 @@ use redb::{ReadableDatabase, TableDefinition};
 use std::{collections::BTreeMap, path::Path};
 
 const MARKET: TableDefinition<&str, &[u8]> = TableDefinition::new("market_snapshots_v1");
+const SET_IMAGES: TableDefinition<&str, &[u8]> = TableDefinition::new("market_data_set_images_v1");
 
 fn open(path: &Path) -> RedbStorage {
     open_redb_storage(path).unwrap()
@@ -256,4 +259,45 @@ async fn results_archive_exact_redelivery_and_refuses_a_changed_key() {
         Some(first.clone())
     );
     assert!(storage.results.get(&first.runtime_id, 3).unwrap().is_none());
+}
+
+/// A frozen set's values reopen under the digest of their content, equal values are stored
+/// once, and changed bytes are refused.
+#[tokio::test]
+async fn set_images_reopen_and_refuse_tampering() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("state.redb");
+    let image = MarketDataSetImage {
+        missing: [MarketDataKey::new("curve_value:D.GOV/zero_rate:t5").unwrap()].into(),
+        ..Default::default()
+    };
+    let id = {
+        let sets = open(&path).storage.market_data_sets;
+        let id = sets.save_image(&image).await.unwrap();
+        assert_eq!(sets.save_image(&image).await.unwrap(), id);
+        id
+    };
+    let sets = open(&path).storage.market_data_sets;
+    assert_eq!(sets.image(&id).await.unwrap(), Some(image));
+    let other = sets
+        .save_image(&MarketDataSetImage::default())
+        .await
+        .unwrap();
+    assert_ne!(other, id);
+    drop(sets);
+
+    let db = redb::Database::create(&path).unwrap();
+    let write = db.begin_write().unwrap();
+    write
+        .open_table(SET_IMAGES)
+        .unwrap()
+        .insert(id.as_str(), b"{}".as_slice())
+        .unwrap();
+    write.commit().unwrap();
+    drop(db);
+    let sets = open(&path).storage.market_data_sets;
+    assert!(matches!(
+        sets.image(&id).await,
+        Err(TraitError::Conflict(_))
+    ));
 }

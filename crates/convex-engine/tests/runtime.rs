@@ -1187,6 +1187,7 @@ async fn live_ticks_reuse_the_pinned_references() {
         configs: s.storage.configs.clone(),
         configuration: s.storage.configuration.clone(),
         audit: s.storage.audit.clone(),
+        market_data_sets: s.storage.market_data_sets.clone(),
     });
     let source = Arc::new(SubscriptionSource::new());
     let engine = PricingEngineBuilder::new()

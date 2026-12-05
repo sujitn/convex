@@ -1393,21 +1393,24 @@ async fn an_observation_read_needs_a_grant_for_each_source_it_returns() {
     }
 }
 
+/// A router under `document`, over a captured runtime.
+async fn captured_router(issuer: &IssuerFixture, document: PolicyDocument) -> axum::Router {
+    let access = AccessControl::new(issuer.verifier.clone(), document).unwrap();
+    let s = support::setup().await;
+    let engine = support::make_engine(
+        &s,
+        support::archive(&s),
+        s.plan.clone(),
+        s.store.clone(),
+        convex_engine::RuntimeInput::Captured,
+    );
+    convex_server::routes::create_router_with_access(engine, true, access)
+}
+
 #[tokio::test]
 async fn desk_levels_need_the_trader_market_and_each_bond_and_source_scope() {
     let issuer = IssuerFixture::start().await;
-    let router = |document: PolicyDocument| async {
-        let access = AccessControl::new(issuer.verifier.clone(), document).unwrap();
-        let s = support::setup().await;
-        let engine = support::make_engine(
-            &s,
-            support::archive(&s),
-            s.plan.clone(),
-            s.store.clone(),
-            convex_engine::RuntimeInput::Captured,
-        );
-        convex_server::routes::create_router_with_access(engine, true, access)
-    };
+    let router = |document| captured_router(&issuer, document);
     let mut document = policy();
     document.grants[0]
         .resources
@@ -1483,20 +1486,31 @@ async fn desk_levels_need_the_trader_market_and_each_bond_and_source_scope() {
 }
 
 #[tokio::test]
+async fn a_frozen_set_is_read_with_whole_grants_on_what_it_holds() {
+    let issuer = IssuerFixture::start().await;
+    let path = "/api/v1/market/sets?set_id=DESK&business_date=2025-06-02";
+    let mut document = policy();
+    for kind in [ResourceKind::Instrument, ResourceKind::Observable] {
+        document.grants[0].resources.insert(kind, vec!["*".into()]);
+    }
+    // Admitted: there is no such set, so the handler itself answers 404.
+    for (source, expected) in [
+        ("*", StatusCode::NOT_FOUND),
+        ("desk", StatusCode::FORBIDDEN),
+    ] {
+        let resources = &mut document.grants[0].resources;
+        resources.insert(ResourceKind::Source, vec![source.into()]);
+        let router = captured_router(&issuer, document.clone()).await;
+        let (status, _, body) = request(router, "GET", path, Some(HUMAN_TOKEN), None).await;
+        assert_eq!(status, expected, "{source}: {body}");
+    }
+    issuer.finish().await;
+}
+
+#[tokio::test]
 async fn rfqs_need_the_source_role_to_send_and_the_trader_role_to_answer() {
     let issuer = IssuerFixture::start().await;
-    let router = |document: PolicyDocument| async {
-        let access = AccessControl::new(issuer.verifier.clone(), document).unwrap();
-        let s = support::setup().await;
-        let engine = support::make_engine(
-            &s,
-            support::archive(&s),
-            s.plan.clone(),
-            s.store.clone(),
-            convex_engine::RuntimeInput::Captured,
-        );
-        convex_server::routes::create_router_with_access(engine, true, access)
-    };
+    let router = |document| captured_router(&issuer, document);
     let batch = |book_id: &str| {
         Some(json!({"rfqs": [{
             "source_id": "venue-sim", "rfq_id": "RFQ-1", "client_id": "CLIENT-17",

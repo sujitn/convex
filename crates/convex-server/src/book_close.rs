@@ -7,6 +7,10 @@
 //! server takes one of each watched book at that time, Monday to Friday; a close the server
 //! was not running for, or woke more than five minutes late for, is not taken.
 //!
+//! Where the runtime reads a desk close set, a close freezes that set from the results it
+//! values and pins the version. The schedule's closes all read one set of results, so they
+//! pin one version.
+//!
 //! A first close of a book not yet watched is refused when `watched_books` holds as many
 //! as it allows (409 `WATCHED_BOOKS_EXCEEDED`).
 //!
@@ -44,8 +48,10 @@ use convex_engine::book_close::{
 use convex_engine::ports::book_close::{
     BookCloseDefinition, CloseBasis, CloseTaker, ClosedPosition, CurveVersion, PositionValue,
 };
+use convex_engine::ports::market_data_set::DatedSetPin;
 use convex_engine::ports::reference_master::*;
 use convex_engine::ports::reference_repository::*;
+use convex_engine::ports::runtime::PublishedValuation;
 use convex_engine::PricingEngine;
 use convex_portfolio::pnl_explain::{
     explain_pnl_since_close, ExplainBasis, ExplainedSpread, PnlParts, PositionChange,
@@ -57,21 +63,22 @@ use convex_portfolio::pnl_since_close::{
 use rust_decimal::Decimal;
 use serde::Serialize;
 use sha2::{Digest, Sha256};
-use tokio::sync::watch;
+use tokio::sync::{watch, OnceCell};
 
 use crate::access::{recorded_subject, AccessContext, Action};
-use crate::books::{accepted_runtime_results, book_id, book_of, in_force, typed_error};
+use crate::books::{accept, accepted_runtime_results, book_id, book_of, in_force, typed_error};
 use crate::handlers::AppState;
 use crate::limits::{
     authorize, authorize_book_read, commit, commit_time, conflict, current, curve_versions,
     different_payload, read_master, read_positions, read_priced_terms, retained, Accepted,
     PositionRead, PositionReads, PricedTerms, STATUS_DATA,
 };
+use crate::market_data_sets::{freeze_desk_close, pin_of};
 use crate::reference::{key, now, reference_error, with_reference_version};
 use crate::watched_books::{is_watched, may_watch, too_many_watched, watched_books};
 
 /// Source recorded on every close.
-const BOOK_CLOSE: &str = "book-close";
+pub(crate) const BOOK_CLOSE: &str = "book-close";
 /// How late after its time a scheduled close is still taken.
 const CLOSE_GRACE: chrono::TimeDelta = chrono::TimeDelta::minutes(5);
 /// The longest the schedule sleeps between clock reads, so a wall clock that steps is
@@ -115,6 +122,8 @@ struct CloseView<'a> {
     currency: &'a str,
     settlement_date: BusinessDate,
     snapshot_ids: &'a [SnapshotId],
+    #[serde(skip_serializing_if = "Option::is_none")]
+    market_data_set: Option<&'a DatedSetPin>,
     curve_versions: &'a [CurveVersion],
     evidence_reference: &'a str,
     positions: &'a [ClosedPosition],
@@ -137,6 +146,7 @@ fn close_response(record: &MasterRecord, status: StatusCode) -> Response {
         currency: &close.currency,
         settlement_date: close.settlement_date,
         snapshot_ids: &close.snapshot_ids,
+        market_data_set: close.market_data_set.as_ref(),
         curve_versions: &close.curve_versions,
         evidence_reference: &close.provenance.evidence_reference,
         positions: &close.positions,
@@ -180,7 +190,7 @@ pub(crate) async fn take_close(
         (Err(error), _) | (_, Err(error)) => return reference_error(error),
     };
     let _writes = state.limit_writes.lock().await;
-    match close_book(&state, Closer::Desk(&ctx), id, idempotency_key).await {
+    match close_book(&state, Closer::Desk(&ctx), id, idempotency_key, &mut None).await {
         Ok(record) => close_response(&record, StatusCode::CREATED),
         Err(refused) => refused.into_response(),
     }
@@ -260,12 +270,33 @@ impl IntoResponse for CloseRefused {
     }
 }
 
-/// Close `id` now, for `closer`, under the limit write lock.
+/// One reading of the Live results, which closes are valued from, and the desk close set
+/// frozen from it by the first close that commits, if the runtime reads one.
+struct ClosingResults {
+    results: Vec<Arc<PublishedValuation>>,
+    accepted: Accepted,
+    frozen_set: OnceCell<Option<MasterRecord>>,
+}
+
+impl ClosingResults {
+    fn read(state: &AppState) -> Self {
+        let results = state.engine.runtime_results_page(None, usize::MAX).results;
+        Self {
+            accepted: accept(&state.engine, results.iter().cloned()),
+            results,
+            frozen_set: OnceCell::new(),
+        }
+    }
+}
+
+/// Close `id` now, for `closer`, under the limit write lock, from `closing` when it is already
+/// read.
 async fn close_book(
     state: &AppState,
     closer: Closer<'_>,
     id: BookId,
     idempotency_key: RequestId,
+    closing: &mut Option<ClosingResults>,
 ) -> Result<MasterRecord, CloseRefused> {
     let repo: &dyn ReferenceRepository = state.engine.reference_repository().as_ref();
     let record_key = MasterKey::BookClose(id.clone());
@@ -315,9 +346,10 @@ async fn close_book(
         .engine
         .runtime_settlement_date()
         .ok_or_else(unavailable)?;
+    let closing = closing.get_or_insert_with(|| ClosingResults::read(state));
+    let accepted = &closing.accepted;
     let mut terms = PricedTerms::new();
-    let accepted = accepted_runtime_results(state, book);
-    let reads = read_book(state, book, &accepted, settlement, &mut terms).await;
+    let reads = read_book(state, book, accepted, settlement, &mut terms).await;
     let positions: Vec<ClosedPosition> = book
         .positions
         .iter()
@@ -346,6 +378,25 @@ async fn close_book(
             .into_response()
             .into());
     }
+    // Only a close that will be taken replaces the date's frozen set.
+    let frozen_set = closing
+        .frozen_set
+        .get_or_try_init(|| {
+            let frozen_by = match &taken_by {
+                CloseTaker::Desk { subject } => Some(subject.clone()),
+                CloseTaker::Schedule {} => None,
+            };
+            freeze_desk_close(state, &closing.results, frozen_by)
+        })
+        .await?;
+    let frozen_at = frozen_set.iter().map(|record| record.recorded_at);
+    let at = commit_time(frozen_at.chain([at])).map_err(reference_error)?;
+    if closer.is_missed(at.datetime()) {
+        return Err(CloseRefused::Missed);
+    }
+    if utc_date(at)? != close_date {
+        return Err(unavailable().into());
+    }
     let definition = BookCloseDefinition {
         book_id: id,
         close_date,
@@ -354,9 +405,8 @@ async fn close_book(
         book_version: book_record.version,
         currency: currency.to_string(),
         settlement_date: settlement,
-        curve_versions: curve_versions(book, &accepted, &reads)
-            .into_iter()
-            .collect(),
+        market_data_set: frozen_set.as_ref().map(pin_of).transpose()?,
+        curve_versions: curve_versions(book, accepted, &reads).into_iter().collect(),
         snapshot_ids: reads.snapshot_ids.into_iter().collect(),
         positions,
         effective: EffectiveInterval {
@@ -420,7 +470,7 @@ fn book_currency(book: &BookDefinition) -> Result<convex_core::Currency, Respons
 }
 
 /// The UTC date of `at`.
-fn utc_date(at: UtcTimestamp) -> Result<BusinessDate, Response> {
+pub(crate) fn utc_date(at: UtcTimestamp) -> Result<BusinessDate, Response> {
     BusinessDate::try_from(convex_core::Date::from(at.datetime().date_naive()))
         .map_err(|_| unavailable())
 }
@@ -1013,6 +1063,7 @@ pub(crate) async fn close_watched_books(state: &AppState, due: DateTime<Utc>) {
     };
     let date = due.date_naive();
     let mut taken = 0usize;
+    let mut closing = None;
     for id in books {
         let digest = Sha256::digest(id.as_str().as_bytes());
         let hex: String = digest.iter().take(16).map(|b| format!("{b:02x}")).collect();
@@ -1029,7 +1080,8 @@ pub(crate) async fn close_watched_books(state: &AppState, due: DateTime<Utc>) {
                 continue;
             }
         }
-        match close_book(state, Closer::Schedule { due }, id.clone(), idempotency_key).await {
+        let closer = Closer::Schedule { due };
+        match close_book(state, closer, id.clone(), idempotency_key, &mut closing).await {
             Ok(_) => taken += 1,
             Err(CloseRefused::AlreadyClosed) => {}
             Err(CloseRefused::Missed) => {

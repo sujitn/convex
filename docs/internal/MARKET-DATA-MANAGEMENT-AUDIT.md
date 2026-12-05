@@ -1,6 +1,6 @@
 # Market data management: audit and proposal
 
-**Status:** Phases 1 to 3 built. Decisions approved 2 December 2026, five of them amended (§7).
+**Status:** Phases 1 to 4 built. Decisions approved 2 December 2026, five of them amended (§7).
 **Audited at:** `main` 5080665a, 2 December 2026.
 
 This note covers how curves, quotes, desk marks, overrides, approvals and calendars
@@ -670,6 +670,29 @@ Accepted, and refused at build with a typed `Unsupported` until the masters exis
   with its own, and so does a calibrated group's capture. Pricing from built curves (Phase 5)
   needs a result to name its curves alone.
 - The MCP tools (§5.3) are not built.
+
+**What Phase 4 built, where it differs from the proposal.**
+
+- The undated definition kept the kind `market_data_set`, so a date's record is its own kind,
+  `dated_market_data_set`. It has no state field: a date with no record is open, and a record
+  is signed off once it names who signed it.
+- A close freezes the desk's set and then commits. They are two commands: if the close fails,
+  the frozen version stays and nothing pins it.
+- A set selects observations by curve group and one named source. Fallback between sources is
+  Phase 5.
+- The image holds bond levels as the Live results read them, not as the ingress held them, so
+  a level and the price made from it always agree.
+- The image copies the overrides in force. Closes therefore pin no override version, and
+  override retention is unchanged.
+- Curves built from a set are returned and not stored. `CurveStore` holds what Live prices from,
+  and Live reads the latest revision of a curve (finding 6).
+- Sign-off is a change to the record, with no `Proposal`, and `SetWrite` covers both it and the
+  freeze. There is no separate `Approve` action.
+- A close taken after sign-off freezes a new, unsigned version that names the signed one
+  (decided 4 December 2026). Pinning the signed version instead would not explain the close's
+  prices where a level had moved since.
+- Images are never pruned, orphans included.
+- The MCP tools (§5.3) are still not built.
 
 **What this means for Live pricing on calibrated curves.** Today Live prices only from
 stored native recipes.

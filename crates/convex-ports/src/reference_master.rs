@@ -17,7 +17,9 @@ use serde::{Deserialize, Serialize};
 use crate::approval::{ApprovalPolicyDefinition, ApprovalPolicyKey, ProposalDefinition};
 use crate::curve_definition::{CurveDefinition, CurveGroupDefinition};
 use crate::market_data_keys::{MarketDataKey, ObservableDefinition, ObservationKey, SourceBinding};
-use crate::market_data_set::{MarketDataSetDefinition, MarketDataSetId};
+use crate::market_data_set::{
+    DatedMarketDataSet, DatedSetKey, MarketDataSetDefinition, MarketDataSetId,
+};
 use crate::market_override::{MarketOverride, MarketOverrideKey};
 use crate::reference_data::{BondReferenceData, BondType};
 use crate::reference_repository::{ReferenceError, ReferenceRecord, MAX_REFERENCE_VERSIONS};
@@ -791,6 +793,8 @@ pub enum MasterKey {
     CurveGroup(ReferenceDataId),
     /// One market data set's definition.
     MarketDataSet(MarketDataSetId),
+    /// One business date of one market data set.
+    DatedMarketDataSet(DatedSetKey),
     /// One set's override of one target.
     MarketOverride(MarketOverrideKey),
     /// Who proposes and approves one kind and scope of change.
@@ -847,6 +851,8 @@ pub enum MasterKind {
     CurveGroup,
     /// Market data sets.
     MarketDataSet,
+    /// Market data sets frozen for one business date.
+    DatedMarketDataSet,
     /// Market overrides.
     MarketOverride,
     /// Approval policies.
@@ -873,7 +879,7 @@ impl MasterKind {
     /// How a dated read selects among this kind's versions.
     pub fn version_selection(self) -> VersionSelection {
         match self {
-            Self::Identifier => VersionSelection::NewestKnown,
+            Self::Identifier | Self::DatedMarketDataSet => VersionSelection::NewestKnown,
             Self::Book
             | Self::PricingRule
             | Self::BenchmarkSet
@@ -926,6 +932,7 @@ impl MasterKind {
             Self::CurveDefinition => "curve_definition",
             Self::CurveGroup => "curve_group",
             Self::MarketDataSet => "market_data_set",
+            Self::DatedMarketDataSet => "dated_market_data_set",
             Self::MarketOverride => "market_override",
             Self::ApprovalPolicy => "approval_policy",
             Self::Proposal => "proposal",
@@ -971,6 +978,7 @@ impl MasterKey {
             Self::CurveDefinition(_) => MasterKind::CurveDefinition,
             Self::CurveGroup(_) => MasterKind::CurveGroup,
             Self::MarketDataSet(_) => MasterKind::MarketDataSet,
+            Self::DatedMarketDataSet(_) => MasterKind::DatedMarketDataSet,
             Self::MarketOverride(_) => MasterKind::MarketOverride,
             Self::ApprovalPolicy(_) => MasterKind::ApprovalPolicy,
             Self::Proposal(_) => MasterKind::Proposal,
@@ -1009,6 +1017,9 @@ impl MasterKey {
             Self::CurveDefinition(id) => format!("curve_definition/{}", id.as_str()),
             Self::CurveGroup(id) => format!("curve_group/{}", id.as_str()),
             Self::MarketDataSet(id) => format!("market_data_set/{}", id.as_str()),
+            Self::DatedMarketDataSet(key) => {
+                format!("dated_market_data_set/{}", key.storage_text())
+            }
             Self::MarketOverride(key) => format!("market_override/{}", key.storage_text()),
             Self::ApprovalPolicy(key) => format!("approval_policy/{}", key.storage_text()),
             Self::Proposal(target) => format!("proposal/{}", target.storage_key()),
@@ -1069,6 +1080,8 @@ pub enum MasterDefinition {
     CurveGroup(Box<CurveGroupDefinition>),
     /// One market data set's definition.
     MarketDataSet(Box<MarketDataSetDefinition>),
+    /// One business date's frozen values; written only through the set and close routes.
+    DatedMarketDataSet(Box<DatedMarketDataSet>),
     /// A value set in place of an observed one; written only through the override routes.
     MarketOverride(Box<MarketOverride>),
     /// Who proposes and approves one kind and scope of change.
@@ -1113,6 +1126,7 @@ impl MasterDefinition {
             Self::CurveDefinition(_) => MasterKind::CurveDefinition,
             Self::CurveGroup(_) => MasterKind::CurveGroup,
             Self::MarketDataSet(_) => MasterKind::MarketDataSet,
+            Self::DatedMarketDataSet(_) => MasterKind::DatedMarketDataSet,
             Self::MarketOverride(_) => MasterKind::MarketOverride,
             Self::ApprovalPolicy(_) => MasterKind::ApprovalPolicy,
             Self::Proposal(_) => MasterKind::Proposal,
@@ -1143,6 +1157,7 @@ impl MasterDefinition {
             Self::CurveDefinition(v) => MasterKey::CurveDefinition(v.curve_id.clone()),
             Self::CurveGroup(v) => MasterKey::CurveGroup(v.group_id.clone()),
             Self::MarketDataSet(v) => MasterKey::MarketDataSet(v.set_id.clone()),
+            Self::DatedMarketDataSet(v) => MasterKey::DatedMarketDataSet(v.dated_key()),
             Self::MarketOverride(v) => MasterKey::MarketOverride(v.override_key()),
             Self::ApprovalPolicy(v) => MasterKey::ApprovalPolicy(v.governs),
             Self::Proposal(v) => MasterKey::Proposal(Box::new(v.target())),
@@ -1173,6 +1188,7 @@ impl MasterDefinition {
             Self::CurveDefinition(v) => v.effective,
             Self::CurveGroup(v) => v.effective,
             Self::MarketDataSet(v) => v.effective,
+            Self::DatedMarketDataSet(v) => v.effective,
             Self::MarketOverride(v) => v.effective,
             Self::ApprovalPolicy(v) => v.effective,
             Self::Proposal(v) => v.effective,
@@ -1287,6 +1303,10 @@ impl MasterDefinition {
                 &v.provenance
             }
             Self::MarketDataSet(v) => {
+                v.validate()?;
+                &v.provenance
+            }
+            Self::DatedMarketDataSet(v) => {
                 v.validate()?;
                 &v.provenance
             }
@@ -2248,6 +2268,7 @@ pub fn validate_reference_links(
         &mut master_current,
         &mut bond_current,
     )?;
+    crate::market_data_set::validate_set_links(commit, &mut master_current, &mut resource)?;
     crate::futures_reference::validate_futures_links(commit, &mut resource, &mut bond_version)?;
     crate::level_pricing::validate_level_pricing_links(
         commit,
