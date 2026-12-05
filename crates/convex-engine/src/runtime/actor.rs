@@ -1115,7 +1115,7 @@ impl Actor {
                 }
                 command = rx.recv() => match command { Some(command) => self.process_command(command).await?, None => { self.flush_outbox().await?; return Ok(()); } },
                 _ = tokio::time::sleep_until(deadline), if self.data_deadline.is_some() => { self.expire_data().await?; }
-                _ = or_never(curves_due.map(wall_clock_reads)) => { self.build_curves().await?; }
+                _ = or_never(curves_due.map(until_wall_clock)) => { self.build_curves().await?; }
                 bonds = or_never(overrides.as_mut().map(LevelOverrideReader::changed)) => {
                     if let Some(overrides) = &overrides { self.apply_overrides(overrides, bonds).await?; }
                 }
@@ -1330,7 +1330,7 @@ fn instant_at(time: UtcTimestamp) -> tokio::time::Instant {
     tokio::time::Instant::now() + delta
 }
 /// Wait until the wall clock reads `time`: not at all, for a time passed.
-async fn wall_clock_reads(time: UtcTimestamp) {
+async fn until_wall_clock(time: UtcTimestamp) {
     let at = instant_at(time);
     if at > tokio::time::Instant::now() {
         tokio::time::sleep_until(at).await;

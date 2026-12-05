@@ -1,6 +1,7 @@
 //! Curves a Live server builds from the observations of the market data set it reads: a
 //! posted observation moves a bond's spread over the curve, and its result names the curve
-//! version it read; a group that cannot be built leaves the others' bonds priced.
+//! version it read; a group that cannot be built leaves the others' bonds priced; a commit
+//! of a curve's definition builds its group again.
 #[path = "support/live_server.rs"]
 mod live_server;
 #[path = "../../convex-engine/tests/support/runtime_setup.rs"]
@@ -141,5 +142,16 @@ async fn a_posted_observation_moves_the_bond_on_a_new_curve_version() {
         second_spread < first_spread,
         "{second_spread} {first_spread}"
     );
+
+    // A commit of the bond's curve definition alone builds its group again.
+    let mut redefined = group("USD", "USD-FIXTURE", &[(ONE_YEAR, "1"), (TEN_YEAR, "10")])
+        .into_iter()
+        .find(|change| change["definition"]["kind"] == "curve_definition")
+        .unwrap();
+    redefined["expected_version"] = json!(1);
+    redefined["definition"]["definition"]["nodes"][0]["label"] = json!("ONE-YEAR");
+    server.commit("redefined", vec![redefined]).await;
+    let (_, third_version) = priced_after(&server, Some(second_version)).await;
+    assert!(third_version > second_version);
     server.stop().await;
 }
