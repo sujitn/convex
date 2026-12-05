@@ -8,26 +8,32 @@
 #![forbid(unsafe_code)]
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
+use convex_core::contracts::CurveId;
 use convex_core::contracts::{
     DataQuality, ExactDecimal, InstrumentId, ModelId, ReferenceDataId, SourceId, UtcTimestamp,
     Version,
 };
-use convex_ports::curve_definition::CurveGroupDefinition;
+use convex_core::Date;
+use convex_ports::config::UpdateFrequency;
+use convex_ports::curve_definition::{CurveForm, CurveGroupDefinition};
 use convex_ports::market_data_keys::{
     MarketDataKey, ObservableDefinition, ObservationKey, ObservationSide,
 };
-use convex_ports::market_data_rules::{FallbackExhaustion, FallbackPolicy, MAX_MARKET_DATA_RULES};
-use convex_ports::market_data_set::{
-    DatedMarketDataSet, FrozenLevel, MarketDataSetImage, OverrideVersion, ResolvedObservation,
+use convex_ports::market_data_rules::{
+    FallbackExhaustion, FallbackPolicy, RulesInForce, MAX_MARKET_DATA_RULES,
 };
-use convex_ports::market_override::OverrideTarget;
+use convex_ports::market_data_set::{
+    DatedMarketDataSet, FrozenLevel, MarketDataSetDefinition, MarketDataSetId, MarketDataSetImage,
+    OverrideVersion, ResolvedObservation,
+};
+use convex_ports::market_override::{MarketOverrideKey, OverrideTarget};
 use convex_ports::quote_event::{DataState, QuoteSnapshot};
 use convex_ports::reference_master::{
-    ConventionSettings, LegRate, MasterDefinition, MasterKey, MasterKind, ReferenceLookup,
-    ReferencePin,
+    select_master_at, ConventionSettings, LegRate, MasterDefinition, MasterKey, MasterKind,
+    MasterRecord, ReferenceLookup, ReferencePin,
 };
 use convex_ports::reference_repository::{
     ReferenceCommand, ReferenceError, ReferenceRepository, MAX_REFERENCE_PAGE,
@@ -39,13 +45,35 @@ use crate::curve_instances::{
     InstanceStamp, ObservationOrigin, ResolvedObservations,
 };
 
-/// The construction revision recorded with each curve built from a set.
-const SET_CURVES_MODEL: &str = "curve-definitions-v1";
-/// The freshness budget of a curve built from a set: its business day.
-const SET_CURVES_MAX_AGE_MS: i64 = 86_400_000;
+/// The construction revision recorded with each curve built from definitions.
+const DEFINED_CURVES_MODEL: &str = "curve-definitions-v1";
+/// The freshness budget of a curve built from definitions: one day.
+const DEFINED_CURVES_MAX_AGE_MS: i64 = 86_400_000;
+
+/// The stamp of the curves `set_id`'s groups build at `version`, recorded at `recorded_at`
+/// under `label`; none where the set ID is not a source token.
+pub(crate) fn defined_curves_stamp(
+    set_id: &MarketDataSetId,
+    label: String,
+    version: Version,
+    recorded_at: UtcTimestamp,
+) -> Option<InstanceStamp> {
+    Some(InstanceStamp {
+        label,
+        version,
+        recorded_at,
+        source: SourceId::new(set_id.as_str()).ok()?,
+        model_id: ModelId::new(DEFINED_CURVES_MODEL).ok()?,
+        max_age_ms: DEFINED_CURVES_MAX_AGE_MS,
+    })
+}
+
+/// Each resource a group's observables pin, at its pinned version: rates conventions, rate
+/// indices and calendars.
+pub type PinnedReferences = BTreeMap<(MasterKey, Version), MasterDefinition>;
 
 /// One curve group in force at one lookup, with its curves and what they read.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GroupInForce {
     group: CurveGroupDefinition,
     version: Version,
@@ -112,11 +140,57 @@ impl GroupInForce {
             .map(|(key, _)| key)
     }
 
+    /// Whether one of its curves reads `key`.
+    pub fn reads(&self, key: &MarketDataKey) -> bool {
+        self.observables.contains_key(key)
+    }
+
+    /// Its curves.
+    pub fn curve_ids(&self) -> &[CurveId] {
+        &self.group.curves
+    }
+
+    /// When the Live runtime builds it again.
+    pub fn rebuild(&self) -> &UpdateFrequency {
+        &self.group.rebuild
+    }
+
+    /// Whether one of its curves is calibrated, so a build fits it.
+    pub fn is_calibrated(&self) -> bool {
+        self.definitions
+            .iter()
+            .any(|curve| curve.definition.form == CurveForm::Calibrated)
+    }
+
+    /// Build its curves from `observations` at `as_of`, starting on `reference_date`, with
+    /// `overrides` applied. A calibrated group is fitted here, so this can be blocking work.
+    pub fn build(
+        &self,
+        references: &PinnedReferences,
+        observations: &ResolvedObservations,
+        overrides: &BTreeMap<OverrideTarget, OverrideVersion>,
+        reference_date: Date,
+        as_of: UtcTimestamp,
+        stamp: &InstanceStamp,
+    ) -> Result<CurveInstances, CurveInstanceError> {
+        build_curve_instances(InstanceRequest {
+            group: Some((&self.group, self.version)),
+            definitions: &self.definitions,
+            observables: &self.observables,
+            observations,
+            overrides,
+            references,
+            reference_date,
+            as_of,
+            stamp,
+        })
+    }
+
     /// Every convention its observables pin, with the rate indices and calendars each pins.
-    async fn references(
+    pub async fn references(
         &self,
         reference: &dyn ReferenceRepository,
-    ) -> Result<BTreeMap<(MasterKey, Version), MasterDefinition>, ReferenceError> {
+    ) -> Result<PinnedReferences, ReferenceError> {
         let mut read = BTreeMap::new();
         let mut pinned: Vec<(MasterKey, Version)> = self
             .observables
@@ -151,6 +225,152 @@ impl GroupInForce {
         }
         Ok(read)
     }
+}
+
+/// What a set reads its observations through at one instant: each curve group it selects
+/// that is in force, each key's fallback chain, and the rules each value is aged by.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChainSelection {
+    /// The selected curve groups in force.
+    pub groups: BTreeMap<ReferenceDataId, GroupInForce>,
+    /// The selected curve groups not in force.
+    pub groups_not_in_force: BTreeSet<ReferenceDataId>,
+    /// Each observed key's fallback chain.
+    pub chains: BTreeMap<MarketDataKey, FallbackPolicy>,
+    /// The keys two curve groups select through different chains. No chain reads them.
+    pub conflicting: BTreeSet<MarketDataKey>,
+    /// The rules each value is aged by.
+    pub rules: RulesInForce,
+}
+
+impl ChainSelection {
+    /// What `set` selects at `at`.
+    pub async fn read(
+        reference: &dyn ReferenceRepository,
+        set: &MarketDataSetDefinition,
+        at: UtcTimestamp,
+    ) -> Result<Self, ReferenceError> {
+        let lookup = ReferenceLookup {
+            as_of: at,
+            known_at: at,
+        };
+        let mut groups = BTreeMap::new();
+        let mut groups_not_in_force = BTreeSet::new();
+        let mut chains = BTreeMap::new();
+        let mut conflicting = BTreeSet::new();
+        for selector in &set.observations {
+            let group_id = &selector.curve_group_id;
+            let Some(group) = GroupInForce::read(reference, group_id, lookup).await? else {
+                groups_not_in_force.insert(group_id.clone());
+                continue;
+            };
+            for key in group.observed_keys() {
+                let other = chains.insert(key.clone(), selector.fallback.clone());
+                if other.is_some_and(|other| other != selector.fallback) {
+                    conflicting.insert(key.clone());
+                }
+            }
+            groups.insert(group_id.clone(), group);
+        }
+        chains.retain(|key, _| !conflicting.contains(key));
+        Ok(Self {
+            groups,
+            groups_not_in_force,
+            chains,
+            conflicting,
+            rules: rules_in_force(reference, at).await?,
+        })
+    }
+}
+
+/// Every current record of `kind` whose identity starts with `prefix`.
+pub async fn records_under(
+    reference: &dyn ReferenceRepository,
+    kind: MasterKind,
+    prefix: &str,
+) -> Result<Vec<MasterRecord>, ReferenceError> {
+    let mut records = Vec::new();
+    let mut after = prefix.to_owned();
+    loop {
+        let page = reference
+            .list_masters(kind, Some(&after), MAX_REFERENCE_PAGE)
+            .await?;
+        let full = page.len() == MAX_REFERENCE_PAGE;
+        for record in page {
+            let identity = record.definition.key().page_cursor();
+            match identity.filter(|identity| identity.starts_with(prefix)) {
+                Some(identity) => after = identity,
+                None => return Ok(records),
+            }
+            records.push(record);
+        }
+        if !full {
+            return Ok(records);
+        }
+    }
+}
+
+/// Every override in force at `at` whose identity starts with `prefix`.
+pub async fn override_records_in_force(
+    reference: &dyn ReferenceRepository,
+    prefix: &str,
+    at: UtcTimestamp,
+) -> Result<Vec<MasterRecord>, ReferenceError> {
+    let mut records = records_under(reference, MasterKind::MarketOverride, prefix).await?;
+    records.retain(|record| {
+        matches!(&record.definition, MasterDefinition::MarketOverride(held)
+            if !held.effective.has_ended_by(at))
+    });
+    Ok(records)
+}
+
+/// The market data rules in force at `at`.
+pub async fn rules_in_force(
+    reference: &dyn ReferenceRepository,
+    at: UtcTimestamp,
+) -> Result<RulesInForce, ReferenceError> {
+    let lookup = ReferenceLookup {
+        as_of: at,
+        known_at: at,
+    };
+    let mut rules = Vec::new();
+    for record in records_under(reference, MasterKind::MarketDataRule, "").await? {
+        // Where the newest version is not yet known or started, an earlier one may be in force.
+        let record = if record.is_selectable_at(lookup) {
+            select_master_at([record], lookup)?
+        } else {
+            reference
+                .get_master_at(&record.definition.key(), lookup)
+                .await?
+        };
+        if let Some(MasterDefinition::MarketDataRule(rule)) = record.map(|record| record.definition)
+        {
+            rules.push(*rule);
+        }
+    }
+    Ok(rules.into_iter().collect())
+}
+
+/// Every override of `set_id` that has not ended by `at`, in target order.
+pub async fn overrides_in_force(
+    reference: &dyn ReferenceRepository,
+    set_id: &MarketDataSetId,
+    at: UtcTimestamp,
+) -> Result<Vec<OverrideVersion>, ReferenceError> {
+    let prefix = MarketOverrideKey::set_prefix(set_id);
+    let records = override_records_in_force(reference, &prefix, at).await?;
+    let mut overrides: Vec<OverrideVersion> = records
+        .into_iter()
+        .filter_map(|record| match record.definition {
+            MasterDefinition::MarketOverride(definition) => Some(OverrideVersion {
+                version: record.version,
+                definition: *definition,
+            }),
+            _ => None,
+        })
+        .collect();
+    overrides.sort_by(|a, b| a.definition.target.cmp(&b.definition.target));
+    Ok(overrides)
 }
 
 /// Each bond's level as its Live result read it, whatever came of the valuation. A bond whose
@@ -252,11 +472,14 @@ pub(crate) async fn admit_market_data_rules(
         let Some(last) = page.last().filter(|_| page.len() == MAX_REFERENCE_PAGE) else {
             return Ok(());
         };
-        let key = last.definition.key().storage_key();
-        let cursor = key.split_once('/').map(|(_, id)| id.to_owned());
-        after = Some(cursor.ok_or(ReferenceError::Unsupported(
-            "a record without a page cursor",
-        ))?);
+        after = Some(
+            last.definition
+                .key()
+                .page_cursor()
+                .ok_or(ReferenceError::Unsupported(
+                    "a record without a page cursor",
+                ))?,
+        );
     }
 }
 
@@ -328,7 +551,7 @@ pub enum SetCurvesError {
 #[derive(Debug)]
 pub struct SetCurves {
     group: GroupInForce,
-    references: BTreeMap<(MasterKey, Version), MasterDefinition>,
+    references: PinnedReferences,
     observations: ResolvedObservations,
     overrides: BTreeMap<OverrideTarget, OverrideVersion>,
     as_of: UtcTimestamp,
@@ -359,14 +582,9 @@ impl SetCurves {
             .map(|held| (held.definition.target.clone(), held))
             .collect();
         let business_date = String::from(set.business_date);
-        let stamp = InstanceStamp {
-            label: format!("{}/{business_date}/{}", set.set_id, version.get()),
-            version,
-            recorded_at: set.frozen_at,
-            source: SourceId::new(set.set_id.as_str()).map_err(|_| ReferenceError::Unavailable)?,
-            model_id: ModelId::new(SET_CURVES_MODEL).map_err(|_| ReferenceError::Unavailable)?,
-            max_age_ms: SET_CURVES_MAX_AGE_MS,
-        };
+        let label = format!("{}/{business_date}/{}", set.set_id, version.get());
+        let stamp = defined_curves_stamp(&set.set_id, label, version, set.frozen_at)
+            .ok_or(ReferenceError::Unavailable)?;
         Ok(Self {
             group,
             references,
@@ -384,19 +602,17 @@ impl SetCurves {
         })
     }
 
-    /// Build the curves. A calibrated group is fitted here, so this is blocking work.
+    /// Build the curves, starting on the date they are read at. A calibrated group is
+    /// fitted here, so this is blocking work.
     pub fn build(&self) -> Result<CurveInstances, SetCurvesError> {
-        Ok(build_curve_instances(InstanceRequest {
-            group: Some((&self.group.group, self.group.version)),
-            definitions: &self.group.definitions,
-            observables: &self.group.observables,
-            observations: &self.observations,
-            overrides: &self.overrides,
-            references: &self.references,
-            reference_date: convex_core::Date::from(self.as_of.datetime().date_naive()),
-            as_of: self.as_of,
-            stamp: &self.stamp,
-        })?)
+        Ok(self.group.build(
+            &self.references,
+            &self.observations,
+            &self.overrides,
+            Date::from(self.as_of.datetime().date_naive()),
+            self.as_of,
+            &self.stamp,
+        )?)
     }
 }
 

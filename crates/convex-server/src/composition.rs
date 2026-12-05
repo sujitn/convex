@@ -80,9 +80,12 @@ pub async fn compose(config: ServerConfig) -> Result<Composition, StartupError> 
         core_build_id()?,
     ));
 
+    // Posted observations, which a Live runtime builds its set's curves from.
+    let observations = Arc::new(crate::observations::ObservationBoard::default());
     let builder = PricingEngineBuilder::new()
         .with_config(EngineConfig::default())
-        .with_storage(storage.clone());
+        .with_storage(storage.clone())
+        .with_observation_source(observations.clone());
     // Desk levels and overrides are read by a Live runtime, so they need one.
     let live = plan
         .as_ref()
@@ -114,6 +117,7 @@ pub async fn compose(config: ServerConfig) -> Result<Composition, StartupError> 
     let engine = Arc::new(builder.build()?);
 
     let mut server = Server::with_access_control(config, engine.clone(), access)
+        .with_observation_board(observations)
         .with_core_workflow(core)
         .with_audit_records(storage.audit.clone());
     if let Some(ingress) = ingress {

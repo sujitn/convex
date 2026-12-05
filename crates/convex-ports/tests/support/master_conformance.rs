@@ -2020,6 +2020,7 @@ fn group(id: &str, curves: &[&str]) -> MasterChange {
         definition: MasterDefinition::CurveGroup(Box::new(CurveGroupDefinition {
             group_id: ReferenceDataId::new(id).unwrap(),
             curves: curves.iter().map(|id| CurveId::new(*id).unwrap()).collect(),
+            rebuild: Default::default(),
             effective: EffectiveInterval {
                 from: time("2026-01-01T00:00:00Z"),
                 until: None,

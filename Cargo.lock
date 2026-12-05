@@ -664,7 +664,6 @@ dependencies = [
  "convex-ports",
  "convex-rates",
  "criterion 0.5.1",
- "cron",
  "dashmap",
  "metrics",
  "parking_lot 0.13.0",
@@ -798,6 +797,7 @@ version = "0.14.0"
 dependencies = [
  "async-trait",
  "convex-core",
+ "cron",
  "rust_decimal",
  "serde",
  "serde_json",
@@ -1010,6 +1010,7 @@ dependencies = [
  "chrono",
  "once_cell",
  "phf",
+ "serde",
  "winnow",
 ]
 

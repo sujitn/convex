@@ -16,6 +16,7 @@ pub struct PricingEngineBuilder {
     configurations: Option<Arc<crate::configuration::ConfigurationUseCases>>,
     demo: bool,
     override_set: Option<convex_ports::market_data_set::MarketDataSetId>,
+    observations: Option<Arc<dyn convex_ports::market_data_rules::ObservationSource>>,
 }
 
 impl PricingEngineBuilder {
@@ -28,6 +29,7 @@ impl PricingEngineBuilder {
             configurations: None,
             demo: false,
             override_set: None,
+            observations: None,
         }
     }
 
@@ -49,6 +51,16 @@ impl PricingEngineBuilder {
         set_id: convex_ports::market_data_set::MarketDataSetId,
     ) -> Self {
         self.override_set = Some(set_id);
+        self
+    }
+
+    /// Build the Live runtime's curves from these observations, through the fallback chains
+    /// of the market data set it reads.
+    pub fn with_observation_source(
+        mut self,
+        observations: Arc<dyn convex_ports::market_data_rules::ObservationSource>,
+    ) -> Self {
+        self.observations = Some(observations);
         self
     }
 
@@ -102,6 +114,7 @@ impl PricingEngineBuilder {
         engine.configurations = self.configurations;
         engine.request = request;
         engine.override_set = self.override_set;
+        engine.observations = self.observations;
         engine.runtime = crate::runtime::RuntimeController::new(
             self.runtime,
             self.demo,

@@ -283,6 +283,7 @@ fn a_group_names_one_to_sixty_four_curves_once() {
         curves: (0..count)
             .map(|n| CurveId::new(format!("C{n}")).unwrap())
             .collect(),
+        rebuild: Default::default(),
         effective: EffectiveInterval {
             from: time("2026-01-01T00:00:00Z"),
             until: None,
@@ -299,6 +300,65 @@ fn a_group_names_one_to_sixty_four_curves_once() {
     let mut twice = group(2);
     twice.curves[1] = twice.curves[0].clone();
     assert!(twice.validate().is_err());
+}
+
+/// A group's rebuild is read typed: an interval in milliseconds, a time of day in seconds
+/// and a parsed cron schedule. An unknown field, an unparsable schedule or an interval out of
+/// bounds is refused, and a group stored without one rebuilds on each change.
+#[test]
+fn a_group_rebuilds_on_a_typed_trigger() {
+    use convex_ports::config::UpdateFrequency;
+    let group = |rebuild: Option<serde_json::Value>| {
+        let mut group = json!({
+            "group_id": "USD", "curves": ["D.OIS"],
+            "effective": {"from": "2026-01-01T00:00:00Z", "until": null},
+            "provenance": {"source": "desk", "evidence_reference": "groups"},
+        });
+        if let Some(rebuild) = rebuild {
+            group["rebuild"] = rebuild;
+        }
+        serde_json::from_value::<CurveGroupDefinition>(group)
+    };
+    assert_eq!(group(None).unwrap().rebuild, UpdateFrequency::Immediate {});
+    let throttled = group(Some(json!({"kind": "throttled", "interval_ms": 500}))).unwrap();
+    assert_eq!(
+        throttled.rebuild,
+        UpdateFrequency::Throttled { interval_ms: 500 }
+    );
+    let scheduled = group(Some(json!({"kind": "scheduled", "cron": "0 */5 * * * *"}))).unwrap();
+    let UpdateFrequency::Scheduled { cron } = &scheduled.rebuild else {
+        panic!("{:?}", scheduled.rebuild);
+    };
+    assert_eq!(cron.source(), "0 */5 * * * *");
+    // The schedule is written as it was read.
+    assert_eq!(
+        serde_json::to_value(&scheduled.rebuild).unwrap(),
+        json!({"kind": "scheduled", "cron": "0 */5 * * * *"})
+    );
+    for refused in [
+        json!({"kind": "immediate", "interval_ms": 500}),
+        json!({"kind": "throttled", "interval_ms": 500, "jitter_ms": 10}),
+        json!({"kind": "scheduled", "cron": "every five minutes"}),
+        json!({"kind": "end_of_day", "time": "16:00:00"}),
+    ] {
+        assert!(group(Some(refused.clone())).is_err(), "{refused}");
+    }
+    for (rebuild, reason) in [
+        (
+            json!({"kind": "interval", "interval_ms": 0}),
+            "an update interval is 1 to 86,400,000 milliseconds",
+        ),
+        (
+            json!({"kind": "end_of_day", "utc_seconds": 86_400}),
+            "an end-of-day update is at a time of day",
+        ),
+    ] {
+        let group = group(Some(rebuild)).unwrap();
+        assert_eq!(
+            group.validate().unwrap_err(),
+            ReferenceError::InvalidInput(reason)
+        );
+    }
 }
 
 /// Every instrument kind a calibrated curve reads takes a node at its end date; a curve

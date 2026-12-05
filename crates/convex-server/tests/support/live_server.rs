@@ -161,6 +161,58 @@ impl Running {
         (status, response.json().await.unwrap_or(Value::Null))
     }
 
+    /// Commit `changes` in one reference transaction under the idempotency `key`.
+    pub async fn commit(&self, key: &str, changes: Vec<Value>) {
+        let transaction = json!({"idempotency_key": key, "changes": [], "master_changes": changes});
+        let path = "/api/v1/reference/transactions";
+        let (status, body) = self
+            .send_with(reqwest::Method::POST, path, key, None, Some(&transaction))
+            .await;
+        assert_eq!(status, reqwest::StatusCode::OK, "{body}");
+    }
+
+    /// Post `source`'s image of each key at its decimal rate, observed `age_ms` ago, as
+    /// `sequence`.
+    pub async fn observe(&self, source: &str, sequence: u64, age_ms: i64, rates: &[(&str, &str)]) {
+        let source_time_ms = chrono::Utc::now().timestamp_millis() - age_ms;
+        let events: Vec<Value> = rates
+            .iter()
+            .map(|(key, rate)| {
+                json!({
+                    "schema_version": 2,
+                    "key": {"market_data_key": key, "source": source},
+                    "binding_version": 1, "session": format!("{source}/A"), "sequence": sequence,
+                    "source_time_ms": source_time_ms,
+                    "receive_time_ms": 0, "quality": "live", "entitled": true,
+                    "entitlement_tags": [], "evidence_reference": null,
+                    "event": {"kind": "image", "fields": [{"field": "mid", "update":
+                        {"action": "set", "value": {"value": rate, "unit": "decimal_rate"}}}]},
+                })
+            })
+            .collect();
+        let body = json!({ "events": events });
+        let path = "/api/v1/market/observations";
+        let (status, body) = self.send(reqwest::Method::POST, path, Some(&body)).await;
+        assert_eq!(status, reqwest::StatusCode::ACCEPTED, "{body}");
+    }
+
+    /// The first of the Live results `pick` takes, waiting up to ten seconds for one.
+    pub async fn wait_for_result<T>(&self, pick: impl Fn(&Value) -> Option<T>) -> T {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let (_, page) = self
+                    .send(reqwest::Method::GET, "/api/v1/runtime/results", None)
+                    .await;
+                if let Some(picked) = page["results"].as_array().unwrap().iter().find_map(&pick) {
+                    return picked;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .unwrap()
+    }
+
     /// `/metrics` as text.
     pub async fn metrics(&self) -> String {
         self.client
@@ -227,6 +279,14 @@ impl Running {
 }
 
 /// An image for the plan's quote key; the server replaces the supplied receipt time.
+/// A change to the reference master `kind`, to `definition`, in force from 2025, over
+/// `expected_version` (none for a new record).
+pub fn master_change(expected_version: Option<u64>, kind: &str, mut definition: Value) -> Value {
+    definition["effective"] = json!({"from": "2025-01-01T00:00:00Z", "until": null});
+    definition["provenance"] = json!({"source": "fixture", "evidence_reference": "live-server"});
+    json!({"expected_version": expected_version, "definition": {"kind": kind, "definition": definition}})
+}
+
 pub fn image(sequence: u64, price: &str) -> QuoteEvent {
     fixture::event(sequence, chrono::Utc::now().timestamp_millis(), 0, price)
 }
@@ -499,6 +559,43 @@ pub async fn level_live_setup_from(
     let (dir, database, mut live) = live_config(s, &plan);
     live.override_set = level_source.map(|_| OVERRIDE_SET.into());
     (dir, database, live, LevelKeys { bonds, treasuries })
+}
+
+/// [`live_setup`] whose plan pins no curve, so its runtime reads each curve the groups of
+/// [`OVERRIDE_SET`] define as built from the observations posted, and any other as stored.
+/// The set is committed, selecting nothing, and named in the configuration. The runtime
+/// also computes the Z-spread, which reads the discount curve.
+pub async fn built_curve_live_setup() -> (tempfile::TempDir, ServerConfig) {
+    use convex_core::contracts::{MeasureId, RequestId};
+    use convex_engine::ports::reference_repository::ReferenceCommand;
+    let s = setup().await;
+    let mut plan = live_plan(&s);
+    plan.assembly.curves.clear();
+    plan.measures.push(MeasureId::new("z_spread_mid").unwrap());
+    let set = serde_json::from_value(json!({
+        "expected_version": null,
+        "definition": {"kind": "market_data_set", "definition": {
+            "set_id": OVERRIDE_SET, "purpose": "live", "cutoff_utc_seconds": 0,
+            "effective": {"from": "2025-01-01T00:00:00Z", "until": null},
+            "provenance": {"source": "desk", "evidence_reference": "built-curve-setup"},
+        }},
+    }))
+    .unwrap();
+    s.storage
+        .bonds
+        .commit(
+            &ReferenceCommand {
+                idempotency_key: RequestId::new("built-curve-set").unwrap(),
+                changes: vec![],
+                master_changes: vec![set],
+            },
+            fixture::time("2025-06-01T00:00:00Z"),
+        )
+        .await
+        .unwrap();
+    let (dir, _, mut live) = live_config(s, &plan);
+    live.override_set = Some(OVERRIDE_SET.into());
+    (dir, live)
 }
 
 /// Stage and activate, in the database at `database` before the server opens it, the

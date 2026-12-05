@@ -649,13 +649,11 @@ fn unavailable_invalid_and_unversioned_outputs_never_become_numeric_success() {
     assert_eq!(
         graph
             .activate(vec![NodeSpec::input(a.clone()).with_config(NodeConfig {
-                frequency: UpdateFrequency::Throttled {
-                    interval: Duration::ZERO
-                },
+                frequency: UpdateFrequency::Throttled { interval_ms: 0 },
                 ..NodeConfig::default()
             })])
             .unwrap_err(),
-        GraphError::InvalidNode("invalid update interval")
+        GraphError::InvalidNode("an update interval is 1 to 86,400,000 milliseconds")
     );
     assert!(CalculationGraph::with_limits(GraphLimits {
         max_nodes: 100_001,
@@ -672,7 +670,7 @@ fn on_demand_work_requires_a_trigger_and_does_not_clear_current_value() {
     graph
         .activate(vec![NodeSpec::calculation(a.clone(), vec![]).with_config(
             NodeConfig {
-                frequency: UpdateFrequency::OnDemand,
+                frequency: UpdateFrequency::OnDemand {},
                 ..NodeConfig::default()
             },
         )])

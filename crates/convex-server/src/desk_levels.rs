@@ -39,8 +39,9 @@ use crate::handlers::AppState;
 use crate::limits::current;
 use crate::market::{ingress_error, rejected, QuoteIngress, RowError, MAX_BATCH};
 use crate::market_data_sets::market_data_set;
-use crate::market_overrides::{in_force, new_override};
+use crate::market_overrides::new_override;
 use crate::reference::{now, reference_error};
+use convex_engine::market_data_sets::override_records_in_force;
 
 /// Why a plan cannot take the desk's levels.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -356,7 +357,7 @@ pub(crate) async fn get_levels(
     let repo: &dyn ReferenceRepository = state.engine.reference_repository().as_ref();
     let held = match now() {
         Ok(at) => {
-            in_force(
+            override_records_in_force(
                 repo,
                 &MarketOverrideKey::bond_level_prefix(&desk.set_id),
                 at,

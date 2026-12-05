@@ -450,6 +450,13 @@ the changes that matter when you upgrade.
 
 ### convex-server
 
+- **A Live runtime builds its curves from observations.** Where its plan pins no curve, it
+  builds each curve group its `override_set` selects from the observations posted to
+  `POST /api/v1/market/observations`, again on the group's `rebuild` trigger, and prices on
+  them. Each result names the version of each curve it read. A group that cannot be built
+  fails only the bonds on its curves. `convex-feed-sim` observes the curves' nodes, and the
+  desk demo prices Live on a discount curve built from them. See
+  [Live curves](docs/CURVE-DEFINITIONS.md#live-curves).
 - **Market data rules and source fallback.** A `market_data_rule` says how old an observable's
   values may be, for one source, every source or every observable, before they are stale. A
   market data set reads each observable through a fallback chain of up to 8 sources, and
@@ -923,6 +930,13 @@ the changes that matter when you upgrade.
 
 ### convex-engine
 
+- **`PricingEngineBuilder::with_observation_source`** gives a Live runtime the observations
+  it builds its set's curves from. `market_data_sets` gains `ChainSelection`,
+  `rules_in_force`, `overrides_in_force`, `override_records_in_force` and `records_under`,
+  which the server used privately.
+- **Breaking:** a result names each curve it read by its version alone. The curve's own
+  inputs, such as its definition, group and calendars, stay on its record.
+- **Breaking:** `GroupInForce::build` takes the reference date its curves start on.
 - **`market_data_sets`** freezes a set's values and builds a curve group from them.
 - **Breaking:** `ResolvedObservation` and `OverrideVersion` move from `curve_instances` to
   `convex_ports::market_data_set`. A curve built from a set names it in its inputs as
@@ -1204,6 +1218,16 @@ the changes that matter when you upgrade.
 
 ### convex-ports
 
+- **Breaking:** `UpdateFrequency` is tagged by `kind` and refuses unknown fields:
+  `throttled` and `interval` take `interval_ms` (1 to 86,400,000), `end_of_day` takes
+  `utc_seconds`, and `scheduled` a parsed `cron` schedule of at most 256 characters, where
+  each took a duration or a string. `immediate` and `on_demand` are written `{}` in Rust.
+  `NodeConfig`'s unused presets are removed.
+- **A curve group's `rebuild`** says when a Live runtime builds it again; it defaults to
+  `immediate`.
+- **`ObservationSource`** is the port a Live runtime reads observations through: each
+  chain's values under the rules in force, and a notice of each change.
+- **`MasterKey::page_cursor`** is the identity `list_masters` pages after.
 - **A market data set frozen for a business date** is a master kind, `dated_market_data_set`.
   Its values are one `MarketDataSetImage` in a `MarketDataSetStore`.
 - **Breaking:** `StorageAdapter` gains `market_data_sets`, `MarketDataSetDefinition` gains
