@@ -323,10 +323,12 @@ A group is built:
 - when the runtime starts;
 - on its `rebuild` trigger;
 - at each midnight UTC;
-- when an `immediate` or `throttled` group's value goes stale under its rule;
+- when an `immediate` or `throttled` group's value changes, or goes stale under its rule:
+  the millisecond after its oldest field outlives the rule's limit. A heartbeat in
+  sequence changes no value;
 - when what it is built from changes: the set, one of its groups, their definitions or
-  observables, a rule, or one of the set's overrides, committed or coming into or out of
-  force.
+  observables, a rule for an observable or source its chains read, or one of the set's
+  overrides, committed or coming into or out of force.
 
 An `on_demand` group is built only when the runtime starts, at midnight UTC and when what
 it is built from changes. There is no route that asks for a build.
@@ -342,9 +344,11 @@ it.
 
 A group that cannot be built has no curves until it builds again: a node without a value,
 for example. Only the bonds priced on its curves fail. A curve two selected groups define
-has none either. Until a group is first built, its curves are read from the store. A
-stored curve built on a curve a group builds would hold that curve twice, so then no
-stored curve is read.
+has none either, nor does a group the set still selects once it leaves force. Until a
+group is first built, its curves are read from the store. A curve is read only where every
+curve it is built on is read from the same place, so a snapshot never holds one curve
+twice: a stored curve built on a curve a group builds is not read, and neither is a built
+curve built on one that two groups define.
 
 A projection curve built Live cannot value a floating rate note while a fixing observed
 before the curve starts is still unpublished: Friday's SOFR over a weekend, or yesterday's

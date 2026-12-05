@@ -126,6 +126,11 @@ impl RulesInForce {
             .find_map(|selector| self.max_ages_ms.get(selector).copied())
             .unwrap_or(MAX_RULE_AGE_MS)
     }
+
+    /// Keep only the rules whose selector `keep` accepts.
+    pub fn retain(&mut self, mut keep: impl FnMut(&RuleSelector) -> bool) {
+        self.max_ages_ms.retain(|selector, _| keep(selector));
+    }
 }
 
 /// The sources a set reads an observable from, in order of preference.
@@ -201,6 +206,9 @@ pub struct ChainValues {
     pub observations: BTreeMap<MarketDataKey, ResolvedObservation>,
     /// The keys whose chain gave none.
     pub missing: BTreeSet<MarketDataKey>,
+    /// The first instant each value read goes stale under its rule: when any one of its
+    /// fields is older than the rule allows. A value read stale has its own past instant.
+    pub stale_at: BTreeMap<MarketDataKey, UtcTimestamp>,
 }
 
 /// The observables whose held values changed, in one admitted batch.

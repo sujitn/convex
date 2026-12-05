@@ -17,9 +17,9 @@ use chrono::{DateTime, Days, NaiveTime, TimeDelta, Utc};
 use convex_core::contracts::{CurveId, ReferenceDataId, UtcTimestamp, Version};
 use convex_core::Date;
 use convex_ports::config::UpdateFrequency;
-use convex_ports::market_data_keys::{MarketDataKey, ObservationKey};
-use convex_ports::market_data_rules::{ObservationNotice, ObservationSource, RulesInForce};
-use convex_ports::market_data_set::{MarketDataSetId, OverrideVersion, ResolvedObservation};
+use convex_ports::market_data_keys::MarketDataKey;
+use convex_ports::market_data_rules::{ObservationNotice, ObservationSource};
+use convex_ports::market_data_set::{MarketDataSetId, OverrideVersion};
 use convex_ports::market_override::OverrideTarget;
 use convex_ports::reference_master::{MasterDefinition, MasterKey, ReferenceLookup};
 use convex_ports::reference_repository::{ReferenceError, ReferenceRepository};
@@ -274,7 +274,7 @@ impl LiveCurves {
             MasterKey::Observable(key) => {
                 is_group_out || chains.groups.values().any(|group| group.reads(key))
             }
-            MasterKey::MarketDataRule(_) => true,
+            MasterKey::MarketDataRule(selector) => chains.ages_by(selector),
             _ => false,
         }
     }
@@ -324,16 +324,20 @@ impl LiveCurves {
             origin: ObservationOrigin::LiveSnapshot,
             values: read.observations,
         };
+        let mut is_built = false;
         for (group_id, group) in self.groups.iter_mut() {
             if !group.is_due(now) {
                 continue;
             }
+            // A group not in force waits for the set or its records to change.
             let (Some(in_force), Some(references)) = (
                 selection.chains.groups.get(group_id),
                 selection.references.get(group_id),
             ) else {
+                group.due = None;
                 continue;
             };
+            is_built = true;
             let curves = if in_force.is_calibrated() {
                 Err("a calibrated group is not built in Live yet".to_owned())
             } else {
@@ -354,19 +358,14 @@ impl LiveCurves {
                     tracing::warn!("Live curve group {group_id} was not built: {reason}");
                 })
                 .ok();
-            let stale_at = stale_at(
-                &group.keys,
-                &values.values,
-                read_at,
-                &selection.chains.rules,
-            );
+            let stale_at = stale_at(&group.keys, &read.stale_at, read_at);
             group.due = group.next_build(read_at, stale_at);
             group.built = Some(Built {
                 at: read_at,
                 curves,
             });
         }
-        Ok(Some(read_at))
+        Ok(is_built.then_some(read_at))
     }
 
     /// Read the selection at `now`. Where it changed, every group is built again.
@@ -406,6 +405,19 @@ impl LiveCurves {
             };
             groups.insert(group_id.clone(), group);
         }
+        // A group the set still selects that leaves force cannot be built: its curves have
+        // none until it is in force and built again.
+        for group_id in selection.iter().flat_map(|s| &s.chains.groups_not_in_force) {
+            if let Some(mut group) = self.groups.remove(group_id) {
+                tracing::warn!("Live curve group {group_id} is not in force");
+                group.built = Some(Built {
+                    at: now,
+                    curves: None,
+                });
+                group.due = None;
+                groups.insert(group_id.clone(), group);
+            }
+        }
         self.groups = groups;
         self.selection = selection;
     }
@@ -429,9 +441,9 @@ impl LiveCurves {
     }
 
     /// The curve records a tick reads for `required` at `known_at`: each built curve with
-    /// the curves it depends on, and from the store each curve no group has built. Where a
-    /// stored curve depends on one a group builds, or cannot build, no stored curve is read,
-    /// so a snapshot never holds one curve twice.
+    /// the curves it depends on, and from the store each curve no group builds, with the
+    /// curves it depends on. A curve is read only where each curve it depends on is read
+    /// from the same place, so a snapshot never holds one curve twice.
     pub(super) async fn read(
         &self,
         required: &[CurveId],
@@ -440,28 +452,18 @@ impl LiveCurves {
         let mut records: Vec<SnapshotCurveRecipe> = Vec::new();
         let mut stored = Vec::new();
         for id in required {
-            let built = match self.source(id) {
-                CurveSource::Stored => {
-                    stored.push(id.clone());
-                    continue;
+            match self.source(id) {
+                CurveSource::Stored => stored.push(id.clone()),
+                CurveSource::Missing => {}
+                CurveSource::Built(_) => {
+                    let built = with_dependencies(id, |id| match self.source(id) {
+                        CurveSource::Built(curves) => {
+                            curves.iter().find(|record| record.curve_id == *id)
+                        }
+                        CurveSource::Stored | CurveSource::Missing => None,
+                    });
+                    add(&mut records, built);
                 }
-                CurveSource::Missing => continue,
-                CurveSource::Built(built) => built,
-            };
-            let mut pending = vec![id.clone()];
-            while let Some(next) = pending.pop() {
-                if records.iter().any(|record| record.curve_id == next) {
-                    continue;
-                }
-                let Some(record) = built.iter().find(|record| record.curve_id == next) else {
-                    continue;
-                };
-                pending.extend(
-                    crate::curve_resolution::dependencies(record)
-                        .into_iter()
-                        .filter_map(|(dependency, _)| CurveId::new(dependency.as_str()).ok()),
-                );
-                records.push(record.clone());
             }
         }
         if stored.is_empty() {
@@ -470,13 +472,46 @@ impl LiveCurves {
         let read =
             crate::curve_resolution::live_curve_records(self.store.as_ref(), &stored, known_at)
                 .await?;
-        if read
-            .iter()
-            .all(|record| matches!(self.source(&record.curve_id), CurveSource::Stored))
-        {
-            records.extend(read);
+        for id in &stored {
+            let held = with_dependencies(id, |id| match self.source(id) {
+                CurveSource::Stored => read.iter().find(|record| record.curve_id == *id),
+                CurveSource::Built(_) | CurveSource::Missing => None,
+            });
+            add(&mut records, held);
         }
         Ok(records)
+    }
+}
+
+/// `root`'s record and those of every curve it depends on, each found by `find`; none where
+/// one is not found.
+fn with_dependencies<'a>(
+    root: &CurveId,
+    find: impl Fn(&CurveId) -> Option<&'a SnapshotCurveRecipe>,
+) -> Option<Vec<&'a SnapshotCurveRecipe>> {
+    let mut found: Vec<&SnapshotCurveRecipe> = Vec::new();
+    let mut pending = vec![root.clone()];
+    while let Some(next) = pending.pop() {
+        if found.iter().any(|record| record.curve_id == next) {
+            continue;
+        }
+        let record = find(&next)?;
+        pending.extend(
+            crate::curve_resolution::dependencies(record)
+                .into_iter()
+                .filter_map(|(dependency, _)| CurveId::new(dependency.as_str()).ok()),
+        );
+        found.push(record);
+    }
+    Some(found)
+}
+
+/// Add each of `found` to `records` that it does not hold yet.
+fn add(records: &mut Vec<SnapshotCurveRecipe>, found: Option<Vec<&SnapshotCurveRecipe>>) {
+    for record in found.into_iter().flatten() {
+        if !records.iter().any(|held| held.curve_id == record.curve_id) {
+            records.push(record.clone());
+        }
     }
 }
 
@@ -490,25 +525,16 @@ enum CurveSource<'a> {
     Missing,
 }
 
-/// The first instant after `read_at` that one of `keys`' values in `observations` goes
-/// stale under its rule. A value read stale already asks for nothing more.
+/// The first instant after `read_at` that one of `keys`' values goes stale, by `stale_at`.
+/// A value read stale already asks for nothing more.
 fn stale_at(
     keys: &BTreeSet<MarketDataKey>,
-    observations: &BTreeMap<MarketDataKey, ResolvedObservation>,
+    stale_at: &BTreeMap<MarketDataKey, UtcTimestamp>,
     read_at: UtcTimestamp,
-    rules: &RulesInForce,
 ) -> Option<UtcTimestamp> {
     keys.iter()
-        .filter_map(|key| {
-            let value = observations.get(key)?;
-            let held = ObservationKey {
-                market_data_key: key.clone(),
-                source: value.source.clone(),
-            };
-            let max_age = TimeDelta::milliseconds(rules.max_age_ms(&held));
-            Some(after(value.source_time, max_age))
-        })
-        .filter(|stale_at| *stale_at > read_at)
+        .filter_map(|key| stale_at.get(key).copied())
+        .filter(|at| *at > read_at)
         .min()
 }
 
@@ -619,7 +645,7 @@ fn next_time_of_day(time: UtcTimestamp, utc_seconds: u32) -> Option<UtcTimestamp
 mod tests {
     use super::*;
     use convex_core::contracts::{DataQuality, ModelId, SourceId};
-    use convex_ports::market_data_rules::ChainValues;
+    use convex_ports::market_data_rules::{ChainValues, RulesInForce};
 
     fn time(text: &str) -> UtcTimestamp {
         UtcTimestamp::parse(text).unwrap()
@@ -835,8 +861,8 @@ mod tests {
         let read = live.read(&ids(&["P.SOFR"]), known_at).await.unwrap();
         assert_eq!(ids_of(&read), ["P.SOFR", "D.OIS"]);
 
-        // A stored curve built on a built one would hold that curve twice, so no stored
-        // curve is read.
+        // A stored curve built on a built one would hold that curve twice, so it is not
+        // read; a stored curve built on none is.
         store
             .save_recipe(&record("D.VIEW", 1, &["D.OIS"]))
             .await
@@ -845,6 +871,16 @@ mod tests {
             .read(&ids(&["D.OIS", "D.VIEW", "D.GOV"]), known_at)
             .await
             .unwrap();
-        assert_eq!(ids_of(&read), ["D.OIS"]);
+        assert_eq!(ids_of(&read), ["D.OIS", "D.GOV"]);
+
+        // A built curve built on one that two groups define is not read either.
+        let twice = group(UpdateFrequency::Immediate {}, &["D.OIS"]);
+        live.groups
+            .insert(ReferenceDataId::new("TWICE").unwrap(), twice);
+        let read = live
+            .read(&ids(&["P.SOFR", "D.GOV"]), known_at)
+            .await
+            .unwrap();
+        assert_eq!(ids_of(&read), ["D.GOV"]);
     }
 }

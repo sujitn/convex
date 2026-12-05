@@ -1113,9 +1113,10 @@ impl Actor {
                         return Ok(());
                     }
                 }
+                // A due build runs before the next command or quote values on the old curves.
+                _ = or_never(curves_due.map(until_wall_clock)) => { self.build_curves().await?; }
                 command = rx.recv() => match command { Some(command) => self.process_command(command).await?, None => { self.flush_outbox().await?; return Ok(()); } },
                 _ = tokio::time::sleep_until(deadline), if self.data_deadline.is_some() => { self.expire_data().await?; }
-                _ = or_never(curves_due.map(until_wall_clock)) => { self.build_curves().await?; }
                 bonds = or_never(overrides.as_mut().map(LevelOverrideReader::changed)) => {
                     if let Some(overrides) = &overrides { self.apply_overrides(overrides, bonds).await?; }
                 }

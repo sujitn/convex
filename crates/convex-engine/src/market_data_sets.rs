@@ -23,7 +23,7 @@ use convex_ports::market_data_keys::{
     MarketDataKey, ObservableDefinition, ObservationKey, ObservationSide,
 };
 use convex_ports::market_data_rules::{
-    FallbackExhaustion, FallbackPolicy, RulesInForce, MAX_MARKET_DATA_RULES,
+    FallbackExhaustion, FallbackPolicy, RuleSelector, RulesInForce, MAX_MARKET_DATA_RULES,
 };
 use convex_ports::market_data_set::{
     DatedMarketDataSet, FrozenLevel, MarketDataSetDefinition, MarketDataSetId, MarketDataSetImage,
@@ -273,13 +273,32 @@ impl ChainSelection {
             groups.insert(group_id.clone(), group);
         }
         chains.retain(|key, _| !conflicting.contains(key));
-        Ok(Self {
+        let mut selection = Self {
             groups,
             groups_not_in_force,
             chains,
             conflicting,
             rules: rules_in_force(reference, at).await?,
-        })
+        };
+        // A rule for an observable or a source no chain reads ages no value read.
+        let mut rules = std::mem::take(&mut selection.rules);
+        rules.retain(|selector| selection.ages_by(selector));
+        selection.rules = rules;
+        Ok(selection)
+    }
+
+    /// Whether a rule under `selector` can age a value a chain reads.
+    pub fn ages_by(&self, selector: &RuleSelector) -> bool {
+        let is_read = selector
+            .market_data_key
+            .as_ref()
+            .is_none_or(|key| self.chains.contains_key(key));
+        let is_source = selector.source.as_ref().is_none_or(|source| {
+            self.chains
+                .values()
+                .any(|chain| chain.sources.contains(source))
+        });
+        is_read && is_source
     }
 }
 

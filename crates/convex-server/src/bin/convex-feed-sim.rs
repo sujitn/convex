@@ -73,8 +73,8 @@ const REVERSION: f64 = 0.01;
 const RATES_EVERY_TICKS: u64 = 10;
 /// Ticks between `moved` events at the default interval: one a minute.
 const REPORT_EVERY: u64 = 60;
-/// Quote events one post carries, as the server takes them.
-const MAX_QUOTE_BATCH: usize = 256;
+/// Quote or observation events one post carries, as the server takes them.
+const MAX_EVENT_BATCH: usize = 256;
 
 /// The feed's instruments, as the demo's seed writes them.
 #[derive(Deserialize)]
@@ -290,7 +290,7 @@ async fn post_prices(
             })
         })
         .collect::<Result<Vec<_>, String>>()?;
-    for batch in events.chunks(MAX_QUOTE_BATCH) {
+    for batch in events.chunks(MAX_EVENT_BATCH) {
         let response = send_until_answered(
             server
                 .request(Method::POST, "/api/v1/market/quotes")
@@ -342,13 +342,16 @@ async fn post_observations(
             })
         })
         .collect::<Result<Vec<_>, String>>()?;
-    let response = send_until_answered(
-        server
-            .request(Method::POST, "/api/v1/market/observations")
-            .json(&json!({ "events": events })),
-    )
-    .await?;
-    answered(response, "observations").await
+    for batch in events.chunks(MAX_EVENT_BATCH) {
+        let response = send_until_answered(
+            server
+                .request(Method::POST, "/api/v1/market/observations")
+                .json(&json!({ "events": batch })),
+        )
+        .await?;
+        answered(response, "observations").await?;
+    }
+    Ok(())
 }
 
 /// `node`'s value: its curve's node at its tenor, moved `rates_bp` from the open.
@@ -368,10 +371,28 @@ fn observed_value(
         .iter()
         .find(|moved| moved.pillar == CurvePoint::Tenor(node.tenor))
         .ok_or_else(|| format!("curve {} has no node at {}", node.curve_id, node.tenor))?;
+    if observed_unit(moved.quote.unit) != Some(node.unit) {
+        return Err(format!(
+            "curve {} quotes its node at {} as {:?}, not {:?}",
+            node.curve_id, node.tenor, moved.quote.unit, node.unit
+        ));
+    }
     Ok(QuoteValue {
         value: decimal(moved.quote.value)?,
         unit: node.unit,
     })
+}
+
+/// The unit an observation posts a curve node's quote in `unit` as; none where there is none.
+fn observed_unit(unit: QuoteUnit) -> Option<ObservedUnit> {
+    match unit {
+        QuoteUnit::DecimalRate => Some(ObservedUnit::DecimalRate),
+        QuoteUnit::PercentRate => Some(ObservedUnit::PercentRate),
+        QuoteUnit::DiscountFactor => Some(ObservedUnit::DiscountFactor),
+        QuoteUnit::SurvivalProbability => Some(ObservedUnit::SurvivalProbability),
+        QuoteUnit::PricePer100 => Some(ObservedUnit::PricePer100),
+        _ => None,
+    }
 }
 
 /// Post the next revision of each curve, moved `rates_bp` from the open; a revision the
@@ -666,19 +687,21 @@ mod tests {
     #[test]
     fn an_observed_node_takes_its_curves_moved_value() {
         let curves = [MovedCurve::new(discount_curve()).unwrap()];
-        let node = |curve_id: &str, tenor: f64| -> ObservedNode {
+        let node = |curve_id: &str, tenor: f64, unit: &str| -> ObservedNode {
             serde_json::from_value(json!({
                 "market_data_key": format!("curve_value:{curve_id}/discount_factor:t{tenor}"),
-                "curve_id": curve_id, "tenor": tenor, "unit": "discount_factor",
+                "curve_id": curve_id, "tenor": tenor, "unit": unit,
                 "binding_version": 1,
             }))
             .unwrap()
         };
-        let value = observed_value(&node("D.OIS", 50.0), &curves, 10.0).unwrap();
+        let value = observed_value(&node("D.OIS", 50.0, "discount_factor"), &curves, 10.0).unwrap();
         assert_eq!(value.value, decimal(0.2 * (-0.05_f64).exp()).unwrap());
         assert_eq!(value.unit, ObservedUnit::DiscountFactor);
-        assert!(observed_value(&node("D.OIS", 10.0), &curves, 10.0).is_err());
-        assert!(observed_value(&node("P.SOFR", 50.0), &curves, 10.0).is_err());
+        assert!(observed_value(&node("D.OIS", 10.0, "discount_factor"), &curves, 10.0).is_err());
+        assert!(observed_value(&node("P.SOFR", 50.0, "discount_factor"), &curves, 10.0).is_err());
+        // A node is posted in its curve's own unit, never relabelled.
+        assert!(observed_value(&node("D.OIS", 50.0, "decimal_rate"), &curves, 10.0).is_err());
     }
 
     #[test]

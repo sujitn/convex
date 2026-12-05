@@ -298,6 +298,7 @@ impl ObservationBoard {
             .into_iter()
             .map(|mut event| {
                 event.receive_time_ms = now;
+                let is_heartbeat = matches!(event.event, QuoteEventKind::Heartbeat);
                 let IngestionResult {
                     key,
                     outcome,
@@ -306,10 +307,12 @@ impl ObservationBoard {
                 } = assembler.ingest(event, now);
                 let age = rules.max_age_ms(&key);
                 let state = assembler.state_within(&key, now, age).unwrap_or(state);
-                if !matches!(
+                // A heartbeat in sequence changes nothing held; one out of it is a gap.
+                let is_unchanged = matches!(
                     outcome,
                     IngestionOutcome::Duplicate | IngestionOutcome::OutOfOrder
-                ) {
+                ) || (is_heartbeat && outcome == IngestionOutcome::Control);
+                if !is_unchanged {
                     changed.insert(key.market_data_key);
                 }
                 EventOutcome { outcome, state }
@@ -378,8 +381,10 @@ impl ObservationBoard {
             read_at,
             observations: BTreeMap::new(),
             missing: BTreeSet::new(),
+            stale_at: BTreeMap::new(),
         };
         for (key, fallback) in chains {
+            let mut stale_at = BTreeMap::new();
             let value = board.assembler.as_ref().and_then(|assembler| {
                 resolve_through(fallback, |source| {
                     let held = ObservationKey {
@@ -387,11 +392,18 @@ impl ObservationBoard {
                         source: source.clone(),
                     };
                     let max_age_ms = rules.max_age_ms(&held);
-                    resolve_observation(&assembler.snapshot_within(&held, now_ms, max_age_ms)?)
+                    let snapshot = assembler.snapshot_within(&held, now_ms, max_age_ms)?;
+                    if let Some(at) = first_stale_instant(&snapshot, max_age_ms) {
+                        stale_at.insert(source.clone(), at);
+                    }
+                    resolve_observation(&snapshot)
                 })
             });
             match value {
                 Some(value) => {
+                    if let Some(at) = stale_at.remove(&value.source) {
+                        values.stale_at.insert(key.clone(), at);
+                    }
                     values.observations.insert(key.clone(), value);
                 }
                 None => {
@@ -401,6 +413,22 @@ impl ObservationBoard {
         }
         Ok(values)
     }
+}
+
+/// The first instant `held` is stale under a limit of `max_age_ms`: one past the age limit
+/// of its oldest field, by source or receipt time.
+fn first_stale_instant(
+    held: &QuoteSnapshot<ObservationKey>,
+    max_age_ms: i64,
+) -> Option<UtcTimestamp> {
+    let oldest = held
+        .fields
+        .values()
+        .map(|field| field.source_time_ms.min(field.receive_time_ms))
+        .min()?;
+    let stale_ms = oldest.saturating_add(max_age_ms).saturating_add(1);
+    chrono::DateTime::from_timestamp_millis(stale_ms)
+        .and_then(|time| UtcTimestamp::from_datetime(time).ok())
 }
 
 /// The server clock, to the nanosecond, as reference commits are stamped.
@@ -514,33 +542,42 @@ pub(crate) async fn get_observations(
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
-    use convex_engine::ports::market_data_rules::FallbackExhaustion;
+    use convex_engine::ports::market_data_rules::{FallbackExhaustion, MAX_RULE_AGE_MS};
     use convex_engine::ports::reference_repository::ReferenceCommand;
     use serde_json::json;
 
     const KEY: &str = "curve_value:D.OIS/zero_rate:t5";
 
-    /// A `feed` image of [`KEY`] observed and received at `source_time_ms`.
-    fn image(source_time_ms: i64) -> ObservationEvent {
+    /// `feed`'s `kind` event of [`KEY`] at `sequence`, observed and received at
+    /// `source_time_ms`, setting each of `sides` to 0.03.
+    fn event(kind: &str, sequence: u64, source_time_ms: i64, sides: &[&str]) -> ObservationEvent {
+        let fields: Vec<_> = sides
+            .iter()
+            .map(|side| {
+                json!({"field": side, "update": {"action": "set",
+                "value": {"value": "0.03", "unit": "decimal_rate"}}})
+            })
+            .collect();
+        let event = if kind == "heartbeat" {
+            json!({"kind": kind})
+        } else {
+            json!({"kind": kind, "fields": fields})
+        };
         serde_json::from_value(json!({
             "schema_version": 2, "key": {"market_data_key": KEY, "source": "feed"},
-            "binding_version": 1, "session": "feed/A", "sequence": 1,
+            "binding_version": 1, "session": "feed/A", "sequence": sequence,
             "source_time_ms": source_time_ms, "receive_time_ms": source_time_ms,
             "quality": "live", "entitled": true, "entitlement_tags": [],
-            "evidence_reference": null,
-            "event": {"kind": "image", "fields": [{"field": "mid",
-                "update": {"action": "set", "value": {"value": "0.03", "unit": "decimal_rate"}}}]}
+            "evidence_reference": null, "event": event,
         }))
         .unwrap()
     }
 
-    /// An event may be posted in the millisecond its definition commits: the commit is
-    /// known by then, though it was recorded part-way through that millisecond.
-    #[tokio::test]
-    async fn an_event_is_admitted_in_the_millisecond_its_definition_commits() {
+    /// The definitions [`KEY`] is observed under from `feed`, in force from 2026.
+    fn definitions() -> ReferenceCommand {
         let effective = json!({"from": "2026-01-01T00:00:00Z", "until": null});
         let provenance = json!({"source": "fixture", "evidence_reference": "same-millisecond"});
-        let command: ReferenceCommand = serde_json::from_value(json!({
+        serde_json::from_value(json!({
             "idempotency_key": "same-millisecond", "changes": [],
             "master_changes": [
                 {"expected_version": null, "definition": {"kind": "observable", "definition": {
@@ -556,7 +593,14 @@ mod tests {
                     "effective": effective, "provenance": provenance}}}
             ]
         }))
-        .unwrap();
+        .unwrap()
+    }
+
+    /// An event may be posted in the millisecond its definition commits: the commit is
+    /// known by then, though it was recorded part-way through that millisecond.
+    #[tokio::test]
+    async fn an_event_is_admitted_in_the_millisecond_its_definition_commits() {
+        let command = definitions();
         // Most of these commit and post within one millisecond.
         for _ in 0..50 {
             let repository = convex_ext_file::MemoryReferenceRepository::default();
@@ -565,7 +609,10 @@ mod tests {
                 .await
                 .unwrap();
             ObservationBoard::default()
-                .submit(&repository, vec![image(wall_clock_ms() - 1_000)])
+                .submit(
+                    &repository,
+                    vec![event("image", 1, wall_clock_ms() - 1_000, &["mid"])],
+                )
                 .await
                 .unwrap();
         }
@@ -582,7 +629,7 @@ mod tests {
             board
                 .assembler()
                 .unwrap()
-                .ingest(image(received_ms), received_ms);
+                .ingest(event("image", 1, received_ms, &["mid"]), received_ms);
             board.clock.taken(received_ms);
         }
         let fallback = FallbackPolicy {
@@ -599,5 +646,55 @@ mod tests {
         assert_eq!(read.read_at.datetime().timestamp_millis(), received_ms);
         assert!(read.observations.contains_key(&key));
         assert!(read.missing.is_empty());
+    }
+
+    /// A value goes stale the millisecond after its oldest field outlives the rule.
+    #[test]
+    fn a_value_read_goes_stale_after_its_oldest_field() {
+        let observations = ObservationBoard::default();
+        let now_ms = wall_clock_ms();
+        let (bid_ms, ask_ms) = (now_ms - 20_000, now_ms - 10_000);
+        {
+            let mut board = observations.lock().unwrap();
+            let assembler = board.assembler().unwrap();
+            assembler.ingest(event("image", 1, bid_ms, &["bid", "ask"]), bid_ms);
+            assembler.ingest(event("delta", 2, ask_ms, &["ask"]), ask_ms);
+        }
+        let fallback = FallbackPolicy {
+            sources: vec![SourceId::new("feed").unwrap()],
+            when_exhausted: FallbackExhaustion::LeaveMissing,
+        };
+        let key = MarketDataKey::new(KEY).unwrap();
+        let read = observations
+            .read_chains(
+                &BTreeMap::from([(key.clone(), fallback)]),
+                &RulesInForce::default(),
+            )
+            .unwrap();
+        let stale_ms = read.stale_at[&key].datetime().timestamp_millis();
+        assert_eq!(stale_ms, bid_ms + MAX_RULE_AGE_MS + 1);
+    }
+
+    /// A heartbeat in sequence asks nothing built from the value to build again.
+    #[tokio::test]
+    async fn a_heartbeat_in_sequence_gives_no_notice() {
+        let repository = convex_ext_file::MemoryReferenceRepository::default();
+        repository
+            .commit(&definitions(), crate::reference::now().unwrap())
+            .await
+            .unwrap();
+        let observations = ObservationBoard::default();
+        let mut notices = observations.notices.subscribe();
+        let observed_ms = wall_clock_ms() - 1_000;
+        observations
+            .submit(&repository, vec![event("image", 1, observed_ms, &["mid"])])
+            .await
+            .unwrap();
+        assert!(notices.try_recv().is_ok());
+        observations
+            .submit(&repository, vec![event("heartbeat", 1, observed_ms, &[])])
+            .await
+            .unwrap();
+        assert!(notices.try_recv().is_err());
     }
 }

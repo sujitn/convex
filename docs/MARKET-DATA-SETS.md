@@ -97,7 +97,8 @@ If a signed-off set is frozen again with other values, the new version is not si
 
 **Curves** are built from the definitions as they were known when the set was frozen, so one
 version always gives the same curves. They are not stored, and Live prices do not read them:
-a Live runtime builds the set's groups from the observations as they arrive. See
+a Live runtime builds the set's groups from the observations, on each group's rebuild
+trigger: only an `immediate` or `throttled` group builds when an observation changes. See
 [Live curves](CURVE-DEFINITIONS.md#live-curves).
 
 All four routes need market data access and whole instrument, curve, observable and source
