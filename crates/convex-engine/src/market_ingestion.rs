@@ -168,15 +168,21 @@ impl<K: QuoteSubject> MarketDataAssembler<K> {
 
     /// Inspect quality without cloning retained fields or envelopes.
     pub fn state(&self, key: &K, now_ms: i64) -> Option<DataState> {
+        self.state_within(key, now_ms, self.policy.stale_after_ms)
+    }
+
+    /// [`Self::state`], where a field older than `max_age_ms` is stale in place of the
+    /// policy's limit.
+    pub fn state_within(&self, key: &K, now_ms: i64, max_age_ms: i64) -> Option<DataState> {
         self.quotes
             .get(key)
-            .map(|state| effective_state(state, now_ms, self.policy))
+            .map(|state| effective_state(state, now_ms, max_age_ms))
     }
 
     /// Remaining freshness budget for an admitted Live quote, calculated from every original field time.
     pub fn fresh_for_ms(&self, key: &K, now_ms: i64) -> Option<i64> {
         let state = self.quotes.get(key)?;
-        if effective_state(state, now_ms, self.policy) != DataState::Live {
+        if effective_state(state, now_ms, self.policy.stale_after_ms) != DataState::Live {
             return None;
         }
         let age = state
@@ -220,11 +226,22 @@ impl<K: QuoteSubject> MarketDataAssembler<K> {
 
     /// Inspect retained values at supplied time. Heartbeats cannot refresh age.
     pub fn snapshot(&self, key: &K, now_ms: i64) -> Option<QuoteSnapshot<K>> {
+        self.snapshot_within(key, now_ms, self.policy.stale_after_ms)
+    }
+
+    /// [`Self::snapshot`], where a field older than `max_age_ms` is stale in place of the
+    /// policy's limit.
+    pub fn snapshot_within(
+        &self,
+        key: &K,
+        now_ms: i64,
+        max_age_ms: i64,
+    ) -> Option<QuoteSnapshot<K>> {
         let state = self.quotes.get(key)?;
         Some(QuoteSnapshot {
             watermark: state.last_data.clone()?,
             fields: state.fields.clone(),
-            state: effective_state(state, now_ms, self.policy),
+            state: effective_state(state, now_ms, max_age_ms),
         })
     }
 
@@ -258,7 +275,11 @@ impl<K: QuoteSubject> MarketDataAssembler<K> {
             .entry(event.key.clone())
             .or_insert_with(|| QuoteState::new(event.session.clone()));
         let outcome = apply(state, &event);
-        result(&event, outcome, effective_state(state, now_ms, self.policy))
+        result(
+            &event,
+            outcome,
+            effective_state(state, now_ms, self.policy.stale_after_ms),
+        )
     }
 }
 
@@ -279,15 +300,15 @@ fn result<K: QuoteSubject>(
 fn effective_state<K: QuoteSubject>(
     state: &QuoteState<K>,
     now_ms: i64,
-    policy: IngestionPolicy,
+    stale_after_ms: i64,
 ) -> DataState {
     if state.needs_image() {
         return state.state;
     }
     if state.fields.values().any(|field| {
         now_ms < field.receive_time_ms
-            || now_ms.saturating_sub(field.source_time_ms) > policy.stale_after_ms
-            || now_ms.saturating_sub(field.receive_time_ms) > policy.stale_after_ms
+            || now_ms.saturating_sub(field.source_time_ms) > stale_after_ms
+            || now_ms.saturating_sub(field.receive_time_ms) > stale_after_ms
     }) {
         return DataState::Stale;
     }

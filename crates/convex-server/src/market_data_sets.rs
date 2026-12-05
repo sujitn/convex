@@ -20,10 +20,11 @@ use convex_core::contracts::{
     BusinessDate, ReferenceDataId, RequestId, SourceId, UtcTimestamp, Version,
 };
 use convex_engine::market_data_sets::{
-    control_image, levels_read, resolve_observation, GroupInForce, SetCurves, SetCurvesError,
+    control_image, levels_read, GroupInForce, SetCurves, SetCurvesError,
 };
 use convex_engine::ports::approval::{ApprovalRule, ApprovalScope};
 use convex_engine::ports::market_data_keys::MarketDataKey;
+use convex_engine::ports::market_data_rules::FallbackPolicy;
 use convex_engine::ports::market_data_set::{
     DatedMarketDataSet, DatedSetKey, DatedSetPin, MarketDataSetDefinition, MarketDataSetId,
     MarketDataSetImage, OverrideVersion, SetPurpose,
@@ -45,6 +46,7 @@ use crate::limits::{
     commit, commit_time, conflict, current, different_payload, read_master, retained,
 };
 use crate::market_overrides::in_force;
+use crate::observations::rules_in_force;
 use crate::reference::{expected_version, key, now, reference_error, with_reference_version};
 
 fn store_error(error: TraitError) -> Response {
@@ -122,7 +124,7 @@ async fn live_values(
         levels: levels_read(results, state.engine.runtime_quote_sources()),
         ..MarketDataSetImage::default()
     };
-    let mut sources: BTreeMap<MarketDataKey, &SourceId> = BTreeMap::new();
+    let mut chains: BTreeMap<MarketDataKey, &FallbackPolicy> = BTreeMap::new();
     for selector in &set.observations {
         let group = GroupInForce::read(repo, &selector.curve_group_id, lookup)
             .await
@@ -133,20 +135,22 @@ async fn live_values(
             continue;
         };
         for key in group.observed_keys() {
-            let other = sources.insert(key.clone(), &selector.source);
-            if other.is_some_and(|other| *other != selector.source) {
+            let other = chains.insert(key.clone(), &selector.fallback);
+            if other.is_some_and(|other| *other != selector.fallback) {
                 image.missing.insert(key.clone());
             }
         }
     }
-    // A key selected from two sources is missing already.
-    sources.retain(|key, _| !image.missing.contains(key));
-    for (key, source) in sources {
-        let held = state
+    // A key selected through two chains is missing already.
+    chains.retain(|key, _| !image.missing.contains(key));
+    let rules = rules_in_force(repo, at).await.map_err(reference_error)?;
+    let at_ms = at.datetime().timestamp_millis();
+    for (key, fallback) in chains {
+        let value = state
             .observations
-            .read(&key, Some(source), at.datetime().timestamp_millis())
+            .resolve(&key, fallback, &rules, at_ms)
             .map_err(crate::market::ingress_error)?;
-        match held.first().and_then(resolve_observation) {
+        match value {
             Some(value) => {
                 image.observations.insert(key, value);
             }

@@ -19,15 +19,19 @@ use convex_ports::curve_definition::CurveGroupDefinition;
 use convex_ports::market_data_keys::{
     MarketDataKey, ObservableDefinition, ObservationKey, ObservationSide,
 };
+use convex_ports::market_data_rules::{FallbackExhaustion, FallbackPolicy, MAX_MARKET_DATA_RULES};
 use convex_ports::market_data_set::{
     DatedMarketDataSet, FrozenLevel, MarketDataSetImage, OverrideVersion, ResolvedObservation,
 };
 use convex_ports::market_override::OverrideTarget;
 use convex_ports::quote_event::{DataState, QuoteSnapshot};
 use convex_ports::reference_master::{
-    ConventionSettings, LegRate, MasterDefinition, MasterKey, ReferenceLookup, ReferencePin,
+    ConventionSettings, LegRate, MasterDefinition, MasterKey, MasterKind, ReferenceLookup,
+    ReferencePin,
 };
-use convex_ports::reference_repository::{ReferenceError, ReferenceRepository};
+use convex_ports::reference_repository::{
+    ReferenceCommand, ReferenceError, ReferenceRepository, MAX_REFERENCE_PAGE,
+};
 use convex_ports::runtime::PublishedValuation;
 
 use crate::curve_instances::{
@@ -211,6 +215,74 @@ pub fn resolve_observation(held: &QuoteSnapshot<ObservationKey>) -> Option<Resol
     })
 }
 
+/// Refuse a command that would store more than [`MAX_MARKET_DATA_RULES`] rules, ended ones
+/// included, as each read of observations reads every rule. A new version of a stored rule
+/// adds none.
+pub(crate) async fn admit_market_data_rules(
+    command: &ReferenceCommand,
+    reference: &dyn ReferenceRepository,
+) -> Result<(), ReferenceError> {
+    let added = command
+        .master_changes
+        .iter()
+        .filter(|change| {
+            change.expected_version.is_none()
+                && matches!(change.definition, MasterDefinition::MarketDataRule(_))
+        })
+        .count();
+    if added == 0 {
+        return Ok(());
+    }
+    let mut stored = 0;
+    let mut after: Option<String> = None;
+    loop {
+        let page = reference
+            .list_masters(
+                MasterKind::MarketDataRule,
+                after.as_deref(),
+                MAX_REFERENCE_PAGE,
+            )
+            .await?;
+        stored += page.len();
+        if stored + added > MAX_MARKET_DATA_RULES {
+            return Err(ReferenceError::Conflict(
+                "at most 4,096 market data rules are stored",
+            ));
+        }
+        let Some(last) = page.last().filter(|_| page.len() == MAX_REFERENCE_PAGE) else {
+            return Ok(());
+        };
+        let key = last.definition.key().storage_key();
+        let cursor = key.split_once('/').map(|(_, id)| id.to_owned());
+        after = Some(cursor.ok_or(ReferenceError::Unsupported(
+            "a record without a page cursor",
+        ))?);
+    }
+}
+
+/// One observable's value through `fallback`: the first source's value that is not stale,
+/// else, where the chain takes a stale value, the first source's stale one. `held` reads one
+/// source's value.
+pub fn resolve_through(
+    fallback: &FallbackPolicy,
+    mut held: impl FnMut(&SourceId) -> Option<ResolvedObservation>,
+) -> Option<ResolvedObservation> {
+    let mut first_stale = None;
+    for source in &fallback.sources {
+        let Some(value) = held(source) else {
+            continue;
+        };
+        if value.quality != DataQuality::Stale {
+            return Some(value);
+        }
+        first_stale.get_or_insert(value);
+    }
+    match fallback.when_exhausted {
+        FallbackExhaustion::LeaveMissing => None,
+        FallbackExhaustion::TakeStale => first_stale,
+    }
+}
+
 /// A control set's values: the desk close `copied`, with each bond level in `overrides` in
 /// place of the desk's. The desk's own overrides of observations and curves are not copied.
 pub fn control_image(
@@ -353,6 +425,49 @@ mod tests {
             }},
         }))
         .unwrap()
+    }
+
+    /// A chain of three sources, the second holding nothing, read with `when_exhausted`.
+    fn chain(when_exhausted: FallbackExhaustion) -> FallbackPolicy {
+        let sources = ["primary", "backup", "last-resort"];
+        FallbackPolicy {
+            sources: sources.map(|source| SourceId::new(source).unwrap()).into(),
+            when_exhausted,
+        }
+    }
+
+    /// Each source's value in `states`, where the second holds nothing.
+    fn reading(states: [&'static str; 2]) -> impl FnMut(&SourceId) -> Option<ResolvedObservation> {
+        move |source| {
+            let state = match source.as_str() {
+                "primary" => states[0],
+                "last-resort" => states[1],
+                _ => return None,
+            };
+            let mut value = resolve_observation(&held(state))?;
+            value.source = source.clone();
+            Some(value)
+        }
+    }
+
+    #[test]
+    fn the_first_source_holding_a_value_that_is_not_stale_is_read() {
+        use FallbackExhaustion::{LeaveMissing, TakeStale};
+        for (when_exhausted, states, read) in [
+            (TakeStale, ["live", "live"], Some("primary")),
+            // A stale or unusable source falls through to the next holding a fresh value.
+            (LeaveMissing, ["stale", "delayed"], Some("last-resort")),
+            (LeaveMissing, ["gap", "delayed"], Some("last-resort")),
+            // With none fresh, the first stale value is taken, or nothing.
+            (TakeStale, ["stale", "stale"], Some("primary")),
+            (TakeStale, ["gap", "stale"], Some("last-resort")),
+            (LeaveMissing, ["stale", "stale"], None),
+            (TakeStale, ["gap", "closed"], None),
+        ] {
+            let value = resolve_through(&chain(when_exhausted), reading(states));
+            let source = value.map(|value| value.source.as_str().to_owned());
+            assert_eq!(source.as_deref(), read, "{when_exhausted:?} {states:?}");
+        }
     }
 
     #[test]

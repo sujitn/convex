@@ -17,6 +17,7 @@ use serde::{Deserialize, Serialize};
 use crate::approval::{ApprovalPolicyDefinition, ApprovalPolicyKey, ProposalDefinition};
 use crate::curve_definition::{CurveDefinition, CurveGroupDefinition};
 use crate::market_data_keys::{MarketDataKey, ObservableDefinition, ObservationKey, SourceBinding};
+use crate::market_data_rules::{MarketDataRule, RuleSelector};
 use crate::market_data_set::{
     DatedMarketDataSet, DatedSetKey, MarketDataSetDefinition, MarketDataSetId,
 };
@@ -801,6 +802,8 @@ pub enum MasterKey {
     ApprovalPolicy(ApprovalPolicyKey),
     /// A proposed change to one resource, awaiting approval.
     Proposal(Box<MasterKey>),
+    /// The rule one selector's observations are held to.
+    MarketDataRule(RuleSelector),
 }
 
 /// The kind of a master resource, named as its storage-key prefix.
@@ -859,6 +862,8 @@ pub enum MasterKind {
     ApprovalPolicy,
     /// Proposed changes.
     Proposal,
+    /// Market data rules.
+    MarketDataRule,
 }
 
 /// How a dated read chooses among one resource's versions known at the cutoff. The version
@@ -889,7 +894,8 @@ impl MasterKind {
             | Self::CurveGroup
             | Self::MarketDataSet
             | Self::MarketOverride
-            | Self::ApprovalPolicy => VersionSelection::NewestStarted,
+            | Self::ApprovalPolicy
+            | Self::MarketDataRule => VersionSelection::NewestStarted,
             Self::IssuerScope
             | Self::Calculation
             | Self::Entity
@@ -936,6 +942,7 @@ impl MasterKind {
             Self::MarketOverride => "market_override",
             Self::ApprovalPolicy => "approval_policy",
             Self::Proposal => "proposal",
+            Self::MarketDataRule => "market_data_rule",
         }
     }
 }
@@ -982,6 +989,7 @@ impl MasterKey {
             Self::MarketOverride(_) => MasterKind::MarketOverride,
             Self::ApprovalPolicy(_) => MasterKind::ApprovalPolicy,
             Self::Proposal(_) => MasterKind::Proposal,
+            Self::MarketDataRule(_) => MasterKind::MarketDataRule,
         }
     }
 
@@ -1023,6 +1031,9 @@ impl MasterKey {
             Self::MarketOverride(key) => format!("market_override/{}", key.storage_text()),
             Self::ApprovalPolicy(key) => format!("approval_policy/{}", key.storage_text()),
             Self::Proposal(target) => format!("proposal/{}", target.storage_key()),
+            Self::MarketDataRule(selector) => {
+                format!("market_data_rule/{}", selector.storage_text())
+            }
         }
     }
 }
@@ -1088,6 +1099,8 @@ pub enum MasterDefinition {
     ApprovalPolicy(Box<ApprovalPolicyDefinition>),
     /// A proposed change; written only through the routes of the resource it changes.
     Proposal(Box<ProposalDefinition>),
+    /// The rule one selector's observations are held to.
+    MarketDataRule(Box<MarketDataRule>),
 }
 
 impl MasterDefinition {
@@ -1130,6 +1143,7 @@ impl MasterDefinition {
             Self::MarketOverride(_) => MasterKind::MarketOverride,
             Self::ApprovalPolicy(_) => MasterKind::ApprovalPolicy,
             Self::Proposal(_) => MasterKind::Proposal,
+            Self::MarketDataRule(_) => MasterKind::MarketDataRule,
         }
     }
     /// Typed internal identity.
@@ -1161,6 +1175,7 @@ impl MasterDefinition {
             Self::MarketOverride(v) => MasterKey::MarketOverride(v.override_key()),
             Self::ApprovalPolicy(v) => MasterKey::ApprovalPolicy(v.governs),
             Self::Proposal(v) => MasterKey::Proposal(Box::new(v.target())),
+            Self::MarketDataRule(v) => MasterKey::MarketDataRule(v.selector.clone()),
         }
     }
     /// Economic validity.
@@ -1192,6 +1207,7 @@ impl MasterDefinition {
             Self::MarketOverride(v) => v.effective,
             Self::ApprovalPolicy(v) => v.effective,
             Self::Proposal(v) => v.effective,
+            Self::MarketDataRule(v) => v.effective,
         }
     }
     /// Validate complete bounded fields, independently of backend state.
@@ -1319,6 +1335,10 @@ impl MasterDefinition {
                 &v.provenance
             }
             Self::Proposal(v) => {
+                v.validate()?;
+                &v.provenance
+            }
+            Self::MarketDataRule(v) => {
                 v.validate()?;
                 &v.provenance
             }
@@ -2269,6 +2289,7 @@ pub fn validate_reference_links(
         &mut bond_current,
     )?;
     crate::market_data_set::validate_set_links(commit, &mut master_current, &mut resource)?;
+    crate::market_data_rules::validate_rule_links(commit, &mut master_current)?;
     crate::futures_reference::validate_futures_links(commit, &mut resource, &mut bond_version)?;
     crate::level_pricing::validate_level_pricing_links(
         commit,

@@ -140,3 +140,11 @@ async fn only_a_curve_of_zero_rates_is_shifted() {
 async fn a_set_is_frozen_by_date() {
     conformance::a_set_is_frozen_by_date(Arc::new(MemoryReferenceRepository::default())).await;
 }
+
+#[tokio::test]
+async fn market_data_rules_select_observed_keys() {
+    conformance::market_data_rules_select_observed_keys(Arc::new(
+        MemoryReferenceRepository::default(),
+    ))
+    .await;
+}

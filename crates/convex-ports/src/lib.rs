@@ -43,6 +43,7 @@ pub mod level_pricing;
 pub mod limits;
 pub mod market_data;
 pub mod market_data_keys;
+pub mod market_data_rules;
 pub mod market_data_set;
 pub mod market_override;
 pub mod output;

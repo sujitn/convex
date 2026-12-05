@@ -1019,8 +1019,9 @@ impl PricingEngine {
 
 /// Admit a reference command before any repository commits it: each perpetual it writes
 /// must build as the library's perpetual, each curve definition must decode into the
-/// library's construction and read keys it can use, and each bond level it overrides must be
-/// one its bond's rule quotes. Every writer that commits reference data calls this first.
+/// library's construction and read keys it can use, each bond level it overrides must be one
+/// its bond's rule quotes, and the market data rules it adds must stay within their bound.
+/// Every writer that commits reference data calls this first.
 pub async fn admit_reference_command(
     command: &ports::reference_repository::ReferenceCommand,
     reference: &dyn ports::reference_repository::ReferenceRepository,
@@ -1035,6 +1036,7 @@ pub async fn admit_reference_command(
     }
     perpetual_valuation::admit_perpetuals(command)?;
     market_overrides::admit_bond_levels(command, reference).await?;
+    market_data_sets::admit_market_data_rules(command, reference).await?;
     curve_instances::admit_curve_definitions(command, reference).await
 }
 

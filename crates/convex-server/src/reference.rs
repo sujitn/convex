@@ -71,7 +71,8 @@ impl OwnRoute {
             | MasterKind::SourceBinding
             | MasterKind::CurveDefinition
             | MasterKind::CurveGroup
-            | MasterKind::MarketDataSet => None,
+            | MasterKind::MarketDataSet
+            | MasterKind::MarketDataRule => None,
         }
     }
 
