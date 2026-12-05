@@ -179,6 +179,14 @@ impl<K: QuoteSubject> MarketDataAssembler<K> {
             .map(|state| effective_state(state, now_ms, max_age_ms))
     }
 
+    /// The first millisecond `key`'s held fields are stale under `max_age_ms`, whatever its
+    /// state now; none where it holds no field.
+    pub fn stale_from_ms(&self, key: &K, max_age_ms: i64) -> Option<i64> {
+        self.quotes
+            .get(key)
+            .and_then(|state| stale_from_ms(state, max_age_ms))
+    }
+
     /// Remaining freshness budget for an admitted Live quote, calculated from every original field time.
     pub fn fresh_for_ms(&self, key: &K, now_ms: i64) -> Option<i64> {
         let state = self.quotes.get(key)?;
@@ -305,14 +313,26 @@ fn effective_state<K: QuoteSubject>(
     if state.needs_image() {
         return state.state;
     }
-    if state.fields.values().any(|field| {
-        now_ms < field.receive_time_ms
-            || now_ms.saturating_sub(field.source_time_ms) > stale_after_ms
-            || now_ms.saturating_sub(field.receive_time_ms) > stale_after_ms
-    }) {
+    let is_received_later = state
+        .fields
+        .values()
+        .any(|field| now_ms < field.receive_time_ms);
+    let is_aged_out = stale_from_ms(state, stale_after_ms).is_some_and(|stale| now_ms >= stale);
+    if is_received_later || is_aged_out {
         return DataState::Stale;
     }
     state.state
+}
+
+/// The first millisecond `state` is stale under `stale_after_ms`: one past the limit of its
+/// oldest field, by source or receipt time.
+fn stale_from_ms<K: QuoteSubject>(state: &QuoteState<K>, stale_after_ms: i64) -> Option<i64> {
+    let oldest = state
+        .fields
+        .values()
+        .map(|field| field.source_time_ms.min(field.receive_time_ms))
+        .min()?;
+    Some(oldest.saturating_add(stale_after_ms).saturating_add(1))
 }
 
 fn apply<K: QuoteSubject>(state: &mut QuoteState<K>, event: &QuoteEvent<K>) -> IngestionOutcome {

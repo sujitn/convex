@@ -177,6 +177,9 @@ pub(super) struct LiveCurves {
     /// When the selection is read again: at once where none is set.
     reread_at: Option<UtcTimestamp>,
     groups: BTreeMap<ReferenceDataId, Group>,
+    /// The curves of each group the set selects that left force: none is read until the
+    /// group is in force and built again.
+    out_of_force: BTreeMap<ReferenceDataId, BTreeSet<CurveId>>,
     /// The version of the last build's curves.
     version: u64,
 }
@@ -198,6 +201,7 @@ impl LiveCurves {
             selection: None,
             reread_at: None,
             groups: BTreeMap::new(),
+            out_of_force: BTreeMap::new(),
             version: 0,
         }
     }
@@ -274,7 +278,7 @@ impl LiveCurves {
             MasterKey::Observable(key) => {
                 is_group_out || chains.groups.values().any(|group| group.reads(key))
             }
-            MasterKey::MarketDataRule(selector) => chains.ages_by(selector),
+            MasterKey::MarketDataRule(selector) => chains.is_aged_by(selector),
             _ => false,
         }
     }
@@ -324,12 +328,12 @@ impl LiveCurves {
             origin: ObservationOrigin::LiveSnapshot,
             values: read.observations,
         };
-        let mut is_built = false;
         for (group_id, group) in self.groups.iter_mut() {
             if !group.is_due(now) {
                 continue;
             }
-            // A group not in force waits for the set or its records to change.
+            // The groups are read with the selection, so each is selected; one that were not
+            // would never be due again rather than be read again at once.
             let (Some(in_force), Some(references)) = (
                 selection.chains.groups.get(group_id),
                 selection.references.get(group_id),
@@ -337,7 +341,6 @@ impl LiveCurves {
                 group.due = None;
                 continue;
             };
-            is_built = true;
             let curves = if in_force.is_calibrated() {
                 Err("a calibrated group is not built in Live yet".to_owned())
             } else {
@@ -358,14 +361,14 @@ impl LiveCurves {
                     tracing::warn!("Live curve group {group_id} was not built: {reason}");
                 })
                 .ok();
-            let stale_at = stale_at(&group.keys, &read.stale_at, read_at);
+            let stale_at = first_stale_after(&group.keys, &read.stale_at, read_at);
             group.due = group.next_build(read_at, stale_at);
             group.built = Some(Built {
                 at: read_at,
                 curves,
             });
         }
-        Ok(is_built.then_some(read_at))
+        Ok(Some(read_at))
     }
 
     /// Read the selection at `now`. Where it changed, every group is built again.
@@ -405,20 +408,22 @@ impl LiveCurves {
             };
             groups.insert(group_id.clone(), group);
         }
-        // A group the set still selects that leaves force cannot be built: its curves have
-        // none until it is in force and built again.
+        // A group the set still selects that leaves force cannot be built.
+        let mut out_of_force = BTreeMap::new();
         for group_id in selection.iter().flat_map(|s| &s.chains.groups_not_in_force) {
-            if let Some(mut group) = self.groups.remove(group_id) {
-                tracing::warn!("Live curve group {group_id} is not in force");
-                group.built = Some(Built {
-                    at: now,
-                    curves: None,
-                });
-                group.due = None;
-                groups.insert(group_id.clone(), group);
+            let curves = match self.groups.remove(group_id) {
+                Some(group) => {
+                    tracing::warn!("Live curve group {group_id} is not in force");
+                    Some(group.curves)
+                }
+                None => self.out_of_force.remove(group_id),
+            };
+            if let Some(curves) = curves {
+                out_of_force.insert(group_id.clone(), curves);
             }
         }
         self.groups = groups;
+        self.out_of_force = out_of_force;
         self.selection = selection;
     }
 
@@ -429,6 +434,9 @@ impl LiveCurves {
             .values()
             .filter(|group| group.curves.contains(curve_id));
         match (holders.next(), holders.next()) {
+            (None, _) if self.out_of_force.values().any(|c| c.contains(curve_id)) => {
+                CurveSource::Missing
+            }
             (None, _) => CurveSource::Stored,
             (Some(group), None) => match group.built.as_ref().map(|built| &built.curves) {
                 // Until its first build, a group's curves are read as stored.
@@ -456,13 +464,12 @@ impl LiveCurves {
                 CurveSource::Stored => stored.push(id.clone()),
                 CurveSource::Missing => {}
                 CurveSource::Built(_) => {
-                    let built = with_dependencies(id, |id| match self.source(id) {
+                    add_with_dependencies(&mut records, id, |id| match self.source(id) {
                         CurveSource::Built(curves) => {
                             curves.iter().find(|record| record.curve_id == *id)
                         }
                         CurveSource::Stored | CurveSource::Missing => None,
                     });
-                    add(&mut records, built);
                 }
             }
         }
@@ -473,29 +480,31 @@ impl LiveCurves {
             crate::curve_resolution::live_curve_records(self.store.as_ref(), &stored, known_at)
                 .await?;
         for id in &stored {
-            let held = with_dependencies(id, |id| match self.source(id) {
+            add_with_dependencies(&mut records, id, |id| match self.source(id) {
                 CurveSource::Stored => read.iter().find(|record| record.curve_id == *id),
                 CurveSource::Built(_) | CurveSource::Missing => None,
             });
-            add(&mut records, held);
         }
         Ok(records)
     }
 }
 
-/// `root`'s record and those of every curve it depends on, each found by `find`; none where
-/// one is not found.
-fn with_dependencies<'a>(
+/// Add to `records` `root`'s record and those of every curve it depends on, each found by
+/// `find`, where every one is found; otherwise add none.
+fn add_with_dependencies<'a>(
+    records: &mut Vec<SnapshotCurveRecipe>,
     root: &CurveId,
     find: impl Fn(&CurveId) -> Option<&'a SnapshotCurveRecipe>,
-) -> Option<Vec<&'a SnapshotCurveRecipe>> {
+) {
     let mut found: Vec<&SnapshotCurveRecipe> = Vec::new();
     let mut pending = vec![root.clone()];
     while let Some(next) = pending.pop() {
         if found.iter().any(|record| record.curve_id == next) {
             continue;
         }
-        let record = find(&next)?;
+        let Some(record) = find(&next) else {
+            return;
+        };
         pending.extend(
             crate::curve_resolution::dependencies(record)
                 .into_iter()
@@ -503,12 +512,7 @@ fn with_dependencies<'a>(
         );
         found.push(record);
     }
-    Some(found)
-}
-
-/// Add each of `found` to `records` that it does not hold yet.
-fn add(records: &mut Vec<SnapshotCurveRecipe>, found: Option<Vec<&SnapshotCurveRecipe>>) {
-    for record in found.into_iter().flatten() {
+    for record in found {
         if !records.iter().any(|held| held.curve_id == record.curve_id) {
             records.push(record.clone());
         }
@@ -525,9 +529,9 @@ enum CurveSource<'a> {
     Missing,
 }
 
-/// The first instant after `read_at` that one of `keys`' values goes stale, by `stale_at`.
-/// A value read stale already asks for nothing more.
-fn stale_at(
+/// The first instant after `read_at` that one of `keys`' values goes stale, by each key's
+/// `stale_at`. A value read stale already asks for nothing more.
+fn first_stale_after(
     keys: &BTreeSet<MarketDataKey>,
     stale_at: &BTreeMap<MarketDataKey, UtcTimestamp>,
     read_at: UtcTimestamp,
@@ -872,6 +876,15 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(ids_of(&read), ["D.OIS", "D.GOV"]);
+
+        // A curve of a group the set selects that left force is not read.
+        live.out_of_force.insert(
+            ReferenceDataId::new("GOV").unwrap(),
+            BTreeSet::from([CurveId::new("D.GOV").unwrap()]),
+        );
+        let read = live.read(&ids(&["D.GOV"]), known_at).await.unwrap();
+        assert!(read.is_empty());
+        live.out_of_force.clear();
 
         // A built curve built on one that two groups define is not read either.
         let twice = group(UpdateFrequency::Immediate {}, &["D.OIS"]);

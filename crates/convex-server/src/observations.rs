@@ -24,7 +24,7 @@ use axum::extract::{Query, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::Json;
-use convex_core::contracts::{SourceId, UtcTimestamp, Version};
+use convex_core::contracts::{DataQuality, SourceId, UtcTimestamp, Version};
 use convex_engine::market_data_sets::{resolve_observation, resolve_through, rules_in_force};
 use convex_engine::market_ingestion::{
     IngestionOutcome, IngestionPolicy, IngestionResult, MarketDataAssembler,
@@ -298,21 +298,18 @@ impl ObservationBoard {
             .into_iter()
             .map(|mut event| {
                 event.receive_time_ms = now;
-                let is_heartbeat = matches!(event.event, QuoteEventKind::Heartbeat);
+                let age = rules.max_age_ms(&event.key);
+                let before = assembler.state_within(&event.key, now, age);
                 let IngestionResult {
                     key,
                     outcome,
                     state,
                     ..
                 } = assembler.ingest(event, now);
-                let age = rules.max_age_ms(&key);
                 let state = assembler.state_within(&key, now, age).unwrap_or(state);
-                // A heartbeat in sequence changes nothing held; one out of it is a gap.
-                let is_unchanged = matches!(
-                    outcome,
-                    IngestionOutcome::Duplicate | IngestionOutcome::OutOfOrder
-                ) || (is_heartbeat && outcome == IngestionOutcome::Control);
-                if !is_unchanged {
+                // A new value, or a new state such as a gap or a close; not a heartbeat in
+                // sequence, a retry or an older event.
+                if outcome == IngestionOutcome::Applied || before != Some(state) {
                     changed.insert(key.market_data_key);
                 }
                 EventOutcome { outcome, state }
@@ -384,7 +381,9 @@ impl ObservationBoard {
             stale_at: BTreeMap::new(),
         };
         for (key, fallback) in chains {
-            let mut stale_at = BTreeMap::new();
+            // The instant the last source tried goes stale: the one read, where it is fresh,
+            // as the chain stops there. A stale value read asks for nothing more.
+            let mut last_stale_from_ms = None;
             let value = board.assembler.as_ref().and_then(|assembler| {
                 resolve_through(fallback, |source| {
                     let held = ObservationKey {
@@ -392,17 +391,16 @@ impl ObservationBoard {
                         source: source.clone(),
                     };
                     let max_age_ms = rules.max_age_ms(&held);
-                    let snapshot = assembler.snapshot_within(&held, now_ms, max_age_ms)?;
-                    if let Some(at) = first_stale_instant(&snapshot, max_age_ms) {
-                        stale_at.insert(source.clone(), at);
-                    }
-                    resolve_observation(&snapshot)
+                    last_stale_from_ms = assembler.stale_from_ms(&held, max_age_ms);
+                    resolve_observation(&assembler.snapshot_within(&held, now_ms, max_age_ms)?)
                 })
             });
             match value {
                 Some(value) => {
-                    if let Some(at) = stale_at.remove(&value.source) {
-                        values.stale_at.insert(key.clone(), at);
+                    let stale_at = last_stale_from_ms.and_then(timestamp);
+                    if let Some(stale_at) = stale_at.filter(|_| value.quality != DataQuality::Stale)
+                    {
+                        values.stale_at.insert(key.clone(), stale_at);
                     }
                     values.observations.insert(key.clone(), value);
                 }
@@ -413,22 +411,6 @@ impl ObservationBoard {
         }
         Ok(values)
     }
-}
-
-/// The first instant `held` is stale under a limit of `max_age_ms`: one past the age limit
-/// of its oldest field, by source or receipt time.
-fn first_stale_instant(
-    held: &QuoteSnapshot<ObservationKey>,
-    max_age_ms: i64,
-) -> Option<UtcTimestamp> {
-    let oldest = held
-        .fields
-        .values()
-        .map(|field| field.source_time_ms.min(field.receive_time_ms))
-        .min()?;
-    let stale_ms = oldest.saturating_add(max_age_ms).saturating_add(1);
-    chrono::DateTime::from_timestamp_millis(stale_ms)
-        .and_then(|time| UtcTimestamp::from_datetime(time).ok())
 }
 
 /// The server clock, to the nanosecond, as reference commits are stamped.
@@ -549,7 +531,7 @@ mod tests {
     const KEY: &str = "curve_value:D.OIS/zero_rate:t5";
 
     /// `feed`'s `kind` event of [`KEY`] at `sequence`, observed and received at
-    /// `source_time_ms`, setting each of `sides` to 0.03.
+    /// `source_time_ms`, setting each of `sides` to 0.03; a control event where none.
     fn event(kind: &str, sequence: u64, source_time_ms: i64, sides: &[&str]) -> ObservationEvent {
         let fields: Vec<_> = sides
             .iter()
@@ -558,7 +540,7 @@ mod tests {
                 "value": {"value": "0.03", "unit": "decimal_rate"}}})
             })
             .collect();
-        let event = if kind == "heartbeat" {
+        let event = if sides.is_empty() {
             json!({"kind": kind})
         } else {
             json!({"kind": kind, "fields": fields})
@@ -675,7 +657,7 @@ mod tests {
         assert_eq!(stale_ms, bid_ms + MAX_RULE_AGE_MS + 1);
     }
 
-    /// A heartbeat in sequence asks nothing built from the value to build again.
+    /// A heartbeat in sequence asks nothing built from the value to build again; a close does.
     #[tokio::test]
     async fn a_heartbeat_in_sequence_gives_no_notice() {
         let repository = convex_ext_file::MemoryReferenceRepository::default();
@@ -696,5 +678,10 @@ mod tests {
             .await
             .unwrap();
         assert!(notices.try_recv().is_err());
+        observations
+            .submit(&repository, vec![event("closed", 1, observed_ms, &[])])
+            .await
+            .unwrap();
+        assert!(notices.try_recv().is_ok());
     }
 }

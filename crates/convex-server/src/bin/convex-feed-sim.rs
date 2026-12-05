@@ -45,6 +45,7 @@ use convex_core::contracts::{
 use convex_core::ids::InstrumentId;
 use convex_core::Date;
 use convex_curves::contracts::{CurvePoint, CurveRecipe, CurveSource, MarketQuote, QuoteUnit};
+use convex_engine::curve_instances::library_unit;
 use convex_engine::ports::fixing::{FixingKey, PublishedFixing};
 use convex_engine::ports::market_data_keys::{MarketDataKey, ObservationKey, ObservationSide};
 use convex_engine::ports::quote_event::{
@@ -56,7 +57,7 @@ use draws::Draws;
 use reqwest::{Method, StatusCode};
 use rust_decimal::prelude::FromPrimitive;
 use rust_decimal::Decimal;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::json;
 use server_client::{send_until_answered, Arguments, ServerClient};
 use tokio::time::MissedTickBehavior;
@@ -290,14 +291,25 @@ async fn post_prices(
             })
         })
         .collect::<Result<Vec<_>, String>>()?;
+    post_events(server, "/api/v1/market/quotes", "quotes", &events).await
+}
+
+/// Post `events` to `path` in batches the server takes, each answered before the next;
+/// `what` names them in an error.
+async fn post_events(
+    server: &ServerClient,
+    path: &str,
+    what: &str,
+    events: &[impl Serialize],
+) -> Result<(), String> {
     for batch in events.chunks(MAX_EVENT_BATCH) {
         let response = send_until_answered(
             server
-                .request(Method::POST, "/api/v1/market/quotes")
+                .request(Method::POST, path)
                 .json(&json!({ "events": batch })),
         )
         .await?;
-        answered(response, "quotes").await?;
+        answered(response, what).await?;
     }
     Ok(())
 }
@@ -342,16 +354,13 @@ async fn post_observations(
             })
         })
         .collect::<Result<Vec<_>, String>>()?;
-    for batch in events.chunks(MAX_EVENT_BATCH) {
-        let response = send_until_answered(
-            server
-                .request(Method::POST, "/api/v1/market/observations")
-                .json(&json!({ "events": batch })),
-        )
-        .await?;
-        answered(response, "observations").await?;
-    }
-    Ok(())
+    post_events(
+        server,
+        "/api/v1/market/observations",
+        "observations",
+        &events,
+    )
+    .await
 }
 
 /// `node`'s value: its curve's node at its tenor, moved `rates_bp` from the open.
@@ -371,7 +380,7 @@ fn observed_value(
         .iter()
         .find(|moved| moved.pillar == CurvePoint::Tenor(node.tenor))
         .ok_or_else(|| format!("curve {} has no node at {}", node.curve_id, node.tenor))?;
-    if observed_unit(moved.quote.unit) != Some(node.unit) {
+    if library_unit(node.unit) != Some(moved.quote.unit) {
         return Err(format!(
             "curve {} quotes its node at {} as {:?}, not {:?}",
             node.curve_id, node.tenor, moved.quote.unit, node.unit
@@ -381,18 +390,6 @@ fn observed_value(
         value: decimal(moved.quote.value)?,
         unit: node.unit,
     })
-}
-
-/// The unit an observation posts a curve node's quote in `unit` as; none where there is none.
-fn observed_unit(unit: QuoteUnit) -> Option<ObservedUnit> {
-    match unit {
-        QuoteUnit::DecimalRate => Some(ObservedUnit::DecimalRate),
-        QuoteUnit::PercentRate => Some(ObservedUnit::PercentRate),
-        QuoteUnit::DiscountFactor => Some(ObservedUnit::DiscountFactor),
-        QuoteUnit::SurvivalProbability => Some(ObservedUnit::SurvivalProbability),
-        QuoteUnit::PricePer100 => Some(ObservedUnit::PricePer100),
-        _ => None,
-    }
 }
 
 /// Post the next revision of each curve, moved `rates_bp` from the open; a revision the

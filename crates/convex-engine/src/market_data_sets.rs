@@ -273,32 +273,36 @@ impl ChainSelection {
             groups.insert(group_id.clone(), group);
         }
         chains.retain(|key, _| !conflicting.contains(key));
-        let mut selection = Self {
+        // A rule for an observable or a source no chain reads ages no value read.
+        let mut rules = rules_in_force(reference, at).await?;
+        rules.retain(|selector| is_aged_by(&chains, selector));
+        Ok(Self {
             groups,
             groups_not_in_force,
             chains,
             conflicting,
-            rules: rules_in_force(reference, at).await?,
-        };
-        // A rule for an observable or a source no chain reads ages no value read.
-        let mut rules = std::mem::take(&mut selection.rules);
-        rules.retain(|selector| selection.ages_by(selector));
-        selection.rules = rules;
-        Ok(selection)
+            rules,
+        })
     }
 
     /// Whether a rule under `selector` can age a value a chain reads.
-    pub fn ages_by(&self, selector: &RuleSelector) -> bool {
-        let is_read = selector
-            .market_data_key
+    pub fn is_aged_by(&self, selector: &RuleSelector) -> bool {
+        is_aged_by(&self.chains, selector)
+    }
+}
+
+/// Whether a rule under `selector` can age a value one of `chains` reads: one of the
+/// observable's own sources, or a source some chain reads.
+fn is_aged_by(chains: &BTreeMap<MarketDataKey, FallbackPolicy>, selector: &RuleSelector) -> bool {
+    let is_source = |chain: &FallbackPolicy| {
+        selector
+            .source
             .as_ref()
-            .is_none_or(|key| self.chains.contains_key(key));
-        let is_source = selector.source.as_ref().is_none_or(|source| {
-            self.chains
-                .values()
-                .any(|chain| chain.sources.contains(source))
-        });
-        is_read && is_source
+            .is_none_or(|source| chain.sources.contains(source))
+    };
+    match &selector.market_data_key {
+        Some(key) => chains.get(key).is_some_and(is_source),
+        None => selector.source.is_none() || chains.values().any(is_source),
     }
 }
 
