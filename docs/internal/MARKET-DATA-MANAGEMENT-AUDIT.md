@@ -658,7 +658,7 @@ Accepted, and refused at build with a typed `Unsupported` until the masters exis
 - A quote names the override it was priced from (`market_override`). It gains no `source` or
   `quality`, so stored records still decode.
 - A set's cutoff is a time of day in UTC, and the server setting that names the set is
-  `override_set`.
+  `market_data_set_id`.
 - Closes pin no override versions yet, so retention checks no close. It keeps superseded desk
   marks for 1 day and their receipts for 10 minutes, and other superseded overrides for 7 days
   and their receipts for 1 day. Phase 4 pins sets and revisits this.
@@ -716,8 +716,8 @@ third holds Live calibration.
 - `CalibrationFailurePolicy` is not built. A group whose build fails has no curves until it
   builds again, so only the bonds priced on them fail. Keeping the last good build would price
   on values the rules have since refused.
-- A Live runtime builds the groups of the set it is named with, `override_set`, the set a desk
-  close freezes. There is no second setting. It reads the observation board through a port, so
+- A Live runtime builds the groups of the set `market_data_set_id` names, which a desk close
+  freezes. There is no second setting. It reads the observation board through a port, so
   the engine does not depend on the server.
 - Rebuild triggers are `UpdateFrequency`, now tagged by `kind`, refusing unknown fields, with
   intervals in milliseconds, a time of day in seconds and a parsed cron schedule. A group's
@@ -736,8 +736,9 @@ third holds Live calibration.
   before the curve starts is unpublished: over a weekend, or before the day's publication.
   The library forecasts that fixing from the curve and refuses a date before its start. The
   desk demo therefore builds only its discount curve; its SOFR curve stays stored. Live
-  calibration meets this directly with a calibrated SOFR curve, so the next PR decides how
-  such a fixing is valued.
+  calibration meets this directly with a calibrated SOFR curve. The next PR carries the last
+  published fixing forward for such a date, flagging the result as estimated; it first checks
+  where the library looks fixings up and whether the engine can supply the carried value.
 
 **What this means for Live pricing on calibrated curves.** Live builds native curves from its
 set's observations; a calibrated group fails with that reason.
