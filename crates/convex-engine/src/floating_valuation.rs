@@ -168,8 +168,8 @@ pub(crate) struct FloatingValuation {
     pub margin_cs01: Result<f64, Failure>,
     /// Loss per 100 face for a basis point up in the note's discount and projection
     /// continuous zeros together, at the unchanged margin, with every rate not yet
-    /// published projected again. Why there is none: the library refused it, or it was
-    /// not asked for.
+    /// published, other than a carried one, projected again. Why there is none: the
+    /// library refused it, or it was not asked for.
     pub rate_dv01: Result<f64, Failure>,
     /// Whether an observation awaiting publication was valued on the fixing a
     /// [`FixingCarry`] carries.
@@ -180,7 +180,7 @@ pub(crate) struct FloatingValuation {
 /// before its projection curve does. The library forecasts an unpublished observation from
 /// that curve, which refuses a date before its start, so each one is valued on the index's
 /// latest fixing due instead, as ISDA values a SOFR not yet published on the last one that
-/// was, until its own is published.
+/// was, until its own falls due.
 struct FixingCarry {
     /// The index's latest fixing due by the cutoff.
     carried: FixingKey,
@@ -361,8 +361,8 @@ impl FloatingNote {
     /// The fixings a snapshot at `as_of` must hold: observed by then and due for
     /// publication by `known_at`, and the one the note carries over a projection curve
     /// starting on `projection_start` ([`FixingCarry`]). Later observations are forecast
-    /// from the projection. A valuation settles on or after `as_of`, so its requirements
-    /// are among these, and so is any fixing it carries.
+    /// from the projection. Valuation carries the same fixing, the index's latest due by
+    /// the cutoff, from whichever date awaiting publication it starts.
     pub(crate) fn due_fixings(
         &self,
         as_of: Date,
@@ -458,8 +458,8 @@ impl FloatingNote {
     }
 
     /// The library's fixing for each date `carry` stands in for that `held`, the note's
-    /// fixings in the snapshot, has none for: the carried fixing's rate, published and
-    /// known at `known_at`. The library values a fixing it is given as published, so it
+    /// final fixings in the snapshot, has none for: the carried fixing's rate, published
+    /// and known at `known_at`. The library values a fixing it is given as published, so it
     /// values those dates on the carried rate rather than forecasting them. The carried
     /// fixing missing, or preliminary, fails the note, as a due fixing missing does.
     fn stand_ins(
@@ -479,7 +479,7 @@ impl FloatingNote {
         let carried_date = carry.carried.observation_date.date();
         let carried = held
             .iter()
-            .find(|f| f.observation_date == carried_date && f.status == FixingStatus::Final)
+            .find(|f| f.observation_date == carried_date)
             .ok_or_else(|| {
                 failure(
                     ErrorCode::MissingMarketData,
@@ -637,6 +637,9 @@ pub(crate) fn value_floating(
         .filter_map(|selected| selected.fixing.as_ref())
         .filter(|f| f.key.index_id == note.index_id && f.key.source == note.fixing_source)
         .map(crate::core_workflow::fixing_observation)
+        // The library values only final fixings, and a preliminary one could compete with
+        // a stand-in.
+        .filter(|f| f.status == FixingStatus::Final)
         .collect();
     let projection_start = recipes
         .iter()
@@ -1688,8 +1691,9 @@ mod tests {
 
     /// Over projection curves that start on Saturday, Friday's SOFR, published on Monday,
     /// cannot be forecast: it is valued on Thursday's, the latest due, exactly as if
-    /// Thursday's rate had been published for Friday. Curves starting on Friday forecast
-    /// it. Thursday's fixing missing or preliminary fails the note.
+    /// Thursday's rate had been published for Friday, and whether or not a preliminary
+    /// Friday is held. Curves starting on Friday forecast it. Thursday's fixing missing or
+    /// preliminary fails the note.
     #[test]
     fn an_observation_awaiting_publication_before_the_projection_starts_carries_the_latest_due_fixing(
     ) {
@@ -1717,6 +1721,14 @@ mod tests {
             (carried.clean, carried.dirty, carried.accrued)
         );
         assert_eq!(published.rate_dv01.unwrap(), carried.rate_dv01.unwrap());
+        // The library values only final fixings, so a preliminary Friday is still carried.
+        let mut preliminary_friday = fixings.clone();
+        let mut friday_fixing = fixing_of(&note, friday, "0.050", known_at);
+        friday_fixing.fixing.as_mut().unwrap().is_preliminary = true;
+        preliminary_friday.push(friday_fixing);
+        let still_carried = value(saturday, &preliminary_friday).unwrap();
+        assert!(still_carried.is_fixing_carried);
+        assert_eq!(still_carried.dirty, carried.dirty);
         let forecast = value(friday, &fixings).unwrap();
         assert!(!forecast.is_fixing_carried);
         assert_ne!(forecast.dirty, carried.dirty);

@@ -78,7 +78,7 @@ a port already in use. Each process logs to the work directory's `logs/`.
 - **The floaters' fixings.** The SOFR curve built Live starts on the day, so it cannot
   forecast a fixing observed before then and not yet published: the previous business
   day's before 13:00 UTC, or Friday's until Monday at 13:00. The floaters carry the latest
-  SOFR due until it is published, and each of their measures is `Indicative` meanwhile in
+  SOFR due until the awaited one falls due, and each of their measures is `Indicative` meanwhile in
   `GET /api/v1/runtime/results` (the result itself stays `Valid`, so the books keep them).
 
 ## Not covered

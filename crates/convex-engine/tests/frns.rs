@@ -413,7 +413,7 @@ fn assert_measure_quality(results: &[ResultEnvelope], measures: &[DataQuality]) 
 /// measure is indicative while the result keeps its inputs' quality. From 13:00 Friday's
 /// own fixing is read, and the measures are valid.
 #[tokio::test]
-async fn a_note_carries_the_latest_due_fixing_until_its_own_is_published() {
+async fn a_note_carries_the_latest_due_fixing_until_its_own_falls_due() {
     let friday = sofr_fixing("2026-10-02", "0.044", "2026-10-05T13:00:00Z");
     let setup = frn_setup(published().into_iter().chain([friday]).collect(), true).await;
     let cutoffs = ["2026-10-05T12:59:59Z", "2026-10-05T13:00:00Z"];

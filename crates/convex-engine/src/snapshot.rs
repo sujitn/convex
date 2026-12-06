@@ -1939,8 +1939,8 @@ fn floating_measures(
         FiniteF64::new(value)
             .map_err(|_| failure(ErrorCode::InvalidInput, "nonfinite floating measure"))
     };
-    // A note valued on a carried fixing is indicative until its own is published; the
-    // envelope keeps its inputs' quality.
+    // A note valued on a carried fixing is no better than indicative until its own falls
+    // due; the envelope keeps its inputs' quality.
     let quality = match &valued {
         Ok(valued) if valued.is_fixing_carried => {
             crate::curve_instances::worse(quality, DataQuality::Indicative)
@@ -1971,8 +1971,8 @@ fn floating_measures(
                 valued.margin_cs01.clone()? * 1e4 / valued.dirty,
             )?)),
             // A basis point up in the discount and projection continuous zeros together, at
-            // the margin, with every rate not yet published projected again: the note has no
-            // yield, so its DV01 is its curves'.
+            // the margin, with every rate not yet published, other than a carried one,
+            // projected again: the note has no yield, so its DV01 is its curves'.
             "dv01_mid" => {
                 MeasureValue::ModelPrice(ModelPricePer100::new(finite(valued.rate_dv01.clone()?)?))
             }

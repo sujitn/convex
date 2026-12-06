@@ -733,13 +733,13 @@ published fixing forward and has the desk demo build its SOFR curve Live.
 - Built curves are held in memory (finding 6). Request-time pricing and curve queries read the
   stored recipes, so the desk demo's feed still posts them, moved with the same values it
   observes.
-- A projection curve built Live cannot value a floating rate note while a fixing observed
-  before the curve starts is unpublished: over a weekend, or before the day's publication.
-  The library forecasts that fixing from the curve and refuses a date before its start. The
-  desk demo therefore builds only its discount curve; its SOFR curve stays stored. Live
-  calibration meets this directly with a calibrated SOFR curve. The next PR carries the last
-  published fixing forward for such a date, flagging the result as estimated; it first checks
-  where the library looks fixings up and whether the engine can supply the carried value.
+- A fixing observed before a Live projection curve starts and not yet published, over a
+  weekend or before the day's publication, cannot be forecast: the library refuses a date
+  before the curve's start. The engine values such a date on the index's latest fixing due
+  by the cutoff, supplied to the library as a stand-in, until its own falls due; a term
+  coupon carries when its reset starts before the curve. The snapshot pins the carried
+  fixing, the note's measures are `Indicative` meanwhile, and its result keeps its inputs'
+  quality. The desk demo builds both its discount and SOFR curves Live.
 
 **Live calibration, where it differs from the proposal.** A Live runtime fits a calibrated
 group from its set's observations into each tick snapshot's calibration section, on the

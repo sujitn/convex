@@ -21,7 +21,7 @@ The Live runtime builds the discount and SOFR curves from the feed's observation
 nodes, through the desk's market data set; each definition is read off the stored recipe.
 A SOFR curve built on the day cannot forecast a fixing observed before it starts and not
 yet published, such as Friday's over a weekend, so the floaters carry the latest SOFR due
-until it is published, and their measures are indicative meanwhile. Request-time pricing
+until it falls due, and their measures are indicative meanwhile. Request-time pricing
 and curve queries read the stored recipes, which the feed moves with the observations.
 
 The activation fixture asserts each bond's quote back (a clean price, a yield to worst, a
