@@ -381,13 +381,18 @@ A calibrated group is fitted off the runtime's loop, so a fit never holds up a t
 
 - **While a fit runs,** ticks price on the group's last fit. The group is not built again
   until the fit lands; a value that changes meanwhile asks for the next build then.
-- **When it lands,** the runtime values again at once, at the instant its values were
-  read. A fit that lands after the set's groups were read again, after a commit for
-  example, is dropped, and the group fits again on what was read.
+- **When it lands,** the runtime values again at once, before any build that is due, at
+  the instant its values were read or at the last valuation's cutoff if that is later: a
+  fit moves the cutoffs on, never back. A fit that lands after the set's groups were read
+  again, after a commit for example, is dropped, and the group fits again on what was read.
 - **One fit for each build.** Every tick that prices on it shares its capture and the fit,
   so no tick or valuation fits it again or hashes its inputs again.
-- **On its own date.** A tick prices on a capture fitted earlier on its UTC date. From
-  midnight UTC, the bonds priced on it fail until that date's fit lands.
+- **On its own date.** A tick prices on a capture whose values were read earlier on its
+  UTC date, whatever curves it fits. From midnight UTC, the bonds priced on it fail until
+  that date's fit lands.
+- **Within a snapshot's bounds.** A capture that, with the tick's other curves, would take
+  the snapshot past its curves or inputs is left out whole, so only the bonds priced on its
+  curves fail.
 - **Whole.** A calibrated group is not fitted while another group, in force or not,
   defines one of its curves: a tick reads that curve as missing, and the capture would
   restore it.
@@ -466,3 +471,7 @@ identities in its access scope, so a 1,024-node definition commits and lists.
 
 More than one calibrated group in a Live runtime, request-time pricing on built curves
 and the definition editor come later.
+
+A runtime knows the curves of a group the set selects that is not in force only once it
+has seen the group in force. After a cold start, such a group's curves are read as stored,
+or restored by a calibrated group's capture, until then.

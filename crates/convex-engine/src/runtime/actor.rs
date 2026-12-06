@@ -1385,22 +1385,21 @@ async fn read_curves(
 ) -> Result<(), RuntimeError> {
     let (required, as_of, known_at) = (&request.required_curves, request.as_of, request.known_at);
     // A re-marked curve reaches the stream at the next tick or data deadline.
-    request.curve_recipes = match (live, store) {
+    match (live, store) {
         (Some(live), _) => {
             let tick = bounded(live.read(required, as_of, known_at)).await?;
-            request.calibration = tick.calibration;
-            tick.recipes
+            tick.assemble(request);
         }
         (None, Some(store)) => {
-            bounded(crate::curve_resolution::live_curve_records(
+            request.curve_recipes = bounded(crate::curve_resolution::live_curve_records(
                 store.as_ref(),
                 required,
                 known_at,
             ))
-            .await?
+            .await?;
         }
-        (None, None) => return Ok(()),
-    };
+        (None, None) => {}
+    }
     Ok(())
 }
 /// Stored Live image: counters a block ahead of use, without market state or results.

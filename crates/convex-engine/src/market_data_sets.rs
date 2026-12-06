@@ -81,6 +81,30 @@ pub struct GroupInForce {
     observables: BTreeMap<MarketDataKey, ObservableDefinition>,
 }
 
+#[cfg(test)]
+impl GroupInForce {
+    /// Group `group` of `definitions`, each at version 1, whose curves read no observable.
+    #[allow(clippy::unwrap_used)]
+    pub(crate) fn of(
+        group: CurveGroupDefinition,
+        definitions: Vec<convex_ports::curve_definition::CurveDefinition>,
+    ) -> Self {
+        let version = Version::new(1).unwrap();
+        Self {
+            group,
+            version,
+            definitions: definitions
+                .into_iter()
+                .map(|definition| DefinitionVersion {
+                    version,
+                    definition,
+                })
+                .collect(),
+            observables: BTreeMap::new(),
+        }
+    }
+}
+
 impl GroupInForce {
     /// Read `group_id` at `lookup`; none where the group, one of its curves or one of their
     /// observables is not in force.

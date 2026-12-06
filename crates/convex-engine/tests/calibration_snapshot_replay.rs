@@ -442,4 +442,12 @@ fn a_snapshot_reads_a_capture_fitted_earlier_that_day_and_risk_keeps_the_fit_ins
     tampered.keep_built(capture.built::<FittedCalibration>().unwrap());
     let at = capture.source_time;
     assert!(replay_calibration(&tampered, at, at).is_err());
+    // A cold capture's cutoffs refuse a read before it is fitted and its output compared.
+    let before = timestamp("2026-10-02T14:59:59Z");
+    assert!(matches!(
+        replay_calibration(&tampered, before, before),
+        Err(CalibrationReplayError::Record(TraitError::InvalidInput(
+            "calibration record outside captured times"
+        )))
+    ));
 }
