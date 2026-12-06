@@ -8,7 +8,7 @@ const LIVE_RESERVATION: u64 = 1 << 20;
 /// Live quotes one tick admits: the capacity of the server's HTTP ingress queue.
 const LIVE_BATCH_EVENTS: usize = 1024;
 /// Curve signals taken in one turn: enough for any burst of notices, yet a stream of them
-/// never holds back a command.
+/// never holds back a command or quote.
 const CURVE_SIGNALS_PER_TURN: usize = 256;
 /// Live market state lives only in this process; ticks and snapshots are not stored.
 /// Storage holds counter ceilings reserved ahead of use, so a restarted process
@@ -888,6 +888,13 @@ impl Actor {
         }
         Ok(())
     }
+    /// Take the curve signals already queued into account and run the build they make due, so
+    /// a command or quote values on current curves. Each input does this first, and the
+    /// signals are bounded, so neither notices nor inputs hold the other back.
+    async fn catch_up_curves(&mut self, signals: &mut CurveSignals) -> Result<(), RuntimeError> {
+        self.note_curve_signals(None, signals)?;
+        self.build_curves().await
+    }
     /// Build the Live curves due now, and value again where the curves a tick reads changed:
     /// at the instant their values were read, or now where only the selection changed.
     async fn build_curves(&mut self) -> Result<(), RuntimeError> {
@@ -1142,9 +1149,7 @@ impl Actor {
                 _ = or_never(curves_due.map(until_wall_clock)) => { self.build_curves().await?; }
                 command = rx.recv() => match command {
                     Some(command) => {
-                        // The notices already queued, and the build they make due, come first.
-                        self.note_curve_signals(None, &mut curve_signals)?;
-                        self.build_curves().await?;
+                        self.catch_up_curves(&mut curve_signals).await?;
                         self.process_command(command).await?;
                     }
                     None => { self.flush_outbox().await?; return Ok(()); }
@@ -1153,10 +1158,10 @@ impl Actor {
                 bonds = or_never(overrides.as_mut().map(LevelOverrideReader::changed)) => {
                     if let Some(overrides) = &overrides { self.apply_overrides(overrides, bonds).await?; }
                 }
-                signal = curve_signals.next() => { self.note_curve_signals(Some(signal), &mut curve_signals)?; }
                 event = self.next_event(), if !source_finished => {
                     match event {
                         Ok(event) => {
+                            self.catch_up_curves(&mut curve_signals).await?;
                             let (as_of, known_at) = self.cutoffs(&event)?;
                             self.accept(event, as_of, known_at).await?;
                             self.conflate().await?;
@@ -1169,6 +1174,7 @@ impl Actor {
                         }
                     }
                 }
+                signal = curve_signals.next() => { self.note_curve_signals(Some(signal), &mut curve_signals)?; }
             }
         }
     }

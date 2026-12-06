@@ -326,13 +326,18 @@ A group is built:
 - when an `immediate` or `throttled` group's value changes, or goes stale under its rule:
   the millisecond after its oldest field outlives the rule's limit. A heartbeat in
   sequence changes no value;
-- when what it is built from changes: the set, one of its groups, their definitions or
-  observables, a rule for an observable or source its chains read, or the set's override
-  of an observable or curve a group in force reads, committed or coming into or out of
-  force.
+- when what its set's groups are built from changes: the set, one of its groups, their
+  definitions or observables, a rule for an observable or source its chains read, or the
+  set's override of an observable or curve a group in force reads, committed or coming
+  into or out of force. Any such change builds every group of the set, since one group's
+  change can change what another reads.
+
+An override coming into or out of force is seen at that instant. Any other record that
+comes into or out of force without a commit, such as a group whose interval ends, is seen
+within a minute.
 
 An `on_demand` group is built only when the runtime starts, at midnight UTC and when what
-it is built from changes. There is no route that asks for a build.
+its set's groups are built from changes. There is no route that asks for a build.
 
 Each build is a new version of its curves: the millisecond of the read, or one past the
 last if later. Its records name the set as their source. A bond's result names each
