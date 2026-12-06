@@ -678,7 +678,7 @@ fn latest_and_worst(
 
 /// The worse of two qualities, in the order a snapshot ranks its own: invalid, demo,
 /// stale, delayed, indicative, then valid.
-fn worse(one: DataQuality, other: DataQuality) -> DataQuality {
+pub(crate) fn worse(one: DataQuality, other: DataQuality) -> DataQuality {
     let rank = |quality: DataQuality| match quality {
         DataQuality::Valid => 0,
         DataQuality::Indicative => 1,

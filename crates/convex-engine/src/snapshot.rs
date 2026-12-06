@@ -481,7 +481,7 @@ impl SnapshotAssembler {
             references,
             benchmark_sets,
         } = resolved;
-        let keys = required_fixings(request, &references)?;
+        let keys = required_fixings(request, &configuration, &references)?;
         let mut fixings = Vec::with_capacity(keys.len());
         for key in keys {
             let fixing = self.fixings.get_at(&key, request.known_at).await?;
@@ -1784,17 +1784,24 @@ fn outside_valuation_slice() -> crate::optional_valuation::Failure {
 }
 
 /// The plan's explicit fixings plus each floating rate note's observations that are due by
-/// the cutoff, derived from its built contract. A note the adapter cannot build adds
-/// none; its valuation reports why.
+/// the cutoff, derived from its built contract, and the fixing it carries over the
+/// configuration's projection curve. A note the adapter cannot build adds none; its
+/// valuation reports why.
 fn required_fixings(
     request: &SnapshotAssembly,
+    configuration: &convex_ports::storage::BondPricingConfig,
     references: &SnapshotReferences,
 ) -> Result<Vec<convex_ports::fixing::FixingKey>, TraitError> {
     let as_of = convex_core::Date::from(request.as_of.datetime().date_naive());
+    let projection_start = configuration
+        .analytics_curves
+        .frn_reference_curve
+        .as_ref()
+        .and_then(|id| projection_start(id.as_str(), &request.curve_recipes));
     let mut keys = request.fixings.iter().cloned().collect::<BTreeSet<_>>();
     for reference in references.floating() {
         let due = crate::floating_valuation::FloatingNote::new(reference)
-            .and_then(|note| note.due_fixings(as_of, request.known_at));
+            .and_then(|note| note.due_fixings(as_of, request.known_at, projection_start));
         if let Ok(due) = due {
             keys.extend(due);
         }
@@ -1803,6 +1810,18 @@ fn required_fixings(
         }
     }
     Ok(keys.into_iter().collect())
+}
+
+/// The reference date of curve `curve_id`'s recipe among `recipes`: where the projection
+/// curve starts. Read alone, since assembly decodes no recipe.
+fn projection_start(
+    curve_id: &str,
+    recipes: &[convex_ports::snapshot::SnapshotCurveRecipe],
+) -> Option<convex_core::Date> {
+    let record = recipes
+        .iter()
+        .find(|record| record.curve_id.as_str() == curve_id)?;
+    serde::Deserialize::deserialize(record.recipe.get("reference_date")?).ok()
 }
 
 /// Floating rate note measures from `convex::library`, at its `mark` quoted by `method`:
@@ -1919,6 +1938,14 @@ fn floating_measures(
     let finite = |value: f64| {
         FiniteF64::new(value)
             .map_err(|_| failure(ErrorCode::InvalidInput, "nonfinite floating measure"))
+    };
+    // A note valued on a carried fixing is indicative until its own is published; the
+    // envelope keeps its inputs' quality.
+    let quality = match &valued {
+        Ok(valued) if valued.is_fixing_carried => {
+            crate::curve_instances::worse(quality, DataQuality::Indicative)
+        }
+        _ => quality,
     };
     model_measures(spec, quality, |measure| {
         let valued = valued.as_ref().map_err(Failure::clone)?;

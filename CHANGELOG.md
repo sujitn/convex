@@ -450,6 +450,13 @@ the changes that matter when you upgrade.
 
 ### convex-server
 
+- **A floating rate note carries the latest fixing due** for a fixing awaiting publication
+  that its projection curve starts after, such as Friday's SOFR over a weekend on a curve
+  built Live, rather than failing. A term coupon carries when its reset starts before the
+  curve. The snapshot pins the fixing carried, and each of the note's measures is
+  `Indicative` until the awaited fixing is published; the result keeps its inputs'
+  quality. The desk demo builds its SOFR curve Live too. See
+  [Live curves](docs/CURVE-DEFINITIONS.md#live-curves).
 - **A Live runtime fits a calibrated curve group.** It fits the group off its loop, once
   for each build, and its ticks price on the last fit while the next one runs. It fits
   one calibrated group, the first by group ID, and none once it outlives its settlement

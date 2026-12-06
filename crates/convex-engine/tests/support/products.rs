@@ -272,26 +272,32 @@ pub fn published() -> Vec<PublishedFixing> {
     let mut day = Date::parse("2026-07-01").unwrap();
     while day <= Date::parse("2026-10-01").unwrap() {
         if calendar.is_business_day(day) {
-            let at =
-                UtcTimestamp::parse(&format!("{}T13:00:00Z", calendar.add_business_days(day, 1)))
-                    .unwrap();
-            fixings.push(PublishedFixing {
-                schema_version: 1,
-                key: FixingKey {
-                    index_id: IndexId::new("USD-SOFR").unwrap(),
-                    observation_date: BusinessDate::try_from(day).unwrap(),
-                    source: SourceId::new("fixture-administrator").unwrap(),
-                },
-                version: version(1),
-                rate: DecimalRate::new(ExactDecimal::new(Decimal::from_str("0.043").unwrap())),
-                published_at: at,
-                recorded_at: at,
-                is_preliminary: false,
-                entitled: true,
-                evidence_reference: "fictional".into(),
-            });
+            let at = format!("{}T13:00:00Z", calendar.add_business_days(day, 1));
+            fixings.push(sofr_fixing(&day.to_string(), "0.043", &at));
         }
         day = day.add_days(1);
     }
     fixings
+}
+
+/// The fixture administrator's final SOFR observed on `observation_date` at `rate`,
+/// published and recorded at `published_at`.
+pub fn sofr_fixing(observation_date: &str, rate: &str, published_at: &str) -> PublishedFixing {
+    let at = UtcTimestamp::parse(published_at).unwrap();
+    PublishedFixing {
+        schema_version: 1,
+        key: FixingKey {
+            index_id: IndexId::new("USD-SOFR").unwrap(),
+            observation_date: BusinessDate::try_from(Date::parse(observation_date).unwrap())
+                .unwrap(),
+            source: SourceId::new("fixture-administrator").unwrap(),
+        },
+        version: version(1),
+        rate: DecimalRate::new(ExactDecimal::new(Decimal::from_str(rate).unwrap())),
+        published_at: at,
+        recorded_at: at,
+        is_preliminary: false,
+        entitled: true,
+        evidence_reference: "fictional".into(),
+    }
 }

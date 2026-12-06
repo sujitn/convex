@@ -17,12 +17,12 @@ curves and the fixings. `generate` writes, into a work directory:
 and returns what the launcher sets up once the server runs: the desk's opening marks and
 the bonds the RFQ simulator trades.
 
-The Live runtime builds the discount curve from the feed's observations of its nodes,
-through the desk's market data set; its definition is read off the stored recipe. The SOFR
-curve stays stored: a projection curve built on the day cannot forecast a fixing observed
-before it starts and not yet published, such as Friday's over a weekend, so the floaters
-would fail. Request-time pricing and curve queries read the stored recipes, which the feed
-moves with the observations.
+The Live runtime builds the discount and SOFR curves from the feed's observations of their
+nodes, through the desk's market data set; each definition is read off the stored recipe.
+A SOFR curve built on the day cannot forecast a fixing observed before it starts and not
+yet published, such as Friday's over a weekend, so the floaters carry the latest SOFR due
+until it is published, and their measures are indicative meanwhile. Request-time pricing
+and curve queries read the stored recipes, which the feed moves with the observations.
 
 The activation fixture asserts each bond's quote back (a clean price, a yield to worst, a
 discount margin, a sinker's price times its factor), except a bond on a spread to a
@@ -49,7 +49,7 @@ LEVEL_SOURCE = 'desk'
 SET_ID = 'UST-OTR'
 OVERRIDE_SET = 'DESK-CLOSE'  # the market data set the desk's marks are saved in, and its curves built from
 CURVE_GROUP = 'USD'  # the group of the curves the Live runtime builds
-BUILT_CURVES = ('D.OIS',)  # the SOFR projection stays stored; see the module's docstring
+BUILT_CURVES = ('D.OIS', 'P.SOFR')
 INDEX_ID = 'USD.SOFR'  # the projection recipe's index, which the rate index names
 FIXING_SOURCE = 'demo-administrator'
 FIXING_LAG_DAYS = 1  # published the next business day,
