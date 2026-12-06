@@ -55,13 +55,13 @@ pub fn unsealed(inputs: Value, as_of: UtcTimestamp) -> SnapshotCalibration {
         expected: serde_json::json!({}),
     }
 }
-pub fn sealed(inputs: Value, as_of: UtcTimestamp) -> SnapshotCalibration {
+pub fn sealed(inputs: Value, as_of: UtcTimestamp) -> SharedCalibration {
     capture_calibration(unsealed(inputs, as_of), as_of, as_of).unwrap()
 }
-pub fn runtime_capture() -> SnapshotCalibration {
+pub fn runtime_capture() -> SharedCalibration {
     sealed(native::runtime_inputs(), timestamp("2026-10-02T15:00:00Z"))
 }
-pub fn content(mut content: SnapshotContent, capture: SnapshotCalibration) -> SnapshotContent {
+pub fn content(mut content: SnapshotContent, capture: SharedCalibration) -> SnapshotContent {
     content.schema_version = 3;
     // This standalone graph consumes no R0 bond reference or market mark.
     content.references.make_mut().clear();

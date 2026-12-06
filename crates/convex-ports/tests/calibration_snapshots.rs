@@ -28,7 +28,7 @@ fn content(capture: SnapshotCalibration) -> SnapshotContent {
     let mut content = fixture::content();
     content.curves.clear();
     content.schema_version = 3;
-    content.calibration = Some(capture);
+    content.calibration = Some(capture.into());
     content
 }
 /// A schema-3 identity is SHA-256 over the content's plain serialization.
@@ -37,19 +37,73 @@ fn calibration_identity_is_the_hash_of_the_plain_content_bytes() {
     fixture::assert_plain_identity(&MarketSnapshot::new(content(record())).unwrap());
 }
 
-/// Schema 4 holds a calibration under the sectioned identity, and its wire form
-/// verifies.
+/// Schemas 4 and 5 hold a calibration under the sectioned identity, schema 5 hashing it
+/// by its digest, and the wire form of each verifies.
 #[test]
-fn schema_four_holds_a_calibration() {
+fn schemas_four_and_five_hold_a_calibration() {
+    for schema in [4, SNAPSHOT_SCHEMA] {
+        let mut c = content(record());
+        c.schema_version = schema;
+        let snapshot = MarketSnapshot::new(c).unwrap();
+        fixture::assert_sectioned_identity(&snapshot);
+        let wire = snapshot.canonical_bytes().unwrap();
+        assert_eq!(
+            serde_json::from_slice::<MarketSnapshot>(&wire).unwrap(),
+            snapshot
+        );
+    }
+}
+
+/// A snapshot shares its capture's section, so the digest and what was built from it
+/// are computed once; changing the capture drops both.
+#[test]
+fn a_shared_capture_keeps_its_digest_and_built_value_until_it_changes() {
     let mut c = content(record());
     c.schema_version = SNAPSHOT_SCHEMA;
+    let section = c.calibration.clone().unwrap();
+    assert_eq!(*section.keep_built(std::sync::Arc::new(7_u8)), 7);
     let snapshot = MarketSnapshot::new(c).unwrap();
-    fixture::assert_sectioned_identity(&snapshot);
-    let wire = snapshot.canonical_bytes().unwrap();
-    assert_eq!(
-        serde_json::from_slice::<MarketSnapshot>(&wire).unwrap(),
-        snapshot
-    );
+    let held = snapshot.content().calibration.as_ref().unwrap();
+    assert!(held.ptr_eq(&section));
+    assert_eq!(held.built::<u8>().as_deref(), Some(&7));
+    // Another type is not what was kept.
+    assert!(held.built::<u16>().is_none());
+    let mut changed = section.clone();
+    changed.make_mut().max_age_ms = 20_000;
+    assert!(!changed.ptr_eq(&section));
+    assert!(changed.built::<u8>().is_none());
+    assert_ne!(changed.digest().unwrap(), section.digest().unwrap());
+    // A capture in canonical order keeps its section when normalized; one read out of
+    // order is copied into order.
+    let mut normalized = section.clone();
+    normalized.normalize();
+    assert!(normalized.ptr_eq(&section));
+    let mut wire = serde_json::to_value(&*section).unwrap();
+    let pin = wire["curves"][0].clone();
+    let mut later = pin.clone();
+    later["curve_id"] = json!("A.EARLIER");
+    wire["curves"] = json!([pin, later]);
+    let mut out_of_order: SharedCalibration = serde_json::from_value(wire).unwrap();
+    let read = out_of_order.clone();
+    out_of_order.normalize();
+    assert!(!out_of_order.ptr_eq(&read));
+    assert_eq!(out_of_order.curves[0].curve_id.as_str(), "A.EARLIER");
+}
+
+/// A snapshot requires each curve its capture pins, as it does each recipe's.
+#[test]
+fn a_snapshot_requires_each_curve_its_capture_pins() {
+    let mut capture = record();
+    capture.curves.push(CalibrationCurvePin {
+        curve_id: CurveId::new("P.FITTED").unwrap(),
+        definition_version: "original.v1".into(),
+        version: fixture::version(7),
+    });
+    let mut c = content(capture);
+    c.schema_version = SNAPSHOT_SCHEMA;
+    assert!(MarketSnapshot::new(c.clone()).is_err());
+    c.required_curves.push(CurveId::new("P.FITTED").unwrap());
+    assert!(MarketSnapshot::new(c).is_ok());
 }
 
 #[test]

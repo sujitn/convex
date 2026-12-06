@@ -1132,20 +1132,21 @@ fn a_multi_curve_rates_group_calibrates_from_its_definitions() {
         .iter()
         .map(|pin| pin.curve_id.as_str())
         .collect();
-    assert_eq!(pinned, ["D.OIS", "P.SOFR", "P.3M", "P.6M"]);
+    // A capture is held in canonical order, its pins by curve ID and its inputs by kind
+    // and ID.
+    assert_eq!(pinned, ["D.OIS", "P.3M", "P.6M", "P.SOFR"]);
     let kinds: Vec<_> = capture
         .input_versions
         .iter()
         .map(|input| (input.kind.as_str(), input.id.as_str(), input.version.get()))
         .collect();
-    assert_eq!(
-        &kinds[..3],
-        [
-            ("curve_definition", "D.OIS", 1),
-            ("curve_group", "USD", 2),
-            ("dated_market_data_set", "USD-CLOSE/2026-10-07", 4)
-        ]
-    );
+    for input in [
+        ("curve_definition", "D.OIS", 1),
+        ("curve_group", "USD", 2),
+        ("dated_market_data_set", "USD-CLOSE/2026-10-07", 4),
+    ] {
+        assert!(kinds.contains(&input), "{input:?}");
+    }
     // The fitted overnight projection's definition is an input too.
     assert!(kinds.contains(&("curve_definition", "P.SOFR", 1)));
     let at = capture.source_time;
@@ -1158,7 +1159,7 @@ fn a_multi_curve_rates_group_calibrates_from_its_definitions() {
         .map(|fit| fit["repriced_helpers"].as_array().unwrap().len())
         .sum();
     assert_eq!(helpers, 10);
-    assert!(replay.curves().len() >= 4);
+    assert!(replay.replay().curves().len() >= 4);
 }
 
 /// A one-group request over the multi-curve resources.
@@ -1839,7 +1840,7 @@ fn a_capture_is_as_late_and_as_poor_as_the_native_curves_it_embeds() {
         .iter()
         .map(|i| i.id.as_str())
         .collect();
-    assert_eq!(inputs, ["D.OIS", "P.SOFR", "P.3M"]);
+    assert_eq!(inputs, ["D.OIS", "P.3M", "P.SOFR"]);
 }
 
 /// A swap's pillar is its last payment, after the leg's adjustment and lag, and the fit's

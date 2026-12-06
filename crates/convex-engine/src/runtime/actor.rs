@@ -87,6 +87,12 @@ impl Actor {
         updates: broadcast::Sender<Arc<PublishedValuation>>,
     ) -> Result<Self, RuntimeError> {
         let digest = services.plan.digest()?;
+        // Each snapshot holds a capture in canonical order. Put the plan's in that order
+        // once, after its digest, so every tick shares one section and the fit it holds.
+        let mut services = services;
+        if let Some(calibration) = &mut services.plan.assembly.calibration {
+            calibration.normalize();
+        }
         let input_matches = matches!(
             (&services.input, services.plan.mode),
             (RuntimeInput::Captured, RuntimeMode::Captured)
@@ -242,26 +248,24 @@ impl Actor {
             services.snapshots.clone(),
         );
         // A Live runtime that reads stored curves builds those its set's groups define.
-        let live_curves = match (
+        let (live_curves, curve_signals) = match (
             &stored_curves,
             &engine.market_data_set_id,
             &engine.observations,
         ) {
             (Some(store), Some(set_id), Some(observations)) => {
-                Some(super::live_curves::LiveCurves::new(
+                let (curves, signals) = super::live_curves::LiveCurves::new(
                     engine.storage.bonds.clone(),
                     store.clone(),
                     set_id.clone(),
                     services.plan.settlement_date.date(),
                     observations.clone(),
-                ))
+                    engine.subscribe_reference_commits(),
+                );
+                (Some(curves), signals)
             }
-            _ => None,
+            _ => (None, CurveSignals::default()),
         };
-        let curve_signals = live_curves
-            .as_ref()
-            .map(|curves| curves.signals(engine.subscribe_reference_commits()))
-            .unwrap_or_default();
         let overrides = engine.market_data_set_id.clone().map(|set_id| {
             LevelOverrideReader::new(
                 engine.storage.bonds.clone(),
@@ -1369,27 +1373,24 @@ async fn until_wall_clock(time: UtcTimestamp) {
         tokio::time::sleep_until(at).await;
     }
 }
-/// The output of `future`; never, where there is none.
-async fn or_never<F: std::future::Future>(future: Option<F>) -> F::Output {
-    match future {
-        Some(future) => future.await,
-        None => std::future::pending().await,
-    }
-}
 fn wall_clock() -> Result<UtcTimestamp, RuntimeError> {
     UtcTimestamp::from_datetime(chrono::Utc::now()).map_err(|_| RuntimeError::Source)
 }
-/// Read the curves of a plan that pins none at `request`'s cutoff: those the Live curves
-/// build, and the others from `store`.
+/// Read the curves of a plan that pins none at `request`'s cutoffs: those the Live curves
+/// build or fit, and the others from `store`.
 async fn read_curves(
     store: Option<&Arc<dyn convex_ports::storage::CurveStore>>,
     live: Option<&super::live_curves::LiveCurves>,
     request: &mut SnapshotAssembly,
 ) -> Result<(), RuntimeError> {
-    let (required, known_at) = (&request.required_curves, request.known_at);
+    let (required, as_of, known_at) = (&request.required_curves, request.as_of, request.known_at);
     // A re-marked curve reaches the stream at the next tick or data deadline.
     request.curve_recipes = match (live, store) {
-        (Some(live), _) => bounded(live.read(required, known_at)).await?,
+        (Some(live), _) => {
+            let tick = bounded(live.read(required, as_of, known_at)).await?;
+            request.calibration = tick.calibration;
+            tick.recipes
+        }
         (None, Some(store)) => {
             bounded(crate::curve_resolution::live_curve_records(
                 store.as_ref(),

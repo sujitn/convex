@@ -147,9 +147,11 @@ impl BuiltCurve {
         })
     }
 
-    /// Only the verified snapshot path can bridge a complete product graph.
+    /// Only the verified snapshot path can bridge a complete product graph. The curve's
+    /// inputs are named by the capture's digest, computed once per shared section, and
+    /// its pin.
     pub(crate) fn from_calibration(
-        record: &convex_ports::calibration::SnapshotCalibration,
+        record: &convex_ports::snapshot::SharedCalibration,
         pin: &convex_ports::calibration::CalibrationCurvePin,
         curve: Arc<convex_curves::contracts::BuiltCurve>,
     ) -> Result<Self, convex_ports::TraitError> {
@@ -165,7 +167,7 @@ impl BuiltCurve {
         let model = crate::curve_replay::RecipeRateCurve::new(curve).map_err(|_| {
             convex_ports::TraitError::InvalidInput("unsupported calibrated rate representation")
         })?;
-        let bytes = serde_json::to_vec(&(record, pin)).map_err(|_| {
+        let bytes = serde_json::to_vec(&(record.digest()?, pin)).map_err(|_| {
             convex_ports::TraitError::InvalidInput("calibration serialization failed")
         })?;
         Ok(Self {
@@ -174,7 +176,7 @@ impl BuiltCurve {
             points: vec![],
             built_at: record.recorded_at.datetime().timestamp_millis(),
             inputs_hash: convex_ports::snapshot::content_digest(
-                b"convex.calibrated-curve.v1\0",
+                b"convex.calibrated-curve.v2\0",
                 &bytes,
             ),
             extrapolation,

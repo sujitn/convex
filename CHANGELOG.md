@@ -450,6 +450,12 @@ the changes that matter when you upgrade.
 
 ### convex-server
 
+- **A Live runtime fits a calibrated curve group.** It fits the group off its loop, once
+  for each build, and its ticks price on the last fit while the next one runs. It fits
+  one calibrated group, the first by group ID, and only on its settlement date; any
+  other fails with that reason. `convex_curve_build_seconds{path="live_fit"}` times each
+  fit, and `convex_live_capture_age_seconds` records how old each tick's capture is. See
+  [Calibrated groups](docs/CURVE-DEFINITIONS.md#calibrated-groups).
 - **A Live runtime builds its curves from observations.** Where its plan pins no curve, it
   builds each curve group of the set `market_data_set_id` names from the observations posted to
   `POST /api/v1/market/observations`, again on the group's `rebuild` trigger, and prices on
@@ -932,6 +938,17 @@ the changes that matter when you upgrade.
 
 ### convex-engine
 
+- **Breaking:** `capture_calibration` returns a `SharedCalibration` holding its fit, and
+  `replay_calibration` takes one and returns the shared `FittedCalibration`, whose
+  `replay()` is the curves. A capture's section fits it once and holds the fit.
+  `CurveInstances::calibration`, `rebuild_captured_curves` and
+  `BuiltCurve::from_calibration` take the shared capture too.
+- **A snapshot may price on a capture fitted earlier on its UTC date.** A product or risk
+  operation still replays one only at its own instant.
+- **A restart restores a schema-4 checkpoint** with its id; new snapshots are schema 5.
+- **`snapshot_required_curves`** adds each curve the assembly's capture pins, as it adds
+  each recipe's; a snapshot still requires every curve it holds.
+- **`telemetry::LIVE_CAPTURE_AGE_SECONDS`**, `CurvePath::LiveFit` and `telemetry::record`.
 - **`PricingEngineBuilder::with_observation_source`** gives a Live runtime the observations
   it builds its set's curves from. A runtime that reads a set and pins no curve is refused
   without one. `market_data_sets` gains `ChainSelection`,
@@ -1223,6 +1240,13 @@ the changes that matter when you upgrade.
 
 ### convex-ports
 
+- **Breaking:** snapshot schema 5 hashes a calibration capture as its own section, by
+  digest, and assembly writes it; schemas 1–4 still verify. `SnapshotContent::calibration`
+  and `SnapshotAssembly::calibration` are a `SharedCalibration`, a shared capture that
+  computes its digest and checks once and holds what was built from it. See
+  [identity](crates/convex-engine/SNAPSHOTS.md#identity-quality-and-bounds).
+- **`SharedCalibration::normalize`** puts a shared capture in canonical order, copying it
+  only when it is out of order, so it keeps what was built from it.
 - **Breaking:** `UpdateFrequency` is tagged by `kind` and refuses unknown fields:
   `throttled` and `interval` take `interval_ms` (1 to 86,400,000), `end_of_day` takes
   `utc_seconds`, and `scheduled` a parsed `cron` schedule of at most 256 characters, where

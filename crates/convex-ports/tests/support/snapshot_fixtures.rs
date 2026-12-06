@@ -205,7 +205,8 @@ pub fn assert_plain_identity(snapshot: &MarketSnapshot) {
 /// whole serialization with its `references` and `quotes` members cut out.
 pub fn assert_sectioned_identity(snapshot: &MarketSnapshot) {
     let content = snapshot.content();
-    assert_eq!(content.schema_version, 4);
+    let schema = content.schema_version;
+    assert!(schema == 4 || schema == 5, "schema {schema}");
     let digest = |domain: &[u8], bytes: &[u8]| -> Vec<u8> {
         let hex = content_digest(domain, bytes);
         (0..hex.len())
@@ -222,18 +223,32 @@ pub fn assert_sectioned_identity(snapshot: &MarketSnapshot) {
     }
     let mut frame = String::from_utf8(serde_json::to_vec(content).unwrap()).unwrap();
     let quotes = serde_json::to_vec(&content.quotes).unwrap();
-    for (name, json) in [("references", references), ("quotes", quotes)] {
+    let mut sections = vec![("references", references), ("quotes", quotes)];
+    if schema == 5 {
+        match &content.calibration {
+            Some(calibration) => {
+                let capture = serde_json::to_vec(calibration).unwrap();
+                hashed.push(1);
+                hashed.extend(digest(b"convex.snapshot.v5.calibration\0", &capture));
+                sections.push(("calibration", capture));
+            }
+            None => hashed.push(0),
+        }
+    }
+    for (name, json) in sections {
         let member = format!(",\"{name}\":{}", String::from_utf8(json).unwrap());
         assert_eq!(frame.matches(&member).count(), 1, "{name}");
         frame = frame.replacen(&member, "", 1);
     }
     hashed.extend(frame.as_bytes());
+    let domain: &[u8] = if schema == 5 {
+        b"convex.snapshot.v5\0"
+    } else {
+        b"convex.snapshot.v4\0"
+    };
     assert_eq!(
         snapshot.id().as_str(),
-        format!(
-            "sha256:{}",
-            content_digest(b"convex.snapshot.v4\0", &hashed)
-        )
+        format!("sha256:{}", content_digest(domain, &hashed))
     );
 }
 /// Add a copy of the fixture bond under `id`, its mid observed `age_ms` before `as_of`.

@@ -6,7 +6,14 @@
 //! each UTC date, and whenever what it is built from changes: the set, the group and its
 //! definitions, the rules or the overrides. A group whose build fails has no curves until it
 //! builds again, so only the bonds priced on them fail. The curves are held in memory and
-//! never stored; a restart builds them again. A calibrated group is not built yet.
+//! never stored; a restart builds them again.
+//!
+//! A calibrated group is fitted off the actor loop, one fit in flight at a time; ticks price
+//! on its last fit until the next lands, and a fit of a selection read since is discarded.
+//! Its capture is read only by a tick on the UTC date it was fitted, no earlier than its
+//! read. A runtime fits one calibrated group, the first by group ID, since a snapshot holds
+//! one capture; and none once its settlement date has passed, since a capture's valuation
+//! date is the date of the snapshot that reads it.
 #![forbid(unsafe_code)]
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
@@ -23,16 +30,17 @@ use convex_ports::market_data_set::{MarketDataSetId, OverrideVersion};
 use convex_ports::market_override::OverrideTarget;
 use convex_ports::reference_master::{MasterDefinition, MasterKey, ReferenceLookup};
 use convex_ports::reference_repository::{ReferenceError, ReferenceRepository};
-use convex_ports::snapshot::SnapshotCurveRecipe;
+use convex_ports::snapshot::{SharedCalibration, SnapshotCurveRecipe};
 use convex_ports::storage::CurveStore;
 use convex_ports::TraitError;
 use tokio::sync::broadcast::error::{RecvError, TryRecvError};
 use tokio::sync::broadcast::Receiver;
+use tokio::sync::mpsc;
 
-use super::{RuntimeError, IO_BUDGET};
-use crate::curve_instances::{ObservationOrigin, ResolvedObservations};
+use super::{or_never, RuntimeError, IO_BUDGET};
+use crate::curve_instances::{CurveInstances, ObservationOrigin, ResolvedObservations};
 use crate::market_data_sets::{
-    defined_curves_stamp, overrides_in_force, ChainSelection, PinnedReferences,
+    defined_curves_stamp, overrides_in_force, ChainSelection, PinnedReferences, SetCurves,
 };
 use crate::ReferenceCommitNotice;
 
@@ -110,7 +118,7 @@ struct Built {
     /// The instant its values were read at.
     at: UtcTimestamp,
     /// Its curves; none where the build failed.
-    curves: Option<Vec<SnapshotCurveRecipe>>,
+    curves: Option<CurveInstances>,
 }
 
 /// One group the set selects.
@@ -121,11 +129,17 @@ struct Group {
     built: Option<Built>,
     /// When it is built next; never, where only a change can ask for it.
     due: Option<UtcTimestamp>,
+    /// A calibrated group the runtime cannot fit under this selection: no value it reads
+    /// asks for a build, and only a selection read again does.
+    is_unfittable: bool,
 }
 
 impl Group {
     /// A value it reads changed at `now`: an input-driven trigger asks for a build.
     fn input_changed(&mut self, now: UtcTimestamp) {
+        if self.is_unfittable {
+            return;
+        }
         let at = match (&self.rebuild, &self.built) {
             (UpdateFrequency::Immediate {}, _) | (UpdateFrequency::Throttled { .. }, None) => now,
             (UpdateFrequency::Throttled { interval_ms }, Some(built)) => {
@@ -156,9 +170,68 @@ impl Group {
         [next_date(at), scheduled].into_iter().flatten().min()
     }
 
+    /// Whether a build is due at `now`.
     fn is_due(&self, now: UtcTimestamp) -> bool {
         self.due.is_some_and(|due| due <= now)
     }
+}
+
+/// What a fit was started for, which it lands with.
+struct FitTicket {
+    group_id: ReferenceDataId,
+    /// The selection it was fitted for, by [`LiveCurves::selection_epoch`].
+    epoch: u64,
+    /// The instant its values were read at.
+    read_at: UtcTimestamp,
+    /// When its group is built next, by its trigger, from the read.
+    next_build: Option<UtcTimestamp>,
+}
+
+/// A fit that landed: its ticket, and its curves or why it failed.
+pub(super) struct LandedFit {
+    ticket: FitTicket,
+    curves: Result<CurveInstances, String>,
+}
+
+/// Why calibrated group `group_id` is not fitted on values read on `read_date`, if it is
+/// not: a runtime fits only `fitted_group_id`, the first calibrated group in force, and a
+/// capture is valued on the date it is read, which a runtime that settled on
+/// `settlement_date` before it cannot value on.
+fn unfittable(
+    group_id: &ReferenceDataId,
+    fitted_group_id: Option<&ReferenceDataId>,
+    settlement_date: Date,
+    read_date: Date,
+) -> Option<String> {
+    if let Some(fitted) = fitted_group_id.filter(|fitted| *fitted != group_id) {
+        return Some(format!(
+            "a Live runtime fits one calibrated group, and this one fits {fitted}"
+        ));
+    }
+    (settlement_date < read_date).then(|| {
+        format!(
+            "the runtime settles on {settlement_date}, before {read_date}, and a capture is \
+             valued on the date it is read"
+        )
+    })
+}
+
+/// Fit `group` on the blocking pool and send what lands to `sender`, a fit that stopped
+/// included, so its group is never left fitting.
+fn spawn_fit(group: SetCurves, ticket: FitTicket, sender: mpsc::UnboundedSender<LandedFit>) {
+    tokio::spawn(async move {
+        let fit = move || {
+            let started = std::time::Instant::now();
+            let built = group.build().map_err(|error| error.to_string());
+            crate::telemetry::observe_curve_build(crate::telemetry::CurvePath::LiveFit, started);
+            built
+        };
+        let curves = tokio::task::spawn_blocking(fit)
+            .await
+            .unwrap_or_else(|_| Err("the fit stopped before it finished".to_owned()));
+        // A runtime that stopped has dropped the receiver; the fit is not needed.
+        let _ = sender.send(LandedFit { ticket, curves });
+    });
 }
 
 /// The curves the Live runtime builds from the set it reads.
@@ -181,17 +254,40 @@ pub(super) struct LiveCurves {
     out_of_force: BTreeMap<ReferenceDataId, BTreeSet<CurveId>>,
     /// The version of the last build's curves.
     version: u64,
+    /// How many selections read differed from the one before; a fit started under an
+    /// earlier count is discarded.
+    selection_epoch: u64,
+    /// The groups whose fit runs off the actor loop, one each. Until it lands a group is
+    /// not built again, though a change may make it due. Held apart from the groups, so a
+    /// fit outlives a selection read while it runs.
+    fitting: BTreeSet<ReferenceDataId>,
+    /// Where a fit lands.
+    fit_sender: mpsc::UnboundedSender<LandedFit>,
+    /// The latest instant a landed fit's values were read at, until the next build values
+    /// again at it.
+    landed_at: Option<UtcTimestamp>,
 }
 
 impl LiveCurves {
+    /// The curves, and the signals they follow: changed observations, `commits`, the
+    /// reference commits, and their own landed fits.
     pub(super) fn new(
         reference: Arc<dyn ReferenceRepository>,
         store: Arc<dyn CurveStore>,
         set_id: MarketDataSetId,
         settlement_date: Date,
         observations: Arc<dyn ObservationSource>,
-    ) -> Self {
-        Self {
+        commits: Receiver<ReferenceCommitNotice>,
+    ) -> (Self, CurveSignals) {
+        // At most one fit is in flight for each group, so the channel holds at most as
+        // many fits as there are groups.
+        let (fit_sender, fits) = mpsc::unbounded_channel();
+        let signals = CurveSignals {
+            observations: Some(observations.subscribe()),
+            commits: Some(commits),
+            fits: Some(fits),
+        };
+        let curves = Self {
             reference,
             store,
             set_id,
@@ -202,23 +298,30 @@ impl LiveCurves {
             groups: BTreeMap::new(),
             out_of_force: BTreeMap::new(),
             version: 0,
-        }
+            selection_epoch: 0,
+            fitting: BTreeSet::new(),
+            fit_sender,
+            landed_at: None,
+        };
+        (curves, signals)
     }
 
-    /// What the curves follow: changed observations, and `commits`, the reference commits.
-    pub(super) fn signals(&self, commits: Receiver<ReferenceCommitNotice>) -> CurveSignals {
-        CurveSignals {
-            observations: Some(self.observations.subscribe()),
-            commits: Some(commits),
-        }
+    /// Whether `group_id`'s `group` is due at `now`: one that is fitting builds once its fit
+    /// lands.
+    fn is_due(&self, group_id: &ReferenceDataId, group: &Group, now: UtcTimestamp) -> bool {
+        group.is_due(now) && !self.fitting.contains(group_id)
     }
 
-    /// The next instant a read or a build is due, at `now` or later.
+    /// The next instant a read or a build is due, at `now` or later: now, once a fit landed.
     pub(super) fn next_due(&self, now: UtcTimestamp) -> UtcTimestamp {
+        if self.landed_at.is_some() {
+            return now;
+        }
         let reread = self.reread_at.unwrap_or(now);
         self.groups
-            .values()
-            .filter_map(|group| group.due)
+            .iter()
+            .filter(|(group_id, _)| !self.fitting.contains(*group_id))
+            .filter_map(|(_, group)| group.due)
             .fold(reread, UtcTimestamp::min)
             .max(now)
     }
@@ -244,7 +347,33 @@ impl LiveCurves {
                 }
             }
             CurveSignal::CommitsLagged => self.reread_at = None,
+            CurveSignal::Fitted(fit) => self.land(*fit),
         }
+    }
+
+    /// Hold `fit` as its group's last build, where the selection it was fitted for is still
+    /// read. Otherwise it is discarded, and its group builds again, as the new selection
+    /// made it due.
+    fn land(&mut self, fit: LandedFit) {
+        let LandedFit { ticket, curves } = fit;
+        // A group has one fit in flight at most, so this is that fit.
+        self.fitting.remove(&ticket.group_id);
+        let group = match self.groups.get_mut(&ticket.group_id) {
+            Some(group) if ticket.epoch == self.selection_epoch => group,
+            _ => return,
+        };
+        let curves = curves
+            .inspect_err(|reason| {
+                let group_id = &ticket.group_id;
+                tracing::warn!("Live curve group {group_id} was not fitted: {reason}");
+            })
+            .ok();
+        group.due = [group.due, ticket.next_build].into_iter().flatten().min();
+        group.built = Some(Built {
+            at: ticket.read_at,
+            curves,
+        });
+        self.landed_at = self.landed_at.max(Some(ticket.read_at));
     }
 
     /// Whether the groups may be built from a record under `key`. A group not in force may
@@ -273,22 +402,29 @@ impl LiveCurves {
         }
     }
 
-    /// Read again what is due at `now`, and build each group due. The instant to value again
-    /// at: the instant the values were read at where a group was built, as no curve built is
-    /// recorded after it; else `now` where the selection changed; else none.
+    /// Read again what is due at `now`, build each native group due and start a fit of each
+    /// calibrated one. The instant to value again at: the latest instant the values were
+    /// read at where a group was built or a fit landed, as no curve built is recorded after
+    /// it; else `now` where the selection changed; else none.
     pub(super) async fn build_due(
         &mut self,
         now: UtcTimestamp,
     ) -> Result<Option<UtcTimestamp>, RuntimeError> {
+        let landed_at = self.landed_at.take();
         let reselected_at = match self.reread_at {
             Some(at) if at > now => None,
             _ => self.reread(now).await.then_some(now),
         };
+        let unchanged = landed_at.max(reselected_at);
         let Some(selection) = self.selection.as_ref() else {
-            return Ok(reselected_at);
+            return Ok(unchanged);
         };
-        if !self.groups.values().any(|group| group.is_due(now)) {
-            return Ok(reselected_at);
+        if !self
+            .groups
+            .iter()
+            .any(|(group_id, group)| self.is_due(group_id, group, now))
+        {
+            return Ok(unchanged);
         }
         let read = match self
             .observations
@@ -297,10 +433,12 @@ impl LiveCurves {
             Ok(read) => read,
             Err(error) => {
                 tracing::warn!("Live curves could not read observations: {error}");
-                for group in self.groups.values_mut().filter(|group| group.is_due(now)) {
-                    group.due = Some(after(now, RETRY));
+                for (group_id, group) in self.groups.iter_mut() {
+                    if group.is_due(now) && !self.fitting.contains(group_id) {
+                        group.due = Some(after(now, RETRY));
+                    }
                 }
-                return Ok(reselected_at);
+                return Ok(unchanged);
             }
         };
         let read_at = read.read_at;
@@ -315,13 +453,21 @@ impl LiveCurves {
         let label = format!("{}/live/{}", self.set_id, version.get());
         let stamp = defined_curves_stamp(&self.set_id, label, version, read_at)
             .ok_or(RuntimeError::Configuration("a set ID is a source token"))?;
-        let reference_date = Date::from(read_at.datetime().date_naive()).min(self.settlement_date);
+        let read_date = Date::from(read_at.datetime().date_naive());
+        let reference_date = read_date.min(self.settlement_date);
         let values = ResolvedObservations {
             origin: ObservationOrigin::LiveSnapshot,
             values: read.observations,
         };
+        let fitted_group_id = selection
+            .chains
+            .groups
+            .iter()
+            .find(|(_, in_force)| in_force.is_calibrated())
+            .map(|(group_id, _)| group_id);
+        let mut built_at = None;
         for (group_id, group) in self.groups.iter_mut() {
-            if !group.is_due(now) {
+            if !group.is_due(now) || self.fitting.contains(group_id) {
                 continue;
             }
             // The groups are read with the selection, so each is selected; one that were not
@@ -333,9 +479,10 @@ impl LiveCurves {
                 group.due = None;
                 continue;
             };
-            let curves = if in_force.is_calibrated() {
-                Err("a calibrated group is not built in Live yet".to_owned())
-            } else {
+            let stale_at = first_stale_after(&group.keys, &read.stale_at, read_at);
+            let next_build = group.next_build(read_at, stale_at);
+            let curves = if !in_force.is_calibrated() {
+                group.due = next_build;
                 in_force
                     .build(
                         references,
@@ -345,22 +492,55 @@ impl LiveCurves {
                         read_at,
                         &stamp,
                     )
-                    .map(|instances| instances.recipes)
                     .map_err(|error| error.to_string())
+            } else if let Some(reason) =
+                unfittable(group_id, fitted_group_id, self.settlement_date, read_date)
+            {
+                group.due = None;
+                group.is_unfittable = true;
+                Err(reason)
+            } else {
+                // It is built when its fit lands, from the values it reads alone.
+                let observations = ResolvedObservations {
+                    origin: values.origin.clone(),
+                    values: values
+                        .values
+                        .iter()
+                        .filter(|(key, _)| in_force.reads(key))
+                        .map(|(key, value)| (key.clone(), value.clone()))
+                        .collect(),
+                };
+                let fit = SetCurves::new(
+                    in_force.clone(),
+                    references.clone(),
+                    observations,
+                    selection.overrides.clone(),
+                    read_at,
+                    stamp.clone(),
+                );
+                let ticket = FitTicket {
+                    group_id: group_id.clone(),
+                    epoch: self.selection_epoch,
+                    read_at,
+                    next_build,
+                };
+                spawn_fit(fit, ticket, self.fit_sender.clone());
+                self.fitting.insert(group_id.clone());
+                group.due = None;
+                continue;
             };
             let curves = curves
                 .inspect_err(|reason| {
                     tracing::warn!("Live curve group {group_id} was not built: {reason}");
                 })
                 .ok();
-            let stale_at = first_stale_after(&group.keys, &read.stale_at, read_at);
-            group.due = group.next_build(read_at, stale_at);
             group.built = Some(Built {
                 at: read_at,
                 curves,
             });
+            built_at = Some(read_at);
         }
-        Ok(Some(read_at))
+        Ok(unchanged.max(built_at))
     }
 
     /// Read the selection at `now`. Where it changed, every group is built again. Whether it
@@ -389,15 +569,16 @@ impl LiveCurves {
         if selection == self.selection {
             return false;
         }
+        self.selection_epoch = self.selection_epoch.wrapping_add(1);
         let mut groups = BTreeMap::new();
         for (group_id, in_force) in selection.iter().flat_map(|s| &s.chains.groups) {
-            let built = self.groups.remove(group_id).and_then(|group| group.built);
             let group = Group {
                 rebuild: in_force.rebuild().clone(),
                 curves: in_force.curve_ids().iter().cloned().collect(),
                 keys: in_force.observed_keys().cloned().collect(),
-                built,
+                built: self.groups.remove(group_id).and_then(|group| group.built),
                 due: Some(now),
+                is_unfittable: false,
             };
             groups.insert(group_id.clone(), group);
         }
@@ -446,45 +627,81 @@ impl LiveCurves {
         }
     }
 
-    /// The curve records a tick reads for `required` at `known_at`: each built curve with
-    /// the curves it depends on, and from the store each curve no group builds, with the
-    /// curves it depends on. A curve is read only where each curve it depends on is read
-    /// from the same place, so a snapshot never holds one curve twice.
+    /// The curves a tick at `as_of` that knows what was recorded by `known_at` reads for
+    /// `required`: each built native curve with the curves it depends on; the capture of
+    /// each fitted curve, where the tick may read it; and from the store each curve no
+    /// group builds, with the curves it depends on. A curve is read only where each curve it
+    /// depends on is read from the same place, so a snapshot never holds one curve twice.
     pub(super) async fn read(
         &self,
         required: &[CurveId],
+        as_of: UtcTimestamp,
         known_at: UtcTimestamp,
-    ) -> Result<Vec<SnapshotCurveRecipe>, TraitError> {
-        let mut records: Vec<SnapshotCurveRecipe> = Vec::new();
+    ) -> Result<TickCurves, TraitError> {
+        let mut tick = TickCurves::default();
         let mut stored = Vec::new();
+        // A runtime fits one group, so a tick reads one capture at most, checked once.
+        let mut is_capture_checked = false;
         for id in required {
             match self.source(id) {
                 CurveSource::Stored => stored.push(id.clone()),
                 CurveSource::Missing => {}
-                CurveSource::Built(_) => {
-                    add_with_dependencies(&mut records, id, |id| match self.source(id) {
+                CurveSource::Built(curves) => match curves.calibration.as_ref() {
+                    Some(capture) if capture.curves.iter().any(|pin| pin.curve_id == *id) => {
+                        if !std::mem::replace(&mut is_capture_checked, true)
+                            && is_readable(capture, as_of, known_at)
+                        {
+                            observe_capture_age(capture, as_of);
+                            tick.calibration = Some(capture.clone());
+                        }
+                    }
+                    _ => add_with_dependencies(&mut tick.recipes, id, |id| match self.source(id) {
                         CurveSource::Built(curves) => {
-                            curves.iter().find(|record| record.curve_id == *id)
+                            curves.recipes.iter().find(|record| record.curve_id == *id)
                         }
                         CurveSource::Stored | CurveSource::Missing => None,
-                    });
-                }
+                    }),
+                },
             }
         }
         if stored.is_empty() {
-            return Ok(records);
+            return Ok(tick);
         }
         let read =
             crate::curve_resolution::live_curve_records(self.store.as_ref(), &stored, known_at)
                 .await?;
         for id in &stored {
-            add_with_dependencies(&mut records, id, |id| match self.source(id) {
+            add_with_dependencies(&mut tick.recipes, id, |id| match self.source(id) {
                 CurveSource::Stored => read.iter().find(|record| record.curve_id == *id),
                 CurveSource::Built(_) | CurveSource::Missing => None,
             });
         }
-        Ok(records)
+        Ok(tick)
     }
+}
+
+/// The curves one tick reads: native records, and the capture of the curves it reads
+/// fitted.
+#[derive(Default)]
+pub(super) struct TickCurves {
+    pub(super) recipes: Vec<SnapshotCurveRecipe>,
+    pub(super) calibration: Option<SharedCalibration>,
+}
+
+/// Whether a tick at `as_of`, knowing what was recorded by `known_at`, may read `capture`:
+/// on the UTC date it was fitted and no earlier than its read. Its fit is held by its
+/// section, so this compares times only. One a tick may not read is left out, so only the
+/// bonds priced on its curves fail, not the tick.
+fn is_readable(capture: &SharedCalibration, as_of: UtcTimestamp, known_at: UtcTimestamp) -> bool {
+    crate::calibration_replay::replay_calibration(capture, as_of, known_at).is_ok()
+}
+
+fn observe_capture_age(capture: &SharedCalibration, as_of: UtcTimestamp) {
+    let age = as_of.datetime() - capture.source_time.datetime();
+    crate::telemetry::record(
+        crate::telemetry::LIVE_CAPTURE_AGE_SECONDS,
+        age.as_seconds_f64(),
+    );
 }
 
 /// Add to `records` `root`'s record and those of every curve it depends on, each found by
@@ -522,7 +739,7 @@ enum CurveSource<'a> {
     /// The store: no group defines it, or its one group has not been built yet.
     Stored,
     /// Its group's last build.
-    Built(&'a [SnapshotCurveRecipe]),
+    Built(&'a CurveInstances),
     /// Nowhere: its group's last build failed, or two groups define it.
     Missing,
 }
@@ -550,37 +767,45 @@ pub(super) enum CurveSignal {
     Committed(ReferenceCommitNotice),
     /// Commits were missed: any record may have changed.
     CommitsLagged,
+    /// A calibrated group's fit landed.
+    Fitted(Box<LandedFit>),
 }
 
-/// The notices the Live curves follow: changed observations, and reference commits. With
-/// neither, it never gives a signal.
+/// The notices the Live curves follow: changed observations, reference commits and landed
+/// fits. With none, it never gives a signal.
 #[derive(Default)]
 pub(super) struct CurveSignals {
     observations: Option<Receiver<ObservationNotice>>,
     commits: Option<Receiver<ReferenceCommitNotice>>,
+    fits: Option<mpsc::UnboundedReceiver<LandedFit>>,
 }
 
 impl CurveSignals {
-    /// The next signal; never, once both senders are gone.
+    /// The next signal; never, once every sender is gone.
     pub(super) async fn next(&mut self) -> CurveSignal {
         loop {
             tokio::select! {
-                notice = recv(&mut self.observations) => match notice {
+                notice = or_never(self.observations.as_mut().map(Receiver::recv)) => match notice {
                     Ok(keys) => return CurveSignal::Observations(keys),
                     Err(RecvError::Lagged(_)) => return CurveSignal::ObservationsLagged,
                     Err(RecvError::Closed) => self.observations = None,
                 },
-                commit = recv(&mut self.commits) => match commit {
+                commit = or_never(self.commits.as_mut().map(Receiver::recv)) => match commit {
                     Ok(keys) => return CurveSignal::Committed(keys),
                     Err(RecvError::Lagged(_)) => return CurveSignal::CommitsLagged,
                     Err(RecvError::Closed) => self.commits = None,
+                },
+                fit = or_never(self.fits.as_mut().map(mpsc::UnboundedReceiver::recv)) => match fit {
+                    Some(fit) => return CurveSignal::Fitted(Box::new(fit)),
+                    None => self.fits = None,
                 },
             }
         }
     }
 
     /// A signal already queued, without waiting. Commits come first: they are few, and one
-    /// can retire a group whose curves a quote would otherwise still price on.
+    /// can retire a group whose curves a quote would otherwise still price on. Landed fits
+    /// come next, so a quote prices on them.
     pub(super) fn queued(&mut self) -> Option<CurveSignal> {
         if let Some(commits) = &mut self.commits {
             match commits.try_recv() {
@@ -588,6 +813,13 @@ impl CurveSignals {
                 Err(TryRecvError::Lagged(_)) => return Some(CurveSignal::CommitsLagged),
                 Err(TryRecvError::Closed) => self.commits = None,
                 Err(TryRecvError::Empty) => {}
+            }
+        }
+        if let Some(fits) = &mut self.fits {
+            match fits.try_recv() {
+                Ok(fit) => return Some(CurveSignal::Fitted(Box::new(fit))),
+                Err(mpsc::error::TryRecvError::Disconnected) => self.fits = None,
+                Err(mpsc::error::TryRecvError::Empty) => {}
             }
         }
         if let Some(observations) = &mut self.observations {
@@ -599,14 +831,6 @@ impl CurveSignals {
             }
         }
         None
-    }
-}
-
-/// The next message on `receiver`; never, once it is gone.
-async fn recv<T: Clone>(receiver: &mut Option<Receiver<T>>) -> Result<T, RecvError> {
-    match receiver {
-        Some(receiver) => receiver.recv().await,
-        None => std::future::pending().await,
     }
 }
 
@@ -643,6 +867,12 @@ fn next_time_of_day(time: UtcTimestamp, utc_seconds: u32) -> Option<UtcTimestamp
     UtcTimestamp::from_datetime(next).ok()
 }
 
+// The library's calibration replay fixture, whose two-deposit graph a test fits.
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::panic)]
+#[path = "../../../../tests/fixtures/library/calibration_replay.rs"]
+mod calibration_fixture;
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
@@ -661,13 +891,17 @@ mod tests {
             keys: BTreeSet::new(),
             built: None,
             due: None,
+            is_unfittable: false,
         }
     }
 
-    fn built(curves: Option<Vec<SnapshotCurveRecipe>>) -> Built {
+    fn built(recipes: Option<Vec<SnapshotCurveRecipe>>) -> Built {
         Built {
             at: time("2026-12-07T10:00:00Z"),
-            curves,
+            curves: recipes.map(|recipes| CurveInstances {
+                recipes,
+                calibration: None,
+            }),
         }
     }
 
@@ -686,6 +920,7 @@ mod tests {
         let mut signals = CurveSignals {
             observations: Some(observations),
             commits: Some(commits),
+            fits: None,
         };
         observed.send(Arc::from([])).unwrap();
         committed.send(Arc::from([])).unwrap();
@@ -754,6 +989,11 @@ mod tests {
         );
         throttled.input_changed(now);
         assert_eq!(throttled.due, Some(now), "never built, so built at once");
+        // A calibrated group the runtime cannot fit waits for the selection to change.
+        let mut unfittable = group(UpdateFrequency::Immediate {}, &[]);
+        unfittable.is_unfittable = true;
+        unfittable.input_changed(now);
+        assert_eq!(unfittable.due, None);
         throttled.built = Some(built(Some(Vec::new())));
         throttled.due = Some(time("2026-12-08T00:00:00Z"));
         throttled.input_changed(now);
@@ -834,20 +1074,12 @@ mod tests {
 
     #[tokio::test]
     async fn a_tick_reads_each_built_curve_with_its_dependencies_and_the_rest_as_stored() {
-        let dir = tempfile::tempdir().unwrap();
-        let storage = convex_ext_redb::open_redb_storage(dir.path().join("curves.redb")).unwrap();
-        let store = storage.storage.curves.clone();
+        let (_dir, mut live) = live_curves(Date::from_ymd(2026, 12, 7).unwrap());
+        let store = live.store.clone();
         for record in [record("D.OIS", 1, &[]), record("D.GOV", 1, &[])] {
             store.save_recipe(&record).await.unwrap();
         }
         let known_at = time("2026-12-07T11:00:00Z");
-        let mut live = LiveCurves::new(
-            Arc::new(convex_ext_file::MemoryReferenceRepository::default()),
-            store.clone(),
-            MarketDataSetId::new("DESK").unwrap(),
-            Date::from_ymd(2026, 12, 7).unwrap(),
-            Arc::new(NoObservations),
-        );
         let usd = group(
             UpdateFrequency::Immediate {},
             &["P.SOFR", "D.OIS", "SHARED"],
@@ -863,7 +1095,7 @@ mod tests {
 
         // Until its group is built, a curve is read as stored; a failed group's curve, and
         // one two groups define, have no record.
-        let read = live.read(&required, known_at).await.unwrap();
+        let read = read_recipes(&live, &required, known_at).await;
         assert_eq!(ids_of(&read), ["D.OIS", "D.GOV"]);
         assert_eq!(read[0].version, Version::new(1).unwrap());
 
@@ -876,10 +1108,10 @@ mod tests {
             record("D.OIS", 2, &[]),
             record("P.SOFR", 2, &["D.OIS"]),
         ])));
-        let read = live.read(&required, known_at).await.unwrap();
+        let read = read_recipes(&live, &required, known_at).await;
         assert_eq!(ids_of(&read), ["D.OIS", "D.GOV"]);
         assert_eq!(read[0].version, Version::new(2).unwrap());
-        let read = live.read(&ids(&["P.SOFR"]), known_at).await.unwrap();
+        let read = read_recipes(&live, &ids(&["P.SOFR"]), known_at).await;
         assert_eq!(ids_of(&read), ["P.SOFR", "D.OIS"]);
 
         // A stored curve built on a built one would hold that curve twice, so it is not
@@ -888,10 +1120,7 @@ mod tests {
             .save_recipe(&record("D.VIEW", 1, &["D.OIS"]))
             .await
             .unwrap();
-        let read = live
-            .read(&ids(&["D.OIS", "D.VIEW", "D.GOV"]), known_at)
-            .await
-            .unwrap();
+        let read = read_recipes(&live, &ids(&["D.OIS", "D.VIEW", "D.GOV"]), known_at).await;
         assert_eq!(ids_of(&read), ["D.OIS", "D.GOV"]);
 
         // A curve of a group the set selects that left force is not read, even where a group
@@ -903,10 +1132,7 @@ mod tests {
                 CurveId::new("D.OIS").unwrap(),
             ]),
         );
-        let read = live
-            .read(&ids(&["D.GOV", "D.OIS"]), known_at)
-            .await
-            .unwrap();
+        let read = read_recipes(&live, &ids(&["D.GOV", "D.OIS"]), known_at).await;
         assert!(read.is_empty());
         live.out_of_force.clear();
 
@@ -914,10 +1140,186 @@ mod tests {
         let twice = group(UpdateFrequency::Immediate {}, &["D.OIS"]);
         live.groups
             .insert(ReferenceDataId::new("TWICE").unwrap(), twice);
-        let read = live
-            .read(&ids(&["P.SOFR", "D.GOV"]), known_at)
-            .await
-            .unwrap();
+        let read = read_recipes(&live, &ids(&["P.SOFR", "D.GOV"]), known_at).await;
         assert_eq!(ids_of(&read), ["D.GOV"]);
+    }
+
+    /// Live curves over no reference data and an empty curve store in a directory the
+    /// caller holds, for bonds settling on `settlement`.
+    fn live_curves(settlement: Date) -> (tempfile::TempDir, LiveCurves) {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = convex_ext_redb::open_redb_storage(dir.path().join("curves.redb")).unwrap();
+        let (live, _) = LiveCurves::new(
+            Arc::new(convex_ext_file::MemoryReferenceRepository::default()),
+            storage.storage.curves.clone(),
+            MarketDataSetId::new("DESK").unwrap(),
+            settlement,
+            Arc::new(NoObservations),
+            tokio::sync::broadcast::channel(1).1,
+        );
+        (dir, live)
+    }
+
+    /// The records a tick at `known_at` reads for `required`.
+    async fn read_recipes(
+        live: &LiveCurves,
+        required: &[CurveId],
+        known_at: UtcTimestamp,
+    ) -> Vec<SnapshotCurveRecipe> {
+        live.read(required, known_at, known_at)
+            .await
+            .unwrap()
+            .recipes
+    }
+
+    fn usd() -> ReferenceDataId {
+        ReferenceDataId::new("USD").unwrap()
+    }
+
+    /// Group `USD`'s fit, started under selection `epoch` on values read at `read_at`,
+    /// landing with `D.OIS`.
+    fn landed(epoch: u64, read_at: &str) -> CurveSignal {
+        CurveSignal::Fitted(Box::new(LandedFit {
+            ticket: FitTicket {
+                group_id: usd(),
+                epoch,
+                read_at: time(read_at),
+                next_build: Some(time("2026-12-08T00:00:00Z")),
+            },
+            curves: Ok(CurveInstances {
+                recipes: vec![record("D.OIS", 2, &[])],
+                calibration: None,
+            }),
+        }))
+    }
+
+    #[tokio::test]
+    async fn a_landed_fit_is_its_groups_last_build_and_values_again_at_its_read() {
+        let (_dir, mut live) = live_curves(Date::from_ymd(2026, 12, 7).unwrap());
+        let changed_at = time("2026-12-07T10:00:00.200Z");
+        let mut fitting = group(UpdateFrequency::Immediate {}, &["D.OIS"]);
+        // A value it reads changed while it fits.
+        fitting.input_changed(changed_at);
+        live.groups.insert(usd(), fitting);
+        live.fitting.insert(usd());
+        let reread_at = time("2026-12-07T10:01:00Z");
+        live.reread_at = Some(reread_at);
+        let now = time("2026-12-07T10:00:01Z");
+
+        // While it fits, the group is neither due nor waited for.
+        assert!(!live.is_due(&usd(), &live.groups[&usd()], now));
+        assert_eq!(live.next_due(now), reread_at);
+
+        live.note(landed(0, "2026-12-07T10:00:00.100Z"), now);
+        assert!(live.fitting.is_empty());
+        let landed = &live.groups[&usd()];
+        let built = landed.built.as_ref().unwrap();
+        assert_eq!(built.at, time("2026-12-07T10:00:00.100Z"));
+        assert!(built.curves.is_some());
+        // The change made while it fitted asks for the next build.
+        assert_eq!(landed.due, Some(changed_at));
+        assert_eq!(live.next_due(now), now);
+
+        // The next build values again at the fit's read, once.
+        let at = live.build_due(now).await.unwrap();
+        assert_eq!(at, Some(time("2026-12-07T10:00:00.100Z")));
+        assert_eq!(live.build_due(now).await.unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn a_fit_for_a_selection_read_since_is_discarded_and_its_group_fits_again() {
+        let (_dir, mut live) = live_curves(Date::from_ymd(2026, 12, 7).unwrap());
+        let reselected_at = time("2026-12-07T10:00:00.500Z");
+        let mut fitting = group(UpdateFrequency::Immediate {}, &["D.OIS"]);
+        // The selection read since made every group due, and counted itself.
+        fitting.due = Some(reselected_at);
+        live.groups.insert(usd(), fitting);
+        live.fitting.insert(usd());
+        live.selection_epoch = 1;
+        let now = time("2026-12-07T10:00:01Z");
+
+        live.note(landed(0, "2026-12-07T10:00:00Z"), now);
+        let group = &live.groups[&usd()];
+        assert!(
+            group.built.is_none(),
+            "a fit of the old selection is not read"
+        );
+        assert!(
+            live.is_due(&usd(), group, now),
+            "it fits again for the selection read"
+        );
+        assert_eq!(live.landed_at, None);
+    }
+
+    #[test]
+    fn a_runtime_fits_its_first_calibrated_group_and_only_on_its_settlement_date() {
+        let today = Date::from_ymd(2026, 12, 7).unwrap();
+        let other = ReferenceDataId::new("EUR").unwrap();
+        assert_eq!(unfittable(&usd(), Some(&usd()), today, today), None);
+        let reason = unfittable(&usd(), Some(&other), today, today).unwrap();
+        assert!(reason.contains("fits EUR"), "{reason}");
+        // A runtime that settled yesterday prices bonds on yesterday's curves, which a
+        // capture valued today is not.
+        let yesterday = Date::from_ymd(2026, 12, 6).unwrap();
+        let reason = unfittable(&usd(), Some(&usd()), yesterday, today).unwrap();
+        assert!(reason.contains("settles on 2026-12-06"), "{reason}");
+    }
+
+    /// A sealed capture of the two-deposit discount curve `USD-FIXTURE`, fitted at 15:00
+    /// on 2 October 2026.
+    fn deposit_capture() -> SharedCalibration {
+        let inputs = super::calibration_fixture::runtime_inputs();
+        let at = time("2026-10-02T15:00:00Z");
+        let record = convex_ports::calibration::SnapshotCalibration {
+            schema_version: 1,
+            graph_id: SourceId::new("USD").unwrap(),
+            version: Version::new(1).unwrap(),
+            source_time: at,
+            recorded_at: at,
+            source: SourceId::new("DESK").unwrap(),
+            model_id: ModelId::new("curve-definitions-v1").unwrap(),
+            input_versions: Vec::new(),
+            quality: DataQuality::Valid,
+            max_age_ms: 86_400_000,
+            curves: vec![convex_ports::calibration::CalibrationCurvePin {
+                curve_id: CurveId::new("USD-FIXTURE").unwrap(),
+                definition_version: "deposits.v1".into(),
+                version: Version::new(1).unwrap(),
+            }],
+            inputs,
+            expected: serde_json::json!({}),
+        };
+        crate::calibration_replay::capture_calibration(record, at, at).unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_tick_reads_a_capture_on_the_date_it_was_fitted_and_no_earlier_than_its_read() {
+        let (_dir, mut live) = live_curves(Date::from_ymd(2026, 10, 2).unwrap());
+        let capture = deposit_capture();
+        let mut fitted = group(UpdateFrequency::Immediate {}, &["USD-FIXTURE"]);
+        fitted.built = Some(Built {
+            at: capture.source_time,
+            curves: Some(CurveInstances {
+                recipes: Vec::new(),
+                calibration: Some(capture.clone()),
+            }),
+        });
+        live.groups.insert(usd(), fitted);
+        let required = ids(&["USD-FIXTURE"]);
+
+        let later = time("2026-10-02T15:30:00Z");
+        let tick = live.read(&required, later, later).await.unwrap();
+        assert!(tick.recipes.is_empty());
+        let held = tick.calibration.unwrap();
+        // Every tick shares the section, and the fit made when it was sealed.
+        assert!(held.ptr_eq(&capture));
+        assert!(held
+            .built::<crate::calibration_replay::FittedCalibration>()
+            .is_some());
+
+        for at in ["2026-10-02T14:59:59Z", "2026-10-03T00:00:00Z"] {
+            let tick = live.read(&required, time(at), time(at)).await.unwrap();
+            assert!(tick.calibration.is_none(), "{at}");
+        }
     }
 }

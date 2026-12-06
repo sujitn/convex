@@ -50,14 +50,16 @@ async fn complete_product_parameters_and_full_diagnostics_survive_file_reopen_an
             assert_eq!(bridge.instantaneous_forward(0.5).unwrap(), expected);
         }
         let mut tampered = record.clone();
-        tampered.expected["calibrations"][0]["solver"]["parameters"]["beta0"] = json!(0.5);
+        tampered.make_mut().expected["calibrations"][0]["solver"]["parameters"]["beta0"] =
+            json!(0.5);
         assert!(replay_calibration(&tampered, time, time).is_err());
         tampered = record.clone();
-        tampered.expected["calibrations"][0]["repriced_helpers"] = json!([]);
+        tampered.make_mut().expected["calibrations"][0]["repriced_helpers"] = json!([]);
         assert!(replay_calibration(&tampered, time, time).is_err());
         assert_eq!(
             replay_calibration(&record, time, time)
                 .unwrap()
+                .replay()
                 .diagnostics(),
             &record.expected
         );

@@ -59,10 +59,11 @@ capture.
 | Zero records | 1 | `convex.snapshot.v1\0` |
 | Direct recipes | 2 | `convex.snapshot.v2\0` |
 | Product-calibration capture | 3 | `convex.snapshot.v3\0` |
-| Any of these, as assembly writes every new snapshot | 4 | `convex.snapshot.v4\0`, by section ([identity](../crates/convex-engine/SNAPSHOTS.md#identity-quality-and-bounds)) |
+| Any of these | 4 | `convex.snapshot.v4\0`, by section ([identity](../crates/convex-engine/SNAPSHOTS.md#identity-quality-and-bounds)) |
+| Any of these, as assembly writes every new snapshot | 5 | `convex.snapshot.v5\0`, by section, the capture among them |
 
 Leaving out `calibration` keeps both older canonical identities. Schema 3
-requires a capture, schemas 1 and 2 reject one, and schema 4 holds one or none.
+requires a capture, schemas 1 and 2 reject one, and schemas 4 and 5 hold one or none.
 
 Migration creates a new content-addressed snapshot with the full graph.
 Historical snapshots are never overwritten, relabelled or completed from
@@ -71,7 +72,7 @@ identities. They cannot supply inputs that the embedded calibration graph
 omitted. Its dependencies stay inside its own inputs, and older zero records
 cannot supply missing calibration dependencies.
 
-A standalone product and risk snapshot (schema 3, or schema 4 with a
+A standalone product and risk snapshot (schema 3, or schema 4 or 5 with a
 calibration) can omit unrelated bond references and market marks. The schema 1
 and 2 reference requirements are unchanged. The fixed-bullet pricing use case
 in the runtime still needs its instrument references and quotes. A risk graph
@@ -81,7 +82,9 @@ even when no product fit is needed.
 ## Time and validation rules
 
 - All original valuation dates must match the snapshot's economic date.
-- A rate calibration instant must match `as_of`.
+- A snapshot may price on a rate calibration made at its `as_of` or earlier on the same
+  UTC date, as a Live tick prices on the last fit while the next one runs. A product or
+  risk operation replayed from the snapshot needs the instant to equal `as_of`.
 - Input publication and known-at times cannot exceed the snapshot cutoff.
 - Restated captures can keep later known revisions while the original
   calculation keeps its earlier fixing cutoff. Replay preserves that cutoff and

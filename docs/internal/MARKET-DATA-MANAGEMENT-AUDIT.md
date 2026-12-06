@@ -694,10 +694,11 @@ Accepted, and refused at build with a typed `Unsupported` until the masters exis
 - Images are never pruned, orphans included.
 - The MCP tools (§5.3) are still not built.
 
-**What Phase 5 built so far, where it differs from the proposal.** Phase 5 is three PRs (decided
-5 December 2026). The first holds rules and fallback. The second holds rebuild triggers, the
-native Live build, results naming their curves, and the feed simulator's observations. The
-third holds Live calibration.
+**What Phase 5 built so far, where it differs from the proposal.** Phase 5 is four PRs (decided
+5 December 2026, the fourth on 6 December). The first holds rules and fallback. The second
+holds rebuild triggers, the native Live build, results naming their curves, and the feed
+simulator's observations. The third holds Live calibration. The fourth carries the last
+published fixing forward and has the desk demo build its SOFR curve Live.
 
 - A rule's key is its selector, not an id, so two rules for one selector cannot conflict, as an
   override's key is its target. A selector names an observable, a source, both or neither,
@@ -740,16 +741,30 @@ third holds Live calibration.
   published fixing forward for such a date, flagging the result as estimated; it first checks
   where the library looks fixings up and whether the engine can supply the carried value.
 
-**What this means for Live pricing on calibrated curves.** Live builds native curves from its
-set's observations; a calibrated group fails with that reason.
+**Live calibration, where it differs from the proposal.** A Live runtime fits a calibrated
+group from its set's observations into each tick snapshot's calibration section, on the
+group's trigger. The capture is held in memory and not written to `CurveStore` (finding 6).
 
-- Phase 2 builds calibrated instances for frozen sets and captured snapshots only.
-- Phase 5's third PR adds Live calibration from the Live set into the Live snapshot's
-  calibration section. It is held in memory and not written to `CurveStore` (finding 6), and
-  is rebuilt on the group's trigger.
+- Before, a tick fitted its capture twice, once to check it and once in the worker, at 35 to
+  44 ms each, and hashed the 2.5 MB capture again for each bond. Now a fit runs off the
+  actor loop, once for each build, and every tick shares the capture as one section holding
+  its digest, its checks and its fit. Snapshot schema 5 hashes the capture by that digest.
+- Ticks price on the last fit while the next one runs, so a tick waits on no fit. A fit for a
+  selection read since is dropped, and its group fits again.
+- A snapshot prices on a capture fitted earlier on its UTC date. A product or risk operation
+  still replays one only at its own instant, so replay stays exact.
+- A runtime fits one calibrated group, the first by group ID; the others fail with that
+  reason. One snapshot holds one capture until Phase 7 lets it hold several.
+- A runtime fits only on its settlement date. Once it outlives that date, its calibrated
+  group fails with that reason and its native groups build on the settlement date.
+- A failed fit leaves the group without curves, as a failed native build does, not on its
+  last good fit. Systems that keep a last good curve price on values the rules refused.
+- Real-time systems commonly pair a background refit with a fast Jacobian update between
+  fits. That update is deferred: it would price on curves no capture replays.
+- The fit is timed as `convex_curve_build_seconds{path="live_fit"}`, and each tick records
+  its capture's age as `convex_live_capture_age_seconds`.
 
-A desk that prices Live from an OIS-calibrated curve needs that PR. Until then, the showcase
-and desk demo keep their direct-node curves.
+The showcase and desk demo keep their direct-node curves until the fourth PR.
 
 **Golden test (Phase 2).** The fixtures are every stored-recipe fixture: the six
 showcase curves (taken from `tools/core_snapshot_workflow.py`), the recipes in

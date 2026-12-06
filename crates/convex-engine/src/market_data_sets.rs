@@ -594,7 +594,8 @@ pub enum SetCurvesError {
     Build(#[from] CurveInstanceError),
 }
 
-/// One curve group, ready to build from one version of a frozen set.
+/// One curve group, ready to build from one read of a set's values: a frozen version, or
+/// a Live runtime's read.
 #[derive(Debug)]
 pub struct SetCurves {
     group: GroupInForce,
@@ -647,6 +648,25 @@ impl SetCurves {
             as_of,
             stamp,
         })
+    }
+
+    /// `group` to build from `observations`, read at `as_of`, with `overrides` applied.
+    pub(crate) fn new(
+        group: GroupInForce,
+        references: PinnedReferences,
+        observations: ResolvedObservations,
+        overrides: BTreeMap<OverrideTarget, OverrideVersion>,
+        as_of: UtcTimestamp,
+        stamp: InstanceStamp,
+    ) -> Self {
+        Self {
+            group,
+            references,
+            observations,
+            overrides,
+            as_of,
+            stamp,
+        }
     }
 
     /// Build the curves, starting on the date they are read at. A calibrated group is

@@ -125,13 +125,28 @@ impl SnapshotCalibration {
                 .map(Vec::len)
                 .sum::<usize>()
     }
+    /// Whether the metadata is in canonical order, as [`SnapshotCalibration::normalize`]
+    /// leaves it.
+    pub(crate) fn is_normalized(&self) -> bool {
+        self.curves.is_sorted_by_key(pin_order) && self.input_versions.is_sorted_by_key(input_order)
+    }
     /// Canonical metadata order; original native input arrays remain untouched.
     pub fn normalize(&mut self) {
-        self.curves.sort_by(|a, b| a.curve_id.cmp(&b.curve_id));
+        self.curves.sort_by(|a, b| pin_order(a).cmp(pin_order(b)));
         self.input_versions
-            .sort_by(|a, b| (&a.kind, &a.id).cmp(&(&b.kind, &b.id)));
+            .sort_by(|a, b| input_order(a).cmp(&input_order(b)));
     }
 }
+/// A capture's curve pins are held by curve ID.
+fn pin_order(pin: &CalibrationCurvePin) -> &CurveId {
+    &pin.curve_id
+}
+
+/// A capture's input versions are held by kind, then ID.
+fn input_order(input: &InputVersion) -> (&SourceId, &SourceId) {
+    (&input.kind, &input.id)
+}
+
 fn validate_payload(root: &Value, limit: usize) -> Result<(), TraitError> {
     let mut pending = vec![(root, 0)];
     let mut visited = 0;

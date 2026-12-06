@@ -57,9 +57,9 @@ the whole canonical content: schema 1 (zero records) under `convex.snapshot.v1\0
 schema 2 (complete recipes) under `convex.snapshot.v2\0` and schema 3 (a product
 calibration) under `convex.snapshot.v3\0`. Original schema-1 bytes remain exact.
 
-Assembly writes schema 4 for every new snapshot, whatever its curves (P13b-ii, D79).
-Validation applies the same curve rules as schemas 1–3, read from the content. Its
-identity is sectioned: SHA-256 under `convex.snapshot.v4\0` over, in order,
+Schema 4 is the first sectioned schema, written for every snapshot whatever its curves
+(P13b-ii, D79). Validation applies the same curve rules as schemas 1–3, read from the
+content. Its identity is sectioned: SHA-256 under `convex.snapshot.v4\0` over, in order,
 1. the reference section's digest: SHA-256 under `convex.snapshot.v4.references\0`
    over the records' canonical JSON;
 2. the number of quotes, 8 bytes big-endian;
@@ -70,19 +70,28 @@ identity is sectioned: SHA-256 under `convex.snapshot.v4\0` over, in order,
 
 Each digest is its raw 32 bytes. The frame runs to the end, so one byte string names
 one content. The JSON hashed for the three sections stays within the snapshot's bound
-together: 16 MiB, or 128 MiB for a Live runtime's snapshot, which is never stored. A schema-4 snapshot's stored JSON has the same shape as the others'; only
+together: 16 MiB, or 128 MiB for a Live runtime's snapshot, which is never stored. A
+sectioned snapshot's stored JSON has the same shape as the others'; only
 `schema_version` and the id differ.
 
-Schemas 1–3 still verify, so stored snapshots keep their ids. A Replay or Captured
+Assembly now writes schema 5, which also hashes a calibration capture by section. Its
+identity is SHA-256 under `convex.snapshot.v5\0` over the same reference and quote
+digests, then one byte, 1 with a capture and 0 without, then with one the capture's
+digest: SHA-256 under `convex.snapshot.v5.calibration\0` over its canonical JSON. Then
+the frame, which leaves out `calibration`. The capture is a shared, immutable section like
+the references: a Live runtime's capture can hold megabytes of inputs, and every tick that
+prices on it shares it, so its digest and its fit are computed once.
+
+Schemas 1–4 still verify, so stored snapshots keep their ids. A Replay or Captured
 restart rebuilds its committed checkpoint's snapshot from the trace and publishes it: an
 exact retry when it is stored, stored again when it is not. A checkpoint written by an
-earlier build names the schema that build chose: 3 with a calibration, 2 with recipes,
-1 otherwise. When the schema-4 rebuild has another id, the rebuild under that schema
-must have the checkpoint's id exactly, so the checkpoint restores with its id. The next
-snapshot is schema 4.
+earlier build names the schema that build chose: 4, or before it 3 with a calibration,
+2 with recipes and 1 otherwise. When the schema-5 rebuild has another id, the rebuild
+under one of those schemas must have the checkpoint's id exactly, so the checkpoint
+restores with its id. The next snapshot is schema 5.
 
 The references are one shared, immutable section (D68). Every snapshot of a Live
-selection shares the section it pinned. Its schema-4 digest, or its canonical JSON for
+selection shares the section it pinned. Its sectioned digest, or its canonical JSON for
 schemas 1–3, is computed once, and its checks that read no cutoff run once. Each
 snapshot still checks it at its own cutoff.
 
@@ -90,7 +99,7 @@ Each quote is a shared, immutable entry in the same way (P13b-ii). A Live proces
 one entry for each selected key, and every tick's snapshot shares it until that key
 ingests an event, its requirement changes or its state at the tick's cutoff changes
 (a day's staleness, a clock regression, or the transport gap of a full key set). So a
-tick copies a pointer for each unchanged quote. The entry's schema-4 digest and its
+tick copies a pointer for each unchanged quote. The entry's sectioned digest and its
 checks that read no cutoff are computed once; each snapshot still checks its times
 against its own cutoffs and derives its quality. Replay and Captured build their
 entries from the trace for each snapshot.

@@ -30,7 +30,6 @@ use convex_core::Date;
 use convex_curves::contracts::{
     CurveContractError, CurveKey, CurveNode, CurvePoint, CurveRecipe, CurveSource, MarketQuote,
 };
-use convex_ports::calibration::SnapshotCalibration;
 use convex_ports::curve_definition::{
     ClashDrop, CurveDefinition, CurveForm, CurveGroupDefinition, NodeDateRule, NodeDefinition,
     OriginPillar,
@@ -43,7 +42,7 @@ use convex_ports::market_override::OverrideTarget;
 use convex_ports::quote_event::QuoteUnit;
 use convex_ports::reference_master::{MasterDefinition, MasterKey, ReferencePin};
 use convex_ports::reference_repository::{ReferenceCommand, ReferenceError, ReferenceRepository};
-use convex_ports::snapshot::SnapshotCurveRecipe;
+use convex_ports::snapshot::{SharedCalibration, SnapshotCurveRecipe};
 use convex_ports::TraitError;
 use serde::Serialize;
 
@@ -219,8 +218,8 @@ pub struct CurveInstances {
     /// Native curves, as curve store records, dependencies first.
     pub recipes: Vec<SnapshotCurveRecipe>,
     /// The calibrated curves' capture, if the group has any, with the native curves
-    /// connected to them.
-    pub calibration: Option<SnapshotCalibration>,
+    /// connected to them. Its section holds the fit the build made.
+    pub calibration: Option<SharedCalibration>,
 }
 
 /// One curve of a build: its definition version and its construction, decoded once.
@@ -325,7 +324,7 @@ pub fn build_curve_instances(
     } else {
         Some(calibrated::build(&members, &natives, request)?)
     };
-    crate::calibration_replay::check_captured_capacity(&recipes, calibration.as_ref())?;
+    crate::calibration_replay::check_captured_capacity(&recipes, calibration.as_deref())?;
     Ok(CurveInstances {
         recipes,
         calibration,

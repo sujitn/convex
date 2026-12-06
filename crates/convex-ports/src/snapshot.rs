@@ -53,9 +53,10 @@ pub const MAX_SNAPSHOT_FIXINGS: usize = 1024;
 pub const MAX_SNAPSHOT_CURVES: usize = 64;
 /// Maximum total curve pillars, not a separate allowance for each curve.
 pub const MAX_SNAPSHOT_PILLARS: usize = 4096;
-/// The schema assembly writes: the sectioned identity, whatever the curves.
-/// Schemas 1–3 still verify, so stored snapshots keep their ids.
-pub const SNAPSHOT_SCHEMA: u32 = 4;
+/// The schema assembly writes: the sectioned identity, whatever the curves, with the
+/// calibration capture hashed by its digest. Schemas 1–4 still verify, so stored
+/// snapshots keep their ids.
+pub const SNAPSHOT_SCHEMA: u32 = 5;
 
 /// What a snapshot may hold.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -86,9 +87,13 @@ impl SnapshotBounds {
 }
 
 /// Schema 4's domains: the id's, and one for each kind of section digest it hashes.
+/// Schema 5 hashes the same reference and quote digests.
 const SCHEMA_FOUR: &[u8] = b"convex.snapshot.v4\0";
 const SCHEMA_FOUR_REFERENCES: &[u8] = b"convex.snapshot.v4.references\0";
 const SCHEMA_FOUR_QUOTE: &[u8] = b"convex.snapshot.v4.quote\0";
+/// Schema 5's domains: the id's, and the calibration capture's digest.
+const SCHEMA_FIVE: &[u8] = b"convex.snapshot.v5\0";
+const SCHEMA_FIVE_CALIBRATION: &[u8] = b"convex.snapshot.v5.calibration\0";
 
 /// Stable content identity; domain separation prevents reuse as another record's hash.
 pub fn content_digest(domain: &[u8], bytes: &[u8]) -> String {
@@ -398,17 +403,9 @@ impl SharedQuote {
         }
         Ok(())
     }
-    /// The quote's schema-4 digest, computed once per entry, within the largest bound;
-    /// each identity counts its length against its own.
+    /// The quote's schema-4 digest, computed once per entry.
     fn digest(&self) -> Result<&SectionDigest, TraitError> {
-        if let Some(digest) = self.0.digest.get() {
-            return Ok(digest);
-        }
-        let mut hash = Sha256::new();
-        hash.update(SCHEMA_FOUR_QUOTE);
-        let mut len = 0;
-        let digest = hash_json(hash, &self.0.quote, &mut len, MAX_LIVE_IDENTITY_BYTES)?.finalize();
-        Ok(self.0.digest.get_or_init(|| SectionDigest { digest, len }))
+        SectionDigest::cached(&self.0.digest, SCHEMA_FOUR_QUOTE, &self.0.quote)
     }
 }
 
@@ -452,6 +449,142 @@ impl<'de> Deserialize<'de> for SharedQuote {
     }
 }
 
+/// The calibration capture of a snapshot: one shared, immutable section. A Live
+/// runtime's ticks share their group's capture until it is fitted again, so a tick copies
+/// a pointer, not the capture. The section keeps, each computed once, the result of the
+/// checks that read the capture alone, its schema-5 digest and what the engine built from
+/// it; the checks that read a cutoff run for every snapshot.
+/// [`SharedCalibration::make_mut`] is the only way to change it, and it drops all three.
+/// It serializes as the plain capture, so stored snapshots keep their shape.
+#[derive(Clone)]
+pub struct SharedCalibration(Arc<CalibrationSection>);
+
+struct CalibrationSection {
+    capture: SnapshotCalibration,
+    /// Schema 5's digest of `capture`, computed by the first schema-5 identity.
+    digest: OnceLock<SectionDigest>,
+    /// Set once `capture` passes [`SnapshotCalibration::validate`].
+    checked: OnceLock<()>,
+    /// What the engine built from `capture` once it passed the engine's checks, of a
+    /// type only the engine names.
+    built: OnceLock<Arc<dyn std::any::Any + Send + Sync>>,
+}
+
+impl CalibrationSection {
+    fn new(capture: SnapshotCalibration) -> Self {
+        Self {
+            capture,
+            digest: OnceLock::new(),
+            checked: OnceLock::new(),
+            built: OnceLock::new(),
+        }
+    }
+}
+
+impl Clone for CalibrationSection {
+    /// A copy is made only to change it, so it starts unchecked, unhashed and unbuilt.
+    fn clone(&self) -> Self {
+        Self::new(self.capture.clone())
+    }
+}
+
+impl SharedCalibration {
+    /// One section of `capture`, normalized as every snapshot holds it.
+    pub fn new(mut capture: SnapshotCalibration) -> Self {
+        capture.normalize();
+        Self(Arc::new(CalibrationSection::new(capture)))
+    }
+    /// Put the capture in canonical order, copying it only when it is out of order, so a
+    /// normalized section keeps its checks, digest and built value.
+    pub fn normalize(&mut self) {
+        if !self.0.capture.is_normalized() {
+            self.make_mut().normalize();
+        }
+    }
+    /// The capture to change, copied first when another holder shares it. The checks,
+    /// digest and built value are dropped; the next snapshot checks and hashes it again.
+    pub fn make_mut(&mut self) -> &mut SnapshotCalibration {
+        let section = Arc::make_mut(&mut self.0);
+        section.digest.take();
+        section.checked.take();
+        section.built.take();
+        &mut section.capture
+    }
+    /// Whether both hold one section, so their captures are the same without comparing
+    /// them.
+    pub fn ptr_eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+    /// [`SnapshotCalibration::validate`], run once per section.
+    pub fn check(&self) -> Result<(), TraitError> {
+        if self.0.checked.get().is_none() {
+            self.0.capture.validate()?;
+            let _ = self.0.checked.set(());
+        }
+        Ok(())
+    }
+    /// What the engine built from the capture, if it kept a `T`.
+    pub fn built<T: std::any::Any + Send + Sync>(&self) -> Option<Arc<T>> {
+        self.0.built.get()?.clone().downcast().ok()
+    }
+    /// Keep `built`, what the engine built from the capture, and return what the section
+    /// holds: what was kept first, or else `built`. The engine keeps a type of its own,
+    /// once the capture passed its checks.
+    pub fn keep_built<T: std::any::Any + Send + Sync>(&self, built: Arc<T>) -> Arc<T> {
+        let _ = self.0.built.set(built.clone());
+        self.built().unwrap_or(built)
+    }
+    /// The capture's schema-5 digest, in hex: SHA-256 under
+    /// `convex.snapshot.v5.calibration\0` over its canonical JSON, computed once.
+    pub fn digest(&self) -> Result<String, TraitError> {
+        Ok(format!("{:x}", self.section_digest()?.digest))
+    }
+    /// The capture's schema-5 digest, computed once per section.
+    fn section_digest(&self) -> Result<&SectionDigest, TraitError> {
+        SectionDigest::cached(&self.0.digest, SCHEMA_FIVE_CALIBRATION, &self.0.capture)
+    }
+}
+
+impl From<SnapshotCalibration> for SharedCalibration {
+    fn from(capture: SnapshotCalibration) -> Self {
+        Self::new(capture)
+    }
+}
+
+impl std::ops::Deref for SharedCalibration {
+    type Target = SnapshotCalibration;
+    fn deref(&self) -> &SnapshotCalibration {
+        &self.0.capture
+    }
+}
+
+impl PartialEq for SharedCalibration {
+    /// Equal captures; the cached checks, digest and built value are not compared.
+    fn eq(&self, other: &Self) -> bool {
+        self.ptr_eq(other) || self.0.capture == other.0.capture
+    }
+}
+
+impl std::fmt::Debug for SharedCalibration {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.capture.fmt(f)
+    }
+}
+
+impl Serialize for SharedCalibration {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.0.capture.serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for SharedCalibration {
+    /// The capture keeps its wire order; a snapshot normalizes it when it is made.
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        SnapshotCalibration::deserialize(deserializer)
+            .map(|capture| Self(Arc::new(CalibrationSection::new(capture))))
+    }
+}
+
 /// Missing historic fixings remain explicit in the manifest.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -467,7 +600,8 @@ pub struct SnapshotFixing {
 #[serde(deny_unknown_fields)]
 pub struct SnapshotContent {
     /// 1 for original zero records, 2 for direct recipes, 3 for product calibration,
-    /// each hashed whole. 4 for any of them, hashed by section ([`SNAPSHOT_SCHEMA`]).
+    /// each hashed whole. 4 for any of them, hashed by section; 5 hashes the calibration
+    /// capture by its digest too ([`SNAPSHOT_SCHEMA`]).
     pub schema_version: u32,
     /// Economic market/valuation instant.
     pub as_of: UtcTimestamp,
@@ -495,9 +629,10 @@ pub struct SnapshotContent {
     /// Schema-2 complete native recipes. Omitted for original schema-1 hashes.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub curve_recipes: Vec<SnapshotCurveRecipe>,
-    /// Complete original product calibration, requiring schema 3.
+    /// Complete original product calibration, requiring schema 3 or later; one shared
+    /// section.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub calibration: Option<SnapshotCalibration>,
+    pub calibration: Option<SharedCalibration>,
     /// Maximum skew among required quote source-field timestamps, 0..=86,400,000 ms.
     pub max_source_skew_ms: i64,
     /// Each benchmark set the references' pricing rules name and that is in force at the
@@ -510,7 +645,7 @@ pub struct SnapshotContent {
 /// The resolved references of a snapshot: one shared, immutable section. A Live
 /// selection pins its references once per activation, and every tick's snapshot shares
 /// the section instead of copying it. The checks that read the records alone run once
-/// per section, and its canonical JSON (schemas 1–3) or its digest (schema 4) is
+/// per section, and its canonical JSON (schemas 1–3) or its digest (schemas 4 and 5) is
 /// computed once; the checks that read a cutoff run for every snapshot.
 /// [`SnapshotReferences::make_mut`] is the only way to change the records, and it drops
 /// all three. It serializes as the plain array of records, so stored snapshots keep
@@ -601,6 +736,25 @@ impl ReferenceBounds {
 struct SectionDigest {
     digest: sha2::digest::Output<Sha256>,
     len: usize,
+}
+
+impl SectionDigest {
+    /// `value`'s digest under `domain`, computed once into `cell` within the largest
+    /// bound; each identity counts its length against its own.
+    fn cached<'a, T: Serialize + ?Sized>(
+        cell: &'a OnceLock<Self>,
+        domain: &[u8],
+        value: &T,
+    ) -> Result<&'a Self, TraitError> {
+        if let Some(digest) = cell.get() {
+            return Ok(digest);
+        }
+        let mut hash = Sha256::new();
+        hash.update(domain);
+        let mut len = 0;
+        let digest = hash_json(hash, value, &mut len, MAX_LIVE_IDENTITY_BYTES)?.finalize();
+        Ok(cell.get_or_init(|| Self { digest, len }))
+    }
 }
 
 impl ReferenceSection {
@@ -737,19 +891,10 @@ impl SnapshotReferences {
             .map_err(|_| TraitError::InvalidInput("snapshot serialization failed"))?;
         Ok(self.0.json.get_or_init(|| json))
     }
-    /// The records' schema-4 digest, computed once per section within the largest
-    /// bound; each identity counts its length against its own. The JSON streams into the
+    /// The records' schema-4 digest, computed once per section. The JSON streams into the
     /// hash and is not kept.
     fn digest(&self) -> Result<&SectionDigest, TraitError> {
-        if let Some(digest) = self.0.digest.get() {
-            return Ok(digest);
-        }
-        let mut hash = Sha256::new();
-        hash.update(SCHEMA_FOUR_REFERENCES);
-        let mut len = 0;
-        let digest =
-            hash_json(hash, &self.0.records, &mut len, MAX_LIVE_IDENTITY_BYTES)?.finalize();
-        Ok(self.0.digest.get_or_init(|| SectionDigest { digest, len }))
+        SectionDigest::cached(&self.0.digest, SCHEMA_FOUR_REFERENCES, &self.0.records)
     }
 }
 
@@ -931,7 +1076,7 @@ impl QualityWindow {
     }
 }
 
-/// Verified immutable content-addressed information set, schema 1 to 4. Every value
+/// Verified immutable content-addressed information set, schema 1 to 5. Every value
 /// is verified when it is made: [`MarketSnapshot::new`] derives the identity,
 /// [`MarketSnapshot::next`] returns what `new` would, deserialization re-derives the
 /// identity and quality and compares them, and no method mutates one. Holders do not
@@ -949,7 +1094,7 @@ struct Snapshot {
     /// The whole snapshot's quality, derived from `content` when first read. A
     /// deserialized snapshot holds its wire's, which `verify` compares.
     quality: OnceLock<SnapshotQuality>,
-    /// Schema 4's quote digests in snapshot order, set by `new` and `next`; a
+    /// Schema 4's and 5's quote digests in snapshot order, set by `new` and `next`; a
     /// deserialized snapshot has none, and its next is identified from every entry.
     digests: OnceLock<Arc<QuoteDigests>>,
     /// What it was made within; its next is made within the same.
@@ -1046,7 +1191,7 @@ impl MarketSnapshot {
             Err(_) => Self::bounded(content, bounds),
         }
     }
-    /// `content`'s identity, as `new` derives it. Under schema 4 its quote digests are
+    /// `content`'s identity, as `new` derives it. Under schemas 4 and 5 its quote digests are
     /// this snapshot's with the `rebuilt` positions' replaced, so the 32 bytes of each
     /// shared entry are copied, not read from the entry. The bytes hashed are
     /// the same, so the identity is.
@@ -1056,7 +1201,9 @@ impl MarketSnapshot {
         rebuilt: &[usize],
     ) -> Result<(SnapshotId, Option<QuoteDigests>), TraitError> {
         let bounds = self.bounds();
-        let Some(previous) = self.0.digests.get().filter(|_| content.schema_version == 4) else {
+        let is_sectioned =
+            IdentityLayout::of(content.schema_version).is_some_and(IdentityLayout::is_sectioned);
+        let Some(previous) = self.0.digests.get().filter(|_| is_sectioned) else {
             return identity_and_digests(content, bounds);
         };
         let digests = previous.patched(&self.0.content.quotes, &content.quotes, rebuilt)?;
@@ -1245,14 +1392,14 @@ impl MarketSnapshot {
                 .all(|id| self.curve_data(id) == previous.curve_data(id))
     }
     /// What one required curve resolves to: its record, its recipe and the calibration
-    /// that holds it.
+    /// that holds it, shared, so two snapshots holding one section compare by pointer.
     fn curve_data(
         &self,
         id: &CurveId,
     ) -> (
         Option<&SnapshotCurve>,
         Option<&SnapshotCurveRecipe>,
-        Option<&SnapshotCalibration>,
+        Option<&SharedCalibration>,
     ) {
         let content = &self.0.content;
         (
@@ -1407,21 +1554,73 @@ impl MarketSnapshot {
         Ok(())
     }
 }
+/// How one schema's identity hashes its content.
+#[derive(Clone, Copy)]
+enum IdentityLayout {
+    /// Schemas 1–3: the whole canonical content, under the schema's domain.
+    Whole(&'static [u8]),
+    /// Schemas 4 and 5: by section ([`sectioned_identity`]), under `domain`. Schema 5
+    /// hashes the capture by its digest too, where schema 4's frame holds it.
+    Sectioned {
+        domain: &'static [u8],
+        is_capture_hashed: bool,
+    },
+}
+
+impl IdentityLayout {
+    /// The layout of `schema_version`; none for a schema this build does not know.
+    fn of(schema_version: u32) -> Option<Self> {
+        Some(match schema_version {
+            1 => Self::Whole(b"convex.snapshot.v1\0"),
+            2 => Self::Whole(b"convex.snapshot.v2\0"),
+            3 => Self::Whole(b"convex.snapshot.v3\0"),
+            4 => Self::Sectioned {
+                domain: SCHEMA_FOUR,
+                is_capture_hashed: false,
+            },
+            5 => Self::Sectioned {
+                domain: SCHEMA_FIVE,
+                is_capture_hashed: true,
+            },
+            _ => return None,
+        })
+    }
+
+    fn is_sectioned(self) -> bool {
+        matches!(self, Self::Sectioned { .. })
+    }
+
+    fn is_capture_hashed(self) -> bool {
+        matches!(
+            self,
+            Self::Sectioned {
+                is_capture_hashed: true,
+                ..
+            }
+        )
+    }
+}
+
+/// Whether `content`'s schema hashes its capture by digest, apart from its frame.
+fn is_capture_hashed(content: &SnapshotContent) -> bool {
+    IdentityLayout::of(content.schema_version).is_some_and(IdentityLayout::is_capture_hashed)
+}
+
 /// Schemas 1–3: SHA-256 under the schema's domain over the canonical JSON of normalized
 /// content, the bytes `serde_json::to_vec` writes for it. They stream into the hash,
 /// bounded as they go, and the references are written from their section's cached JSON.
-/// Schema 4 hashes by section ([`sectioned_identity`]), and returns its quote
+/// Schemas 4 and 5 hash by section ([`sectioned_identity`]), and return their quote
 /// digests for the snapshot to keep.
 fn identity_and_digests(
     content: &SnapshotContent,
     bounds: SnapshotBounds,
 ) -> Result<(SnapshotId, Option<QuoteDigests>), TraitError> {
-    let domain: &[u8] = match content.schema_version {
-        1 => b"convex.snapshot.v1\0",
-        2 => b"convex.snapshot.v2\0",
-        3 => b"convex.snapshot.v3\0",
-        4 => return sectioned_identity(content, bounds).map(|(id, digests)| (id, Some(digests))),
-        _ => return Err(TraitError::InvalidInput("unsupported snapshot schema")),
+    let domain = match IdentityLayout::of(content.schema_version) {
+        Some(IdentityLayout::Whole(domain)) => domain,
+        Some(IdentityLayout::Sectioned { .. }) => {
+            return sectioned_identity(content, bounds).map(|(id, digests)| (id, Some(digests)))
+        }
+        None => return Err(TraitError::InvalidInput("unsupported snapshot schema")),
     };
     let canonical = CanonicalContent::new(content, true)?;
     let mut hash = Sha256::new();
@@ -1444,39 +1643,71 @@ fn identity_and_digests(
 /// 4. the frame's canonical JSON: the content without `references` and `quotes`, its
 ///    other fields in their order and under their skip rules.
 ///
+/// Schema 5: SHA-256 under `convex.snapshot.v5\0` over the same parts, the calibration
+/// capture hashed by its digest between the quotes and the frame:
+/// 1. to 3. as schema 4;
+/// 4. one byte, 0 without a capture and 1 with one, then the capture's digest, 32 bytes:
+///    SHA-256 under `convex.snapshot.v5.calibration\0` over its canonical JSON, computed
+///    once per section ([`SharedCalibration::digest`]);
+/// 5. the frame's canonical JSON, without `calibration` too.
+///
 /// Every part before the frame has a fixed or stated length, and the frame runs to the
-/// end, so one byte string names one content. The JSON hashed for the three sections
-/// stays within the bounds' [`SnapshotBounds::identity_bytes`] together, as schemas
-/// 1–3's whole content does. The quote digests are gathered in order into one buffer,
-/// which the snapshot keeps.
+/// end, so one byte string names one content. The JSON hashed for the sections stays
+/// within the bounds' [`SnapshotBounds::identity_bytes`] together, as schemas 1–3's
+/// whole content does. The quote digests are gathered in order into one buffer, which
+/// the snapshot keeps.
 fn sectioned_identity(
     content: &SnapshotContent,
     bounds: SnapshotBounds,
 ) -> Result<(SnapshotId, QuoteDigests), TraitError> {
     let mut written = content.references.digest()?.len;
+    if let Some(calibration) = hashed_calibration(content) {
+        written = written.saturating_add(calibration.section_digest()?.len);
+    }
     let digests = QuoteDigests::of(&content.quotes, &mut written, bounds)?;
     Ok((hash_sections(content, &digests, bounds)?, digests))
 }
 
-/// Schema 4's identity of `content` over `digests`, its quote digests in order.
+/// The capture schema 5 hashes by its digest; none under schema 4, whose frame holds it.
+fn hashed_calibration(content: &SnapshotContent) -> Option<&SharedCalibration> {
+    content
+        .calibration
+        .as_ref()
+        .filter(|_| is_capture_hashed(content))
+}
+
+/// Schema 4's or 5's identity of `content` over `digests`, its quote digests in order.
 fn hash_sections(
     content: &SnapshotContent,
     digests: &QuoteDigests,
     bounds: SnapshotBounds,
 ) -> Result<SnapshotId, TraitError> {
+    let Some(IdentityLayout::Sectioned {
+        domain,
+        is_capture_hashed,
+    }) = IdentityLayout::of(content.schema_version)
+    else {
+        return Err(TraitError::InvalidInput("unsupported snapshot schema"));
+    };
     let references = content.references.digest()?;
     if digests.bytes.len() != content.quotes.len().saturating_mul(DIGEST_BYTES) {
         return Err(TraitError::InvalidInput(
             "quote digests do not match the quotes",
         ));
     }
+    let calibration = hashed_calibration(content)
+        .map(SharedCalibration::section_digest)
+        .transpose()?;
     let limit = bounds.identity_bytes();
-    let mut written = references.len.saturating_add(digests.len);
+    let mut written = references
+        .len
+        .saturating_add(digests.len)
+        .saturating_add(calibration.map_or(0, |digest| digest.len));
     if written > limit {
         return Err(TraitError::CapacityExceeded);
     }
     let mut hash = Sha256::new();
-    hash.update(SCHEMA_FOUR);
+    hash.update(domain);
     hash.update(references.digest);
     hash.update(
         u64::try_from(content.quotes.len())
@@ -1484,6 +1715,15 @@ fn hash_sections(
             .to_be_bytes(),
     );
     hash.update(&digests.bytes);
+    if is_capture_hashed {
+        match calibration {
+            Some(digest) => {
+                hash.update([1]);
+                hash.update(digest.digest);
+            }
+            None => hash.update([0]),
+        }
+    }
     let frame = CanonicalContent::new(content, false)?;
     snapshot_id(hash_json(hash, &frame, &mut written, limit)?)
 }
@@ -1615,7 +1855,7 @@ impl std::io::Write for BoundedDigest {
 
 /// [`SnapshotContent`] as identity writes it. Schemas 1–3 write every field, the
 /// references from their cached JSON; schema 4's frame leaves out the references and the
-/// quotes. The fields, their order and their skip rules mirror `SnapshotContent`; tests
+/// quotes, and schema 5's the calibration capture too. The fields, their order and their skip rules mirror `SnapshotContent`; tests
 /// compare both identities with SHA-256 over `serde_json::to_vec` of the content.
 #[derive(Serialize)]
 struct CanonicalContent<'a> {
@@ -1644,7 +1884,8 @@ struct CanonicalContent<'a> {
 }
 
 impl<'a> CanonicalContent<'a> {
-    /// The whole content, or schema 4's frame when `sections` is false.
+    /// The whole content, or schema 4's or 5's frame when `sections` is false. Schema 5's
+    /// frame leaves out the calibration capture too.
     fn new(content: &'a SnapshotContent, sections: bool) -> Result<Self, TraitError> {
         Ok(Self {
             schema_version: content.schema_version,
@@ -1663,7 +1904,11 @@ impl<'a> CanonicalContent<'a> {
             required_curves: &content.required_curves,
             curves: &content.curves,
             curve_recipes: &content.curve_recipes,
-            calibration: content.calibration.as_ref(),
+            calibration: if sections || !is_capture_hashed(content) {
+                content.calibration.as_deref()
+            } else {
+                None
+            },
             max_source_skew_ms: content.max_source_skew_ms,
             benchmark_sets: &content.benchmark_sets,
         })
@@ -1763,10 +2008,7 @@ fn normalize_inputs(content: &mut SnapshotContent) -> Result<(), TraitError> {
                 .iter()
                 .map(SnapshotCurveRecipe::input_count)
                 .sum::<usize>()
-            + content
-                .calibration
-                .as_ref()
-                .map_or(0, SnapshotCalibration::input_count)
+            + content.calibration.as_ref().map_or(0, |c| c.input_count())
             > MAX_SNAPSHOT_PILLARS
     {
         return Err(TraitError::CapacityExceeded);
@@ -1906,7 +2148,7 @@ fn validate_configuration(content: &SnapshotContent, match_quotes: bool) -> Resu
             && !content.curve_recipes.is_empty()
             && content.calibration.is_none())
         || (content.schema_version == 3 && content.calibration.is_some())
-        || content.schema_version == SNAPSHOT_SCHEMA)
+        || IdentityLayout::of(content.schema_version).is_some_and(IdentityLayout::is_sectioned))
         || (content.references.is_empty() && content.calibration.is_none())
         || !(0..=86_400_000).contains(&content.max_source_skew_ms)
         || content.configuration.version == 0
@@ -2010,7 +2252,7 @@ fn validate_inputs(content: &SnapshotContent) -> Result<(), TraitError> {
         }
     }
     if let Some(calibration) = &content.calibration {
-        calibration.validate()?;
+        calibration.check()?;
         if calibration.source_time > content.as_of || calibration.recorded_at > content.known_at {
             return Err(TraitError::InvalidInput("later-known calibration"));
         }

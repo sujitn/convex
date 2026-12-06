@@ -10,10 +10,14 @@ use convex_core::contracts::{SnapshotId, UtcTimestamp};
 use convex_curves::contracts::{CurveBuildOutput, CurveKey};
 use convex_ports::{
     calibration::SnapshotCalibration,
-    snapshot::{MarketSnapshot, SnapshotCurveRecipe, MAX_SNAPSHOT_CURVES, MAX_SNAPSHOT_PILLARS},
+    snapshot::{
+        MarketSnapshot, SharedCalibration, SnapshotCurveRecipe, MAX_SNAPSHOT_CURVES,
+        MAX_SNAPSHOT_PILLARS,
+    },
     TraitError,
 };
 use serde_json::Value;
+use std::sync::Arc;
 
 /// Lossless native failure at capture/replay; no partially accepted curve set.
 #[derive(Debug, thiserror::Error)]
@@ -48,68 +52,133 @@ impl From<CalibrationReplayError> for TraitError {
         }
     }
 }
-fn time_scope(
-    inputs: &LibraryInputs,
-    as_of: UtcTimestamp,
-    known_at: UtcTimestamp,
-) -> Result<(), CalibrationReplayError> {
-    let json = serde_json::to_value(inputs)?;
-    scope_value(&json, as_of, known_at)?;
-    if inputs
-        .calibration
-        .as_ref()
-        .and_then(|c| c.rate_context.as_ref())
-        .is_some_and(|c| c.as_of != as_of)
-    {
-        return Err(TraitError::InvalidInput(
-            "original rate calibration instant differs from snapshot",
-        )
-        .into());
-    }
-    Ok(())
+/// A capture's fit: its native curves, and the times and dates its inputs name that each
+/// snapshot's cutoffs bound. A shared capture section holds one, built once
+/// ([`replay_calibration`]); only this module makes one, once the capture passed its checks.
+pub struct FittedCalibration {
+    replay: CalibrationReplay,
+    scope: InputScope,
 }
-fn scope_value(
-    json: &Value,
-    as_of: UtcTimestamp,
-    known_at: UtcTimestamp,
-) -> Result<(), CalibrationReplayError> {
-    let date = as_of.datetime().date_naive().to_string();
-    let mut pending = vec![json];
-    while let Some(value) = pending.pop() {
-        match value {
-            Value::Object(fields) => {
-                for name in ["known_at", "published_at", "as_of"] {
-                    if let Some(value) = fields.get(name) {
-                        let time = value
-                            .as_str()
-                            .and_then(|s| UtcTimestamp::parse(s).ok())
-                            .ok_or(TraitError::InvalidInput("invalid native calibration time"))?;
-                        let cutoff = if name == "as_of" { as_of } else { known_at };
-                        if time > cutoff {
-                            return Err(TraitError::InvalidInput(
-                                "calibration input is later than captured cutoff",
-                            )
-                            .into());
+
+impl FittedCalibration {
+    /// The fit's curves and diagnostics.
+    pub fn replay(&self) -> &CalibrationReplay {
+        &self.replay
+    }
+}
+
+/// How a snapshot's instant must agree with the instant a capture fitted its rate curves at.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RateInstant {
+    /// The same instant: a risk operation values at the fit.
+    Equal,
+    /// The same UTC date and no later: a snapshot may price on a fit made earlier that day.
+    SameDate,
+}
+
+/// The times and dates a capture's inputs, or an operation, name, gathered once: every
+/// `as_of` is bounded by a snapshot's `as_of`, every `known_at` and `published_at` by its
+/// `known_at`, and every `valuation_date` is its `as_of` date.
+struct InputScope {
+    latest_as_of: Option<UtcTimestamp>,
+    latest_known_at: Option<UtcTimestamp>,
+    valuation_dates: std::collections::BTreeSet<String>,
+    /// The instant the rate curves were fitted at, if any are.
+    rate_as_of: Option<UtcTimestamp>,
+}
+
+impl InputScope {
+    fn of(json: &Value) -> Result<Self, CalibrationReplayError> {
+        let mut scope = Self {
+            latest_as_of: None,
+            latest_known_at: None,
+            valuation_dates: std::collections::BTreeSet::new(),
+            rate_as_of: None,
+        };
+        let mut pending = vec![json];
+        while let Some(value) = pending.pop() {
+            match value {
+                Value::Object(fields) => {
+                    for name in ["known_at", "published_at", "as_of"] {
+                        if let Some(value) = fields.get(name) {
+                            let time = value
+                                .as_str()
+                                .and_then(|s| UtcTimestamp::parse(s).ok())
+                                .ok_or(TraitError::InvalidInput(
+                                    "invalid native calibration time",
+                                ))?;
+                            let latest = if name == "as_of" {
+                                &mut scope.latest_as_of
+                            } else {
+                                &mut scope.latest_known_at
+                            };
+                            *latest = (*latest).max(Some(time));
                         }
                     }
+                    if let Some(date) = fields.get("valuation_date") {
+                        scope.valuation_dates.insert(
+                            date.as_str()
+                                .ok_or(TraitError::InvalidInput(
+                                    "invalid native calibration valuation date",
+                                ))?
+                                .to_owned(),
+                        );
+                    }
+                    pending.extend(fields.values());
                 }
-                if fields
-                    .get("valuation_date")
-                    .is_some_and(|v| v.as_str() != Some(&date))
-                {
-                    return Err(TraitError::InvalidInput(
-                        "calibration valuation date differs from snapshot",
-                    )
-                    .into());
-                }
-                pending.extend(fields.values());
+                Value::Array(items) => pending.extend(items),
+                _ => {}
             }
-            Value::Array(items) => pending.extend(items),
-            _ => {}
         }
+        Ok(scope)
     }
-    Ok(())
+
+    fn of_inputs(inputs: &LibraryInputs) -> Result<Self, CalibrationReplayError> {
+        let mut scope = Self::of(&serde_json::to_value(inputs)?)?;
+        scope.rate_as_of = inputs
+            .calibration
+            .as_ref()
+            .and_then(|c| c.rate_context.as_ref())
+            .map(|c| c.as_of);
+        Ok(scope)
+    }
+
+    /// Whether a snapshot at `as_of`, knowing what was recorded by `known_at`, may read
+    /// what this scope covers, its rate fit's instant agreeing as `instant` asks.
+    fn check(
+        &self,
+        as_of: UtcTimestamp,
+        known_at: UtcTimestamp,
+        instant: RateInstant,
+    ) -> Result<(), CalibrationReplayError> {
+        if self.latest_as_of > Some(as_of) || self.latest_known_at > Some(known_at) {
+            return Err(TraitError::InvalidInput(
+                "calibration input is later than captured cutoff",
+            )
+            .into());
+        }
+        let date = as_of.datetime().date_naive();
+        let date_text = date.to_string();
+        if self.valuation_dates.iter().any(|d| *d != date_text) {
+            return Err(TraitError::InvalidInput(
+                "calibration valuation date differs from snapshot",
+            )
+            .into());
+        }
+        let agrees = |rate: UtcTimestamp| match instant {
+            RateInstant::Equal => rate == as_of,
+            RateInstant::SameDate => rate <= as_of && rate.datetime().date_naive() == date,
+        };
+        if self.rate_as_of.is_some_and(|rate| !agrees(rate)) {
+            return Err(TraitError::InvalidInput(
+                "original rate calibration instant differs from snapshot",
+            )
+            .into());
+        }
+        Ok(())
+    }
 }
+
 fn check_pins(
     record: &SnapshotCalibration,
     built: &CalibrationReplay,
@@ -131,53 +200,98 @@ fn check_pins(
     }
     Ok(())
 }
-fn build(
+
+/// Whether `record` may be read by a snapshot at `as_of`, knowing what was recorded by
+/// `known_at`.
+fn check_cutoffs(
     record: &SnapshotCalibration,
+    scope: &InputScope,
     as_of: UtcTimestamp,
     known_at: UtcTimestamp,
-) -> Result<CalibrationReplay, CalibrationReplayError> {
-    record.validate()?;
+    instant: RateInstant,
+) -> Result<(), CalibrationReplayError> {
     if record.source_time > as_of || record.recorded_at > known_at {
         return Err(TraitError::InvalidInput("calibration record outside captured times").into());
     }
-    let inputs = decode_calibration_inputs(&record.inputs)?;
-    time_scope(&inputs, as_of, known_at)?;
-    let built = CalibrationReplay::build(&inputs)?;
-    check_pins(record, &built)?;
-    Ok(built)
+    scope.check(as_of, known_at, instant)
 }
-/// Seal a new capture with actual native output. All metadata/pins are supplied;
-/// an existing expected output cannot be overwritten through this constructor.
+
+/// Fit `record`'s original complete inputs and match each of its curve pins in the fit,
+/// with the fit's diagnostics as JSON. Retained fitted nodes never supply a graph.
+fn fit(record: &SnapshotCalibration) -> Result<(FittedCalibration, Value), CalibrationReplayError> {
+    let inputs = decode_calibration_inputs(&record.inputs)?;
+    let scope = InputScope::of_inputs(&inputs)?;
+    let replay = CalibrationReplay::build(&inputs)?;
+    check_pins(record, &replay)?;
+    let diagnostics = serde_json::from_slice(&serde_json::to_vec(replay.diagnostics())?)?;
+    Ok((FittedCalibration { replay, scope }, diagnostics))
+}
+
+/// The fit of `capture`, built once per shared section: its structure checked, its inputs
+/// fitted ([`fit`]) and the fit's diagnostics compared exactly with those captured. The
+/// section then holds it, so every snapshot sharing the section reads the same fit. No
+/// cutoff is read here.
+fn fitted(capture: &SharedCalibration) -> Result<Arc<FittedCalibration>, CalibrationReplayError> {
+    if let Some(fitted) = capture.built::<FittedCalibration>() {
+        return Ok(fitted);
+    }
+    capture.check()?;
+    let (fitted, diagnostics) = fit(capture)?;
+    if diagnostics != capture.expected {
+        return Err(
+            TraitError::Conflict("original calibration output/diagnostic replay mismatch").into(),
+        );
+    }
+    Ok(capture.keep_built(Arc::new(fitted)))
+}
+
+/// The fit of `capture` ([`fitted`]), read by a snapshot at `as_of` that knows what was
+/// recorded by `known_at`, its rate curves fitted at the `instant` it allows.
+fn fitted_at(
+    capture: &SharedCalibration,
+    as_of: UtcTimestamp,
+    known_at: UtcTimestamp,
+    instant: RateInstant,
+) -> Result<Arc<FittedCalibration>, CalibrationReplayError> {
+    let fitted = fitted(capture)?;
+    check_cutoffs(capture, &fitted.scope, as_of, known_at, instant)?;
+    Ok(fitted)
+}
+
+/// Seal a new capture with actual native output, fitted once: the section returned holds
+/// the fit, its checks and its digest, so no snapshot checks, hashes or fits it again. All
+/// metadata and pins are supplied; an existing expected output cannot be overwritten
+/// through this constructor. The rate curves are fitted at `as_of`.
 pub fn capture_calibration(
     mut record: SnapshotCalibration,
     as_of: UtcTimestamp,
     known_at: UtcTimestamp,
-) -> Result<SnapshotCalibration, CalibrationReplayError> {
+) -> Result<SharedCalibration, CalibrationReplayError> {
     if record.expected != serde_json::json!({}) {
         return Err(
             TraitError::Conflict("capture cannot replace existing expected calibration").into(),
         );
     }
-    let built = build(&record, as_of, known_at)?;
-    record.expected = serde_json::from_slice(&serde_json::to_vec(built.diagnostics())?)?;
     record.validate()?;
-    Ok(record)
+    let (fitted, diagnostics) = fit(&record)?;
+    check_cutoffs(&record, &fitted.scope, as_of, known_at, RateInstant::Equal)?;
+    record.expected = diagnostics;
+    let capture = SharedCalibration::new(record);
+    capture.check()?;
+    capture.digest()?;
+    capture.keep_built(Arc::new(fitted));
+    Ok(capture)
 }
-/// Rebuild original complete inputs; retained fitted nodes never supply a graph.
-/// Exact canonical diagnostics detect incomplete residual or source coverage.
+
+/// The fit of `capture`, read by a snapshot at `as_of` that knows what was recorded by
+/// `known_at`. The rate curves may have been fitted earlier on the same UTC date, never
+/// later.
 pub fn replay_calibration(
-    record: &SnapshotCalibration,
+    capture: &SharedCalibration,
     as_of: UtcTimestamp,
     known_at: UtcTimestamp,
-) -> Result<CalibrationReplay, CalibrationReplayError> {
-    let built = build(record, as_of, known_at)?;
-    let actual: Value = serde_json::from_slice(&serde_json::to_vec(built.diagnostics())?)?;
-    if actual != record.expected {
-        return Err(
-            TraitError::Conflict("original calibration output/diagnostic replay mismatch").into(),
-        );
-    }
-    Ok(built)
+) -> Result<Arc<FittedCalibration>, CalibrationReplayError> {
+    fitted_at(capture, as_of, known_at, RateInstant::SameDate)
 }
 /// Refuse more curves or inputs than one snapshot holds.
 pub(crate) fn check_captured_capacity(
@@ -199,14 +313,15 @@ pub(crate) fn check_captured_capacity(
 /// cross-boundary dependency substitution. Each graph owns its full inputs.
 pub fn rebuild_captured_curves(
     records: &[SnapshotCurveRecipe],
-    calibration: Option<&SnapshotCalibration>,
+    calibration: Option<&SharedCalibration>,
     as_of: UtcTimestamp,
     known_at: UtcTimestamp,
 ) -> Result<CurveBuildOutput, CalibrationReplayError> {
-    check_captured_capacity(records, calibration)?;
+    check_captured_capacity(records, calibration.map(|c| &**c))?;
     let mut direct = crate::curve_replay::rebuild_curve_recipes(records)?;
     if let Some(record) = calibration {
-        let built = replay_calibration(record, as_of, known_at)?;
+        let fitted = replay_calibration(record, as_of, known_at)?;
+        let built = fitted.replay();
         for key in built.curves().keys() {
             if direct.curves.keys().any(|k| k.id == key.id) {
                 return Err(
@@ -290,13 +405,13 @@ pub fn replay_calibration_operation(
             "snapshot has no complete product calibration",
         ))?;
     check_snapshot_id(action, snapshot.id())?;
-    scope_value(
-        &serde_json::to_value(action)?,
+    InputScope::of(&serde_json::to_value(action)?)?.check(
         content.as_of,
         content.known_at,
+        RateInstant::Equal,
     )?;
-    let built = replay_calibration(record, content.as_of, content.known_at)?;
-    let result = built.evaluate(action)?;
+    let fitted = fitted_at(record, content.as_of, content.known_at, RateInstant::Equal)?;
+    let result = fitted.replay().evaluate(action)?;
     Ok(
         serde_json::json!({"snapshot_id":snapshot.id(),"graph_id":record.graph_id,"graph_version":record.version,"model_id":record.model_id,"quality":snapshot.quality(),"curves":record.curves,"input_versions":record.input_versions,"result":result}),
     )
