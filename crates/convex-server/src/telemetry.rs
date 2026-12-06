@@ -20,6 +20,13 @@ pub const LATENCY_BUCKETS: [f64; 22] = [
     5e-2, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0,
 ];
 
+/// The capture age histogram's upper bounds in seconds, 100 ms to a day: a capture is as
+/// old as its group's trigger lets it grow, up to the next date's fit.
+pub const CAPTURE_AGE_BUCKETS: [f64; 18] = [
+    0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0, 60.0, 120.0, 300.0, 600.0, 1800.0, 3600.0, 7200.0,
+    14400.0, 43200.0, 86400.0,
+];
+
 /// The Prometheus text exposition format.
 const CONTENT_TYPE: &str = "text/plain; version=0.0.4; charset=utf-8";
 
@@ -90,6 +97,11 @@ fn describe_limit_monitor() {
 fn build() -> Result<PrometheusHandle, Box<dyn std::error::Error + Send + Sync>> {
     let recorder = PrometheusBuilder::new()
         .set_buckets_for_metric(Matcher::Suffix("_seconds".into()), &LATENCY_BUCKETS)?
+        // A full name is matched ahead of a suffix.
+        .set_buckets_for_metric(
+            Matcher::Full(convex_engine::telemetry::LIVE_CAPTURE_AGE_SECONDS.into()),
+            &CAPTURE_AGE_BUCKETS,
+        )?
         .build_recorder();
     let handle = recorder.handle();
     let upkeep = handle.clone();

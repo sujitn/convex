@@ -5,7 +5,7 @@ mod replay;
 use configuration::runtime::*;
 use convex_core::contracts::*;
 use convex_engine::{snapshot::SnapshotAssembler, RuntimeInput};
-use convex_ports::snapshot::SnapshotRepository;
+use convex_ports::snapshot::{SnapshotRepository, SNAPSHOT_SCHEMA};
 use std::sync::Arc;
 
 #[tokio::test]
@@ -112,8 +112,27 @@ async fn real_configuration_stage_activation_and_snapshot_selection_retain_compl
         .await
         .unwrap();
     service.verify_snapshot_selection(&snapshot).await.unwrap();
+    // A checkpoint written under schema 4, or under schema 3 before it, restores with its id.
+    assert_eq!(snapshot.content().schema_version, SNAPSHOT_SCHEMA);
+    for schema in [4, 3] {
+        let earlier = snapshot.with_schema(schema).unwrap();
+        assert_ne!(earlier.id(), snapshot.id());
+        let restored = assembler
+            .restore(&request, &setup.plan.seed_events, earlier.id())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(restored.id(), earlier.id());
+        assert_eq!(restored.content().schema_version, schema);
+    }
     let mut invalid = staged.document.clone();
-    invalid.assembly.calibration.as_mut().unwrap().expected["repricing"] = serde_json::json!([]);
+    invalid
+        .assembly
+        .calibration
+        .as_mut()
+        .unwrap()
+        .make_mut()
+        .expected["repricing"] = serde_json::json!([]);
     assert!(
         !service
             .validate(&invalid, &configuration::fixtures(&setup))
@@ -122,7 +141,7 @@ async fn real_configuration_stage_activation_and_snapshot_selection_retain_compl
             .valid
     );
     let mut changed = snapshot.content().clone();
-    changed.calibration.as_mut().unwrap().version = Version::new(12).unwrap();
+    changed.calibration.as_mut().unwrap().make_mut().version = Version::new(12).unwrap();
     assert!(service
         .verify_snapshot_selection(&convex_ports::snapshot::MarketSnapshot::new(changed).unwrap())
         .await

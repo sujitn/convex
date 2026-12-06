@@ -81,6 +81,30 @@ pub struct GroupInForce {
     observables: BTreeMap<MarketDataKey, ObservableDefinition>,
 }
 
+#[cfg(test)]
+impl GroupInForce {
+    /// Group `group` of `definitions`, each at version 1, whose curves read no observable.
+    #[allow(clippy::unwrap_used)]
+    pub(crate) fn of(
+        group: CurveGroupDefinition,
+        definitions: Vec<convex_ports::curve_definition::CurveDefinition>,
+    ) -> Self {
+        let version = Version::new(1).unwrap();
+        Self {
+            group,
+            version,
+            definitions: definitions
+                .into_iter()
+                .map(|definition| DefinitionVersion {
+                    version,
+                    definition,
+                })
+                .collect(),
+            observables: BTreeMap::new(),
+        }
+    }
+}
+
 impl GroupInForce {
     /// Read `group_id` at `lookup`; none where the group, one of its curves or one of their
     /// observables is not in force.
@@ -594,7 +618,8 @@ pub enum SetCurvesError {
     Build(#[from] CurveInstanceError),
 }
 
-/// One curve group, ready to build from one version of a frozen set.
+/// One curve group, ready to build from one read of a set's values: a frozen version, or
+/// a Live runtime's read.
 #[derive(Debug)]
 pub struct SetCurves {
     group: GroupInForce,
@@ -647,6 +672,25 @@ impl SetCurves {
             as_of,
             stamp,
         })
+    }
+
+    /// `group` to build from `observations`, read at `as_of`, with `overrides` applied.
+    pub(crate) fn new(
+        group: GroupInForce,
+        references: PinnedReferences,
+        observations: ResolvedObservations,
+        overrides: BTreeMap<OverrideTarget, OverrideVersion>,
+        as_of: UtcTimestamp,
+        stamp: InstanceStamp,
+    ) -> Self {
+        Self {
+            group,
+            references,
+            observations,
+            overrides,
+            as_of,
+            stamp,
+        }
     }
 
     /// Build the curves, starting on the date they are read at. A calibrated group is

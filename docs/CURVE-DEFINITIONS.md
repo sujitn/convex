@@ -168,8 +168,9 @@ A build writes each curve once:
   dependencies. The curve store does not hold these.
 - **As a stored recipe:** every other native curve.
 
-A capture of rate curves replays only in a snapshot whose `as_of` is the instant the build
-was given.
+A capture of rate curves prices in a snapshot whose `as_of` is the instant the build was
+given or later on the same UTC date. A product or risk operation replays it only at that
+instant.
 
 ## Groups
 
@@ -372,7 +373,48 @@ curve for this reason.
 Built curves are held in memory, not stored, so a restart builds them again.
 Request-time pricing and `GET /api/v1/curves` read the stored recipes. A Live result's
 curves are therefore not those a supplied snapshot is checked against under an
-activation. A calibrated group is not built in Live yet: it fails with that reason.
+activation.
+
+### Calibrated groups
+
+A calibrated group is fitted off the runtime's loop, so a fit never holds up a tick:
+
+- **While a fit runs,** ticks price on the group's last fit. The group is not built again
+  until the fit lands; a value that changes meanwhile asks for the next build then.
+- **When it lands,** the runtime values again at once, before any build that is due, at
+  the instant its values were read or at the last valuation's cutoff if that is later: a
+  fit moves the cutoffs on, never back. A fit that lands after the set's groups were read
+  again, after a commit for example, is dropped, and the group fits again on what was read.
+- **One fit for each build.** Every tick that prices on it shares its capture and the fit,
+  so no tick or valuation fits it again or hashes its inputs again.
+- **On its own date.** A tick prices on a capture whose values were read earlier on its
+  UTC date, whatever curves it fits. From midnight UTC, the bonds priced on it fail until
+  that date's fit lands.
+- **Within a snapshot's bounds.** A capture that, with the tick's other curves, would take
+  the snapshot past its curves or inputs is left out whole, so only the bonds priced on its
+  curves fail.
+- **Whole.** A calibrated group is not fitted while another group, in force or not,
+  defines one of its curves: a tick reads that curve as missing, and the capture would
+  restore it.
+
+Two limits hold for now:
+
+- **One calibrated group.** A runtime fits the first calibrated group the set selects, by
+  group ID. Any other fails with that reason, as one snapshot holds one capture.
+- **Its settlement date.** A runtime that settled before today fits nothing, since a
+  capture is valued on the date it is read. Its calibrated group fails with that reason,
+  and its native groups keep building on the settlement date. A runtime that settles
+  after today fits on today's values, as its native groups build on them.
+
+A refused group loses its last fit at once, and is not tried again until what the set's
+groups are built from changes; a changed value does not try it.
+
+When the set's groups are read again, a group keeps its last build while it is built again
+only if it defines the same curves, and a capture only if it is still calibrated. Otherwise
+its curves are read as stored until it is built again.
+
+`convex_curve_build_seconds{path="live_fit"}` times each fit, and
+`convex_live_capture_age_seconds` records how old each tick's capture is.
 
 ## Tests
 
@@ -402,6 +444,14 @@ activation. A calibrated group is not built in Live yet: it fails with that reas
   - Each trigger's next build, and a stale value's build.
   - A tick reads a built curve with the curves it is built on, a failed group's curve as
     missing, and an unbuilt group's from the store.
+  - A calibrated group: an OIS discount curve and the SOFR projection fitted with it.
+    Posted OIS move the bond's Z-spread on a new capture, whose fit is timed and whose
+    age is recorded. Once a calibrated group that sorts first is selected, it is the one
+    fitted and the bond is valued without its curve.
+  - A fit lands as its group's build and values again at its read; one started for an
+    earlier selection is dropped. A tick reads a capture on its own date and no earlier
+    than its read, sharing the section and its fit. A runtime fits only its first
+    calibrated group, and nothing once it outlives its settlement date.
 
 ## Bounds
 
@@ -420,5 +470,9 @@ identities in its access scope, so a 1,024-node definition commits and lists.
 
 ## Not covered yet
 
-Live calibration, request-time pricing on built curves and the definition editor come
-later.
+More than one calibrated group in a Live runtime, request-time pricing on built curves
+and the definition editor come later.
+
+A runtime knows the curves of a group the set selects that is not in force only once it
+has seen the group in force. After a cold start, such a group's curves are read as stored,
+or restored by a calibrated group's capture, until then.

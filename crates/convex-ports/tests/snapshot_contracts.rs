@@ -444,7 +444,7 @@ fn an_instrument_reads_the_same_inputs_until_its_own_change() {
     assert!(!same(configuration, &[]).0);
 }
 
-/// Schema 4's id is the sectioned layout, written independently; a change
+/// The sectioned schema's id is its layout, written independently; a change
 /// to the frame, a quote or the references changes it, and so does the schema. A section
 /// changed in place after its digest was computed is hashed again.
 #[test]
@@ -491,10 +491,11 @@ fn schema_four_identity_is_the_sectioned_layout() {
     assert_ne!(grown.id(), &id);
 }
 
-/// Schema 4 round-trips through its wire form, which verifies it, and a changed byte is
-/// refused. Schemas outside 1–4 are refused.
+/// The sectioned schema round-trips through its wire form, which verifies it, and a
+/// changed byte is refused. Schema 4 still verifies under its own id, and schemas outside
+/// 1–5 are refused.
 #[test]
-fn schema_four_round_trips_and_other_schemas_are_refused() {
+fn the_sectioned_schema_round_trips_and_other_schemas_are_refused() {
     let snapshot = fixture::sectioned_snapshot();
     let wire = snapshot.canonical_bytes().unwrap();
     assert_eq!(
@@ -503,7 +504,15 @@ fn schema_four_round_trips_and_other_schemas_are_refused() {
     );
     let tampered = String::from_utf8(wire).unwrap().replace("99.25", "99.26");
     assert!(serde_json::from_str::<MarketSnapshot>(&tampered).is_err());
-    for schema in [0, 5, u32::MAX] {
+    let four = snapshot.with_schema(4).unwrap();
+    fixture::assert_sectioned_identity(&four);
+    assert_ne!(four.id(), snapshot.id());
+    let wire = four.canonical_bytes().unwrap();
+    assert_eq!(
+        serde_json::from_slice::<MarketSnapshot>(&wire).unwrap(),
+        four
+    );
+    for schema in [0, SNAPSHOT_SCHEMA + 1, u32::MAX] {
         let mut content = fixture::content();
         content.schema_version = schema;
         assert!(matches!(

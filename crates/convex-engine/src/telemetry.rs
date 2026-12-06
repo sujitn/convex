@@ -17,8 +17,12 @@ pub const VALUATION_SECONDS: &str = "convex_valuation_seconds";
 pub const CALCULATE_SECONDS: &str = "convex_calculate_seconds";
 /// One result record handed to the publisher.
 pub const PUBLISH_SECONDS: &str = "convex_publish_seconds";
-/// One curve graph built from stored recipes, labelled by [`CurvePath`].
+/// One curve graph built from stored recipes, or a Live group fitted, labelled by
+/// [`CurvePath`].
 pub const CURVE_BUILD_SECONDS: &str = "convex_curve_build_seconds";
+/// How old the calibration capture a Live tick prices on is: the tick's `as_of` less the
+/// capture's source time.
+pub const LIVE_CAPTURE_AGE_SECONDS: &str = "convex_live_capture_age_seconds";
 /// One request-time valuation context: the activation read. Each product path reads its
 /// curves later, at first use.
 pub const REQUEST_CONTEXT_SECONDS: &str = "convex_request_context_seconds";
@@ -28,7 +32,7 @@ pub const QUOTE_SECONDS: &str = "convex_quote_seconds";
 pub const BOND_CALCULATOR_SECONDS: &str = "convex_bond_calculator_seconds";
 
 /// Every histogram this crate and the server record, with its help text.
-pub const HISTOGRAMS: [(&str, &str); 9] = [
+pub const HISTOGRAMS: [(&str, &str); 10] = [
     (
         INGRESS_SECONDS,
         "Parsed HTTP quote batch through validation and queue admission",
@@ -43,7 +47,14 @@ pub const HISTOGRAMS: [(&str, &str); 9] = [
     ),
     (CALCULATE_SECONDS, "Every instrument of one snapshot"),
     (PUBLISH_SECONDS, "One result record published"),
-    (CURVE_BUILD_SECONDS, "One curve graph built from recipes"),
+    (
+        CURVE_BUILD_SECONDS,
+        "One curve graph built from recipes, or a Live group fitted",
+    ),
+    (
+        LIVE_CAPTURE_AGE_SECONDS,
+        "Age of the calibration capture a Live tick prices on",
+    ),
     (REQUEST_CONTEXT_SECONDS, "Request-time valuation context"),
     (QUOTE_SECONDS, "POST /api/v1/quote"),
     (
@@ -63,6 +74,8 @@ pub enum CurvePath {
     Graph,
     /// A single snapshot valuation that missed the cache, such as a supplied context.
     Valuation,
+    /// A Live runtime's calibrated group, fitted off the actor loop.
+    LiveFit,
 }
 impl CurvePath {
     /// The bounded `path` label value.
@@ -72,13 +85,19 @@ impl CurvePath {
             Self::Stream => "stream",
             Self::Graph => "graph",
             Self::Valuation => "valuation",
+            Self::LiveFit => "live_fit",
         }
     }
 }
 
+/// Record `seconds` under `name`.
+pub fn record(name: &'static str, seconds: f64) {
+    metrics::histogram!(name).record(seconds);
+}
+
 /// Record the seconds elapsed since `started` under `name`.
 pub fn observe(name: &'static str, started: Instant) {
-    metrics::histogram!(name).record(started.elapsed().as_secs_f64());
+    record(name, started.elapsed().as_secs_f64());
 }
 
 /// Record one curve graph build on `path`, started at `started`.

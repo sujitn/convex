@@ -92,16 +92,16 @@ async fn original_icma_helper_graph_and_five_pv_risk_survive_file_reopen() {
         "source_revision",
     ] {
         let mut changed = capture.clone();
-        let i = &mut changed.inputs["calibration"]["cash"][0]["recipe"]["helpers"][0]["input"]
-            ["quote_kind"]["input"];
+        let i = &mut changed.make_mut().inputs["calibration"]["cash"][0]["recipe"]["helpers"][0]
+            ["input"]["quote_kind"]["input"];
         match mutation {
             "references" => i["reference_context"]["periods"] = json!([]),
             "calendar" => i["sources"]["calendars"]["payment"]["version"] = json!(99),
             "work" => i["max_cash_evaluations"] = json!(1),
             "source_revision" => i["sources"]["security"]["version"] = json!(99),
             _ => {
-                changed.expected["calibrations"][0]["repriced_helpers"][0]["Bond"]["observed"]
-                    ["icma"]["consideration"]["value"] = json!(0)
+                changed.make_mut().expected["calibrations"][0]["repriced_helpers"][0]["Bond"]
+                    ["observed"]["icma"]["consideration"]["value"] = json!(0)
             }
         }
         assert!(
@@ -110,5 +110,5 @@ async fn original_icma_helper_graph_and_five_pv_risk_survive_file_reopen() {
         );
     }
     let final_native = replay_calibration(&capture, as_of, as_of).unwrap();
-    assert_eq!(final_native.diagnostics(), &capture.expected);
+    assert_eq!(final_native.replay().diagnostics(), &capture.expected);
 }

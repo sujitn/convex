@@ -75,9 +75,9 @@ pub struct SnapshotAssembly {
     /// each snapshot's cutoff instead.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub curve_recipes: Vec<SnapshotCurveRecipe>,
-    /// Optional complete original product-calibration capture.
+    /// Optional complete original product-calibration capture, one shared section.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub calibration: Option<crate::calibration::SnapshotCalibration>,
+    pub calibration: Option<crate::snapshot::SharedCalibration>,
     /// Maximum selected quote-field source skew.
     pub max_source_skew_ms: i64,
 }

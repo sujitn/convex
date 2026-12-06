@@ -334,7 +334,7 @@ pub(super) fn build(
     members: &[Member<'_>],
     natives: &[convex_ports::snapshot::SnapshotCurveRecipe],
     request: InstanceRequest<'_>,
-) -> Result<SnapshotCalibration, CurveInstanceError> {
+) -> Result<convex_ports::snapshot::SharedCalibration, CurveInstanceError> {
     let curves: Vec<Calibrated<'_, '_>> = members
         .iter()
         .filter_map(|member| Some((member, member.construction.fit.as_ref()?)))

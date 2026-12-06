@@ -564,13 +564,28 @@ pub async fn level_live_setup_from(
 /// [`live_setup`] whose plan pins no curve, so its runtime reads each curve the groups of
 /// [`OVERRIDE_SET`] define as built from the observations posted, and any other as stored.
 /// The set is committed, selecting nothing, and named in the configuration. The runtime
-/// also computes the Z-spread, which reads the discount curve.
+/// settles on the fixture's past date, so its curves start on that date, and also computes
+/// the Z-spread, which reads the discount curve.
 pub async fn built_curve_live_setup() -> (tempfile::TempDir, ServerConfig) {
-    use convex_core::contracts::{MeasureId, RequestId};
+    built_curve_setup(false).await
+}
+
+/// [`built_curve_live_setup`] whose runtime settles today, as a desk's does, so it may fit
+/// a calibrated group.
+pub async fn calibrated_curve_live_setup() -> (tempfile::TempDir, ServerConfig) {
+    built_curve_setup(true).await
+}
+
+async fn built_curve_setup(settles_today: bool) -> (tempfile::TempDir, ServerConfig) {
+    use convex_core::contracts::{BusinessDate, MeasureId, RequestId};
     use convex_engine::ports::reference_repository::ReferenceCommand;
     let s = setup().await;
     let mut plan = live_plan(&s);
     plan.assembly.curves.clear();
+    if settles_today {
+        let today = chrono::Utc::now().date_naive().to_string();
+        plan.settlement_date = BusinessDate::parse(&today).unwrap();
+    }
     plan.measures.push(MeasureId::new("z_spread_mid").unwrap());
     let set = serde_json::from_value(json!({
         "expected_version": null,

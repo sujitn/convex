@@ -780,6 +780,13 @@ impl Drop for RuntimeController {
         }
     }
 }
+/// The output of `future`; never, where there is none.
+async fn or_never<F: std::future::Future>(future: Option<F>) -> F::Output {
+    match future {
+        Some(future) => future.await,
+        None => std::future::pending().await,
+    }
+}
 const IO_BUDGET: Duration = Duration::from_secs(10);
 async fn bounded<T>(
     future: impl std::future::Future<Output = Result<T, TraitError>>,

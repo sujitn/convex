@@ -85,31 +85,33 @@ fn missing_terms_pins_calendars_and_tampered_fitted_residuals_fail_atomically() 
     let as_of = original.source_time;
     let mut variants = Vec::new();
     let mut c = original.clone();
-    c.curves[0].definition_version = "wrong-version".into();
+    c.make_mut().curves[0].definition_version = "wrong-version".into();
     variants.push(c);
     let mut c = original.clone();
-    c.inputs["calendars"] = json!([]);
+    c.make_mut().inputs["calendars"] = json!([]);
     variants.push(c);
     let mut c = original.clone();
-    c.inputs["calibration"]["rates"][0]["recipe"]["helpers"][0]["terms"]
+    c.make_mut().inputs["calibration"]["rates"][0]["recipe"]["helpers"][0]["terms"]
         .as_object_mut()
         .unwrap()
         .remove("calendar");
     variants.push(c);
     let mut c = original.clone();
-    c.expected["repricing"] = json!([]);
+    c.make_mut().expected["repricing"] = json!([]);
     variants.push(c);
     let mut c = original.clone();
-    c.expected["calibrations"][0]["repriced_helpers"] = json!([]);
+    c.make_mut().expected["calibrations"][0]["repriced_helpers"] = json!([]);
     variants.push(c);
     let mut c = original.clone();
-    c.inputs["calibration"]["rates"][0]["recipe"]["bootstrap"]["max_iterations"] = 1.into();
+    c.make_mut().inputs["calibration"]["rates"][0]["recipe"]["bootstrap"]["max_iterations"] =
+        1.into();
     variants.push(c);
     let mut c = original.clone();
-    c.inputs["calibration"]["rates"][0]["recipe"]["curve"]["source"] = json!({"Nodes":[]});
+    c.make_mut().inputs["calibration"]["rates"][0]["recipe"]["curve"]["source"] =
+        json!({"Nodes":[]});
     variants.push(c);
     let mut c = original.clone();
-    c.inputs["calibration"]["rates"][0]["recipe"]["helpers"][0]["terms"]["terms"]
+    c.make_mut().inputs["calibration"]["rates"][0]["recipe"]["helpers"][0]["terms"]["terms"]
         ["ignored_principal"] = 100.into();
     variants.push(c);
     for c in variants {
@@ -123,11 +125,16 @@ fn missing_terms_pins_calendars_and_tampered_fitted_residuals_fail_atomically() 
     assert_eq!(
         replay_calibration(&original, as_of, as_of)
             .unwrap()
+            .replay()
             .diagnostics(),
         &original.expected
     );
     assert!(matches!(
-        capture_calibration(original, as_of, as_of),
+        capture_calibration(
+            convex_ports::calibration::SnapshotCalibration::clone(&original),
+            as_of,
+            as_of
+        ),
         Err(CalibrationReplayError::Record(TraitError::Conflict(_)))
     ));
 }
@@ -293,7 +300,9 @@ fn original_scaled_global_fit_preserves_complete_solver_and_native_work_failure(
     );
     let capture = sealed(inputs.clone(), date);
     let actual = replay_calibration(&capture, date, date).unwrap();
-    let fits = actual.diagnostics()["calibrations"].as_array().unwrap();
+    let fits = actual.replay().diagnostics()["calibrations"]
+        .as_array()
+        .unwrap();
     assert_eq!(fits.len(), global.len());
     for fit in fits {
         assert_eq!(fit["solver"]["kind"], "global");
@@ -355,7 +364,7 @@ async fn actual_file_reopen_and_failed_operation_leave_original_graph_unchanged(
     let reopened = store.get(snapshot.id()).await.unwrap().unwrap();
     let before = replay_calibration_operation(&reopened, &CalibrationOperation::Build {}).unwrap();
     let mut bad = reopened.content().clone();
-    bad.calibration.as_mut().unwrap().expected["build_order"] = json!([]);
+    bad.calibration.as_mut().unwrap().make_mut().expected["build_order"] = json!([]);
     let bad = MarketSnapshot::new(bad).unwrap();
     assert!(replay_snapshot_curves(&bad).is_err());
     assert_eq!(
@@ -377,7 +386,7 @@ fn later_known_history_wrong_economic_date_and_quality_deadlines_stay_explicit()
     let original = runtime_capture();
     let time = original.source_time;
     let mut future = original.clone();
-    future.inputs["fixings"] = json!([{"index_id":"USD.TEST","observation_date":"2026-10-02","rate":"0.02","published_at":"2026-10-02T16:00:00Z","known_at":"2026-10-02T16:00:00Z","revision":1,"status":"Final","source_id":"original"}]);
+    future.make_mut().inputs["fixings"] = json!([{"index_id":"USD.TEST","observation_date":"2026-10-02","rate":"0.02","published_at":"2026-10-02T16:00:00Z","known_at":"2026-10-02T16:00:00Z","revision":1,"status":"Final","source_id":"original"}]);
     assert!(matches!(
         replay_calibration(&future, time, time),
         Err(CalibrationReplayError::Record(TraitError::InvalidInput(
@@ -385,8 +394,8 @@ fn later_known_history_wrong_economic_date_and_quality_deadlines_stay_explicit()
         )))
     ));
     let mut wrong = original.clone();
-    wrong.inputs["calibration"]["rate_context"]["cashflows"]["fixings"]["valuation_date"] =
-        "2026-10-03".into();
+    wrong.make_mut().inputs["calibration"]["rate_context"]["cashflows"]["fixings"]
+        ["valuation_date"] = "2026-10-03".into();
     assert!(replay_calibration(&wrong, time, time).is_err());
     let snapshot = MarketSnapshot::new(content(fixture::content(), original)).unwrap();
     snapshot.require_execution_quality_at(time).unwrap();
@@ -399,4 +408,46 @@ fn later_known_history_wrong_economic_date_and_quality_deadlines_stay_explicit()
     let mut bad = snapshot.content().clone();
     bad.schema_version = 2;
     assert!(MarketSnapshot::new(bad).is_err());
+}
+/// A snapshot may price on a capture fitted earlier on its own UTC date, never on one fitted
+/// later or on another date; it shares the capture's section, so nothing fits it again. A
+/// risk operation values at the fit's instant alone.
+#[test]
+fn a_snapshot_reads_a_capture_fitted_earlier_that_day_and_risk_keeps_the_fit_instant() {
+    let capture = runtime_capture();
+    let later = timestamp("2026-10-02T23:59:59Z");
+    assert!(replay_calibration(&capture, later, later).is_ok());
+    for refused in ["2026-10-02T14:59:59Z", "2026-10-03T00:00:00Z"] {
+        let at = timestamp(refused);
+        assert!(replay_calibration(&capture, at, at).is_err(), "{refused}");
+    }
+    let mut later_content = content(fixture::content(), capture.clone());
+    later_content.schema_version = SNAPSHOT_SCHEMA;
+    later_content.as_of = later;
+    later_content.known_at = later;
+    let snapshot = MarketSnapshot::new(later_content).unwrap();
+    let held = snapshot.content().calibration.as_ref().unwrap();
+    assert!(held.ptr_eq(&capture));
+    assert!(held.built::<FittedCalibration>().is_some());
+    replay_snapshot_curves(&snapshot).unwrap();
+    assert!(matches!(
+        replay_calibration_operation(&snapshot, &CalibrationOperation::Build {}),
+        Err(CalibrationReplayError::Record(TraitError::InvalidInput(
+            "original rate calibration instant differs from snapshot"
+        )))
+    ));
+    // A section reuses only its own fit: one kept from another capture is checked again.
+    let mut tampered = capture.clone();
+    tampered.make_mut().expected = json!({});
+    tampered.keep_built(capture.built::<FittedCalibration>().unwrap());
+    let at = capture.source_time;
+    assert!(replay_calibration(&tampered, at, at).is_err());
+    // A cold capture's cutoffs refuse a read before it is fitted and its output compared.
+    let before = timestamp("2026-10-02T14:59:59Z");
+    assert!(matches!(
+        replay_calibration(&tampered, before, before),
+        Err(CalibrationReplayError::Record(TraitError::InvalidInput(
+            "calibration record outside captured times"
+        )))
+    ));
 }

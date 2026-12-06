@@ -228,33 +228,30 @@ impl SnapshotAssembler {
     }
     /// Rebuild a committed checkpoint's snapshot `id` from its trace and publish it, as
     /// `assemble` does: an exact retry when it is stored, stored again when it is not. A
-    /// snapshot is built under schema 4 now. A checkpoint written by an earlier build
-    /// names the schema that build chose: 3 with a calibration, 2 with recipes, 1
-    /// otherwise. When the schema-4 id differs, the rebuild under that schema must have
-    /// `id` exactly. `None` when neither does.
+    /// snapshot is built under the current schema. A checkpoint written by an earlier build
+    /// names the schema that build chose, so when the current id differs, the rebuild under
+    /// an earlier schema whose rules the content meets must have `id` exactly. `None` when
+    /// none does.
     pub async fn restore(
         &self,
         request: &SnapshotAssembly,
         events: &[QuoteEvent],
         id: &SnapshotId,
     ) -> Result<Option<MarketSnapshot>, TraitError> {
-        let mut snapshot = self.resolve(request, events).await?;
-        if snapshot.id() != id {
-            let content = snapshot.content();
-            let earlier = if content.calibration.is_some() {
-                3
-            } else if content.curve_recipes.is_empty() {
-                1
-            } else {
-                2
-            };
-            snapshot = snapshot.with_schema(earlier)?;
-            if snapshot.id() != id {
-                return Ok(None);
-            }
+        let snapshot = self.resolve(request, events).await?;
+        if snapshot.id() == id {
+            self.snapshots.publish(&snapshot).await?;
+            return Ok(Some(snapshot));
         }
-        self.snapshots.publish(&snapshot).await?;
-        Ok(Some(snapshot))
+        let current = snapshot.content().schema_version;
+        let rebuilt = (1..current)
+            .rev()
+            .filter_map(|schema| snapshot.with_schema(schema).ok())
+            .find(|rebuilt| rebuilt.id() == id);
+        if let Some(rebuilt) = &rebuilt {
+            self.snapshots.publish(rebuilt).await?;
+        }
+        Ok(rebuilt)
     }
     /// Resolve without publishing, within [`SnapshotBounds::Standard`].
     pub async fn resolve(
@@ -953,6 +950,18 @@ fn validate_request(
     Ok(())
 }
 
+/// Whether `request`'s curves fit the snapshot made of it: the curves it holds, their
+/// points and inputs, and the curves it requires, counting each curve record and capture
+/// pin it adds. The counts come first, so the list it adds to is bounded.
+pub(crate) fn is_within_curve_bounds(request: &SnapshotAssembly) -> bool {
+    convex_ports::snapshot::is_within_curve_bounds(
+        request.required_curves.len(),
+        &request.curves,
+        &request.curve_recipes,
+        request.calibration.as_deref(),
+    ) && crate::curve_resolution::snapshot_required_curves(request).len() <= MAX_SNAPSHOT_CURVES
+}
+
 /// What [`validate_request`] checks except that the instruments are distinct and the
 /// events valid and in order: the request's bounds, within `bounds`, and its curves at
 /// its cutoffs.
@@ -965,20 +974,8 @@ fn validate_frame(
         || request.instruments.len() > bounds.instruments()
         || request.quotes.len() > bounds.instruments()
         || request.fixings.len() > MAX_SNAPSHOT_FIXINGS
-        || request.required_curves.len() > MAX_SNAPSHOT_CURVES
-        || request.curves.len()
-            + request.curve_recipes.len()
-            + request.calibration.as_ref().map_or(0, |c| c.curves.len())
-            > MAX_SNAPSHOT_CURVES
+        || !is_within_curve_bounds(request)
         || events.len() > 100_000
-        || request.curves.iter().map(|c| c.points.len()).sum::<usize>()
-            + request
-                .curve_recipes
-                .iter()
-                .map(SnapshotCurveRecipe::input_count)
-                .sum::<usize>()
-            + request.calibration.as_ref().map_or(0, |c| c.input_count())
-            > MAX_SNAPSHOT_PILLARS
     {
         return Err(TraitError::CapacityExceeded);
     }
