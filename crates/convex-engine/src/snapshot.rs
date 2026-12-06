@@ -491,6 +491,10 @@ impl SnapshotAssembler {
         // A carried fixing is read only for a date the snapshot holds no final fixing of.
         for carry in carries {
             if let Some(key) = carry.carried_to_pin(&fixings).cloned() {
+                // The bound on the keys read leaves out the carried ones.
+                if fixings.len() >= convex_ports::snapshot::MAX_SNAPSHOT_FIXINGS {
+                    return Err(TraitError::CapacityExceeded);
+                }
                 let fixing = self.fixings.get_at(&key, request.known_at).await?;
                 fixings.push(SnapshotFixing { key, fixing });
             }
@@ -1809,11 +1813,7 @@ fn required_fixings(
     references: &SnapshotReferences,
 ) -> Result<RequiredFixings, TraitError> {
     let as_of = convex_core::Date::from(request.as_of.datetime().date_naive());
-    let projection_start = configuration
-        .analytics_curves
-        .frn_reference_curve
-        .as_ref()
-        .and_then(|id| projection_start(id.as_str(), &request.curve_recipes));
+    let projection_start = projection_start(configuration, &request.curve_recipes);
     let mut keys = request.fixings.iter().cloned().collect::<BTreeSet<_>>();
     let mut carries = Vec::new();
     for reference in references.floating() {
@@ -1826,7 +1826,7 @@ fn required_fixings(
         if let Ok(Some(carry)) = note.carry_at(as_of, request.known_at, projection_start) {
             carries.push(carry);
         }
-        if keys.len() + carries.len() > convex_ports::snapshot::MAX_SNAPSHOT_FIXINGS {
+        if keys.len() > convex_ports::snapshot::MAX_SNAPSHOT_FIXINGS {
             return Err(TraitError::CapacityExceeded);
         }
     }
@@ -1836,15 +1836,44 @@ fn required_fixings(
     })
 }
 
-/// The reference date of curve `curve_id`'s recipe among `recipes`: where the projection
-/// curve starts. Read alone, since assembly decodes no recipe.
+/// When the floating rate note `spec` values stops carrying on `snapshot`: the earliest
+/// expected publication of an observation its carry stands in for. A Live result expires
+/// then, and is valued again with that fixing due. The carry is the one assembly found
+/// ([`required_fixings`]), from the same snapshot inputs.
+pub(crate) fn carry_ends_at(
+    snapshot: &MarketSnapshot,
+    spec: &ValuationContextSpec,
+) -> Option<UtcTimestamp> {
+    let ValuationSubject::InstrumentVersion { instrument_id, .. } = &spec.subject else {
+        return None;
+    };
+    let reference = snapshot
+        .reference(instrument_id.as_str())
+        .filter(|reference| reference.floating.is_some())?;
+    let content = snapshot.content();
+    let as_of = convex_core::Date::from(content.as_of.datetime().date_naive());
+    let projection_start = projection_start(&content.configuration, &content.curve_recipes);
+    let Ok(Some(carry)) = crate::floating_valuation::FloatingNote::new(reference)
+        .and_then(|note| note.carry_at(as_of, content.known_at, projection_start))
+    else {
+        return None;
+    };
+    carry.ends_at(&content.fixings)
+}
+
+/// Where `configuration`'s floating rate note projection curve starts: the reference date
+/// of its recipe among `recipes`. Read alone, since assembly decodes no recipe.
 fn projection_start(
-    curve_id: &str,
+    configuration: &convex_ports::storage::BondPricingConfig,
     recipes: &[convex_ports::snapshot::SnapshotCurveRecipe],
 ) -> Option<convex_core::Date> {
+    let curve_id = configuration
+        .analytics_curves
+        .frn_reference_curve
+        .as_ref()?;
     let record = recipes
         .iter()
-        .find(|record| record.curve_id.as_str() == curve_id)?;
+        .find(|record| record.curve_id.as_str() == curve_id.as_str())?;
     serde::Deserialize::deserialize(record.recipe.get("reference_date")?).ok()
 }
 

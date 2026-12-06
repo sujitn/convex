@@ -184,25 +184,33 @@ pub(crate) struct FloatingValuation {
 pub(crate) struct FixingCarry {
     /// The index's latest fixing due by the cutoff.
     carried: FixingKey,
-    /// The observation dates it may stand in for.
-    awaiting: Vec<Date>,
+    /// The observations awaiting publication it may stand in for.
+    awaiting: Vec<FixingRequirement>,
 }
 
 impl FixingCarry {
-    /// The dates it stands in for: those `fixings` hold no final fixing of, as the library
-    /// values only final ones.
+    /// The observations it stands in for: those `fixings` hold no final fixing of, as the
+    /// library values only final ones.
     fn stands_in_for<'a>(
         &'a self,
         fixings: &'a [SnapshotFixing],
-    ) -> impl Iterator<Item = Date> + 'a {
-        self.awaiting.iter().copied().filter(move |&date| {
+    ) -> impl Iterator<Item = &'a FixingRequirement> + 'a {
+        self.awaiting.iter().filter(move |awaited| {
             !fixings.iter().any(|f| {
                 f.key.index_id == self.carried.index_id
                     && f.key.source == self.carried.source
-                    && f.key.observation_date.date() == date
+                    && f.key.observation_date.date() == awaited.observation_date
                     && f.fixing.as_ref().is_some_and(|f| !f.is_preliminary)
             })
         })
+    }
+
+    /// When the carry over `fixings` ends: the earliest expected publication of an
+    /// observation it stands in for, when that fixing falls due.
+    pub(crate) fn ends_at(&self, fixings: &[SnapshotFixing]) -> Option<UtcTimestamp> {
+        self.stands_in_for(fixings)
+            .map(|awaited| awaited.expected_publication)
+            .min()
     }
 
     /// The carried fixing a snapshot holding `fixings` must pin too: it stands in for a
@@ -436,10 +444,10 @@ impl FloatingNote {
         let unpublished = requirements
             .iter()
             .filter(|r| r.observation_date <= observed_by && r.expected_publication > known_at)
-            .map(|r| r.observation_date);
-        let awaiting: Vec<Date> = match self.terms.coupon {
+            .cloned();
+        let awaiting: Vec<FixingRequirement> = match self.terms.coupon {
             BondCoupon::Term(_) => {
-                let unpublished: Vec<Date> = unpublished.collect();
+                let unpublished: Vec<FixingRequirement> = unpublished.collect();
                 if unpublished.is_empty() {
                     return Ok(None);
                 }
@@ -452,14 +460,14 @@ impl FloatingNote {
                 };
                 unpublished
                     .into_iter()
-                    .filter(|&date| rate_start(date) < projection_start)
+                    .filter(|r| rate_start(r.observation_date) < projection_start)
                     .collect()
             }
             _ => unpublished
-                .filter(|&date| date < projection_start)
+                .filter(|r| r.observation_date < projection_start)
                 .collect(),
         };
-        let Some(&earliest) = awaiting.iter().min() else {
+        let Some(earliest) = awaiting.iter().map(|r| r.observation_date).min() else {
             return Ok(None);
         };
         Ok(Some(FixingCarry {
@@ -521,8 +529,8 @@ impl FloatingNote {
                 )
             })?;
         Ok(dates
-            .map(|observation_date| FixingObservation {
-                observation_date,
+            .map(|awaited| FixingObservation {
+                observation_date: awaited.observation_date,
                 published_at: known_at,
                 known_at,
                 ..carried.clone()
@@ -1751,6 +1759,14 @@ mod tests {
         held.push(fixing_of(&note, friday, "0.042", known_at));
         let published = value(saturday, &held).unwrap();
         assert!(!published.is_fixing_carried);
+        // The carry ends when Friday's fixing falls due, unless a final one is held.
+        let carry = note
+            .carry_at(saturday, known_at, Some(saturday))
+            .unwrap()
+            .unwrap();
+        let friday_due = note.publication(&note.index_id, friday).unwrap();
+        assert_eq!(carry.ends_at(&fixings), Some(friday_due));
+        assert_eq!(carry.ends_at(&held), None);
         assert_eq!(
             (published.clean, published.dirty, published.accrued),
             (carried.clean, carried.dirty, carried.accrued)

@@ -682,14 +682,14 @@ pub(super) async fn calculate(
                     demo,
                 );
                 crate::telemetry::observe(crate::telemetry::VALUATION_SECONDS, started);
-                // Each Live record expires with its own instrument's inputs.
+                // Each Live record expires with its own instrument's inputs, and when a fixing
+                // it carries falls due.
                 let result = result.and_then(|result| {
                     let until = if live {
                         let snapshot = built.snapshot();
-                        expiry(
-                            snapshot,
-                            &crate::snapshot::valuation_inputs(snapshot, ctx.spec())?,
-                        )?
+                        let inputs = crate::snapshot::valuation_inputs(snapshot, ctx.spec())?;
+                        let carry = crate::snapshot::carry_ends_at(snapshot, ctx.spec());
+                        expiry(snapshot, &inputs)?.into_iter().chain(carry).min()
                     } else {
                         None
                     };

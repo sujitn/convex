@@ -738,8 +738,9 @@ published fixing forward and has the desk demo build its SOFR curve Live.
   before the curve's start. The engine values such a date on the index's latest fixing due
   by the cutoff, supplied to the library as a stand-in, until its own falls due; a term
   coupon carries when its reset starts before the curve. The snapshot pins the carried
-  fixing, the note's measures are `Indicative` meanwhile, and its result keeps its inputs'
-  quality. The desk demo builds both its discount and SOFR curves Live.
+  fixing, the note's measures are no better than `Indicative` meanwhile, its result keeps
+  its inputs' quality, and a Live result expires when the awaited fixing falls due. The
+  desk demo builds both its discount and SOFR curves Live.
 
 **Live calibration, where it differs from the proposal.** A Live runtime fits a calibrated
 group from its set's observations into each tick snapshot's calibration section, on the
