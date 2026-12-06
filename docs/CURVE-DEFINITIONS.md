@@ -400,8 +400,12 @@ Two limits hold for now:
   capture is valued on the date it is read. Its calibrated group fails with that reason,
   and its native groups keep building on the settlement date.
 
-A refused group loses its last fit at once. It is not tried again until what the set's
+A refused group loses its last fit at once, and is not tried again until what the set's
 groups are built from changes; a changed value does not try it.
+
+When the set's groups are read again, a group keeps its last build while it is built again
+only if it defines the same curves, and a capture only if it is still calibrated. Otherwise
+its curves are read as stored until it is built again.
 
 `convex_curve_build_seconds{path="live_fit"}` times each fit, and
 `convex_live_capture_age_seconds` records how old each tick's capture is.

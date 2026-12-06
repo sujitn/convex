@@ -144,6 +144,23 @@ impl Group {
         self.is_unfittable = true;
     }
 
+    /// The build it keeps while it is built again as a group that defines `curves`, calibrated
+    /// or not: its last, while it defines the same curves, and a capture only while it is
+    /// still calibrated. A tick never reads a curve from the build of a group that no longer
+    /// defines it, nor a capture a group no longer fits.
+    fn kept_build(self, curves: &BTreeSet<CurveId>, is_calibrated: bool) -> Option<Built> {
+        if self.curves != *curves {
+            return None;
+        }
+        self.built.filter(|built| {
+            is_calibrated
+                || built
+                    .curves
+                    .as_ref()
+                    .is_none_or(|instances| instances.calibration.is_none())
+        })
+    }
+
     /// A value it reads changed at `now`: an input-driven trigger asks for a build.
     fn input_changed(&mut self, now: UtcTimestamp) {
         if self.is_unfittable {
@@ -567,16 +584,22 @@ impl LiveCurves {
         let mut groups = BTreeMap::new();
         let mut calibrated = Vec::new();
         for (group_id, in_force) in selection.iter().flat_map(|s| &s.chains.groups) {
+            let curves = in_force.curve_ids().iter().cloned().collect();
+            let is_calibrated = in_force.is_calibrated();
+            let built = self
+                .groups
+                .remove(group_id)
+                .and_then(|previous| previous.kept_build(&curves, is_calibrated));
             let group = Group {
                 rebuild: in_force.rebuild().clone(),
-                curves: in_force.curve_ids().iter().cloned().collect(),
+                curves,
                 keys: in_force.observed_keys().cloned().collect(),
-                built: self.groups.remove(group_id).and_then(|group| group.built),
+                built,
                 due: Some(now),
                 is_unfittable: false,
             };
             groups.insert(group_id.clone(), group);
-            if in_force.is_calibrated() {
+            if is_calibrated {
                 calibrated.push(group_id.clone());
             }
         }
@@ -1354,11 +1377,9 @@ mod tests {
         crate::calibration_replay::capture_calibration(record, at, at).unwrap()
     }
 
-    #[tokio::test]
-    async fn a_tick_reads_a_capture_on_the_date_it_was_fitted_and_no_earlier_than_its_read() {
-        let (_dir, mut live) = live_curves(Date::from_ymd(2026, 10, 2).unwrap());
-        let capture = deposit_capture();
-        let mut fitted = group(UpdateFrequency::Immediate {}, &["USD-FIXTURE"]);
+    /// A group defining `curves` whose last fit is `capture`.
+    fn fitted_group(curves: &[&str], capture: &SharedCalibration) -> Group {
+        let mut fitted = group(UpdateFrequency::Immediate {}, curves);
         fitted.built = Some(Built {
             at: capture.source_time,
             curves: Some(CurveInstances {
@@ -1366,7 +1387,34 @@ mod tests {
                 calibration: Some(capture.clone()),
             }),
         });
-        live.groups.insert(usd(), fitted);
+        fitted
+    }
+
+    #[test]
+    fn a_group_keeps_its_build_for_the_same_curves_and_its_capture_while_calibrated() {
+        let capture = deposit_capture();
+        let curves = |curve_names: &[&str]| ids(curve_names).into_iter().collect::<BTreeSet<_>>();
+        let both = ["USD-FIXTURE", "P.SOFR"];
+        let fitted = || fitted_group(&both, &capture);
+        assert!(fitted().kept_build(&curves(&both), true).is_some());
+        // A group that drops a curve, or that becomes native while its last fit still runs,
+        // keeps no capture: its curves are read as stored until it is built again.
+        assert!(fitted()
+            .kept_build(&curves(&["USD-FIXTURE"]), true)
+            .is_none());
+        assert!(fitted().kept_build(&curves(&both), false).is_none());
+        // A native build is read until a group that becomes calibrated lands its first fit.
+        let mut native = group(UpdateFrequency::Immediate {}, &["USD-FIXTURE"]);
+        native.built = Some(built(Some(Vec::new())));
+        assert!(native.kept_build(&curves(&["USD-FIXTURE"]), true).is_some());
+    }
+
+    #[tokio::test]
+    async fn a_tick_reads_a_capture_on_the_date_it_was_fitted_and_no_earlier_than_its_read() {
+        let (_dir, mut live) = live_curves(Date::from_ymd(2026, 10, 2).unwrap());
+        let capture = deposit_capture();
+        live.groups
+            .insert(usd(), fitted_group(&["USD-FIXTURE"], &capture));
         let required = ids(&["USD-FIXTURE"]);
 
         let later = time("2026-10-02T15:30:00Z");
