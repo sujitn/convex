@@ -388,6 +388,9 @@ A calibrated group is fitted off the runtime's loop, so a fit never holds up a t
   so no tick or valuation fits it again or hashes its inputs again.
 - **On its own date.** A tick prices on a capture fitted earlier on its UTC date. From
   midnight UTC, the bonds priced on it fail until that date's fit lands.
+- **Whole.** A calibrated group is not fitted while another group, in force or not,
+  defines one of its curves: a tick reads that curve as missing, and the capture would
+  restore it.
 
 Two limits hold for now:
 
@@ -397,8 +400,8 @@ Two limits hold for now:
   capture is valued on the date it is read. Its calibrated group fails with that reason,
   and its native groups keep building on the settlement date.
 
-A group refused either way is not tried again until what the set's groups are built from
-changes; a changed value does not try it.
+A refused group loses its last fit at once. It is not tried again until what the set's
+groups are built from changes; a changed value does not try it.
 
 `convex_curve_build_seconds{path="live_fit"}` times each fit, and
 `convex_live_capture_age_seconds` records how old each tick's capture is.

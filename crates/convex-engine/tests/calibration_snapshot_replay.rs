@@ -436,4 +436,10 @@ fn a_snapshot_reads_a_capture_fitted_earlier_that_day_and_risk_keeps_the_fit_ins
             "original rate calibration instant differs from snapshot"
         )))
     ));
+    // A section reuses only its own fit: one kept from another capture is checked again.
+    let mut tampered = capture.clone();
+    tampered.make_mut().expected = json!({});
+    tampered.keep_built(capture.built::<FittedCalibration>().unwrap());
+    let at = capture.source_time;
+    assert!(replay_calibration(&tampered, at, at).is_err());
 }

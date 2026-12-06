@@ -535,7 +535,9 @@ impl SharedCalibration {
         self.built().unwrap_or(built)
     }
     /// The capture's schema-5 digest, in hex: SHA-256 under
-    /// `convex.snapshot.v5.calibration\0` over its canonical JSON, computed once.
+    /// `convex.snapshot.v5.calibration\0` over its JSON as held, computed once. A snapshot
+    /// holds its capture normalized, so this is the digest its identity hashes; a capture
+    /// read out of canonical order hashes in that order until it is normalized.
     pub fn digest(&self) -> Result<String, TraitError> {
         Ok(format!("{:x}", self.section_digest()?.digest))
     }

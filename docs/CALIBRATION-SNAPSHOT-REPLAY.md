@@ -84,7 +84,8 @@ even when no product fit is needed.
 - All original valuation dates must match the snapshot's economic date.
 - A snapshot may price on a rate calibration made at its `as_of` or earlier on the same
   UTC date, as a Live tick prices on the last fit while the next one runs. A product or
-  risk operation replayed from the snapshot needs the instant to equal `as_of`.
+  risk operation replayed from the snapshot needs the rate calibration instant to equal
+  `as_of`. A capture without a rate calibration has no such instant.
 - Input publication and known-at times cannot exceed the snapshot cutoff.
 - Restated captures can keep later known revisions while the original
   calculation keeps its earlier fixing cutoff. Replay preserves that cutoff and

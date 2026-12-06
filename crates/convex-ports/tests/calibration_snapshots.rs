@@ -54,6 +54,23 @@ fn schemas_four_and_five_hold_a_calibration() {
     }
 }
 
+/// Schema 4's ids are those the build before schema 5 wrote, so its checkpoints restore.
+#[test]
+fn schema_four_ids_are_unchanged_by_schema_five() {
+    let mut plain = fixture::content();
+    plain.schema_version = 4;
+    assert_eq!(
+        MarketSnapshot::new(plain).unwrap().id().as_str(),
+        "sha256:b2feadd32df75b23b00135fed8cf8d0d18f2a8778003a1714fb90585d7197dbf"
+    );
+    let mut captured = content(record());
+    captured.schema_version = 4;
+    assert_eq!(
+        MarketSnapshot::new(captured).unwrap().id().as_str(),
+        "sha256:dd420bf1d2ad39a41c9970b8acd53e5c16b2bda2ec6fa625900f5c060c445cad"
+    );
+}
+
 /// A snapshot shares its capture's section, so the digest and what was built from it
 /// are computed once; changing the capture drops both.
 #[test]

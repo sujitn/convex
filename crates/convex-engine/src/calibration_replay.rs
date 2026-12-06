@@ -58,6 +58,8 @@ impl From<CalibrationReplayError> for TraitError {
 pub struct FittedCalibration {
     replay: CalibrationReplay,
     scope: InputScope,
+    /// The digest of the capture it was fitted from: a section reuses only its own fit.
+    capture_digest: String,
 }
 
 impl FittedCalibration {
@@ -216,15 +218,44 @@ fn check_cutoffs(
     scope.check(as_of, known_at, instant)
 }
 
-/// Fit `record`'s original complete inputs and match each of its curve pins in the fit,
-/// with the fit's diagnostics as JSON. Retained fitted nodes never supply a graph.
-fn fit(record: &SnapshotCalibration) -> Result<(FittedCalibration, Value), CalibrationReplayError> {
+/// What fitting one capture's inputs gives, before a section holds it.
+struct Fit {
+    replay: CalibrationReplay,
+    scope: InputScope,
+    /// The fit's diagnostics as JSON, which the capture expects.
+    diagnostics: Value,
+}
+
+impl Fit {
+    /// Keep it in `capture`'s section, bound to the capture's digest.
+    fn keep(
+        self,
+        capture: &SharedCalibration,
+    ) -> Result<Arc<FittedCalibration>, CalibrationReplayError> {
+        let fitted = Arc::new(FittedCalibration {
+            replay: self.replay,
+            scope: self.scope,
+            capture_digest: capture.digest()?,
+        });
+        // A section holding another capture's fit keeps it, and fits this one each time.
+        capture.keep_built(fitted.clone());
+        Ok(fitted)
+    }
+}
+
+/// Fit `record`'s original complete inputs and match each of its curve pins in the fit.
+/// Retained fitted nodes never supply a graph.
+fn fit(record: &SnapshotCalibration) -> Result<Fit, CalibrationReplayError> {
     let inputs = decode_calibration_inputs(&record.inputs)?;
     let scope = InputScope::of_inputs(&inputs)?;
     let replay = CalibrationReplay::build(&inputs)?;
     check_pins(record, &replay)?;
     let diagnostics = serde_json::from_slice(&serde_json::to_vec(replay.diagnostics())?)?;
-    Ok((FittedCalibration { replay, scope }, diagnostics))
+    Ok(Fit {
+        replay,
+        scope,
+        diagnostics,
+    })
 }
 
 /// The fit of `capture`, built once per shared section: its structure checked, its inputs
@@ -232,17 +263,21 @@ fn fit(record: &SnapshotCalibration) -> Result<(FittedCalibration, Value), Calib
 /// section then holds it, so every snapshot sharing the section reads the same fit. No
 /// cutoff is read here.
 fn fitted(capture: &SharedCalibration) -> Result<Arc<FittedCalibration>, CalibrationReplayError> {
-    if let Some(fitted) = capture.built::<FittedCalibration>() {
+    let capture_digest = capture.digest()?;
+    if let Some(fitted) = capture
+        .built::<FittedCalibration>()
+        .filter(|fitted| fitted.capture_digest == capture_digest)
+    {
         return Ok(fitted);
     }
     capture.check()?;
-    let (fitted, diagnostics) = fit(capture)?;
-    if diagnostics != capture.expected {
+    let fit = fit(capture)?;
+    if fit.diagnostics != capture.expected {
         return Err(
             TraitError::Conflict("original calibration output/diagnostic replay mismatch").into(),
         );
     }
-    Ok(capture.keep_built(Arc::new(fitted)))
+    fit.keep(capture)
 }
 
 /// The fit of `capture` ([`fitted`]), read by a snapshot at `as_of` that knows what was
@@ -273,13 +308,12 @@ pub fn capture_calibration(
         );
     }
     record.validate()?;
-    let (fitted, diagnostics) = fit(&record)?;
-    check_cutoffs(&record, &fitted.scope, as_of, known_at, RateInstant::Equal)?;
-    record.expected = diagnostics;
+    let mut fit = fit(&record)?;
+    check_cutoffs(&record, &fit.scope, as_of, known_at, RateInstant::Equal)?;
+    record.expected = std::mem::take(&mut fit.diagnostics);
     let capture = SharedCalibration::new(record);
     capture.check()?;
-    capture.digest()?;
-    capture.keep_built(Arc::new(fitted));
+    fit.keep(&capture)?;
     Ok(capture)
 }
 
