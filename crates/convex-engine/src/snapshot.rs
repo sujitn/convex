@@ -481,11 +481,19 @@ impl SnapshotAssembler {
             references,
             benchmark_sets,
         } = resolved;
-        let keys = required_fixings(request, &configuration, &references)?;
+        let RequiredFixings { keys, carries } =
+            required_fixings(request, &configuration, &references)?;
         let mut fixings = Vec::with_capacity(keys.len());
         for key in keys {
             let fixing = self.fixings.get_at(&key, request.known_at).await?;
             fixings.push(SnapshotFixing { key, fixing });
+        }
+        // A carried fixing is read only for a date the snapshot holds no final fixing of.
+        for carry in carries {
+            if let Some(key) = carry.carried_to_pin(&fixings).cloned() {
+                let fixing = self.fixings.get_at(&key, request.known_at).await?;
+                fixings.push(SnapshotFixing { key, fixing });
+            }
         }
         Ok(SnapshotContent {
             // The sectioned identity, whatever the curves.
@@ -1783,15 +1791,23 @@ fn outside_valuation_slice() -> crate::optional_valuation::Failure {
     )
 }
 
-/// The plan's explicit fixings plus each floating rate note's observations that are due by
-/// the cutoff, derived from its built contract, and the fixing it carries over the
-/// configuration's projection curve. A note the adapter cannot build adds none; its
-/// valuation reports why.
+/// The fixings an assembly reads, and the carries that may add to them.
+struct RequiredFixings {
+    /// The plan's explicit fixings plus each floating rate note's observations that are due
+    /// by the cutoff, derived from its built contract.
+    keys: Vec<convex_ports::fixing::FixingKey>,
+    /// The fixing each note carries over the configuration's projection curve, read only
+    /// while one of its dates has no final fixing among those read.
+    carries: Vec<crate::floating_valuation::FixingCarry>,
+}
+
+/// The fixings `request` reads for its floating rate notes. A note the adapter cannot build
+/// adds none; its valuation reports why.
 fn required_fixings(
     request: &SnapshotAssembly,
     configuration: &convex_ports::storage::BondPricingConfig,
     references: &SnapshotReferences,
-) -> Result<Vec<convex_ports::fixing::FixingKey>, TraitError> {
+) -> Result<RequiredFixings, TraitError> {
     let as_of = convex_core::Date::from(request.as_of.datetime().date_naive());
     let projection_start = configuration
         .analytics_curves
@@ -1799,17 +1815,25 @@ fn required_fixings(
         .as_ref()
         .and_then(|id| projection_start(id.as_str(), &request.curve_recipes));
     let mut keys = request.fixings.iter().cloned().collect::<BTreeSet<_>>();
+    let mut carries = Vec::new();
     for reference in references.floating() {
-        let due = crate::floating_valuation::FloatingNote::new(reference)
-            .and_then(|note| note.due_fixings(as_of, request.known_at, projection_start));
-        if let Ok(due) = due {
+        let Ok(note) = crate::floating_valuation::FloatingNote::new(reference) else {
+            continue;
+        };
+        if let Ok(due) = note.due_fixings(as_of, request.known_at) {
             keys.extend(due);
         }
-        if keys.len() > convex_ports::snapshot::MAX_SNAPSHOT_FIXINGS {
+        if let Ok(Some(carry)) = note.carry_at(as_of, request.known_at, projection_start) {
+            carries.push(carry);
+        }
+        if keys.len() + carries.len() > convex_ports::snapshot::MAX_SNAPSHOT_FIXINGS {
             return Err(TraitError::CapacityExceeded);
         }
     }
-    Ok(keys.into_iter().collect())
+    Ok(RequiredFixings {
+        keys: keys.into_iter().collect(),
+        carries,
+    })
 }
 
 /// The reference date of curve `curve_id`'s recipe among `recipes`: where the projection

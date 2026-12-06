@@ -181,11 +181,36 @@ pub(crate) struct FloatingValuation {
 /// that curve, which refuses a date before its start, so each one is valued on the index's
 /// latest fixing due instead, as ISDA values a SOFR not yet published on the last one that
 /// was, until its own falls due.
-struct FixingCarry {
+pub(crate) struct FixingCarry {
     /// The index's latest fixing due by the cutoff.
     carried: FixingKey,
-    /// The observation dates it stands in for, in date order.
+    /// The observation dates it may stand in for.
     awaiting: Vec<Date>,
+}
+
+impl FixingCarry {
+    /// The dates it stands in for: those `fixings` hold no final fixing of, as the library
+    /// values only final ones.
+    fn stands_in_for<'a>(
+        &'a self,
+        fixings: &'a [SnapshotFixing],
+    ) -> impl Iterator<Item = Date> + 'a {
+        self.awaiting.iter().copied().filter(move |&date| {
+            !fixings.iter().any(|f| {
+                f.key.index_id == self.carried.index_id
+                    && f.key.source == self.carried.source
+                    && f.key.observation_date.date() == date
+                    && f.fixing.as_ref().is_some_and(|f| !f.is_preliminary)
+            })
+        })
+    }
+
+    /// The carried fixing a snapshot holding `fixings` must pin too: it stands in for a
+    /// date there, and is not among them.
+    pub(crate) fn carried_to_pin(&self, fixings: &[SnapshotFixing]) -> Option<&FixingKey> {
+        let is_pinned = fixings.iter().any(|f| f.key == self.carried);
+        (!is_pinned && self.stands_in_for(fixings).next().is_some()).then_some(&self.carried)
+    }
 }
 
 impl FloatingNote {
@@ -359,27 +384,35 @@ impl FloatingNote {
     }
 
     /// The fixings a snapshot at `as_of` must hold: observed by then and due for
-    /// publication by `known_at`, and the one the note carries over a projection curve
-    /// starting on `projection_start` ([`FixingCarry`]). Later observations are forecast
-    /// from the projection. Valuation carries the same fixing, the index's latest due by
-    /// the cutoff, from whichever date awaiting publication it starts.
+    /// publication by `known_at`. Later observations are forecast from the projection, or
+    /// carried ([`Self::carry_at`]).
     pub(crate) fn due_fixings(
         &self,
         as_of: Date,
         known_at: UtcTimestamp,
-        projection_start: Option<Date>,
     ) -> Result<Vec<FixingKey>, Failure> {
-        let requirements = self.requirements(as_of)?;
-        let mut keys = requirements
-            .iter()
+        self.requirements(as_of)?
+            .into_iter()
             .filter(|r| r.observation_date <= as_of && r.expected_publication <= known_at)
             .map(|r| self.fixing_key(r.observation_date))
-            .collect::<Result<Vec<_>, _>>()?;
-        let carry = self.carry(&requirements, as_of, known_at, projection_start)?;
-        if let Some(carry) = carry.filter(|carry| !keys.contains(&carry.carried)) {
-            keys.push(carry.carried);
-        }
-        Ok(keys)
+            .collect()
+    }
+
+    /// The carry of a snapshot at `as_of` and `known_at` over a projection curve starting
+    /// on `projection_start`, if any. Valuation carries the same fixing, the index's latest
+    /// due by the cutoff, from whichever date awaiting publication it starts.
+    pub(crate) fn carry_at(
+        &self,
+        as_of: Date,
+        known_at: UtcTimestamp,
+        projection_start: Option<Date>,
+    ) -> Result<Option<FixingCarry>, Failure> {
+        self.carry(
+            &self.requirements(as_of)?,
+            as_of,
+            known_at,
+            projection_start,
+        )
     }
 
     /// The carry `requirements` need, valued on `valuation_date` at `known_at` over a
@@ -457,41 +490,37 @@ impl FloatingNote {
         ))
     }
 
-    /// The library's fixing for each date `carry` stands in for that `held`, the note's
-    /// final fixings in the snapshot, has none for: the carried fixing's rate, published
-    /// and known at `known_at`. The library values a fixing it is given as published, so it
-    /// values those dates on the carried rate rather than forecasting them. The carried
-    /// fixing missing, or preliminary, fails the note, as a due fixing missing does.
+    /// The library's fixing for each date `carry` stands in for over `fixings`: the carried
+    /// fixing's rate, published and known at `known_at`. The library values a fixing it is
+    /// given as published, so it values those dates on the carried rate rather than
+    /// forecasting them. The carried fixing missing, or preliminary, fails the note, as a
+    /// due fixing missing does.
     fn stand_ins(
         carry: &FixingCarry,
-        held: &[FixingObservation],
+        fixings: &[SnapshotFixing],
         known_at: UtcTimestamp,
     ) -> Result<Vec<FixingObservation>, Failure> {
-        let is_held = |date: Date| held.iter().any(|f| f.observation_date == date);
-        let mut awaiting = carry
-            .awaiting
-            .iter()
-            .copied()
-            .filter(|&date| !is_held(date));
-        let Some(first) = awaiting.next() else {
+        let mut dates = carry.stands_in_for(fixings).peekable();
+        if dates.peek().is_none() {
             return Ok(Vec::new());
-        };
-        let carried_date = carry.carried.observation_date.date();
-        let carried = held
+        }
+        let carried = fixings
             .iter()
-            .find(|f| f.observation_date == carried_date)
+            .find(|f| f.key == carry.carried)
+            .and_then(|f| f.fixing.as_ref())
+            .filter(|f| !f.is_preliminary)
+            .map(crate::core_workflow::fixing_observation)
             .ok_or_else(|| {
                 failure(
                     ErrorCode::MissingMarketData,
                     format!(
-                        "the index's final fixing of {carried_date}, carried for an \
-                         observation awaiting publication before the projection curve \
-                         starts, is unavailable"
+                        "the index's final fixing of {}, carried for an observation awaiting \
+                         publication before the projection curve starts, is unavailable",
+                        carry.carried.observation_date.date()
                     ),
                 )
             })?;
-        Ok(std::iter::once(first)
-            .chain(awaiting)
+        Ok(dates
             .map(|observation_date| FixingObservation {
                 observation_date,
                 published_at: known_at,
@@ -646,7 +675,7 @@ pub(crate) fn value_floating(
         .find(|recipe| &recipe.key == projection)
         .map(|recipe| recipe.reference_date);
     let stand_ins = match note.carry(&requirements, valuation_date, known_at, projection_start)? {
-        Some(carry) => FloatingNote::stand_ins(&carry, &observations, known_at)?,
+        Some(carry) => FloatingNote::stand_ins(&carry, fixings, known_at)?,
         None => Vec::new(),
     };
     let is_fixing_carried = !stand_ins.is_empty();
@@ -1161,15 +1190,21 @@ mod tests {
         known_at: UtcTimestamp,
         projection_start: Option<Date>,
     ) -> Vec<SnapshotFixing> {
-        note.due_fixings(as_of, known_at, projection_start)
-            .unwrap()
-            .into_iter()
-            .map(|key| {
-                let date = key.observation_date.date();
-                let at = note.publication(&note.index_id, date).unwrap();
-                fixing_of(note, date, "0.043", at)
-            })
-            .collect()
+        let fixing = |key: &FixingKey| {
+            let date = key.observation_date.date();
+            let at = note.publication(&note.index_id, date).unwrap();
+            fixing_of(note, date, "0.043", at)
+        };
+        let keys = note.due_fixings(as_of, known_at).unwrap();
+        let mut fixings: Vec<_> = keys.iter().map(fixing).collect();
+        let carry = note.carry_at(as_of, known_at, projection_start).unwrap();
+        if let Some(key) = carry
+            .as_ref()
+            .and_then(|carry| carry.carried_to_pin(&fixings))
+        {
+            fixings.push(fixing(key));
+        }
+        fixings
     }
     /// Every due observation at the fixture's cutoff.
     fn fixings(note: &FloatingNote) -> Vec<SnapshotFixing> {
@@ -1603,7 +1638,7 @@ mod tests {
     fn due_fixings_follow_the_publication_rule_and_missing_ones_fail_the_note() {
         let note = FloatingNote::new(&reference(frn(), index(sofr()))).unwrap();
         let known_at = UtcTimestamp::parse(KNOWN_AT).unwrap();
-        let due = note.due_fixings(date(AS_OF), known_at, None).unwrap();
+        let due = note.due_fixings(date(AS_OF), known_at).unwrap();
         // Thursday is published Friday 13:00, before the 15:00 cutoff. Friday itself is
         // not due until Monday, so it is forecast.
         assert_eq!(

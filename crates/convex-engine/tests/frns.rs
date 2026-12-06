@@ -365,11 +365,8 @@ async fn valued_over_curves_from(
     let recorded = UtcTimestamp::from_datetime(recorded).unwrap();
     for recipe in note_recipes() {
         let mut record = recipes::record(recipe);
-        record.recipe["reference_date"] = start.into();
-        record.recipe["source"]["FlatForward"]["nodes"][0]["pillar"]["Date"] = start.into();
+        start_on(&mut record, start, recorded);
         record.version = fixture::version(8);
-        (record.source_time, record.recorded_at) = (recorded, recorded);
-        record.max_age_ms = 7_200_000;
         setup.storage.curves.save_recipe(&record).await.unwrap();
     }
     let mut results = Vec::new();
@@ -391,6 +388,18 @@ async fn valued_over_curves_from(
     }
     engine.shutdown().await.unwrap();
     results
+}
+
+/// `record`'s curve starting on `start`, recorded at `recorded` and fresh for two hours.
+fn start_on(
+    record: &mut convex_ports::snapshot::SnapshotCurveRecipe,
+    start: &str,
+    recorded: UtcTimestamp,
+) {
+    record.recipe["reference_date"] = start.into();
+    record.recipe["source"]["FlatForward"]["nodes"][0]["pillar"]["Date"] = start.into();
+    (record.source_time, record.recorded_at) = (recorded, recorded);
+    record.max_age_ms = 7_200_000;
 }
 
 /// Each result complete with inputs of `Valid` quality, and its measures of quality
@@ -431,20 +440,7 @@ async fn a_note_carries_the_latest_due_fixing_until_its_own_falls_due() {
 /// for the carry; without it the note fails.
 #[tokio::test]
 async fn a_term_note_pins_the_fixing_it_carries() {
-    let mut bond = products::frn(fixture::bond());
-    bond.floating_terms.as_mut().unwrap().index =
-        convex_core::ids::FloatingRateIndex::TermSofr(convex_core::ids::Tenor::Months(3));
-    let mut term = index(&bond);
-    let convex_ports::reference_master::MasterDefinition::RateIndex(index) = &mut term.definition
-    else {
-        panic!("a rate index")
-    };
-    index.kind = convex_ports::reference_master::RateIndexKind::Term;
-    index.publication_lag_business_days = 2;
-    index.conventions = convex_ports::reference_master::FloatingConventions {
-        fixing_offset_business_days: Some(-1),
-        ..Default::default()
-    };
+    let (bond, term) = term_note();
     let tuesday = sofr_fixing("2026-10-13", "0.043", "2026-10-15T13:00:00Z");
     let cutoffs = ["2026-10-16T12:59:59Z"];
     for (fixings, complete) in [(vec![tuesday], true), (vec![], false)] {
@@ -461,6 +457,68 @@ async fn a_term_note_pins_the_fixing_it_carries() {
                 .all(|error| error.code() == ErrorCode::MissingMarketData));
         }
     }
+}
+
+/// An assembly naming the term note's own Wednesday fixing reads it once it is known,
+/// though not yet due. A final one, published early, ends the carry, so the snapshot does
+/// not pin Tuesday's; a preliminary one does not, since the library values only final
+/// fixings.
+#[tokio::test]
+async fn a_known_final_fixing_ends_the_carry_and_a_preliminary_one_does_not() {
+    let (bond, term) = term_note();
+    let wednesday = sofr_fixing("2026-10-14", "0.044", "2026-10-16T12:00:00Z");
+    let mut preliminary = wednesday.clone();
+    preliminary.is_preliminary = true;
+    let tuesday = sofr_fixing("2026-10-13", "0.043", "2026-10-15T13:00:00Z");
+    for (own, is_carried) in [(wednesday.clone(), false), (preliminary, true)] {
+        let fixings = published()
+            .into_iter()
+            .chain([own, tuesday.clone()])
+            .collect();
+        let setup = note_setup(setup().await, bond.clone(), term.clone(), fixings, true).await;
+        let mut assembly = setup.plan.assembly.clone();
+        let cutoff = fixture::time("2026-10-16T12:59:59Z");
+        (assembly.as_of, assembly.known_at) = (cutoff, cutoff);
+        assembly.fixings = vec![wednesday.key.clone()];
+        let recorded =
+            UtcTimestamp::from_datetime(cutoff.datetime() - chrono::Duration::hours(1)).unwrap();
+        for record in &mut assembly.curve_recipes {
+            start_on(record, "2026-10-16", recorded);
+        }
+        let assembler = convex_engine::snapshot::SnapshotAssembler::new(
+            setup.storage.bonds.clone(),
+            setup.storage.configs.clone(),
+            setup.fixings.clone(),
+            setup.snapshots.clone(),
+        );
+        let snapshot = assembler.resolve(&assembly, &[]).await.unwrap();
+        let held = |key| snapshot.content().fixings.iter().any(|f| &f.key == key);
+        assert!(held(&wednesday.key));
+        assert_eq!(held(&tuesday.key), is_carried);
+    }
+}
+
+/// A term note fixed a business day before each reset and published two business days
+/// after the fixing, and its index.
+fn term_note() -> (
+    convex_ports::reference_data::BondReferenceData,
+    convex_ports::reference_master::MasterChange,
+) {
+    let mut bond = products::frn(fixture::bond());
+    bond.floating_terms.as_mut().unwrap().index =
+        convex_core::ids::FloatingRateIndex::TermSofr(convex_core::ids::Tenor::Months(3));
+    let mut term = index(&bond);
+    let convex_ports::reference_master::MasterDefinition::RateIndex(index) = &mut term.definition
+    else {
+        panic!("a rate index")
+    };
+    index.kind = convex_ports::reference_master::RateIndexKind::Term;
+    index.publication_lag_business_days = 2;
+    index.conventions = convex_ports::reference_master::FloatingConventions {
+        fixing_offset_business_days: Some(-1),
+        ..Default::default()
+    };
+    (bond, term)
 }
 
 /// A stored note's entitled cash between two settlement dates, resolved from its pinned
