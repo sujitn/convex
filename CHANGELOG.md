@@ -452,8 +452,8 @@ the changes that matter when you upgrade.
 
 - **A Live runtime fits a calibrated curve group.** It fits the group off its loop, once
   for each build, and its ticks price on the last fit while the next one runs. It fits
-  one calibrated group, the first by group ID, and only on its settlement date; any
-  other fails with that reason. `convex_curve_build_seconds{path="live_fit"}` times each
+  one calibrated group, the first by group ID, and none once it outlives its settlement
+  date; any other fails with that reason. `convex_curve_build_seconds{path="live_fit"}` times each
   fit, and `convex_live_capture_age_seconds` records how old each tick's capture is. See
   [Calibrated groups](docs/CURVE-DEFINITIONS.md#calibrated-groups).
 - **A Live runtime builds its curves from observations.** Where its plan pins no curve, it
@@ -1247,6 +1247,9 @@ the changes that matter when you upgrade.
   [identity](crates/convex-engine/SNAPSHOTS.md#identity-quality-and-bounds).
 - **`SharedCalibration::normalize`** puts a shared capture in canonical order, copying it
   only when it is out of order, so it keeps what was built from it.
+- **`snapshot::is_within_curve_bounds`** says whether a snapshot holds a curve section:
+  its curves required, and its curves, records and capture with their points and inputs.
+  Snapshot normalization and the engine's assembly check the same bounds through it.
 - **Breaking:** `UpdateFrequency` is tagged by `kind` and refuses unknown fields:
   `throttled` and `interval` take `interval_ms` (1 to 86,400,000), `end_of_day` takes
   `utc_seconds`, and `scheduled` a parsed `cron` schedule of at most 256 characters, where

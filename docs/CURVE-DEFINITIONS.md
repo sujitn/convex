@@ -403,7 +403,8 @@ Two limits hold for now:
   group ID. Any other fails with that reason, as one snapshot holds one capture.
 - **Its settlement date.** A runtime that settled before today fits nothing, since a
   capture is valued on the date it is read. Its calibrated group fails with that reason,
-  and its native groups keep building on the settlement date.
+  and its native groups keep building on the settlement date. A runtime that settles
+  after today fits on today's values, as its native groups build on them.
 
 A refused group loses its last fit at once, and is not tried again until what the set's
 groups are built from changes; a changed value does not try it.
@@ -450,7 +451,7 @@ its curves are read as stored until it is built again.
   - A fit lands as its group's build and values again at its read; one started for an
     earlier selection is dropped. A tick reads a capture on its own date and no earlier
     than its read, sharing the section and its fit. A runtime fits only its first
-    calibrated group, and only on its settlement date.
+    calibrated group, and nothing once it outlives its settlement date.
 
 ## Bounds
 

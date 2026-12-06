@@ -755,8 +755,9 @@ group's trigger. The capture is held in memory and not written to `CurveStore` (
   still replays one only at its own instant, so replay stays exact.
 - A runtime fits one calibrated group, the first by group ID; the others fail with that
   reason. One snapshot holds one capture until Phase 7 lets it hold several.
-- A runtime fits only on its settlement date. Once it outlives that date, its calibrated
-  group fails with that reason and its native groups build on the settlement date.
+- A runtime fits until it outlives its settlement date, as its native groups build on the
+  date read until then. Once it outlives that date, its calibrated group fails with that
+  reason and its native groups build on the settlement date.
 - A failed fit leaves the group without curves, as a failed native build does, not on its
   last good fit. Systems that keep a last good curve price on values the rules refused.
 - Real-time systems commonly pair a background refit with a fast Jacobian update between

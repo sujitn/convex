@@ -950,20 +950,16 @@ fn validate_request(
     Ok(())
 }
 
-/// Whether `request`'s curves fit one snapshot: its curves, curve records and capture pins,
-/// and their points and inputs.
+/// Whether `request`'s curves fit the snapshot made of it: the curves it holds, their
+/// points and inputs, and the curves it requires, counting each curve record and capture
+/// pin it adds. The counts come first, so the list it adds to is bounded.
 pub(crate) fn is_within_curve_bounds(request: &SnapshotAssembly) -> bool {
-    let curves = request.curves.len()
-        + request.curve_recipes.len()
-        + request.calibration.as_ref().map_or(0, |c| c.curves.len());
-    let pillars = request.curves.iter().map(|c| c.points.len()).sum::<usize>()
-        + request
-            .curve_recipes
-            .iter()
-            .map(SnapshotCurveRecipe::input_count)
-            .sum::<usize>()
-        + request.calibration.as_ref().map_or(0, |c| c.input_count());
-    curves <= MAX_SNAPSHOT_CURVES && pillars <= MAX_SNAPSHOT_PILLARS
+    convex_ports::snapshot::is_within_curve_bounds(
+        request.required_curves.len(),
+        &request.curves,
+        &request.curve_recipes,
+        request.calibration.as_deref(),
+    ) && crate::curve_resolution::snapshot_required_curves(request).len() <= MAX_SNAPSHOT_CURVES
 }
 
 /// What [`validate_request`] checks except that the instruments are distinct and the
@@ -978,7 +974,6 @@ fn validate_frame(
         || request.instruments.len() > bounds.instruments()
         || request.quotes.len() > bounds.instruments()
         || request.fixings.len() > MAX_SNAPSHOT_FIXINGS
-        || request.required_curves.len() > MAX_SNAPSHOT_CURVES
         || !is_within_curve_bounds(request)
         || events.len() > 100_000
     {

@@ -1994,24 +1994,37 @@ fn normalize(content: &mut SnapshotContent, bounds: SnapshotBounds) -> Result<()
     Ok(())
 }
 
+/// Whether one snapshot holds a curve section of `required_curves` curves required, with
+/// `curves`, `curve_recipes` and `calibration`: their curves, and their points and inputs.
+pub fn is_within_curve_bounds(
+    required_curves: usize,
+    curves: &[SnapshotCurve],
+    curve_recipes: &[SnapshotCurveRecipe],
+    calibration: Option<&SnapshotCalibration>,
+) -> bool {
+    let held = curves.len() + curve_recipes.len() + calibration.map_or(0, |c| c.curves.len());
+    let pillars = curves.iter().map(|c| c.points.len()).sum::<usize>()
+        + curve_recipes
+            .iter()
+            .map(SnapshotCurveRecipe::input_count)
+            .sum::<usize>()
+        + calibration.map_or(0, SnapshotCalibration::input_count);
+    required_curves <= MAX_SNAPSHOT_CURVES
+        && held <= MAX_SNAPSHOT_CURVES
+        && pillars <= MAX_SNAPSHOT_PILLARS
+}
+
 /// [`normalize`] for what does not grow with the instruments: the bounds and order of the
 /// fixings, curves, recipes and calibration.
 fn normalize_inputs(content: &mut SnapshotContent) -> Result<(), TraitError> {
     if content.fixings.len() > MAX_SNAPSHOT_FIXINGS
-        || content.curves.len()
-            + content.curve_recipes.len()
-            + content.calibration.as_ref().map_or(0, |c| c.curves.len())
-            > MAX_SNAPSHOT_CURVES
-        || content.required_curves.len() > MAX_SNAPSHOT_CURVES
         || content.benchmark_sets.len() > MAX_SNAPSHOT_BENCHMARK_SETS
-        || content.curves.iter().map(|c| c.points.len()).sum::<usize>()
-            + content
-                .curve_recipes
-                .iter()
-                .map(SnapshotCurveRecipe::input_count)
-                .sum::<usize>()
-            + content.calibration.as_ref().map_or(0, |c| c.input_count())
-            > MAX_SNAPSHOT_PILLARS
+        || !is_within_curve_bounds(
+            content.required_curves.len(),
+            &content.curves,
+            &content.curve_recipes,
+            content.calibration.as_deref(),
+        )
     {
         return Err(TraitError::CapacityExceeded);
     }

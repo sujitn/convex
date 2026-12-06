@@ -1597,11 +1597,14 @@ mod tests {
     fn a_capture_that_would_take_a_snapshot_past_its_bounds_is_left_out_whole() {
         let capture = deposit_capture();
         let max = convex_ports::snapshot::MAX_SNAPSHOT_CURVES;
-        let assembled = |natives: usize| {
+        let assembled = |natives: usize, required_count: usize| {
+            let required: Vec<String> = (0..required_count)
+                .map(|index| format!("R{index}"))
+                .collect();
             let mut request: SnapshotAssembly = serde_json::from_value(serde_json::json!({
                 "as_of": "2026-10-02T15:30:00Z", "known_at": "2026-10-02T15:30:00Z",
                 "generation": 1, "configuration": {"id": "CONFIG", "version": 1},
-                "instruments": [], "quotes": [], "fixings": [], "required_curves": [],
+                "instruments": [], "quotes": [], "fixings": [], "required_curves": required,
                 "curves": [], "max_source_skew_ms": 0,
             }))
             .unwrap();
@@ -1614,11 +1617,15 @@ mod tests {
             tick.assemble(&mut request);
             request
         };
-        assert!(assembled(max - 1).calibration.is_some());
+        assert!(assembled(max - 1, 0).calibration.is_some());
         // With one native curve more, the capture's curve is one more than a snapshot holds.
-        let full = assembled(max);
+        let full = assembled(max, 0);
         assert_eq!(full.curve_recipes.len(), max);
         assert!(full.calibration.is_none());
+        // Required curves count as well: with `max` of them, the capture's curve is one more
+        // than a snapshot holds.
+        assert!(assembled(0, max - 1).calibration.is_some());
+        assert!(assembled(0, max).calibration.is_none());
     }
 
     #[tokio::test]
