@@ -579,21 +579,22 @@ impl CurveSignals {
         }
     }
 
-    /// A signal already queued, without waiting.
+    /// A signal already queued, without waiting. Commits come first: they are few, and one
+    /// can retire a group whose curves a quote would otherwise still price on.
     pub(super) fn queued(&mut self) -> Option<CurveSignal> {
-        if let Some(observations) = &mut self.observations {
-            match observations.try_recv() {
-                Ok(keys) => return Some(CurveSignal::Observations(keys)),
-                Err(TryRecvError::Lagged(_)) => return Some(CurveSignal::ObservationsLagged),
-                Err(TryRecvError::Closed) => self.observations = None,
-                Err(TryRecvError::Empty) => {}
-            }
-        }
         if let Some(commits) = &mut self.commits {
             match commits.try_recv() {
                 Ok(keys) => return Some(CurveSignal::Committed(keys)),
                 Err(TryRecvError::Lagged(_)) => return Some(CurveSignal::CommitsLagged),
                 Err(TryRecvError::Closed) => self.commits = None,
+                Err(TryRecvError::Empty) => {}
+            }
+        }
+        if let Some(observations) = &mut self.observations {
+            match observations.try_recv() {
+                Ok(keys) => return Some(CurveSignal::Observations(keys)),
+                Err(TryRecvError::Lagged(_)) => return Some(CurveSignal::ObservationsLagged),
+                Err(TryRecvError::Closed) => self.observations = None,
                 Err(TryRecvError::Empty) => {}
             }
         }
@@ -676,6 +677,24 @@ mod tests {
         group(rebuild, &[])
             .next_build(time("2026-12-07T10:00:00Z"), stale_at.map(time))
             .unwrap()
+    }
+
+    #[test]
+    fn a_queued_commit_is_taken_ahead_of_observations_queued_before_it() {
+        let (observed, observations) = tokio::sync::broadcast::channel(4);
+        let (committed, commits) = tokio::sync::broadcast::channel(4);
+        let mut signals = CurveSignals {
+            observations: Some(observations),
+            commits: Some(commits),
+        };
+        observed.send(Arc::from([])).unwrap();
+        committed.send(Arc::from([])).unwrap();
+        assert!(matches!(signals.queued(), Some(CurveSignal::Committed(_))));
+        assert!(matches!(
+            signals.queued(),
+            Some(CurveSignal::Observations(_))
+        ));
+        assert!(signals.queued().is_none());
     }
 
     #[test]

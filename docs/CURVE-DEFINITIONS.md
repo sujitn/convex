@@ -336,6 +336,11 @@ An override coming into or out of force is seen at that instant. Any other recor
 comes into or out of force without a commit, such as a group whose interval ends, is seen
 within a minute.
 
+A read that fails, of the set or of the observations, is tried again each second, and the
+curves built last keep pricing until one succeeds; the bounds above hold from that read.
+A failed read leaves a group's curves as they were, unlike a group that cannot be built,
+which loses them.
+
 An `on_demand` group is built only when the runtime starts, at midnight UTC and when what
 its set's groups are built from changes. There is no route that asks for a build.
 
