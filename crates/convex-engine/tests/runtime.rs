@@ -8,6 +8,7 @@ use convex_engine::*;
 use convex_ext_file::*;
 use convex_ports::{
     market_data::*,
+    market_data_set::MarketDataSetId,
     reference_master::{
         ExternalIdentifier, IdentifierResolution, MasterKey, MasterRecord, ReferenceLookup,
     },
@@ -733,6 +734,30 @@ fn live_engine(
         })
         .build()
         .unwrap()
+}
+#[tokio::test]
+async fn a_live_runtime_that_reads_a_set_and_pins_no_curve_needs_observations() {
+    let s = setup().await;
+    let build = |plan: RuntimePlan| {
+        PricingEngineBuilder::new()
+            .with_storage(s.storage.clone())
+            .with_market_data_set_id(MarketDataSetId::new("DESK").unwrap())
+            .with_runtime(RuntimeServices {
+                plan,
+                snapshots: s.snapshots.clone(),
+                fixings: Arc::new(JsonFixingRepository::empty()),
+                store: s.store.clone(),
+                publisher: archive(&s),
+                input: RuntimeInput::Live(Arc::new(SubscriptionSource::new())),
+            })
+            .build()
+    };
+    // A plan that pins its curves builds none from the set.
+    assert!(build(live_plan(&s)).is_ok());
+    let mut unpinned = live_plan(&s);
+    unpinned.assembly.curves.clear();
+    unpinned.assembly.curve_recipes.clear();
+    assert!(matches!(build(unpinned), Err(EngineError::ConfigError(_))));
 }
 #[tokio::test]
 async fn live_ticks_stay_in_memory_and_restart_continues_above_reserved_counters() {

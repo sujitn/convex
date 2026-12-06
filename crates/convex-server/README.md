@@ -217,8 +217,8 @@ These process settings require a restart. Versioned quantitative/integration/pol
 | bonds_file | CONVEX_BONDS_FILE | Rejected: file provider composition is not implemented |
 | admin_ui_dir | CONVEX_ADMIN_UI_DIR | Optional built admin app served at `/admin`; must hold `index.html` |
 | desk_ui_dir | CONVEX_DESK_UI_DIR | Optional built desk app served at `/desk`; must hold `index.html` |
-| desk_level_source | CONVEX_DESK_LEVEL_SOURCE | Optional, Live only: the plan's level source, written only through [`/api/v1/market/levels`](#desk-levels). Needs `override_set` |
-| override_set | CONVEX_OVERRIDE_SET | Optional, Live only: the market data set whose [overrides](../../docs/MARKET-OVERRIDES.md) the runtime prices, and which the desk's marks are saved in. It must exist at startup, with purpose `live` or `desk_close`. Each book close [freezes](../../docs/MARKET-DATA-SETS.md) a `desk_close` set |
+| desk_level_source | CONVEX_DESK_LEVEL_SOURCE | Optional, Live only: the plan's level source, written only through [`/api/v1/market/levels`](#desk-levels). Needs `market_data_set_id` |
+| market_data_set_id | CONVEX_MARKET_DATA_SET_ID | Optional, Live only: the market data set whose [overrides](../../docs/MARKET-OVERRIDES.md) the runtime prices, which the desk's marks are saved in, and whose curve groups the runtime [builds from observations](../../docs/CURVE-DEFINITIONS.md#live-curves) when its plan pins no curve. It must exist at startup, with purpose `live` or `desk_close`. Each book close [freezes](../../docs/MARKET-DATA-SETS.md) a `desk_close` set |
 | limits.clear_hold_seconds | CONVEX_LIMITS_CLEAR_HOLD_SECONDS | Integer 0–300; default 5. How long the [limit monitor](#the-monitor) waits before recording a change to a less severe status; 0 records every change at once |
 | limits.record_retention_days | CONVEX_LIMITS_RECORD_RETENTION_DAYS | Integer 8–3,650; unset by default, which keeps every limit and RFQ record. How long the [limit monitor](#retention) keeps them before pruning them |
 | books.close_time_utc | CONVEX_BOOKS_CLOSE_TIME_UTC | Optional UTC time of day, `HH:MM` or `HH:MM:SS`: the server takes a [close](#desk-closes-and-pl-since-the-close) of each watched book then, Monday to Friday. Unset takes none; refused in replay |
@@ -384,7 +384,10 @@ latest revision and now. Each response names the revisions it priced.
 A stored revision is market data. A compiled Live configuration names its curves
 and reads the current revision of each one whenever it builds a snapshot. A
 re-mark therefore reaches the stream at the next quote, with no compile,
-activation or restart, and request-time pricing reads the same revision. Each
+activation or restart, and request-time pricing reads the same revision. A curve
+defined by a group of the set the runtime's `market_data_set_id` names is instead
+[built from the observations posted](../../docs/CURVE-DEFINITIONS.md#live-curves);
+request-time pricing still reads its stored revision. Each
 runtime result lists the revisions it consumed in `provenance.input_versions`. See
 [RUNTIME.md](../convex-engine/RUNTIME.md).
 
@@ -901,7 +904,7 @@ every snapshot.
 
 With `desk_level_source` set, the desk marks the levels of the bonds the Live plan reads
 from that source, the configuration's `levels.source`. The two are separate settings,
-so they must name the same source. `override_set` names the market data set the marks are
+so they must name the same source. `market_data_set_id` names the market data set the marks are
 saved in.
 
 ```json
@@ -930,7 +933,7 @@ saved in.
 - **Reading back.** `GET /api/v1/market/levels` lists every bond the desk quotes, in
   instrument id order, with its `field` and its `mark` in force (`level` as sent,
   `marked_at` and `expires_at`), `null` without one.
-- **Startup** refuses `desk_level_source` without a Live runtime or an `override_set`, a
+- **Startup** refuses `desk_level_source` without a Live runtime or a `market_data_set_id`, a
   source the plan reads no level from, and one it reads anything else from, such as a price.
 - **Access.** A mark needs the `trader` role (`LevelWrite`) on market data, scoped to each
   bond and to the source the body names, as a feed's quote is. Reading the marks back lists every
@@ -1576,7 +1579,7 @@ The close also names:
 - the currency every value is in;
 - the runtime's settlement date;
 - `market_data_set`: the [frozen set](../../docs/MARKET-DATA-SETS.md) holding the levels those
-  results read, where `override_set` names a desk close set;
+  results read, where `market_data_set_id` names a desk close set;
 - the snapshots whose results it read. Live snapshots are not stored, so these only tell one
   result's inputs from another's;
 - `curve_versions`: each curve and version those results read, from their provenance;
@@ -1823,10 +1826,15 @@ BMS simulators `following` first once they follow their books, the feed `started
   Once a tick it moves rates and credit, two mean-reverting walks in basis points with
   credit correlated to rates, and posts each priced bond's mid (its opening price moved by
   its modified duration over the rates move and its credit beta times the credit move) as
-  a `live` image on the feed's source. It leaves the desk's marks alone, and publishes
+  a `live` image on the feed's source. Every tenth tick it posts a revision of each curve
+  the feed file names, moved in parallel by the rates move, and at the first tick and each
+  rates move it posts each observed curve node's moved value to
+  `POST /api/v1/market/observations`, from which a Live runtime
+  [builds its curves](../../docs/CURVE-DEFINITIONS.md#live-curves). It leaves the desk's marks alone, and publishes
   each SIFMA business day's fixing as its rate index says (the business days later and the
   hour, UTC, the feed file gives) through `POST /api/v1/analytics/fixings`. The feed file
-  names the instruments, their opening prices, durations and credit betas, and the index;
+  names the instruments, their opening prices, durations and credit betas, the curves and
+  their observed nodes, and the index;
   [the desk demo](../../deploy/desk/README.md) writes one. A refused post ends the run; a
   server too busy for one skips the tick, and a tick missed after a stall is not caught up.
 

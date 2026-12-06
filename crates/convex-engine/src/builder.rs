@@ -15,7 +15,8 @@ pub struct PricingEngineBuilder {
     runtime: Option<crate::runtime::RuntimeServices>,
     configurations: Option<Arc<crate::configuration::ConfigurationUseCases>>,
     demo: bool,
-    override_set: Option<convex_ports::market_data_set::MarketDataSetId>,
+    market_data_set_id: Option<convex_ports::market_data_set::MarketDataSetId>,
+    observations: Option<Arc<dyn convex_ports::market_data_rules::ObservationSource>>,
 }
 
 impl PricingEngineBuilder {
@@ -27,7 +28,8 @@ impl PricingEngineBuilder {
             runtime: None,
             configurations: None,
             demo: false,
-            override_set: None,
+            market_data_set_id: None,
+            observations: None,
         }
     }
 
@@ -43,12 +45,24 @@ impl PricingEngineBuilder {
         self
     }
 
-    /// Price the Live runtime's bonds from this market data set's overrides of their levels.
-    pub fn with_override_set(
+    /// The market data set the Live runtime reads: it prices its bonds from the set's
+    /// overrides of their levels, and builds the curves the set's groups define. A runtime
+    /// whose plan pins no curve needs an observation source to build them from.
+    pub fn with_market_data_set_id(
         mut self,
         set_id: convex_ports::market_data_set::MarketDataSetId,
     ) -> Self {
-        self.override_set = Some(set_id);
+        self.market_data_set_id = Some(set_id);
+        self
+    }
+
+    /// Build the Live runtime's curves from these observations, through the fallback chains
+    /// of the market data set it reads.
+    pub fn with_observation_source(
+        mut self,
+        observations: Arc<dyn convex_ports::market_data_rules::ObservationSource>,
+    ) -> Self {
+        self.observations = Some(observations);
         self
     }
 
@@ -87,7 +101,18 @@ impl PricingEngineBuilder {
             ));
         }
         if let Some(runtime) = &self.runtime {
-            runtime.plan.validate()?;
+            let plan = &runtime.plan;
+            plan.validate()?;
+            if self.market_data_set_id.is_some()
+                && self.observations.is_none()
+                && crate::curve_resolution::reads_stored_curves(plan.mode, &plan.assembly)
+            {
+                return Err(EngineError::ConfigError(
+                    "a Live runtime that reads a market data set and pins no curve needs an \
+                     observation source to build the set's curves from"
+                        .into(),
+                ));
+            }
         }
         if !(1..=64).contains(&config.max_concurrent_calcs) {
             return Err(EngineError::ConfigError(
@@ -101,7 +126,8 @@ impl PricingEngineBuilder {
         let mut engine = PricingEngine::new(config, storage);
         engine.configurations = self.configurations;
         engine.request = request;
-        engine.override_set = self.override_set;
+        engine.market_data_set_id = self.market_data_set_id;
+        engine.observations = self.observations;
         engine.runtime = crate::runtime::RuntimeController::new(
             self.runtime,
             self.demo,

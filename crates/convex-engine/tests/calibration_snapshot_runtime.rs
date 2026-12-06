@@ -40,16 +40,28 @@ async fn full_original_product_graph_is_used_by_actual_runtime_and_restart() {
         snapshot.content().calibration.as_ref().unwrap().inputs,
         replay::native::runtime_inputs()
     );
-    let lineage = &retained[0].result.provenance().input_versions;
-    for (kind, id, version) in [
-        ("calibration", "fictional-complete-graph", 11),
-        ("curve", "USD-FIXTURE", 7),
-        ("calendar", "actual-calendar", 17),
-    ] {
-        assert!(lineage
+    let names = |lineage: &[InputVersion], kind: &str, id: &str, version: u64| {
+        lineage
             .iter()
-            .any(|p| p.kind.as_str() == kind && p.id.as_str() == id && p.version.get() == version));
-    }
+            .any(|p| p.kind.as_str() == kind && p.id.as_str() == id && p.version.get() == version)
+    };
+    let lineage = &retained[0].result.provenance().input_versions;
+    assert!(names(
+        lineage,
+        "calibration",
+        "fictional-complete-graph",
+        11
+    ));
+    assert!(names(lineage, "curve", "USD-FIXTURE", 7));
+    // The result names the capture; the capture names what it was built from.
+    let capture = snapshot.content().calibration.as_ref().unwrap();
+    assert!(names(
+        &capture.input_versions,
+        "calendar",
+        "actual-calendar",
+        17
+    ));
+    assert!(!names(lineage, "calendar", "actual-calendar", 17));
     engine.shutdown().await.unwrap();
     let reopened = make_engine(
         &setup,

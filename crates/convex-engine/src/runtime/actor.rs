@@ -1,4 +1,5 @@
 //! Single writer for accepted events, exact dependency recovery, result/outbox state and input health.
+use super::live_curves::{CurveSignal, CurveSignals};
 use super::*;
 use crate::market_overrides::LevelOverrideReader;
 use convex_core::contracts::InstrumentId;
@@ -6,6 +7,9 @@ use convex_core::contracts::InstrumentId;
 const LIVE_RESERVATION: u64 = 1 << 20;
 /// Live quotes one tick admits: the capacity of the server's HTTP ingress queue.
 const LIVE_BATCH_EVENTS: usize = 1024;
+/// Curve signals taken in one turn: enough for any burst of notices, yet a stream of them
+/// never holds back a command or quote.
+const CURVE_SIGNALS_PER_TURN: usize = 256;
 /// Live market state lives only in this process; ticks and snapshots are not stored.
 /// Storage holds counter ceilings reserved ahead of use, so a restarted process
 /// continues above every revision and generation it may already have published.
@@ -68,6 +72,11 @@ pub(super) struct Actor {
     stored_curves: Option<Arc<dyn convex_ports::storage::CurveStore>>,
     /// The bond levels a market data set overrides; the input loop follows them.
     overrides: Option<LevelOverrideReader>,
+    /// The curves built from the observations of the market data set the runtime reads, in
+    /// place of the stored curves its groups define.
+    live_curves: Option<super::live_curves::LiveCurves>,
+    /// What the Live curves follow; the input loop holds it.
+    curve_signals: CurveSignals,
 }
 impl Actor {
     pub(super) async fn restore(
@@ -232,7 +241,28 @@ impl Actor {
             services.fixings.clone(),
             services.snapshots.clone(),
         );
-        let overrides = engine.override_set.clone().map(|set_id| {
+        // A Live runtime that reads stored curves builds those its set's groups define.
+        let live_curves = match (
+            &stored_curves,
+            &engine.market_data_set_id,
+            &engine.observations,
+        ) {
+            (Some(store), Some(set_id), Some(observations)) => {
+                Some(super::live_curves::LiveCurves::new(
+                    engine.storage.bonds.clone(),
+                    store.clone(),
+                    set_id.clone(),
+                    services.plan.settlement_date.date(),
+                    observations.clone(),
+                ))
+            }
+            _ => None,
+        };
+        let curve_signals = live_curves
+            .as_ref()
+            .map(|curves| curves.signals(engine.subscribe_reference_commits()))
+            .unwrap_or_default();
+        let overrides = engine.market_data_set_id.clone().map(|set_id| {
             LevelOverrideReader::new(
                 engine.storage.bonds.clone(),
                 set_id,
@@ -289,6 +319,8 @@ impl Actor {
             summary: None,
             stored_curves,
             overrides,
+            live_curves,
+            curve_signals,
         };
         // Reopen replay from the beginning, verify its accepted prefix, and only then continue.
         if let RuntimeInput::Replay(source) = &mut actor.services.input {
@@ -425,7 +457,12 @@ impl Actor {
     async fn resolve_snapshot(&mut self) -> Result<Arc<MarketSnapshot>, RuntimeError> {
         if self.live_state.is_none() {
             let mut request = self.request()?;
-            read_curves(self.stored_curves.as_ref(), &mut request).await?;
+            read_curves(
+                self.stored_curves.as_ref(),
+                self.live_curves.as_ref(),
+                &mut request,
+            )
+            .await?;
             let snapshot =
                 bounded(self.assembler.assemble(&request, &self.checkpoint.events)).await?;
             return Ok(Arc::new(snapshot));
@@ -441,7 +478,12 @@ impl Actor {
         else {
             return Err(RuntimeError::State("live request unavailable"));
         };
-        read_curves(self.stored_curves.as_ref(), request).await?;
+        read_curves(
+            self.stored_curves.as_ref(),
+            self.live_curves.as_ref(),
+            request,
+        )
+        .await?;
         let kept = pinned
             .take()
             .and_then(|mut inputs| inputs.serves_epoch(request, *epoch).then_some(inputs));
@@ -792,29 +834,21 @@ impl Actor {
         if self.services.plan.mode != RuntimeMode::Live {
             return;
         }
-        let at = |time: UtcTimestamp| {
-            let delta = time
-                .datetime()
-                .signed_duration_since(chrono::Utc::now())
-                .to_std()
-                .unwrap_or(Duration::ZERO);
-            tokio::time::Instant::now() + delta
-        };
         let data = self
             .result_view()
             .expiry
-            .map(|expiry| at(expiry) + Duration::from_nanos(1));
+            .map(|expiry| instant_at(expiry) + Duration::from_nanos(1));
         let overrides = snapshot
             .content()
             .configuration_capture
             .as_ref()
             .and_then(|capture| capture.applied_overrides.iter().map(|o| o.expires_at).min())
-            .map(at);
+            .map(instant_at);
         let levels = self
             .live_state
             .as_ref()
             .and_then(|live| live.quotes.next_override_expiry())
-            .map(at);
+            .map(instant_at);
         self.data_deadline = data.into_iter().chain(overrides).chain(levels).min();
     }
     /// Put the overrides in force for `bonds` in place of their quotes, and value them.
@@ -836,6 +870,41 @@ impl Actor {
         let at = recorded.fold(now, |at, level| at.max(level.recorded_at));
         live.quotes.set_overrides(read);
         self.revalue(at).await
+    }
+    /// Take `first` and the curve signals already queued, at most [`CURVE_SIGNALS_PER_TURN`] of
+    /// them, into account: a burst of notices asks for one build.
+    fn note_curve_signals(
+        &mut self,
+        first: Option<CurveSignal>,
+        signals: &mut CurveSignals,
+    ) -> Result<(), RuntimeError> {
+        let Some(curves) = self.live_curves.as_mut() else {
+            return Ok(());
+        };
+        let now = wall_clock()?;
+        let queued = std::iter::from_fn(|| signals.queued()).take(CURVE_SIGNALS_PER_TURN);
+        for signal in first.into_iter().chain(queued) {
+            curves.note(signal, now);
+        }
+        Ok(())
+    }
+    /// Take the curve signals already queued into account and run the build they make due, so
+    /// a command or quote values on current curves. Each input does this first, and the
+    /// signals are bounded, so neither notices nor inputs hold the other back.
+    async fn catch_up_curves(&mut self, signals: &mut CurveSignals) -> Result<(), RuntimeError> {
+        self.note_curve_signals(None, signals)?;
+        self.build_curves().await
+    }
+    /// Build the Live curves due now, and value again where the curves a tick reads changed:
+    /// at the instant their values were read, or now where only the selection changed.
+    async fn build_curves(&mut self) -> Result<(), RuntimeError> {
+        let Some(curves) = self.live_curves.as_mut() else {
+            return Ok(());
+        };
+        match curves.build_due(wall_clock()?).await? {
+            Some(revalue_at) => self.revalue(revalue_at).await,
+            None => Ok(()),
+        }
     }
     async fn expire_data(&mut self) -> Result<(), RuntimeError> {
         self.revalue(wall_clock()?).await
@@ -1057,10 +1126,15 @@ impl Actor {
     ) -> Result<(), RuntimeError> {
         let mut source_finished = false;
         let mut overrides = self.overrides.take();
+        let mut curve_signals = std::mem::take(&mut self.curve_signals);
         loop {
             let deadline = self
                 .data_deadline
                 .unwrap_or_else(|| tokio::time::Instant::now() + Duration::from_secs(86400));
+            let curves_due = match &self.live_curves {
+                Some(curves) => Some(curves.next_due(wall_clock()?)),
+                None => None,
+            };
             tokio::select! {
                 biased;
                 changed = stop.changed() => {
@@ -1071,14 +1145,23 @@ impl Actor {
                         return Ok(());
                     }
                 }
-                command = rx.recv() => match command { Some(command) => self.process_command(command).await?, None => { self.flush_outbox().await?; return Ok(()); } },
+                // A due build runs before the next command or quote values on the old curves.
+                _ = or_never(curves_due.map(until_wall_clock)) => { self.build_curves().await?; }
+                command = rx.recv() => match command {
+                    Some(command) => {
+                        self.catch_up_curves(&mut curve_signals).await?;
+                        self.process_command(command).await?;
+                    }
+                    None => { self.flush_outbox().await?; return Ok(()); }
+                },
                 _ = tokio::time::sleep_until(deadline), if self.data_deadline.is_some() => { self.expire_data().await?; }
-                bonds = changed_overrides(&mut overrides) => {
+                bonds = or_never(overrides.as_mut().map(LevelOverrideReader::changed)) => {
                     if let Some(overrides) = &overrides { self.apply_overrides(overrides, bonds).await?; }
                 }
                 event = self.next_event(), if !source_finished => {
                     match event {
                         Ok(event) => {
+                            self.catch_up_curves(&mut curve_signals).await?;
                             let (as_of, known_at) = self.cutoffs(&event)?;
                             self.accept(event, as_of, known_at).await?;
                             self.conflate().await?;
@@ -1091,6 +1174,7 @@ impl Actor {
                         }
                     }
                 }
+                signal = curve_signals.next() => { self.note_curve_signals(Some(signal), &mut curve_signals)?; }
             }
         }
     }
@@ -1269,30 +1353,53 @@ impl Actor {
         })
     }
 }
-fn wall_clock() -> Result<UtcTimestamp, RuntimeError> {
-    UtcTimestamp::from_datetime(chrono::Utc::now()).map_err(|_| RuntimeError::Source)
+/// The monotonic instant at which the wall clock reads `time`; now, for a time passed.
+fn instant_at(time: UtcTimestamp) -> tokio::time::Instant {
+    let delta = time
+        .datetime()
+        .signed_duration_since(chrono::Utc::now())
+        .to_std()
+        .unwrap_or(Duration::ZERO);
+    tokio::time::Instant::now() + delta
 }
-/// The bonds whose overrides changed next; never, when none are followed.
-async fn changed_overrides(overrides: &mut Option<LevelOverrideReader>) -> Vec<InstrumentId> {
-    match overrides {
-        Some(overrides) => overrides.changed().await,
+/// Wait until the wall clock reads `time`: not at all, for a time passed.
+async fn until_wall_clock(time: UtcTimestamp) {
+    let at = instant_at(time);
+    if at > tokio::time::Instant::now() {
+        tokio::time::sleep_until(at).await;
+    }
+}
+/// The output of `future`; never, where there is none.
+async fn or_never<F: std::future::Future>(future: Option<F>) -> F::Output {
+    match future {
+        Some(future) => future.await,
         None => std::future::pending().await,
     }
 }
-/// Read the curves of a plan that pins none from `store` at `request`'s cutoff.
+fn wall_clock() -> Result<UtcTimestamp, RuntimeError> {
+    UtcTimestamp::from_datetime(chrono::Utc::now()).map_err(|_| RuntimeError::Source)
+}
+/// Read the curves of a plan that pins none at `request`'s cutoff: those the Live curves
+/// build, and the others from `store`.
 async fn read_curves(
     store: Option<&Arc<dyn convex_ports::storage::CurveStore>>,
+    live: Option<&super::live_curves::LiveCurves>,
     request: &mut SnapshotAssembly,
 ) -> Result<(), RuntimeError> {
-    if let Some(store) = store {
-        // A re-marked curve reaches the stream at the next tick or data deadline.
-        request.curve_recipes = bounded(crate::curve_resolution::live_curve_records(
-            store.as_ref(),
-            &request.required_curves,
-            request.known_at,
-        ))
-        .await?;
-    }
+    let (required, known_at) = (&request.required_curves, request.known_at);
+    // A re-marked curve reaches the stream at the next tick or data deadline.
+    request.curve_recipes = match (live, store) {
+        (Some(live), _) => bounded(live.read(required, known_at)).await?,
+        (None, Some(store)) => {
+            bounded(crate::curve_resolution::live_curve_records(
+                store.as_ref(),
+                required,
+                known_at,
+            ))
+            .await?
+        }
+        (None, None) => return Ok(()),
+    };
     Ok(())
 }
 /// Stored Live image: counters a block ahead of use, without market state or results.

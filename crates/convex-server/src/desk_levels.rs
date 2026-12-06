@@ -1,7 +1,7 @@
 //! The desk's levels: `POST /api/v1/market/levels` marks the level of a bond quoted by a
 //! yield or a spread, and `GET /api/v1/market/levels` reads every mark back.
 //!
-//! A mark is an override of its bond's level in the server's override set, from its commit
+//! A mark is an override of its bond's level in the server's market data set, from its commit
 //! until the set's next cutoff, so it survives a restart. The Live plan reads those bonds'
 //! levels from the desk's source, which the quote ingress refuses a feed's event on.
 #![forbid(unsafe_code)]
@@ -39,8 +39,9 @@ use crate::handlers::AppState;
 use crate::limits::current;
 use crate::market::{ingress_error, rejected, QuoteIngress, RowError, MAX_BATCH};
 use crate::market_data_sets::market_data_set;
-use crate::market_overrides::{in_force, new_override};
+use crate::market_overrides::new_override;
 use crate::reference::{now, reference_error};
+use convex_engine::market_data_sets::override_records_in_force;
 
 /// Why a plan cannot take the desk's levels.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -356,7 +357,7 @@ pub(crate) async fn get_levels(
     let repo: &dyn ReferenceRepository = state.engine.reference_repository().as_ref();
     let held = match now() {
         Ok(at) => {
-            in_force(
+            override_records_in_force(
                 repo,
                 &MarketOverrideKey::bond_level_prefix(&desk.set_id),
                 at,

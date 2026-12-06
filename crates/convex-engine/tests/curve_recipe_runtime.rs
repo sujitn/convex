@@ -44,11 +44,18 @@ async fn actual_runtime_capture_value_and_restart_retain_complete_recipe_lineage
     assert!(lineage.iter().any(|v| v.kind.as_str() == "curve"
         && v.id.as_str() == "USD-FIXTURE"
         && v.version.get() == 7));
-    assert!(lineage
-        .iter()
-        .any(|v| v.kind.as_str() == "fixture-definition"
-            && v.id.as_str() == "original-terms"
-            && v.version.get() == 17));
+    // The result names the curve; the curve's record names what it was built from.
+    let built_from = |lineage: &[InputVersion]| {
+        lineage.iter().any(|v| {
+            v.kind.as_str() == "fixture-definition"
+                && v.id.as_str() == "original-terms"
+                && v.version.get() == 17
+        })
+    };
+    assert!(built_from(
+        &snapshot.content().curve_recipes[0].input_versions
+    ));
+    assert!(!built_from(lineage));
     let context = setup
         .plan
         .context(&snapshot, &InstrumentId::new("BOND-001").unwrap())

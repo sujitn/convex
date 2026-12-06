@@ -8,7 +8,6 @@
 // Internal early-return errors are the finished HTTP response itself.
 #![allow(clippy::result_large_err)]
 
-use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use axum::extract::rejection::{JsonRejection, QueryRejection};
@@ -20,16 +19,13 @@ use convex_core::contracts::{
     BusinessDate, ReferenceDataId, RequestId, SourceId, UtcTimestamp, Version,
 };
 use convex_engine::market_data_sets::{
-    control_image, levels_read, GroupInForce, SetCurves, SetCurvesError,
+    control_image, levels_read, overrides_in_force, ChainSelection, SetCurves, SetCurvesError,
 };
 use convex_engine::ports::approval::{ApprovalRule, ApprovalScope};
-use convex_engine::ports::market_data_keys::MarketDataKey;
-use convex_engine::ports::market_data_rules::{FallbackPolicy, RulesInForce};
 use convex_engine::ports::market_data_set::{
     DatedMarketDataSet, DatedSetKey, DatedSetPin, MarketDataSetDefinition, MarketDataSetId,
-    MarketDataSetImage, OverrideVersion, SetPurpose,
+    MarketDataSetImage, SetPurpose,
 };
-use convex_engine::ports::market_override::MarketOverrideKey;
 use convex_engine::ports::reference_master::*;
 use convex_engine::ports::reference_repository::{ReferenceError, ReferenceRepository};
 use convex_engine::ports::runtime::PublishedValuation;
@@ -45,8 +41,6 @@ use crate::handlers::AppState;
 use crate::limits::{
     commit, commit_time, conflict, current, different_payload, read_master, retained,
 };
-use crate::market_overrides::in_force;
-use crate::observations::rules_in_force;
 use crate::reference::{expected_version, key, now, reference_error, with_reference_version};
 
 fn store_error(error: TraitError) -> Response {
@@ -74,29 +68,6 @@ pub(crate) async fn market_data_set(
     }
 }
 
-/// The set's overrides in force at `at`, ordered by target.
-async fn overrides_in_force(
-    repo: &dyn ReferenceRepository,
-    set_id: &MarketDataSetId,
-    at: UtcTimestamp,
-) -> Result<Vec<OverrideVersion>, Response> {
-    let prefix = MarketOverrideKey::set_prefix(set_id);
-    let mut overrides: Vec<OverrideVersion> = in_force(repo, &prefix, at)
-        .await
-        .map_err(reference_error)?
-        .into_iter()
-        .filter_map(|record| match record.definition {
-            MasterDefinition::MarketOverride(definition) => Some(OverrideVersion {
-                version: record.version,
-                definition: *definition,
-            }),
-            _ => None,
-        })
-        .collect();
-    overrides.sort_by(|a, b| a.definition.target.cmp(&b.definition.target));
-    Ok(overrides)
-}
-
 /// The values a set is frozen with.
 struct SetValues {
     image: MarketDataSetImage,
@@ -110,59 +81,6 @@ struct SetValues {
 /// Most times a freeze reads its chains before it is refused.
 const MAX_CHAIN_READS: usize = 3;
 
-/// What a desk close reads its observations through at one instant.
-#[derive(PartialEq)]
-struct ChainSelection<'a> {
-    /// Each selected key's fallback chain.
-    chains: BTreeMap<MarketDataKey, &'a FallbackPolicy>,
-    /// The keys two curve groups select through different chains.
-    conflicting: BTreeSet<MarketDataKey>,
-    /// The selected curve groups not in force.
-    groups_not_in_force: BTreeSet<ReferenceDataId>,
-    /// The rules each value is aged by.
-    rules: RulesInForce,
-}
-
-impl<'a> ChainSelection<'a> {
-    /// What `set` selects at `at`.
-    async fn read(
-        repo: &dyn ReferenceRepository,
-        set: &'a MarketDataSetDefinition,
-        at: UtcTimestamp,
-    ) -> Result<Self, Response> {
-        let lookup = ReferenceLookup {
-            as_of: at,
-            known_at: at,
-        };
-        let mut chains = BTreeMap::new();
-        let mut conflicting = BTreeSet::new();
-        let mut groups_not_in_force = BTreeSet::new();
-        for selector in &set.observations {
-            let group = GroupInForce::read(repo, &selector.curve_group_id, lookup)
-                .await
-                .map_err(reference_error)?;
-            let Some(group) = group else {
-                groups_not_in_force.insert(selector.curve_group_id.clone());
-                continue;
-            };
-            for key in group.observed_keys() {
-                let other = chains.insert(key.clone(), &selector.fallback);
-                if other.is_some_and(|other| *other != selector.fallback) {
-                    conflicting.insert(key.clone());
-                }
-            }
-        }
-        chains.retain(|key, _| !conflicting.contains(key));
-        let rules = rules_in_force(repo, at).await.map_err(reference_error)?;
-        Ok(Self {
-            chains,
-            conflicting,
-            groups_not_in_force,
-            rules,
-        })
-    }
-}
-
 /// The desk close `set`'s values now: each bond's level as `results` read it, the
 /// observations it selects and its overrides in force.
 async fn live_values(
@@ -171,7 +89,10 @@ async fn live_values(
     results: &[Arc<PublishedValuation>],
 ) -> Result<SetValues, Response> {
     let repo: &dyn ReferenceRepository = state.engine.reference_repository().as_ref();
-    let mut selection = ChainSelection::read(repo, set, now().map_err(reference_error)?).await?;
+    let at = now().map_err(reference_error)?;
+    let mut selection = ChainSelection::read(repo, set, at)
+        .await
+        .map_err(reference_error)?;
     let mut stable = None;
     for _ in 0..MAX_CHAIN_READS {
         // The set is frozen at the instant its chains are read: each value is aged at it,
@@ -181,7 +102,9 @@ async fn live_values(
             .read_chains(&selection.chains, &selection.rules)
             .map_err(crate::market::ingress_error)?;
         // Its groups and rules are those in force at that instant too.
-        let at_read = ChainSelection::read(repo, set, read.read_at).await?;
+        let at_read = ChainSelection::read(repo, set, read.read_at)
+            .await
+            .map_err(reference_error)?;
         if at_read == selection {
             stable = Some(read);
             break;
@@ -200,7 +123,9 @@ async fn live_values(
         observations: read.observations,
         missing,
         groups_not_in_force: selection.groups_not_in_force,
-        overrides: overrides_in_force(repo, &set.set_id, as_of).await?,
+        overrides: overrides_in_force(repo, &set.set_id, as_of)
+            .await
+            .map_err(reference_error)?,
     };
     Ok(SetValues {
         image,
@@ -220,7 +145,9 @@ async fn copied_values(
     let (record, image) = frozen_set(state, &copied.master_key(), Some(copied.version)).await?;
     let as_of = set_of(&record)?.as_of();
     let frozen_at = commit_time([as_of]).map_err(reference_error)?;
-    let overrides = overrides_in_force(repo, &set.set_id, frozen_at).await?;
+    let overrides = overrides_in_force(repo, &set.set_id, frozen_at)
+        .await
+        .map_err(reference_error)?;
     Ok(SetValues {
         image: control_image(image, overrides),
         as_of,
@@ -303,7 +230,7 @@ pub(crate) async fn freeze_desk_close(
     frozen_by: Option<String>,
 ) -> Result<Option<MasterRecord>, Response> {
     let repo: &dyn ReferenceRepository = state.engine.reference_repository().as_ref();
-    let Some(set_id) = state.engine.override_set() else {
+    let Some(set_id) = state.engine.market_data_set_id() else {
         return Ok(None);
     };
     let set = market_data_set(repo, set_id).await?;

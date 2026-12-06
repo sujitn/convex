@@ -335,7 +335,7 @@ async fn dependency_record(
 
 /// Dependencies named by the native recipe, with their native key version
 /// labels; `None` when a dependency names no version.
-fn dependencies(record: &SnapshotCurveRecipe) -> Vec<(CurveId, Option<String>)> {
+pub(crate) fn dependencies(record: &SnapshotCurveRecipe) -> Vec<(CurveId, Option<String>)> {
     let Some(items) = record.recipe.get("dependencies").and_then(|v| v.as_array()) else {
         return Vec::new();
     };

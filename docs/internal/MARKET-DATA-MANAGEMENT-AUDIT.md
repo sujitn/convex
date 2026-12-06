@@ -658,7 +658,7 @@ Accepted, and refused at build with a typed `Unsupported` until the masters exis
 - A quote names the override it was priced from (`market_override`). It gains no `source` or
   `quality`, so stored records still decode.
 - A set's cutoff is a time of day in UTC, and the server setting that names the set is
-  `override_set`.
+  `market_data_set_id`.
 - Closes pin no override versions yet, so retention checks no close. It keeps superseded desk
   marks for 1 day and their receipts for 10 minutes, and other superseded overrides for 7 days
   and their receipts for 1 day. Phase 4 pins sets and revisits this.
@@ -694,9 +694,10 @@ Accepted, and refused at build with a typed `Unsupported` until the masters exis
 - Images are never pruned, orphans included.
 - The MCP tools (§5.3) are still not built.
 
-**What Phase 5 built so far, where it differs from the proposal.** Phase 5 is two PRs (decided
-5 December 2026). The first holds rules and fallback; the second holds rebuild triggers, the
-Live build and the feed simulator's observations.
+**What Phase 5 built so far, where it differs from the proposal.** Phase 5 is three PRs (decided
+5 December 2026). The first holds rules and fallback. The second holds rebuild triggers, the
+native Live build, results naming their curves, and the feed simulator's observations. The
+third holds Live calibration.
 
 - A rule's key is its selector, not an id, so two rules for one selector cannot conflict, as an
   override's key is its target. A selector names an observable, a source, both or neither,
@@ -712,18 +713,43 @@ Live build and the feed simulator's observations.
 - A set's selector names a `FallbackPolicy` in place of its one source. A stale source falls
   through to the next, and `FallbackExhaustion` says whether an observable with no fresh value
   is missing or takes the first stale one.
-- `CalibrationFailurePolicy` belongs with the rebuild triggers, in the second PR.
+- `CalibrationFailurePolicy` is not built. A group whose build fails has no curves until it
+  builds again, so only the bonds priced on them fail. Keeping the last good build would price
+  on values the rules have since refused.
+- A Live runtime builds the groups of the set `market_data_set_id` names, which a desk close
+  freezes. There is no second setting. It reads the observation board through a port, so
+  the engine does not depend on the server.
+- Rebuild triggers are `UpdateFrequency`, now tagged by `kind`, refusing unknown fields, with
+  intervals in milliseconds, a time of day in seconds and a parsed cron schedule. A group's
+  `rebuild` defaults to `immediate`. Every group also builds at each midnight UTC, when what it
+  is built from changes, and, for `immediate` and `throttled`, when a value it read goes stale.
+  `on_demand` has no route: it builds only at start, at midnight and on such a change.
+- A build's version is the millisecond of its read, or one past the last. A result names each
+  curve by its version alone; the curve's record names what it was built from.
+- A built curve starts on the date of its read, or on the runtime's settlement date where that
+  is earlier. A Live runtime prices for one settlement date, so a curve starting after it
+  would fail every curve measure past midnight.
+- Built curves are held in memory (finding 6). Request-time pricing and curve queries read the
+  stored recipes, so the desk demo's feed still posts them, moved with the same values it
+  observes.
+- A projection curve built Live cannot value a floating rate note while a fixing observed
+  before the curve starts is unpublished: over a weekend, or before the day's publication.
+  The library forecasts that fixing from the curve and refuses a date before its start. The
+  desk demo therefore builds only its discount curve; its SOFR curve stays stored. Live
+  calibration meets this directly with a calibrated SOFR curve. The next PR carries the last
+  published fixing forward for such a date, flagging the result as estimated; it first checks
+  where the library looks fixings up and whether the engine can supply the carried value.
 
-**What this means for Live pricing on calibrated curves.** Today Live prices only from
-stored native recipes.
+**What this means for Live pricing on calibrated curves.** Live builds native curves from its
+set's observations; a calibrated group fails with that reason.
 
 - Phase 2 builds calibrated instances for frozen sets and captured snapshots only.
-- Phase 5 adds Live calibration from the Live set into the Live snapshot's calibration
-  section. It is held in memory and not written to `CurveStore` (finding 6), and is
-  rebuilt on the group's trigger.
+- Phase 5's third PR adds Live calibration from the Live set into the Live snapshot's
+  calibration section. It is held in memory and not written to `CurveStore` (finding 6), and
+  is rebuilt on the group's trigger.
 
-A desk that prices Live from an OIS-calibrated curve needs Phase 5. Until then, the
-showcase and desk demo keep their direct-node curves.
+A desk that prices Live from an OIS-calibrated curve needs that PR. Until then, the showcase
+and desk demo keep their direct-node curves.
 
 **Golden test (Phase 2).** The fixtures are every stored-recipe fixture: the six
 showcase curves (taken from `tools/core_snapshot_workflow.py`), the recipes in

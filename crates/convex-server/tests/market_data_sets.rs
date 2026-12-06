@@ -6,7 +6,9 @@ mod live_server;
 #[path = "../../convex-engine/tests/support/runtime_setup.rs"]
 mod support;
 
-use live_server::{images, level_live_setup_from, LevelKeys, Running, OVERRIDE_SET};
+use live_server::{
+    images, level_live_setup_from, master_change as change, LevelKeys, Running, OVERRIDE_SET,
+};
 use reqwest::{Method, StatusCode};
 use serde_json::{json, Value};
 use std::time::Duration;
@@ -19,20 +21,6 @@ const SIGN_OFF: &str = "/api/v1/market/sets/sign-off";
 const TWO_YEAR: &str = "curve_value:D.GOV/zero_rate:t2";
 const FIVE_YEAR: &str = "curve_value:D.GOV/zero_rate:t5";
 const TEN_YEAR: &str = "curve_value:D.GOV/zero_rate:t10";
-
-fn effective() -> Value {
-    json!({"from": "2025-01-01T00:00:00Z", "until": null})
-}
-
-fn provenance() -> Value {
-    json!({"source": "fixture", "evidence_reference": "market-data-sets"})
-}
-
-fn change(expected: Option<u64>, kind: &str, mut definition: Value) -> Value {
-    definition["effective"] = effective();
-    definition["provenance"] = provenance();
-    json!({"expected_version": expected, "definition": {"kind": kind, "definition": definition}})
-}
 
 /// A fallback chain of `sources`, which leaves a key missing when each is stale or empty.
 fn chain(sources: &[&str]) -> Value {
@@ -164,48 +152,19 @@ async fn desk_closing_at(time: Option<String>) -> Desk {
         server,
         keys,
     };
-    desk.observe(
-        "rates-feed",
-        1_000,
-        &[(TWO_YEAR, "0.039"), (FIVE_YEAR, "0.041")],
-    )
-    .await;
+    desk.server
+        .observe(
+            "rates-feed",
+            1,
+            1_000,
+            &[(TWO_YEAR, "0.039"), (FIVE_YEAR, "0.041")],
+        )
+        .await;
     desk.mark("125").await;
     desk
 }
 
 impl Desk {
-    /// Post `source`'s image of each key at its rate, observed `age_ms` ago.
-    async fn observe(&self, source: &str, age_ms: i64, rates: &[(&str, &str)]) {
-        let events: Vec<Value> = rates
-            .iter()
-            .map(|(key, rate)| {
-                json!({
-                    "schema_version": 2,
-                    "key": {"market_data_key": key, "source": source},
-                    "binding_version": 1, "session": format!("{source}/A"), "sequence": 1,
-                    "source_time_ms": chrono::Utc::now().timestamp_millis() - age_ms,
-                    "receive_time_ms": 0, "quality": "live", "entitled": true,
-                    "entitlement_tags": [], "evidence_reference": null,
-                    "event": {"kind": "image", "fields": [{"field": "mid", "update":
-                        {"action": "set", "value": {"value": rate, "unit": "decimal_rate"}}}]},
-                })
-            })
-            .collect();
-        let path = "/api/v1/market/observations";
-        let body = json!({ "events": events });
-        let (status, body) = self.server.send(Method::POST, path, Some(&body)).await;
-        assert_eq!(status, StatusCode::ACCEPTED, "{body}");
-    }
-
-    /// Commit `changes` in one reference transaction.
-    async fn commit(&self, key: &str, changes: Vec<Value>) {
-        let transaction = json!({"idempotency_key": key, "changes": [], "master_changes": changes});
-        let path = "/api/v1/reference/transactions";
-        let (status, body) = self.post(path, key, None, Some(&transaction)).await;
-        assert_eq!(status, StatusCode::OK, "{body}");
-    }
-
     /// Mark `BOND` at `level` and wait for its Live result to read it.
     async fn mark(&self, level: &str) {
         let body = json!({"source": DESK, "levels": [
@@ -214,25 +173,14 @@ impl Desk {
         let path = "/api/v1/market/levels";
         let (status, body) = self.server.send(Method::POST, path, Some(&body)).await;
         assert_eq!(status, StatusCode::ACCEPTED, "{body}");
-        tokio::time::timeout(Duration::from_secs(10), async {
-            loop {
-                let (_, page) = self
-                    .server
-                    .send(Method::GET, "/api/v1/runtime/results", None)
-                    .await;
-                let is_read = page["results"].as_array().unwrap().iter().any(|record| {
-                    record["result"]["provenance"]["subject"]["instrument_id"] == BOND
-                        && record["quote_input"]["observation"]["value"]["value"] == level
-                        && record["result"]["results"]["clean_price_mid"]["value"].is_object()
-                });
-                if is_read {
-                    return;
-                }
-                tokio::time::sleep(Duration::from_millis(50)).await;
-            }
-        })
-        .await
-        .unwrap();
+        self.server
+            .wait_for_result(|record| {
+                let is_read = record["result"]["provenance"]["subject"]["instrument_id"] == BOND
+                    && record["quote_input"]["observation"]["value"]["value"] == level
+                    && record["result"]["results"]["clean_price_mid"]["value"].is_object();
+                is_read.then_some(())
+            })
+            .await;
     }
 
     async fn post(
@@ -494,7 +442,7 @@ async fn a_curve_group_builds_the_same_from_one_frozen_version() {
         .unwrap();
     changed["expected_version"] = json!(1);
     changed["definition"]["definition"]["nodes"][1]["declared_spread"] = json!("0.01");
-    desk.commit("redefined", vec![changed.clone()]).await;
+    desk.server.commit("redefined", vec![changed.clone()]).await;
     assert_eq!(desk.curves(&pin(&close)).await, (status, built.clone()));
     desk.mark("130").await;
     let later = desk.freeze("later", json!({"set_id": OVERRIDE_SET})).await;
@@ -509,7 +457,8 @@ async fn a_curve_group_builds_the_same_from_one_frozen_version() {
 #[tokio::test]
 async fn a_stale_source_falls_back_to_the_next_in_its_chain() {
     let desk = desk().await;
-    desk.observe("backup-feed", 10, &[(TWO_YEAR, "0.040")])
+    desk.server
+        .observe("backup-feed", 1, 10, &[(TWO_YEAR, "0.040")])
         .await;
     let rule = change(
         None,
@@ -518,7 +467,8 @@ async fn a_stale_source_falls_back_to_the_next_in_its_chain() {
     );
     let sources = ["rates-feed", "backup-feed"];
     let chained = json!([{"curve_group_id": "USD-GOV", "fallback": chain(&sources)}]);
-    desk.commit("fallback", vec![rule, desk_set(2, chained)])
+    desk.server
+        .commit("fallback", vec![rule, desk_set(2, chained)])
         .await;
     let close = desk.freeze("close", json!({"set_id": OVERRIDE_SET})).await;
     let set = desk.set(&pin(&close)).await;
@@ -532,7 +482,8 @@ async fn a_stale_source_falls_back_to_the_next_in_its_chain() {
 
     let taking_stale = json!([{"curve_group_id": "USD-GOV", "fallback":
         {"sources": sources, "when_exhausted": "take_stale"}}]);
-    desk.commit("take-stale", vec![desk_set(3, taking_stale)])
+    desk.server
+        .commit("take-stale", vec![desk_set(3, taking_stale)])
         .await;
     let later = desk.freeze("later", json!({"set_id": OVERRIDE_SET})).await;
     let set = desk.set(&pin(&later)).await;
@@ -556,7 +507,8 @@ async fn a_key_selected_through_two_chains_is_missing() {
         ]),
     );
     let group = json!({"group_id": "USD-ALT", "curves": ["D.GOV"]});
-    desk.commit("two-chains", vec![change(None, "curve_group", group), set])
+    desk.server
+        .commit("two-chains", vec![change(None, "curve_group", group), set])
         .await;
     let close = desk.freeze("close", json!({"set_id": OVERRIDE_SET})).await;
     let set = desk.set(&pin(&close)).await;

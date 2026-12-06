@@ -97,7 +97,7 @@ pub struct AppState {
     /// their proposals. A close takes it while holding `limit_writes`, never the reverse.
     pub(crate) approval_writes: tokio::sync::Mutex<crate::approvals::ApprovalWrites>,
     /// Each source's last rates-family observation, kept in memory.
-    pub(crate) observations: crate::observations::ObservationBoard,
+    pub(crate) observations: Arc<crate::observations::ObservationBoard>,
 }
 
 type PortfolioHandlerError = (StatusCode, Json<serde_json::Value>);

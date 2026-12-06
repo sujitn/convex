@@ -171,7 +171,7 @@ websocket_enabled = true
 storage_path = "{database.as_posix()}"
 desk_ui_dir = "{(ROOT / 'desk' / 'dist').as_posix()}"
 desk_level_source = "{seed.LEVEL_SOURCE}"
-override_set = "{seed.OVERRIDE_SET}"
+market_data_set_id = "{seed.OVERRIDE_SET}"
 
 [access]
 mode = "local_development"

@@ -167,9 +167,10 @@ pub struct ServerConfig {
     /// source, written only through `POST /api/v1/market/levels`. Unset, that route
     /// takes no level.
     pub desk_level_source: Option<String>,
-    /// The market data set whose overrides a Live runtime prices its bonds from. The desk's
-    /// levels are saved in it, so `desk_level_source` needs it.
-    pub override_set: Option<String>,
+    /// The market data set a Live runtime reads: it prices its bonds from the set's overrides
+    /// and builds the curves its groups define. The desk's levels are saved in it, so
+    /// `desk_level_source` needs it.
+    pub market_data_set_id: Option<String>,
     /// The limit monitor's settings.
     pub limits: LimitSettings,
     /// Book settings.
@@ -194,7 +195,7 @@ impl Default for ServerConfig {
             admin_ui_dir: None,
             desk_ui_dir: None,
             desk_level_source: None,
-            override_set: None,
+            market_data_set_id: None,
             limits: LimitSettings::default(),
             books: BookSettings::default(),
         }
@@ -234,8 +235,8 @@ pub struct EffectiveConfig<'a> {
     pub desk_ui_dir: Option<&'static str>,
     /// The desk's level source; an identity, not a path.
     pub desk_level_source: Option<&'a str>,
-    /// The market data set overrides are read from; an identity, not a path.
-    pub override_set: Option<&'a str>,
+    /// The market data set a Live runtime reads; an identity, not a path.
+    pub market_data_set_id: Option<&'a str>,
     /// The limit monitor's settings.
     pub limits: LimitSettings,
     /// The scheduled close time, once valid.
@@ -395,7 +396,7 @@ impl ServerConfig {
                 "CONVEX_ADMIN_UI_DIR" => candidate.admin_ui_dir = Some(value),
                 "CONVEX_DESK_UI_DIR" => candidate.desk_ui_dir = Some(value),
                 "CONVEX_DESK_LEVEL_SOURCE" => candidate.desk_level_source = Some(value),
-                "CONVEX_OVERRIDE_SET" => candidate.override_set = Some(value),
+                "CONVEX_MARKET_DATA_SET_ID" => candidate.market_data_set_id = Some(value),
                 "CONVEX_LIMITS_CLEAR_HOLD_SECONDS" => {
                     candidate.limits.clear_hold_seconds =
                         value.parse().map_err(|_| ConfigError::InvalidValue {
@@ -456,17 +457,17 @@ impl ServerConfig {
                     expected: "a quote source id",
                 }
             })?;
-            if self.override_set.is_none() {
+            if self.market_data_set_id.is_none() {
                 return Err(ConfigError::Unsupported {
                     field: "desk_level_source",
-                    reason: "the desk's levels are saved in override_set, which is not set",
+                    reason: "the desk's levels are saved in the market data set, and market_data_set_id is not set",
                 });
             }
         }
-        if let Some(set) = &self.override_set {
+        if let Some(set) = &self.market_data_set_id {
             convex_core::contracts::ReferenceDataId::new(set).map_err(|_| {
                 ConfigError::InvalidValue {
-                    field: "override_set",
+                    field: "market_data_set_id",
                     expected: "a market data set id",
                 }
             })?;
@@ -688,8 +689,8 @@ impl ServerConfig {
                 .desk_level_source
                 .as_deref()
                 .filter(|id| convex_core::contracts::SourceId::new(*id).is_ok()),
-            override_set: self
-                .override_set
+            market_data_set_id: self
+                .market_data_set_id
                 .as_deref()
                 .filter(|id| convex_core::contracts::ReferenceDataId::new(*id).is_ok()),
             limits: self.limits,
@@ -840,12 +841,12 @@ mod tests {
                 ("CONVEX_WEBSOCKET_ENABLED", "false"),
                 ("CONVEX_STORAGE_PATH", "/custom/store"),
                 ("CONVEX_CONFIGURATION_ID", "SHOWCASE-USD"),
-                ("CONVEX_OVERRIDE_SET", "DESK-CLOSE"),
+                ("CONVEX_MARKET_DATA_SET_ID", "DESK-CLOSE"),
             ],
         )
         .unwrap();
         assert_eq!(config.configuration_id.as_deref(), Some("SHOWCASE-USD"));
-        assert_eq!(config.override_set.as_deref(), Some("DESK-CLOSE"));
+        assert_eq!(config.market_data_set_id.as_deref(), Some("DESK-CLOSE"));
         assert_eq!(config.profile, ServerProfile::Demo);
         assert_eq!(
             config.bind_address().unwrap(),
@@ -949,7 +950,11 @@ mod tests {
     #[test]
     fn a_file_is_validated_with_the_environment_applied() {
         for (file, variable, value) in [
-            ("desk_level_source='desk'", "CONVEX_OVERRIDE_SET", "DESK"),
+            (
+                "desk_level_source='desk'",
+                "CONVEX_MARKET_DATA_SET_ID",
+                "DESK",
+            ),
             (
                 "profile='live'\nhost='127.0.0.1'\n[access]\nmode='local_development'",
                 "CONVEX_CONFIGURATION_ID",

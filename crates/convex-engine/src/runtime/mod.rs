@@ -2,6 +2,7 @@
 #![forbid(unsafe_code)]
 
 mod actor;
+mod live_curves;
 mod summary;
 mod worker;
 use crate::{

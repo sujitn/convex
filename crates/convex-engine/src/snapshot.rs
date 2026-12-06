@@ -2210,31 +2210,10 @@ pub(crate) fn consumed_versions(
             push(CURVE_INPUT_KIND, pin.curve_id.as_str(), pin.version)?;
         }
     }
+    // A curve is named by its version alone: its record names what it was built from, so a
+    // result holds its own inputs however many each curve read.
     let mut exact = BTreeMap::new();
-    for version in versions
-        .into_iter()
-        .chain(
-            snapshot
-                .content()
-                .curves
-                .iter()
-                .flat_map(|c| c.input_versions.iter().cloned()),
-        )
-        .chain(
-            snapshot
-                .content()
-                .curve_recipes
-                .iter()
-                .flat_map(|c| c.input_versions.iter().cloned()),
-        )
-        .chain(
-            snapshot
-                .content()
-                .calibration
-                .iter()
-                .flat_map(|c| c.input_versions.iter().cloned()),
-        )
-    {
+    for version in versions {
         let key = (version.kind.clone(), version.id.clone());
         if exact
             .insert(key, version.version)

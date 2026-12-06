@@ -298,8 +298,10 @@ pub struct PricingEngine {
     /// The master keys of each committed reference command, for observers such as the
     /// limit monitor.
     commits: tokio::sync::broadcast::Sender<ReferenceCommitNotice>,
-    /// The market data set whose overrides the Live runtime applies.
-    override_set: Option<ports::market_data_set::MarketDataSetId>,
+    /// The market data set the Live runtime reads its overrides and curve groups from.
+    market_data_set_id: Option<ports::market_data_set::MarketDataSetId>,
+    /// The observations the Live runtime builds its curves from.
+    observations: Option<Arc<dyn ports::market_data_rules::ObservationSource>>,
     /// Benchmark yields shared by request-time level quotes.
     benchmark_yield_cache: level_pricing::BenchmarkYieldCache,
 }
@@ -331,7 +333,8 @@ impl PricingEngine {
             configurations: None,
             request: None,
             commits: tokio::sync::broadcast::channel(COMMIT_NOTICES).0,
-            override_set: None,
+            market_data_set_id: None,
+            observations: None,
             benchmark_yield_cache: Default::default(),
         }
     }
@@ -460,9 +463,9 @@ impl PricingEngine {
         self.runtime.quote_sources()
     }
 
-    /// The market data set whose overrides the Live runtime prices, if any.
-    pub fn override_set(&self) -> Option<&ports::market_data_set::MarketDataSetId> {
-        self.override_set.as_ref()
+    /// The market data set the Live runtime reads its overrides and curve groups from, if any.
+    pub fn market_data_set_id(&self) -> Option<&ports::market_data_set::MarketDataSetId> {
+        self.market_data_set_id.as_ref()
     }
 
     /// Settlement date of the composed runtime plan; every runtime result is valued for it.

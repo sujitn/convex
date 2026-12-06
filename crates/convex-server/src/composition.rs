@@ -80,16 +80,19 @@ pub async fn compose(config: ServerConfig) -> Result<Composition, StartupError> 
         core_build_id()?,
     ));
 
+    // Posted observations, which a Live runtime builds its set's curves from.
+    let observations = Arc::new(crate::observations::ObservationBoard::default());
     let builder = PricingEngineBuilder::new()
         .with_config(EngineConfig::default())
-        .with_storage(storage.clone());
+        .with_storage(storage.clone())
+        .with_observation_source(observations.clone());
     // Desk levels and overrides are read by a Live runtime, so they need one.
     let live = plan
         .as_ref()
         .is_some_and(|plan| plan.mode == RuntimeMode::Live);
     for (field, set) in [
         ("desk_level_source", &config.desk_level_source),
-        ("override_set", &config.override_set),
+        ("market_data_set_id", &config.market_data_set_id),
     ] {
         if set.is_some() && !live {
             return Err(ConfigError::Unsupported {
@@ -114,6 +117,7 @@ pub async fn compose(config: ServerConfig) -> Result<Composition, StartupError> 
     let engine = Arc::new(builder.build()?);
 
     let mut server = Server::with_access_control(config, engine.clone(), access)
+        .with_observation_board(observations)
         .with_core_workflow(core)
         .with_audit_records(storage.audit.clone());
     if let Some(ingress) = ingress {
@@ -219,14 +223,14 @@ async fn with_runtime(
     durable: Durable,
 ) -> Result<(PricingEngineBuilder, Option<Arc<QuoteIngress>>), StartupError> {
     let live = plan.mode == RuntimeMode::Live;
-    let override_set = match &config.override_set {
-        Some(set_id) => Some(override_set(storage, set_id).await?),
+    let market_data_set_id = match &config.market_data_set_id {
+        Some(set_id) => Some(owned_market_data_set_id(storage, set_id).await?),
         None => None,
     };
     let desk_levels = config
         .desk_level_source
         .as_deref()
-        .zip(override_set.clone())
+        .zip(market_data_set_id.clone())
         .map(|(source, set_id)| DeskLevels::from_plan(source, set_id, &plan.assembly.quotes))
         .transpose()
         .map_err(stage("desk_level_source"))?;
@@ -266,8 +270,8 @@ async fn with_runtime(
         snapshots.clone(),
         capabilities,
     ));
-    let mut builder = match override_set {
-        Some(set_id) => builder.with_override_set(set_id),
+    let mut builder = match market_data_set_id {
+        Some(set_id) => builder.with_market_data_set_id(set_id),
         None => builder,
     };
     if let Some(active) = cases
@@ -311,26 +315,26 @@ async fn with_runtime(
     Ok((builder, ingress))
 }
 
-/// The configured override set, which must be one the desk owns: a control set's prices are
-/// verified independently of the desk's, and a scenario takes no override.
-async fn override_set(
+/// The configured market data set's ID, which must name one the desk owns: a control set's
+/// prices are verified independently of the desk's, and a scenario takes no override.
+async fn owned_market_data_set_id(
     storage: &convex_engine::ports::storage::StorageAdapter,
     set_id: &str,
 ) -> Result<MarketDataSetId, StartupError> {
-    let set_id = MarketDataSetId::new(set_id).map_err(stage("override_set"))?;
+    let set_id = MarketDataSetId::new(set_id).map_err(stage("market_data_set_id"))?;
     let set = storage
         .bonds
         .get_master(&MasterKey::MarketDataSet(set_id.clone()))
         .await
-        .map_err(stage("override_set"))?;
+        .map_err(stage("market_data_set_id"))?;
     match set.map(|record| record.definition) {
         Some(MasterDefinition::MarketDataSet(set))
             if matches!(set.purpose, SetPurpose::Live | SetPurpose::DeskClose) =>
         {
             Ok(set_id)
         }
-        _ => Err(stage("override_set")(
-            "override_set names no live or desk close market data set",
+        _ => Err(stage("market_data_set_id")(
+            "market_data_set_id names no live or desk close market data set",
         )),
     }
 }

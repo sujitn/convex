@@ -24,8 +24,8 @@ use axum::extract::{Query, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::Json;
-use convex_core::contracts::{SourceId, UtcTimestamp, Version};
-use convex_engine::market_data_sets::{resolve_observation, resolve_through};
+use convex_core::contracts::{DataQuality, SourceId, UtcTimestamp, Version};
+use convex_engine::market_data_sets::{resolve_observation, resolve_through, rules_in_force};
 use convex_engine::market_ingestion::{
     IngestionOutcome, IngestionPolicy, IngestionResult, MarketDataAssembler,
 };
@@ -33,19 +33,17 @@ use convex_engine::ports::market_data_keys::{
     MarketDataKey, ObservableDefinition, ObservationKey, SourceBinding,
 };
 use convex_engine::ports::market_data_rules::{
-    FallbackPolicy, RulesInForce, MAX_FALLBACK_SOURCES, MAX_RULE_AGE_MS,
+    ChainValues, FallbackPolicy, ObservationNotice, ObservationSource, RulesInForce,
+    MAX_FALLBACK_SOURCES, MAX_RULE_AGE_MS,
 };
-use convex_engine::ports::market_data_set::ResolvedObservation;
 use convex_engine::ports::quote_event::{
     FieldUpdate, ObservationEvent, QuoteEventKind, QuoteSnapshot,
 };
-use convex_engine::ports::reference_master::{
-    select_master_at, MasterDefinition, MasterKey, MasterKind, ReferenceLookup,
-};
-use convex_engine::ports::reference_repository::{ReferenceError, ReferenceRepository};
+use convex_engine::ports::reference_master::{MasterDefinition, MasterKey, ReferenceLookup};
+use convex_engine::ports::reference_repository::ReferenceRepository;
+use convex_engine::ports::TraitError;
 use serde::{Deserialize, Serialize};
 
-use crate::approvals::records_under;
 use crate::error::ApiError;
 use crate::handlers::AppState;
 use crate::market::{
@@ -66,37 +64,23 @@ const POLICY: IngestionPolicy = IngestionPolicy {
     future_tolerance_ms: 0,
 };
 
-/// The market data rules in force at `at`.
-pub(crate) async fn rules_in_force(
-    repository: &dyn ReferenceRepository,
-    at: UtcTimestamp,
-) -> Result<RulesInForce, ReferenceError> {
-    let lookup = ReferenceLookup {
-        as_of: at,
-        known_at: at,
-    };
-    let mut rules = Vec::new();
-    for record in records_under(repository, MasterKind::MarketDataRule, "").await? {
-        // Where the newest version is not yet known or started, an earlier one may be in force.
-        let record = if record.is_selectable_at(lookup) {
-            select_master_at([record], lookup)?
-        } else {
-            repository
-                .get_master_at(&record.definition.key(), lookup)
-                .await?
-        };
-        if let Some(MasterDefinition::MarketDataRule(rule)) = record.map(|record| record.definition)
-        {
-            rules.push(*rule);
-        }
-    }
-    Ok(rules.into_iter().collect())
-}
+/// Batches of changes a slow reader may fall behind by before it is told it lagged.
+const NOTICE_CAPACITY: usize = 64;
 
 /// Each source's last observation of each observable, kept in memory.
-#[derive(Default)]
 pub struct ObservationBoard {
     board: Mutex<Board>,
+    /// A notice of each batch that changed a held value.
+    notices: tokio::sync::broadcast::Sender<ObservationNotice>,
+}
+
+impl Default for ObservationBoard {
+    fn default() -> Self {
+        Self {
+            board: Mutex::default(),
+            notices: tokio::sync::broadcast::channel(NOTICE_CAPACITY).0,
+        }
+    }
 }
 
 impl ObservationBoard {
@@ -309,22 +293,34 @@ impl ObservationBoard {
         }
         rejected(rows)?;
         let accepted = events.len();
+        let mut changed = BTreeSet::new();
         let outcomes = events
             .into_iter()
             .map(|mut event| {
                 event.receive_time_ms = now;
+                let age = rules.max_age_ms(&event.key);
+                let before = assembler.state_within(&event.key, now, age);
                 let IngestionResult {
                     key,
                     outcome,
                     state,
                     ..
                 } = assembler.ingest(event, now);
-                let age = rules.max_age_ms(&key);
                 let state = assembler.state_within(&key, now, age).unwrap_or(state);
+                // A new value, or a new state such as a gap or a close; not a heartbeat in
+                // sequence, a retry or an older event.
+                if outcome == IngestionOutcome::Applied || before != Some(state) {
+                    changed.insert(key.market_data_key);
+                }
                 EventOutcome { outcome, state }
             })
             .collect();
         board.clock.taken(now);
+        drop(board);
+        if !changed.is_empty() {
+            // No reader subscribed is no failure: nothing builds from these values yet.
+            let _ = self.notices.send(changed.into_iter().collect());
+        }
         Ok(ObservationReceipt {
             accepted,
             receive_time_ms: now,
@@ -372,7 +368,7 @@ impl ObservationBoard {
     /// received after it.
     pub fn read_chains(
         &self,
-        chains: &BTreeMap<MarketDataKey, &FallbackPolicy>,
+        chains: &BTreeMap<MarketDataKey, FallbackPolicy>,
         rules: &RulesInForce,
     ) -> Result<ChainValues, IngressError> {
         let board = self.lock()?;
@@ -382,8 +378,12 @@ impl ObservationBoard {
             read_at,
             observations: BTreeMap::new(),
             missing: BTreeSet::new(),
+            stale_at: BTreeMap::new(),
         };
         for (key, fallback) in chains {
+            // The instant the last source tried goes stale: the one read, where it is fresh,
+            // as the chain stops there. A stale value read asks for nothing more.
+            let mut last_stale_from_ms = None;
             let value = board.assembler.as_ref().and_then(|assembler| {
                 resolve_through(fallback, |source| {
                     let held = ObservationKey {
@@ -391,11 +391,17 @@ impl ObservationBoard {
                         source: source.clone(),
                     };
                     let max_age_ms = rules.max_age_ms(&held);
+                    last_stale_from_ms = assembler.stale_from_ms(&held, max_age_ms);
                     resolve_observation(&assembler.snapshot_within(&held, now_ms, max_age_ms)?)
                 })
             });
             match value {
                 Some(value) => {
+                    let stale_at = last_stale_from_ms.and_then(timestamp);
+                    if let Some(stale_at) = stale_at.filter(|_| value.quality != DataQuality::Stale)
+                    {
+                        values.stale_at.insert(key.clone(), stale_at);
+                    }
                     values.observations.insert(key.clone(), value);
                 }
                 None => {
@@ -412,14 +418,21 @@ fn server_clock() -> Result<UtcTimestamp, IngressError> {
     crate::reference::now().map_err(|_| IngressError::Unavailable("server clock is out of range"))
 }
 
-/// What a set's fallback chains read at one instant.
-pub struct ChainValues {
-    /// The instant each value was aged at. No value read was received after it.
-    pub read_at: UtcTimestamp,
-    /// Each key's value, where its chain gave one.
-    pub observations: BTreeMap<MarketDataKey, ResolvedObservation>,
-    /// The keys whose chain gave none.
-    pub missing: BTreeSet<MarketDataKey>,
+impl ObservationSource for ObservationBoard {
+    fn read_chains(
+        &self,
+        chains: &BTreeMap<MarketDataKey, FallbackPolicy>,
+        rules: &RulesInForce,
+    ) -> Result<ChainValues, TraitError> {
+        ObservationBoard::read_chains(self, chains, rules).map_err(|error| match error {
+            IngressError::Unavailable(reason) => TraitError::SourceNotAvailable(reason.into()),
+            _ => TraitError::SourceNotAvailable("observations are unavailable".into()),
+        })
+    }
+
+    fn subscribe(&self) -> tokio::sync::broadcast::Receiver<ObservationNotice> {
+        self.notices.subscribe()
+    }
 }
 
 /// `POST /api/v1/market/observations` body. Each event's `receive_time_ms` is replaced
@@ -511,33 +524,42 @@ pub(crate) async fn get_observations(
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
-    use convex_engine::ports::market_data_rules::FallbackExhaustion;
+    use convex_engine::ports::market_data_rules::{FallbackExhaustion, MAX_RULE_AGE_MS};
     use convex_engine::ports::reference_repository::ReferenceCommand;
     use serde_json::json;
 
     const KEY: &str = "curve_value:D.OIS/zero_rate:t5";
 
-    /// A `feed` image of [`KEY`] observed and received at `source_time_ms`.
-    fn image(source_time_ms: i64) -> ObservationEvent {
+    /// `feed`'s `kind` event of [`KEY`] at `sequence`, observed and received at
+    /// `source_time_ms`, setting each of `sides` to 0.03; a control event where none.
+    fn event(kind: &str, sequence: u64, source_time_ms: i64, sides: &[&str]) -> ObservationEvent {
+        let fields: Vec<_> = sides
+            .iter()
+            .map(|side| {
+                json!({"field": side, "update": {"action": "set",
+                "value": {"value": "0.03", "unit": "decimal_rate"}}})
+            })
+            .collect();
+        let event = if sides.is_empty() {
+            json!({"kind": kind})
+        } else {
+            json!({"kind": kind, "fields": fields})
+        };
         serde_json::from_value(json!({
             "schema_version": 2, "key": {"market_data_key": KEY, "source": "feed"},
-            "binding_version": 1, "session": "feed/A", "sequence": 1,
+            "binding_version": 1, "session": "feed/A", "sequence": sequence,
             "source_time_ms": source_time_ms, "receive_time_ms": source_time_ms,
             "quality": "live", "entitled": true, "entitlement_tags": [],
-            "evidence_reference": null,
-            "event": {"kind": "image", "fields": [{"field": "mid",
-                "update": {"action": "set", "value": {"value": "0.03", "unit": "decimal_rate"}}}]}
+            "evidence_reference": null, "event": event,
         }))
         .unwrap()
     }
 
-    /// An event may be posted in the millisecond its definition commits: the commit is
-    /// known by then, though it was recorded part-way through that millisecond.
-    #[tokio::test]
-    async fn an_event_is_admitted_in_the_millisecond_its_definition_commits() {
+    /// The definitions [`KEY`] is observed under from `feed`, in force from 2026.
+    fn definitions() -> ReferenceCommand {
         let effective = json!({"from": "2026-01-01T00:00:00Z", "until": null});
         let provenance = json!({"source": "fixture", "evidence_reference": "same-millisecond"});
-        let command: ReferenceCommand = serde_json::from_value(json!({
+        serde_json::from_value(json!({
             "idempotency_key": "same-millisecond", "changes": [],
             "master_changes": [
                 {"expected_version": null, "definition": {"kind": "observable", "definition": {
@@ -553,7 +575,14 @@ mod tests {
                     "effective": effective, "provenance": provenance}}}
             ]
         }))
-        .unwrap();
+        .unwrap()
+    }
+
+    /// An event may be posted in the millisecond its definition commits: the commit is
+    /// known by then, though it was recorded part-way through that millisecond.
+    #[tokio::test]
+    async fn an_event_is_admitted_in_the_millisecond_its_definition_commits() {
+        let command = definitions();
         // Most of these commit and post within one millisecond.
         for _ in 0..50 {
             let repository = convex_ext_file::MemoryReferenceRepository::default();
@@ -562,7 +591,10 @@ mod tests {
                 .await
                 .unwrap();
             ObservationBoard::default()
-                .submit(&repository, vec![image(wall_clock_ms() - 1_000)])
+                .submit(
+                    &repository,
+                    vec![event("image", 1, wall_clock_ms() - 1_000, &["mid"])],
+                )
                 .await
                 .unwrap();
         }
@@ -579,7 +611,7 @@ mod tests {
             board
                 .assembler()
                 .unwrap()
-                .ingest(image(received_ms), received_ms);
+                .ingest(event("image", 1, received_ms, &["mid"]), received_ms);
             board.clock.taken(received_ms);
         }
         let fallback = FallbackPolicy {
@@ -589,12 +621,67 @@ mod tests {
         let key = MarketDataKey::new(KEY).unwrap();
         let read = observations
             .read_chains(
-                &BTreeMap::from([(key.clone(), &fallback)]),
+                &BTreeMap::from([(key.clone(), fallback)]),
                 &RulesInForce::default(),
             )
             .unwrap();
         assert_eq!(read.read_at.datetime().timestamp_millis(), received_ms);
         assert!(read.observations.contains_key(&key));
         assert!(read.missing.is_empty());
+    }
+
+    /// A value goes stale the millisecond after its oldest field outlives the rule.
+    #[test]
+    fn a_value_read_goes_stale_after_its_oldest_field() {
+        let observations = ObservationBoard::default();
+        let now_ms = wall_clock_ms();
+        let (bid_ms, ask_ms) = (now_ms - 20_000, now_ms - 10_000);
+        {
+            let mut board = observations.lock().unwrap();
+            let assembler = board.assembler().unwrap();
+            assembler.ingest(event("image", 1, bid_ms, &["bid", "ask"]), bid_ms);
+            assembler.ingest(event("delta", 2, ask_ms, &["ask"]), ask_ms);
+        }
+        let fallback = FallbackPolicy {
+            sources: vec![SourceId::new("feed").unwrap()],
+            when_exhausted: FallbackExhaustion::LeaveMissing,
+        };
+        let key = MarketDataKey::new(KEY).unwrap();
+        let read = observations
+            .read_chains(
+                &BTreeMap::from([(key.clone(), fallback)]),
+                &RulesInForce::default(),
+            )
+            .unwrap();
+        let stale_ms = read.stale_at[&key].datetime().timestamp_millis();
+        assert_eq!(stale_ms, bid_ms + MAX_RULE_AGE_MS + 1);
+    }
+
+    /// A heartbeat in sequence asks nothing built from the value to build again; a close does.
+    #[tokio::test]
+    async fn a_heartbeat_in_sequence_gives_no_notice() {
+        let repository = convex_ext_file::MemoryReferenceRepository::default();
+        repository
+            .commit(&definitions(), crate::reference::now().unwrap())
+            .await
+            .unwrap();
+        let observations = ObservationBoard::default();
+        let mut notices = observations.notices.subscribe();
+        let observed_ms = wall_clock_ms() - 1_000;
+        observations
+            .submit(&repository, vec![event("image", 1, observed_ms, &["mid"])])
+            .await
+            .unwrap();
+        assert!(notices.try_recv().is_ok());
+        observations
+            .submit(&repository, vec![event("heartbeat", 1, observed_ms, &[])])
+            .await
+            .unwrap();
+        assert!(notices.try_recv().is_err());
+        observations
+            .submit(&repository, vec![event("closed", 1, observed_ms, &[])])
+            .await
+            .unwrap();
+        assert!(notices.try_recv().is_ok());
     }
 }

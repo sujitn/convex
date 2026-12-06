@@ -15,6 +15,7 @@ use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 
+use crate::config::UpdateFrequency;
 use crate::market_data_keys::{
     CurveValueMeasure, MarketDataKey, ObservableDefinition, ObservableKind, ObservationSide,
 };
@@ -407,6 +408,10 @@ pub struct CurveGroupDefinition {
     pub group_id: ReferenceDataId,
     /// Its curves, 1 to 64, each named once.
     pub curves: Vec<CurveId>,
+    /// When the Live runtime builds its curves again: by default, on each change of a value
+    /// they read.
+    #[serde(default)]
+    pub rebuild: UpdateFrequency,
     /// Economic validity.
     pub effective: EffectiveInterval,
     /// Source evidence.
@@ -414,7 +419,8 @@ pub struct CurveGroupDefinition {
 }
 
 impl CurveGroupDefinition {
-    /// Validate the group on its own: 1 to 64 curves, each named once.
+    /// Validate the group on its own: 1 to 64 curves, each named once, and its rebuild's
+    /// bounds.
     pub fn validate(&self) -> Result<(), ReferenceError> {
         if self.curves.is_empty() || self.curves.len() > MAX_GROUP_CURVES {
             return Err(invalid("a curve group holds 1 to 64 curves"));
@@ -422,7 +428,9 @@ impl CurveGroupDefinition {
         if self.curves.iter().collect::<BTreeSet<_>>().len() != self.curves.len() {
             return Err(invalid("a curve group names each curve once"));
         }
-        Ok(())
+        self.rebuild
+            .validate()
+            .map_err(ReferenceError::InvalidInput)
     }
 }
 
