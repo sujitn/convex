@@ -5,13 +5,12 @@ use crate::{
     curve_replay::BuiltSnapshot,
     floating_valuation::NoteFixings,
     optional_valuation::{callables_beyond_bound, product_measures, product_model},
-    snapshot::{SnapshotValuationResult, SnapshotValuator},
+    snapshot::{FixingReads, SnapshotValuationResult, SnapshotValuator},
     CalculationGraph, CommitOutcome, NodeId, NodeSpec, NodeValue,
 };
 use convex_core::contracts::*;
 use convex_ports::{
     configuration::InstrumentPin,
-    fixing::FixingKey,
     runtime::{PublishedValuation, RuntimeCheckpoint},
     snapshot::{
         InputSet, MarketSnapshot, QualityWindow, SnapshotIssueKind, SnapshotQuality,
@@ -157,9 +156,13 @@ pub(super) struct Baseline {
     reads: Reads,
     qualities: Vec<SnapshotQuality>,
     windows: Vec<QualityWindow>,
-    /// A floating note's read keys move with the cutoff, a carry from one fixing to
-    /// another, so a pin's are compared with those it last read, not only by value.
-    fixings: Vec<Vec<FixingKey>>,
+    /// A floating note's read fixings move with the cutoff when its carry ends, from one
+    /// held fixing to another, so a pin's are compared with those it last read, not only
+    /// by value.
+    fixings: Vec<FixingReads>,
+    /// The carries, by plan index, ordered by the time each ends, so a tick finds the
+    /// pins whose carry ended without walking every pin.
+    carry_ends: BTreeSet<(UtcTimestamp, usize)>,
     /// The windows, by plan index, ordered by the millisecond each ends at and by the
     /// time each was judged at, so a tick finds the pins whose window it left without
     /// walking every window.
@@ -271,8 +274,8 @@ impl Reads {
             .map(String::as_str)
             .collect()
     }
-    fn fixings(&self, index: usize, snapshot: &MarketSnapshot) -> Vec<FixingKey> {
-        crate::snapshot::read_fixings(snapshot, self.by_pin[index].note.as_ref())
+    fn fixings(&self, index: usize, snapshot: &MarketSnapshot) -> FixingReads {
+        crate::snapshot::fixing_reads(snapshot, self.by_pin[index].note.as_ref())
     }
 }
 impl Baseline {
@@ -285,7 +288,7 @@ impl Baseline {
         if reads.by_pin.len() != pins.len() {
             return Err(RuntimeError::RecoveryConflict);
         }
-        let fixings: Vec<Vec<FixingKey>> = (0..pins.len())
+        let fixings: Vec<FixingReads> = (0..pins.len())
             .map(|index| reads.fixings(index, snapshot))
             .collect();
         let (qualities, windows): (_, Vec<QualityWindow>) = pins
@@ -296,16 +299,22 @@ impl Baseline {
                 snapshot.judge(&snapshot.inputs(
                     pin.instrument_id.as_str(),
                     &reads.curves(index),
-                    fixings,
+                    &fixings.keys,
                 ))
             })
             .unzip();
+        let carry_ends = fixings
+            .iter()
+            .enumerate()
+            .filter_map(|(index, fixings)| Some((fixings.carry_ends_at?, index)))
+            .collect();
         let mut baseline = Self {
             snapshot: snapshot.clone(),
             reads,
             qualities,
             windows: Vec::new(),
             fixings,
+            carry_ends,
             ends: BTreeSet::new(),
             starts: BTreeSet::new(),
         };
@@ -339,6 +348,24 @@ impl Baseline {
         self.index(index, &window);
         Ok(())
     }
+    /// Give pin `index` the fixings it now reads, ordered by when its carry ends in place
+    /// of its last.
+    fn set_fixings(&mut self, index: usize, fixings: FixingReads) -> Result<(), RuntimeError> {
+        let last = self
+            .fixings
+            .get_mut(index)
+            .ok_or(RuntimeError::RecoveryConflict)?;
+        if last.carry_ends_at != fixings.carry_ends_at {
+            if let Some(end) = last.carry_ends_at {
+                self.carry_ends.remove(&(end, index));
+            }
+            if let Some(end) = fixings.carry_ends_at {
+                self.carry_ends.insert((end, index));
+            }
+        }
+        *last = fixings;
+        Ok(())
+    }
     /// The pins whose window `snapshot`'s time has left, as `MarketSnapshot::within` judges
     /// it: their window ends by that millisecond, or was judged after it. Each is named
     /// once, by plan index.
@@ -359,6 +386,13 @@ impl Baseline {
                     .get(index)
                     .is_none_or(|window| !snapshot.within(window))
             })
+            .collect()
+    }
+    /// The pins whose carry ended by `snapshot`'s cutoff, by plan index.
+    fn carry_ended(&self, snapshot: &MarketSnapshot) -> BTreeSet<usize> {
+        self.carry_ends
+            .range(..=(snapshot.content().known_at, usize::MAX))
+            .map(|&(_, index)| index)
             .collect()
     }
     /// Move to `snapshot`, which shares this baseline's frame, and select the pins
@@ -395,7 +429,8 @@ impl Baseline {
         } else {
             moved_across_callable_bound(pins, previous, now)
         };
-        // In plan order: every pin, or the listed ones and those whose window was left.
+        // In plan order: every pin, or the listed ones and those whose window was left or
+        // whose carry ended.
         let judged: Vec<usize> = match listed.filter(|_| same_section) {
             None => (0..count).collect(),
             Some(instruments) => {
@@ -408,6 +443,7 @@ impl Baseline {
                     .filter(|(_, window)| !snapshot.within(window))
                     .map(|(index, _)| index)
                     .eq(judge.iter().copied()));
+                judge.extend(self.carry_ended(snapshot));
                 for instrument in instruments {
                     let pin = self
                         .reads
@@ -427,16 +463,17 @@ impl Baseline {
             let instrument = pin.instrument_id.as_str();
             let curves = self.reads.curves(index);
             let fixings = self.reads.fixings(index, snapshot);
-            let (quality, window) = snapshot.judge(&snapshot.inputs(instrument, &curves, &fixings));
+            let (quality, window) =
+                snapshot.judge(&snapshot.inputs(instrument, &curves, &fixings.keys));
             if self.qualities[index] != quality
                 || moved.contains(&index)
-                || self.fixings[index] != fixings
-                || !snapshot.same_inputs(&self.snapshot, instrument, &curves, &fixings)
+                || self.fixings[index].keys != fixings.keys
+                || !snapshot.same_inputs(&self.snapshot, instrument, &curves, &fixings.keys)
             {
                 valued.push(index);
             }
             self.qualities[index] = quality;
-            self.fixings[index] = fixings;
+            self.set_fixings(index, fixings)?;
             self.set_window(index, window)?;
         }
         self.snapshot = snapshot.clone();
@@ -737,11 +774,13 @@ pub(super) async fn calculate(
                 // it carries falls due.
                 let result = result.and_then(|result| {
                     let until = if live {
-                        let note = note.as_ref();
-                        let inputs = crate::snapshot::valuation_inputs(snapshot, ctx.spec(), note)?;
-                        let carry =
-                            note.and_then(|note| crate::snapshot::carry_ends_at(snapshot, note));
-                        expiry(snapshot, &inputs)?.into_iter().chain(carry).min()
+                        let fixings = crate::snapshot::fixing_reads(snapshot, note.as_ref());
+                        let inputs =
+                            crate::snapshot::valuation_inputs(snapshot, ctx.spec(), &fixings.keys)?;
+                        expiry(snapshot, &inputs)?
+                            .into_iter()
+                            .chain(fixings.carry_ends_at)
+                            .min()
                     } else {
                         None
                     };
@@ -1294,10 +1333,12 @@ mod tests {
         );
     }
 
-    /// A floating note is valued again when the fixings it reads move, though each fixing
-    /// it read before is unchanged. On Friday afternoon over a projection curve from
-    /// Saturday, it carries for Friday's fixing the latest one due: Wednesday's until
-    /// Thursday's falls due at 16:00, though Thursday's was published early.
+    /// A floating note is valued again when the fixings it reads move with only the time,
+    /// though each fixing it holds is unchanged. On Friday afternoon over a projection
+    /// curve from Saturday, it carries for Friday's fixing the latest one due: Wednesday's
+    /// until Thursday's falls due at 16:00, though Thursday's was published early. Its
+    /// result expires then, and the tick at that time judges and values it, as judging
+    /// every pin does.
     #[test]
     fn a_note_whose_carry_moves_is_valued_again() {
         use crate::floating_valuation::tests::{frn, index, reference, sofr};
@@ -1361,30 +1402,33 @@ mod tests {
                 note: crate::snapshot::note_fixings(&first, pins[0].instrument_id.as_str(), friday),
             }],
         );
-        assert!(reads.by_pin[0].note.is_some());
+        let note = reads.by_pin[0].note.as_ref();
+        // The carry ends when Thursday's falls due: the result expires then.
+        let thursday_due = time("2026-10-02T16:00:00Z");
+        assert_eq!(
+            crate::snapshot::fixing_reads(&first, note).carry_ends_at,
+            Some(thursday_due)
+        );
         let mut baseline = Baseline::first(&first, &pins, reads).unwrap();
-        // A fixing no pin reads changes at each tick, so every pin is judged.
-        let mut unread = fixture::fixing_key();
-        unread.index_id = IndexId::new("EUR-ESTR").unwrap();
-        let mut tick = |at: &str, generation: u64| {
+        // Only the time moves: no quote, fixing or curve changes.
+        let mut tick = |at: UtcTimestamp, generation: u64| {
             let mut content = baseline.snapshot.content().clone();
             content.generation = fixture::version(generation);
-            (content.as_of, content.known_at) = (time(at), time(at));
-            unread.observation_date =
-                BusinessDate::parse(&format!("2026-09-{}", 20 + generation)).unwrap();
-            content.fixings.push(SnapshotFixing {
-                key: unread.clone(),
-                fixing: None,
-            });
+            (content.as_of, content.known_at) = (at, at);
             let snapshot = Arc::new(MarketSnapshot::new(content).unwrap());
             let listed = snapshot.changed_quotes(&baseline.snapshot);
-            assert!(listed.is_none());
-            baseline
+            assert_eq!(listed, Some(Vec::new()));
+            let mut every = baseline.clone();
+            let all = every.advance(&snapshot, &pins, None, |_| Ok(())).unwrap();
+            let some = baseline
                 .advance(&snapshot, &pins, listed, |_| Ok(()))
-                .unwrap()
+                .unwrap();
+            assert_eq!(some, all, "at {at:?}");
+            some
         };
-        assert_eq!(tick("2026-10-02T15:30:00Z", 2), Vec::<usize>::new());
-        assert_eq!(tick("2026-10-02T16:30:00Z", 3), vec![0]);
-        assert_eq!(tick("2026-10-02T16:45:00Z", 4), Vec::<usize>::new());
+        let just_before = time("2026-10-02T15:59:59.999999999Z");
+        assert_eq!(tick(just_before, 2), Vec::<usize>::new());
+        assert_eq!(tick(thursday_due, 3), vec![0]);
+        assert_eq!(tick(time("2026-10-02T16:45:00Z"), 4), Vec::<usize>::new());
     }
 }

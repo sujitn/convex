@@ -185,6 +185,9 @@ pub(crate) struct FloatingValuation {
 pub(crate) struct FixingCarry {
     /// The index's latest fixing due by the cutoff.
     carried: FixingKey,
+    /// When the index's next observation falls due: the latest due moves to it then,
+    /// whether it is held early or awaited, and whether it is the note's or not.
+    carried_until: UtcTimestamp,
     /// The observations awaiting publication it may stand in for.
     awaiting: Vec<FixingRequirement>,
 }
@@ -206,12 +209,11 @@ impl FixingCarry {
         })
     }
 
-    /// When the carry over `fixings` ends: the earliest expected publication of an
-    /// observation it stands in for, when that fixing falls due.
+    /// When the carry over `fixings` ends, while it stands in for an observation: when the
+    /// index's observation after the one carried falls due.
     pub(crate) fn ends_at(&self, fixings: &[SnapshotFixing]) -> Option<UtcTimestamp> {
-        self.stands_in_for(fixings)
-            .map(|awaited| awaited.expected_publication)
-            .min()
+        self.carried_fixing(fixings)?;
+        Some(self.carried_until)
     }
 
     /// The carried fixing, while it stands in for a date over `fixings`.
@@ -514,8 +516,14 @@ impl FloatingNote {
         let Some(earliest) = awaiting.iter().map(|r| r.observation_date).min() else {
             return Ok(None);
         };
+        let carried = self.latest_due_before(earliest, known_at)?;
+        let next =
+            add_business_days(carried, 1, &self.index).map_err(|e| invalid(e.to_string()))?;
         Ok(Some(FixingCarry {
-            carried: self.fixing_key(self.latest_due_before(earliest, known_at)?)?,
+            carried: self.fixing_key(carried)?,
+            carried_until: self
+                .publication(&self.index_id, next)
+                .map_err(|e| invalid(e.to_string()))?,
             awaiting,
         }))
     }
@@ -1770,7 +1778,7 @@ pub(crate) mod tests {
         let issues = |content: &convex_ports::snapshot::SnapshotContent, id: &str| {
             let snapshot = MarketSnapshot::new(content.clone()).unwrap();
             let note = crate::snapshot::note_fixings(&snapshot, id, date(SETTLEMENT));
-            let keys = crate::snapshot::read_fixings(&snapshot, note.as_ref());
+            let keys = crate::snapshot::fixing_reads(&snapshot, note.as_ref()).keys;
             let quality = snapshot.quality_of(&snapshot.inputs(id, &[], &keys));
             let count = |kind| quality.issues.iter().filter(|i| i.reason == kind).count();
             (
@@ -1808,6 +1816,37 @@ pub(crate) mod tests {
         };
         assert!(reads_july(date("2026-10-16")));
         assert!(!reads_july(as_of));
+    }
+
+    /// A holder settling on 20 October, after the coupon paid on the 19th, valued on
+    /// Tuesday 13 October, the first observation of the coupon it is owed, over a curve
+    /// from the 14th: Friday 9 October's fixing, the paid coupon's and due at 13:00 after
+    /// the Columbus Day holiday, is none of the note's. Until then the note carries
+    /// Thursday's, the latest due, and from then Friday's: the carry ends at 13:00, not
+    /// when the awaited Tuesday's falls due a day later.
+    #[test]
+    fn a_carry_ends_when_the_index_observation_after_the_carried_one_falls_due() {
+        let note = FloatingNote::new(&reference(frn(), index(sofr()))).unwrap();
+        let observations = NoteFixings::new(note, date("2026-10-13"), date("2026-10-20")).unwrap();
+        let time = |text: &str| UtcTimestamp::parse(text).unwrap();
+        let carry_at = |known_at| {
+            observations
+                .carry(known_at, Some(date("2026-10-14")))
+                .unwrap()
+                .unwrap()
+        };
+        let morning = carry_at(time("2026-10-13T12:00:00Z"));
+        assert_eq!(morning.carried.observation_date.date(), date("2026-10-08"));
+        let friday_due = time("2026-10-13T13:00:00Z");
+        assert_eq!(morning.ends_at(&[]), Some(friday_due));
+        let just_before = time("2026-10-13T12:59:59.999999999Z");
+        assert_eq!(carry_at(just_before).carried, morning.carried);
+        let afternoon = carry_at(friday_due);
+        assert_eq!(
+            afternoon.carried.observation_date.date(),
+            date("2026-10-09")
+        );
+        assert_eq!(afternoon.ends_at(&[]), Some(time("2026-10-14T13:00:00Z")));
     }
 
     /// A checked section's cutoff checks, read from its bounds, read a floating

@@ -129,12 +129,12 @@ pub(crate) fn read_curve_ids<'c>(
         .map(|id| id.as_str())
         .collect()
 }
-/// The snapshot inputs one valuation context reads, with `note` its floating rate note's
-/// observations ([`valued_note`]).
+/// The snapshot inputs one valuation context reads, with `fixings` the fixings its floating
+/// rate note reads ([`fixing_reads`]).
 pub(crate) fn valuation_inputs<'a>(
     snapshot: &'a MarketSnapshot,
     spec: &ValuationContextSpec,
-    note: Option<&NoteFixings>,
+    fixings: &[FixingKey],
 ) -> Result<convex_ports::snapshot::InputSet<'a>, TraitError> {
     let ValuationSubject::InstrumentVersion { instrument_id, .. } = &spec.subject else {
         return Err(TraitError::Unsupported("trade economics unavailable"));
@@ -147,8 +147,7 @@ pub(crate) fn valuation_inputs<'a>(
             .map(|rule| &rule.method),
         &snapshot.content().configuration.analytics_curves,
     );
-    let fixings = read_fixings(snapshot, note);
-    Ok(snapshot.inputs(instrument_id.as_str(), &curves, &fixings))
+    Ok(snapshot.inputs(instrument_id.as_str(), &curves, fixings))
 }
 /// Quality of the inputs one valuation context reads, never the whole snapshot's, with
 /// `note` its floating rate note's observations ([`valued_note`]).
@@ -157,7 +156,8 @@ pub(crate) fn valuation_quality(
     spec: &ValuationContextSpec,
     note: Option<&NoteFixings>,
 ) -> Result<convex_ports::snapshot::SnapshotQuality, TraitError> {
-    Ok(snapshot.quality_of(&valuation_inputs(snapshot, spec, note)?))
+    let fixings = fixing_reads(snapshot, note).keys;
+    Ok(snapshot.quality_of(&valuation_inputs(snapshot, spec, &fixings)?))
 }
 /// The observations of the floating rate note one valuation context values, by the
 /// snapshot's date; none for any other subject.
@@ -1860,14 +1860,6 @@ fn required_fixings(
     })
 }
 
-/// When `note` stops carrying on `snapshot`: the earliest expected publication of an
-/// observation its carry stands in for. A Live result expires then, and is valued again
-/// with that fixing due. The carry is the one assembly found ([`required_fixings`]), from
-/// the same snapshot inputs.
-pub(crate) fn carry_ends_at(snapshot: &MarketSnapshot, note: &NoteFixings) -> Option<UtcTimestamp> {
-    note_carry(snapshot, note)?.ends_at(&snapshot.content().fixings)
-}
-
 /// The floating rate note `instrument_id`'s observations by `snapshot`'s date, for a
 /// holder settling on `settlement`; none for a bond with a fixed coupon.
 pub(crate) fn note_fixings(
@@ -1909,18 +1901,32 @@ fn note_carry(snapshot: &MarketSnapshot, note: &NoteFixings) -> Option<FixingCar
     .flatten()
 }
 
-/// The fixings a valuation of `note` reads on `snapshot`, from those it holds
-/// ([`NoteFixings::read_fixings`]); none for a bond without a note.
-pub(crate) fn read_fixings(
-    snapshot: &MarketSnapshot,
-    note: Option<&NoteFixings>,
-) -> Vec<FixingKey> {
-    note.map_or_else(Vec::new, |note| {
-        note.read_fixings(
-            note_carry(snapshot, note).as_ref(),
-            &snapshot.content().fixings,
-        )
-    })
+/// The fixings a valuation of a floating rate note reads on one snapshot, and when the
+/// carry among them ends.
+#[derive(Default)]
+#[cfg_attr(test, derive(Clone))]
+pub(crate) struct FixingReads {
+    /// Its index's fixings on the dates it has observed, and the one it carries
+    /// ([`NoteFixings::read_fixings`]).
+    pub(crate) keys: Vec<FixingKey>,
+    /// When its carry ends ([`FixingCarry::ends_at`]): the fixing it carries moves then,
+    /// with no change to the snapshot. A Live result expires then, and is valued again. The
+    /// carry is the one assembly found ([`required_fixings`]), from the same inputs.
+    pub(crate) carry_ends_at: Option<UtcTimestamp>,
+}
+
+/// What a valuation of `note` reads on `snapshot`, from the fixings it holds; nothing for
+/// a bond without a note.
+pub(crate) fn fixing_reads(snapshot: &MarketSnapshot, note: Option<&NoteFixings>) -> FixingReads {
+    let Some(note) = note else {
+        return FixingReads::default();
+    };
+    let fixings = &snapshot.content().fixings;
+    let carry = note_carry(snapshot, note);
+    FixingReads {
+        keys: note.read_fixings(carry.as_ref(), fixings),
+        carry_ends_at: carry.and_then(|carry| carry.ends_at(fixings)),
+    }
 }
 
 /// Where `configuration`'s floating rate note projection curve starts: the reference date

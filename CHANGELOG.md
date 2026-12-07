@@ -455,8 +455,9 @@ the changes that matter when you upgrade.
   built Live, rather than failing. A term coupon carries when its reset starts before the
   curve. The snapshot pins the fixing carried, until the awaited fixing falls due, and each
   of the note's measures is no better than `Indicative` meanwhile; the result keeps its
-  inputs' quality, and a Live result expires when the awaited fixing falls due. The desk
-  demo builds its SOFR curve Live too. See
+  inputs' quality, and a Live result expires when the index's fixing after the one
+  carried falls due, since the fixing carried moves to it then, held early or not. The
+  desk demo builds its SOFR curve Live too. See
   [Live curves](docs/CURVE-DEFINITIONS.md#live-curves).
 - **A floating rate note's quality judges only the fixings it reads:** its index's on the
   dates observed by the valuation date for the coupons owed at its settlement, and the
