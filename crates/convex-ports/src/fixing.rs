@@ -106,4 +106,17 @@ pub trait FixingRepository: Send + Sync {
         key: &FixingKey,
         known_at: UtcTimestamp,
     ) -> Result<Option<PublishedFixing>, TraitError>;
+    /// Resolve each of `keys` as [`Self::get_at`] does, in order. A store that can read
+    /// them in one read does; by default each is read on its own.
+    async fn get_many_at(
+        &self,
+        keys: &[FixingKey],
+        known_at: UtcTimestamp,
+    ) -> Result<Vec<Option<PublishedFixing>>, TraitError> {
+        let mut fixings = Vec::with_capacity(keys.len());
+        for key in keys {
+            fixings.push(self.get_at(key, known_at).await?);
+        }
+        Ok(fixings)
+    }
 }

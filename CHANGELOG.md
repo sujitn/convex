@@ -466,6 +466,9 @@ the changes that matter when you upgrade.
   checkpoint committed by an earlier build, for a runtime holding a note whose
   settlement and snapshot date fall in different coupons, rebuilds to another snapshot,
   so its recovery reports a conflict.
+- **Assembly reads a snapshot's fixings in one store read**, where it read each on its
+  own, and a Live selection builds each floating rate note's observations once for each
+  date and settlement, where it built them at every tick.
 - **A floating rate note valued on a snapshot assembled for another settlement is
   `Invalid`:** a fixing it reads that the snapshot does not hold is missing, as one the
   snapshot holds missing is. It reads a fixing awaiting publication only when the
@@ -1272,6 +1275,9 @@ the changes that matter when you upgrade.
   for: a floating rate note's fixings are pinned for the coupons owed then. Assembly
   refuses a request that names none; a configuration document's or runtime plan's
   assembly, which requests are made from, names none.
+- **`FixingRepository::get_many_at`** resolves several keys as `get_at` resolves each. A
+  store that can read them together does, as redb does in one transaction; by default each
+  is read on its own.
 - **Breaking:** `MarketSnapshot::inputs` judges a named fixing the snapshot does not hold
   as missing, where it left it unjudged; `InputSet::unheld_fixings` lists them, and
   `same_inputs` compares them.

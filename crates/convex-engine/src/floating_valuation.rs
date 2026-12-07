@@ -1871,6 +1871,32 @@ pub(crate) mod tests {
         assert_eq!(missing(before), unheld);
     }
 
+    /// Assembly builds a set's floating notes once for each valuation date and settlement,
+    /// and again for another: a later date observes its own date, and an earlier settlement
+    /// the coupon paid since.
+    #[test]
+    fn floating_notes_are_built_again_for_another_date_or_settlement() {
+        use convex_ports::snapshot::SnapshotReferences;
+        let references = SnapshotReferences::new(vec![reference(frn(), index(sofr()))]);
+        let late = UtcTimestamp::parse("2026-10-30T00:00:00Z").unwrap();
+        let mut notes = crate::snapshot::FloatingNotes::default();
+        let mut observes = |as_of, settlement, observed| {
+            notes.of(&references, date(as_of), date(settlement))[0]
+                .as_ref()
+                .unwrap()
+                .due_fixings(late)
+                .unwrap()
+                .iter()
+                .any(|key| key.observation_date.date() == date(observed))
+        };
+        // The coupon from 15 July is paid on Monday 19 October.
+        assert!(!observes("2026-10-19", "2026-10-21", "2026-10-20"));
+        assert!(observes("2026-10-20", "2026-10-21", "2026-10-20"));
+        assert!(!observes("2026-10-20", "2026-10-21", "2026-07-13"));
+        assert!(observes("2026-10-20", "2026-10-16", "2026-07-13"));
+        assert!(!observes("2026-10-19", "2026-10-21", "2026-10-20"));
+    }
+
     /// A holder settling on 20 October, after the coupon paid on the 19th, valued on
     /// Tuesday 13 October, the first observation of the coupon it is owed, over a curve
     /// from the 14th: Friday 9 October's fixing, the paid coupon's and due at 13:00 after

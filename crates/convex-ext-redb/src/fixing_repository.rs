@@ -20,6 +20,33 @@ impl RedbFixingRepository {
 fn key(key: &FixingKey) -> Result<String, TraitError> {
     serde_json::to_string(key).map_err(|_| TraitError::InvalidInput("fixing key JSON"))
 }
+/// Add `selected`'s revisions published and recorded by `known_at` to `known`, at most
+/// 100,000 in all.
+fn known_revisions(
+    table: &redb::ReadOnlyTable<(&'static str, u64), &'static [u8]>,
+    selected: &FixingKey,
+    known_at: UtcTimestamp,
+    known: &mut Vec<PublishedFixing>,
+) -> Result<(), TraitError> {
+    let k = key(selected)?;
+    for entry in table
+        .range((k.as_str(), 0)..=(k.as_str(), u64::MAX))
+        .map_err(database_error)?
+    {
+        let (stored, bytes) = entry.map_err(database_error)?;
+        let value = decode(bytes.value())?;
+        if value.key != *selected || stored.value().1 != value.version.get() {
+            return Err(TraitError::Conflict("fixing history key mismatch"));
+        }
+        if value.published_at <= known_at && value.recorded_at <= known_at {
+            if known.len() >= 100_000 {
+                return Err(TraitError::CapacityExceeded);
+            }
+            known.push(value);
+        }
+    }
+    Ok(())
+}
 fn decode(bytes: &[u8]) -> Result<PublishedFixing, TraitError> {
     if bytes.len() > 8192 {
         return Err(TraitError::CapacityExceeded);
@@ -113,25 +140,30 @@ impl FixingRepository for RedbFixingRepository {
         };
         let mut result = Vec::new();
         for selected in keys {
-            let k = key(selected)?;
-            for entry in table
-                .range((k.as_str(), 0)..=(k.as_str(), u64::MAX))
-                .map_err(database_error)?
-            {
-                let (stored, bytes) = entry.map_err(database_error)?;
-                let value = decode(bytes.value())?;
-                if value.key != *selected || stored.value().1 != value.version.get() {
-                    return Err(TraitError::Conflict("fixing history key mismatch"));
-                }
-                if value.published_at <= known_at && value.recorded_at <= known_at {
-                    if result.len() >= 100_000 {
-                        return Err(TraitError::CapacityExceeded);
-                    }
-                    result.push(value);
-                }
-            }
+            known_revisions(&table, selected, known_at, &mut result)?;
         }
         Ok(result)
+    }
+    /// Each key's revisions read in one transaction, and selected as `get_at` selects.
+    async fn get_many_at(
+        &self,
+        keys: &[FixingKey],
+        known_at: UtcTimestamp,
+    ) -> Result<Vec<Option<PublishedFixing>>, TraitError> {
+        let read = self.db.begin_read().map_err(database_error)?;
+        let table = match read.open_table(FIXINGS) {
+            Ok(t) => t,
+            Err(redb::TableError::TableDoesNotExist(_)) => return Ok(vec![None; keys.len()]),
+            Err(e) => return Err(database_error(e)),
+        };
+        let mut revisions = Vec::new();
+        keys.iter()
+            .map(|selected| {
+                revisions.clear();
+                known_revisions(&table, selected, known_at, &mut revisions)?;
+                select_fixing_at(&revisions, selected, known_at)
+            })
+            .collect()
     }
     async fn get_at(
         &self,
