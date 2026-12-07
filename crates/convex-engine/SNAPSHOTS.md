@@ -373,8 +373,9 @@ The inputs are exactly the pinned ones:
 
 An explicitly missing due fixing marks the snapshot incomplete, and with it each note
 that observes it. A note's quality judges only the fixings it reads: its index's on the
-dates it has observed, and the one it carries. A fixing that only another note on the
-same index observes does not lower it. The inverse uses the
+dates observed by the valuation date for the coupons owed at its settlement, and the one
+it carries. A fixing that only another note on the same index observes does not lower
+it. The inverse uses the
 qualified floating corpus controls: -50%..50%, price 1e-9, parameter 1e-13, 128
 iterations.
 

@@ -230,9 +230,10 @@ impl FixingCarry {
     }
 }
 
-/// A floating rate note's observations by one valuation date, with their expected
-/// publications: what its snapshots on that date pin and read its fixings by. A Live
-/// frame's snapshots share the date and the note's reference.
+/// A floating rate note's observations by one valuation date of the coupons a holder
+/// settling on one date is owed, with their expected publications: what its snapshots on
+/// that date pin and read its fixings by. A Live frame's snapshots share the date and the
+/// note's reference, and a runtime its settlement.
 #[cfg_attr(test, derive(Clone))]
 pub(crate) struct NoteFixings {
     note: FloatingNote,
@@ -242,8 +243,8 @@ pub(crate) struct NoteFixings {
 }
 
 impl NoteFixings {
-    pub(crate) fn new(note: FloatingNote, as_of: Date) -> Result<Self, Failure> {
-        let mut requirements = note.requirements(as_of)?;
+    pub(crate) fn new(note: FloatingNote, as_of: Date, settlement: Date) -> Result<Self, Failure> {
+        let mut requirements = note.requirements(settlement)?;
         requirements.retain(|r| r.observation_date <= as_of);
         Ok(Self {
             note,
@@ -1057,7 +1058,7 @@ mod snapshot_fixture;
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::ports::{
         fixing::PublishedFixing,
@@ -1093,7 +1094,7 @@ mod tests {
         }
     }
     /// Fictional quarterly SOFR note: 45 bp over the index, paying two business days late.
-    fn frn() -> BondReferenceData {
+    pub(crate) fn frn() -> BondReferenceData {
         let mut bond: BondReferenceData = serde_json::from_str(include_str!(
             "../../convex-ports/tests/fixtures/reference_bond.json"
         ))
@@ -1122,7 +1123,7 @@ mod tests {
         bond
     }
     /// Fictional administrator rule: published one index business day later, 13:00 UTC.
-    fn index(conventions: FloatingConventions) -> RateIndexDefinition {
+    pub(crate) fn index(conventions: FloatingConventions) -> RateIndexDefinition {
         let terms = frn().contractual_terms.unwrap();
         RateIndexDefinition {
             rate_index_id: ReferenceDataId::new("usd-sofr").unwrap(),
@@ -1139,7 +1140,7 @@ mod tests {
             provenance: terms.provenance,
         }
     }
-    fn sofr() -> FloatingConventions {
+    pub(crate) fn sofr() -> FloatingConventions {
         FloatingConventions {
             lookback_business_days: Some(2),
             observation_shift: Some(false),
@@ -1147,7 +1148,10 @@ mod tests {
             ..FloatingConventions::default()
         }
     }
-    fn reference(bond: BondReferenceData, index: RateIndexDefinition) -> ResolvedBondReference {
+    pub(crate) fn reference(
+        bond: BondReferenceData,
+        index: RateIndexDefinition,
+    ) -> ResolvedBondReference {
         let resources = crate::reference_terms::resources(&bond)
             .into_iter()
             .map(|change| record(change.definition))
@@ -1246,7 +1250,7 @@ mod tests {
             let at = note.publication(&note.index_id, date).unwrap();
             fixing_of(note, date, "0.043", at)
         };
-        let note_fixings = NoteFixings::new(note.clone(), as_of).unwrap();
+        let note_fixings = NoteFixings::new(note.clone(), as_of, as_of).unwrap();
         let keys = note_fixings.due_fixings(known_at).unwrap();
         let mut fixings: Vec<_> = keys.iter().map(fixing).collect();
         let carry = note_fixings.carry(known_at, projection_start).unwrap();
@@ -1690,7 +1694,7 @@ mod tests {
     fn due_fixings_follow_the_publication_rule_and_missing_ones_fail_the_note() {
         let note = FloatingNote::new(&reference(frn(), index(sofr()))).unwrap();
         let known_at = UtcTimestamp::parse(KNOWN_AT).unwrap();
-        let due = NoteFixings::new(note.clone(), date(AS_OF))
+        let due = NoteFixings::new(note.clone(), date(AS_OF), date(AS_OF))
             .unwrap()
             .due_fixings(known_at)
             .unwrap();
@@ -1738,14 +1742,11 @@ mod tests {
         let second = reference(bond, index(sofr()));
         let note = FloatingNote::new(&first).unwrap();
         let held = fixings(&note);
-        let second_only: Vec<FixingKey> =
-            NoteFixings::new(FloatingNote::new(&second).unwrap(), date(AS_OF))
-                .unwrap()
-                .due_fixings(known_at)
-                .unwrap()
-                .into_iter()
-                .filter(|key| !held.iter().any(|f| &f.key == key))
-                .collect();
+        let second_only: Vec<FixingKey> = fixings(&FloatingNote::new(&second).unwrap())
+            .into_iter()
+            .map(|f| f.key)
+            .filter(|key| !held.iter().any(|f| &f.key == key))
+            .collect();
         assert!(!second_only.is_empty());
         let mut other_index = held[0].key.clone();
         other_index.index_id = IndexId::new("EUR-ESTR").unwrap();
@@ -1768,7 +1769,7 @@ mod tests {
             .collect();
         let issues = |content: &convex_ports::snapshot::SnapshotContent, id: &str| {
             let snapshot = MarketSnapshot::new(content.clone()).unwrap();
-            let note = crate::snapshot::note_fixings(&snapshot, id);
+            let note = crate::snapshot::note_fixings(&snapshot, id, date(SETTLEMENT));
             let keys = crate::snapshot::read_fixings(&snapshot, note.as_ref());
             let quality = snapshot.quality_of(&snapshot.inputs(id, &[], &keys));
             let count = |kind| quality.issues.iter().filter(|i| i.reason == kind).count();
@@ -1789,6 +1790,24 @@ mod tests {
         early.fixing.as_mut().unwrap().entitled = false;
         content.fixings.push(early);
         assert_eq!(issues(&content, "BOND-001"), (0, 1));
+    }
+
+    /// A holder settling before a coupon's payment is owed it, so a valuation settling
+    /// then reads that coupon's fixings even on a later date; one settling after does not.
+    #[test]
+    fn a_note_settling_before_a_payment_reads_that_coupons_fixings() {
+        let note = FloatingNote::new(&reference(frn(), index(sofr()))).unwrap();
+        // The coupon from 15 July is paid on Monday 19 October.
+        let as_of = date("2026-10-20");
+        let reads_july = |settlement| {
+            NoteFixings::new(note.clone(), as_of, settlement)
+                .unwrap()
+                .read_fixings(None, &[])
+                .iter()
+                .any(|key| key.observation_date.date() == date("2026-07-13"))
+        };
+        assert!(reads_july(date("2026-10-16")));
+        assert!(!reads_july(as_of));
     }
 
     /// A checked section's cutoff checks, read from its bounds, read a floating
@@ -1879,7 +1898,7 @@ mod tests {
         let published = value(saturday, &held).unwrap();
         assert!(!published.is_fixing_carried);
         // The carry ends when Friday's fixing falls due, unless a final one is held.
-        let carry = NoteFixings::new(note.clone(), saturday)
+        let carry = NoteFixings::new(note.clone(), saturday, cutoff.0)
             .unwrap()
             .carry(known_at, Some(saturday))
             .unwrap()
@@ -1955,7 +1974,7 @@ mod tests {
             assert!(!published.is_fixing_carried);
             assert_eq!(published.dirty, carried.dirty);
             // Its valuation reads the carried fixing only while it stands in.
-            let note_fixings = NoteFixings::new(note.clone(), friday).unwrap();
+            let note_fixings = NoteFixings::new(note.clone(), friday, cutoff.0).unwrap();
             let carry = note_fixings.carry(known_at, Some(friday)).unwrap();
             let reads =
                 |fixings: &[SnapshotFixing]| note_fixings.read_fixings(carry.as_ref(), fixings);

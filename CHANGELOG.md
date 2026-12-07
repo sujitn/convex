@@ -459,9 +459,9 @@ the changes that matter when you upgrade.
   demo builds its SOFR curve Live too. See
   [Live curves](docs/CURVE-DEFINITIONS.md#live-curves).
 - **A floating rate note's quality judges only the fixings it reads:** its index's on the
-  dates it has observed, and the one it carries. A fixing that only another note on the
-  same index observes, missing, no longer makes it `Invalid`, and no longer values it
-  again in Live when it changes.
+  dates observed by the valuation date for the coupons owed at its settlement, and the
+  one it carries. A fixing that only another note on the same index observes, missing,
+  no longer makes it `Invalid`, and no longer values it again in Live when it changes.
 - **A Live runtime fits a calibrated curve group.** It fits the group off its loop, once
   for each build, and its ticks price on the last fit while the next one runs. It fits
   one calibrated group, the first by group ID, and none once it outlives its settlement

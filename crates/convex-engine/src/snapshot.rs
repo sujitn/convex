@@ -166,9 +166,11 @@ pub(crate) fn valued_note(
     spec: &ValuationContextSpec,
 ) -> Option<NoteFixings> {
     match &spec.subject {
-        ValuationSubject::InstrumentVersion { instrument_id, .. } => {
-            note_fixings(snapshot, instrument_id.as_str())
-        }
+        ValuationSubject::InstrumentVersion { instrument_id, .. } => note_fixings(
+            snapshot,
+            instrument_id.as_str(),
+            spec.settlement_date.date(),
+        ),
         _ => None,
     }
 }
@@ -1834,10 +1836,12 @@ fn required_fixings(
     references: &SnapshotReferences,
 ) -> Result<RequiredFixings, TraitError> {
     let projection_start = projection_start(configuration, &request.curve_recipes);
+    // Assembly knows no settlement: it pins the observations of coupons owed at its date.
+    let as_of = as_of_date(request.as_of);
     let mut keys = request.fixings.iter().cloned().collect::<BTreeSet<_>>();
     let mut carries = Vec::new();
     for reference in references.floating() {
-        let Some(note) = note_at(reference, request.as_of) else {
+        let Some(note) = note_at(reference, as_of, as_of) else {
             continue;
         };
         if let Ok(due) = note.due_fixings(request.known_at) {
@@ -1864,22 +1868,34 @@ pub(crate) fn carry_ends_at(snapshot: &MarketSnapshot, note: &NoteFixings) -> Op
     note_carry(snapshot, note)?.ends_at(&snapshot.content().fixings)
 }
 
-/// The floating rate note `instrument_id`'s observations by `snapshot`'s date; none for a
-/// bond with a fixed coupon.
-pub(crate) fn note_fixings(snapshot: &MarketSnapshot, instrument_id: &str) -> Option<NoteFixings> {
+/// The floating rate note `instrument_id`'s observations by `snapshot`'s date, for a
+/// holder settling on `settlement`; none for a bond with a fixed coupon.
+pub(crate) fn note_fixings(
+    snapshot: &MarketSnapshot,
+    instrument_id: &str,
+    settlement: convex_core::Date,
+) -> Option<NoteFixings> {
     let reference = snapshot
         .reference(instrument_id)
         .filter(|reference| reference.floating.is_some())?;
-    note_at(reference, snapshot.content().as_of)
+    note_at(reference, as_of_date(snapshot.content().as_of), settlement)
 }
 
-/// `reference`'s note and its observations by `as_of`'s date; none for a note whose terms
-/// cannot be built, which assembly pins no fixing of.
-fn note_at(reference: &ResolvedBondReference, as_of: UtcTimestamp) -> Option<NoteFixings> {
-    let as_of = convex_core::Date::from(as_of.datetime().date_naive());
+/// `reference`'s note and its observations by `as_of` for a holder settling on
+/// `settlement`; none for a note whose terms cannot be built, which assembly pins no
+/// fixing of.
+fn note_at(
+    reference: &ResolvedBondReference,
+    as_of: convex_core::Date,
+    settlement: convex_core::Date,
+) -> Option<NoteFixings> {
     FloatingNote::new(reference)
-        .and_then(|note| NoteFixings::new(note, as_of))
+        .and_then(|note| NoteFixings::new(note, as_of, settlement))
         .ok()
+}
+
+fn as_of_date(as_of: UtcTimestamp) -> convex_core::Date {
+    convex_core::Date::from(as_of.datetime().date_naive())
 }
 
 /// `note`'s carry on `snapshot`, over the configuration's projection curve.
@@ -2025,7 +2041,7 @@ fn floating_measures(
             &discount,
             &projection,
             spec.settlement_date.date(),
-            convex_core::Date::from(snapshot.content().as_of.datetime().date_naive()),
+            as_of_date(snapshot.content().as_of),
             snapshot.content().known_at,
             &snapshot.content().fixings,
             quote,

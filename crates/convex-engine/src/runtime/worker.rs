@@ -149,13 +149,17 @@ pub(super) fn rebind(
     Ok(built)
 }
 /// What a Live tick keeps for the next one: its snapshot, what each pin reads, and
-/// each pin's derived quality with the window it holds in, by plan index.
+/// each pin's derived quality with the window it holds in and the fixings it read when last
+/// judged, by plan index.
 #[cfg_attr(test, derive(Clone))]
 pub(super) struct Baseline {
     snapshot: Arc<MarketSnapshot>,
     reads: Reads,
     qualities: Vec<SnapshotQuality>,
     windows: Vec<QualityWindow>,
+    /// A floating note's read keys move with the cutoff, a carry from one fixing to
+    /// another, so a pin's are compared with those it last read, not only by value.
+    fixings: Vec<Vec<FixingKey>>,
     /// The windows, by plan index, ordered by the millisecond each ends at and by the
     /// time each was judged at, so a tick finds the pins whose window it left without
     /// walking every window.
@@ -281,15 +285,18 @@ impl Baseline {
         if reads.by_pin.len() != pins.len() {
             return Err(RuntimeError::RecoveryConflict);
         }
+        let fixings: Vec<Vec<FixingKey>> = (0..pins.len())
+            .map(|index| reads.fixings(index, snapshot))
+            .collect();
         let (qualities, windows): (_, Vec<QualityWindow>) = pins
             .iter()
+            .zip(&fixings)
             .enumerate()
-            .map(|(index, pin)| {
-                let fixings = reads.fixings(index, snapshot);
+            .map(|(index, (pin, fixings))| {
                 snapshot.judge(&snapshot.inputs(
                     pin.instrument_id.as_str(),
                     &reads.curves(index),
-                    &fixings,
+                    fixings,
                 ))
             })
             .unzip();
@@ -298,6 +305,7 @@ impl Baseline {
             reads,
             qualities,
             windows: Vec::new(),
+            fixings,
             ends: BTreeSet::new(),
             starts: BTreeSet::new(),
         };
@@ -373,6 +381,7 @@ impl Baseline {
         if self.reads.by_pin.len() != count
             || self.qualities.len() != count
             || self.windows.len() != count
+            || self.fixings.len() != count
         {
             return Err(RuntimeError::RecoveryConflict);
         }
@@ -421,11 +430,13 @@ impl Baseline {
             let (quality, window) = snapshot.judge(&snapshot.inputs(instrument, &curves, &fixings));
             if self.qualities[index] != quality
                 || moved.contains(&index)
+                || self.fixings[index] != fixings
                 || !snapshot.same_inputs(&self.snapshot, instrument, &curves, &fixings)
             {
                 valued.push(index);
             }
             self.qualities[index] = quality;
+            self.fixings[index] = fixings;
             self.set_window(index, window)?;
         }
         self.snapshot = snapshot.clone();
@@ -1033,7 +1044,7 @@ mod fixture;
 mod tests {
     use super::*;
     use convex_ports::snapshot::{
-        SnapshotContent, SnapshotFixing, SnapshotQuote, SnapshotReferences,
+        SnapshotContent, SnapshotCurveRecipe, SnapshotFixing, SnapshotQuote, SnapshotReferences,
     };
 
     /// The fixture's day, `ms` milliseconds and `nanos` nanoseconds after its 15:00 as-of.
@@ -1281,5 +1292,99 @@ mod tests {
             )),
             (true, names(&["BOND-002", "BOND-001"]))
         );
+    }
+
+    /// A floating note is valued again when the fixings it reads move, though each fixing
+    /// it read before is unchanged. On Friday afternoon over a projection curve from
+    /// Saturday, it carries for Friday's fixing the latest one due: Wednesday's until
+    /// Thursday's falls due at 16:00, though Thursday's was published early.
+    #[test]
+    fn a_note_whose_carry_moves_is_valued_again() {
+        use crate::floating_valuation::tests::{frn, index, reference, sofr};
+        let time = |text: &str| UtcTimestamp::parse(text).unwrap();
+        let mut sofr_index = index(sofr());
+        sofr_index.publication_utc_seconds = 16 * 3_600;
+        let note = reference(frn(), sofr_index);
+        let mut content = fixture::content();
+        content.schema_version = convex_ports::snapshot::SNAPSHOT_SCHEMA;
+        content.references = SnapshotReferences::new(vec![note]);
+        // No quote, so the note's quality holds through the afternoon.
+        content.quotes.clear();
+        let projection = CurveId::new("USD-SOFR-PROJECTION").unwrap();
+        content.configuration.analytics_curves.frn_reference_curve =
+            Some(convex_core::ids::CurveId::new(projection.as_str()));
+        content.required_curves.push(projection.clone());
+        content.curve_recipes = vec![SnapshotCurveRecipe {
+            schema_version: 1,
+            curve_id: projection,
+            version: fixture::version(1),
+            source_time: time("2026-10-02T14:00:00Z"),
+            recorded_at: time("2026-10-02T14:00:00Z"),
+            source: SourceId::new("DESK").unwrap(),
+            model_id: ModelId::new("curve-definitions-v1").unwrap(),
+            input_versions: Vec::new(),
+            quality: DataQuality::Valid,
+            max_age_ms: 86_400_000,
+            recipe: serde_json::json!({
+                "key": {"id": "USD-SOFR-PROJECTION", "version": "v1"},
+                "reference_date": "2026-10-03", "currency": "USD", "time_basis": "Act360",
+                "role": {"kind": "Projection", "index_id": "USD-SOFR"},
+                "representation": {"ZeroRates": {"compounding": "Continuous"}},
+                "interpolation": "FlatForward", "extrapolation": "FlatForward",
+                "dependencies": [], "calibration": "Direct",
+                "source": {"FlatForward": {"nodes": [
+                    {"pillar": {"Date": "2026-10-03"},
+                     "quote": {"unit": "DecimalRate", "value": 0.04}},
+                    {"pillar": {"Date": "2036-10-03"},
+                     "quote": {"unit": "DecimalRate", "value": 0.04}},
+                ]}},
+            }),
+        }];
+        let held = |observed: &str, rate: &str| {
+            let mut fixing =
+                fixture::fixing(1, "2026-10-02T14:00:00Z", "2026-10-02T14:00:00Z", rate);
+            fixing.key.observation_date = BusinessDate::parse(observed).unwrap();
+            fixing.key.source = SourceId::new("fixture-administrator").unwrap();
+            SnapshotFixing {
+                key: fixing.key.clone(),
+                fixing: Some(fixing),
+            }
+        };
+        content.fixings = vec![held("2026-09-30", "0.042"), held("2026-10-01", "0.044")];
+        let first = Arc::new(MarketSnapshot::new(content).unwrap());
+        let pins = reversed_pins(first.content());
+        let friday = convex_core::Date::parse("2026-10-02").unwrap();
+        let reads = Reads::with_pins(
+            &pins,
+            vec![PinReads {
+                curves: Vec::new(),
+                note: crate::snapshot::note_fixings(&first, pins[0].instrument_id.as_str(), friday),
+            }],
+        );
+        assert!(reads.by_pin[0].note.is_some());
+        let mut baseline = Baseline::first(&first, &pins, reads).unwrap();
+        // A fixing no pin reads changes at each tick, so every pin is judged.
+        let mut unread = fixture::fixing_key();
+        unread.index_id = IndexId::new("EUR-ESTR").unwrap();
+        let mut tick = |at: &str, generation: u64| {
+            let mut content = baseline.snapshot.content().clone();
+            content.generation = fixture::version(generation);
+            (content.as_of, content.known_at) = (time(at), time(at));
+            unread.observation_date =
+                BusinessDate::parse(&format!("2026-09-{}", 20 + generation)).unwrap();
+            content.fixings.push(SnapshotFixing {
+                key: unread.clone(),
+                fixing: None,
+            });
+            let snapshot = Arc::new(MarketSnapshot::new(content).unwrap());
+            let listed = snapshot.changed_quotes(&baseline.snapshot);
+            assert!(listed.is_none());
+            baseline
+                .advance(&snapshot, &pins, listed, |_| Ok(()))
+                .unwrap()
+        };
+        assert_eq!(tick("2026-10-02T15:30:00Z", 2), Vec::<usize>::new());
+        assert_eq!(tick("2026-10-02T16:30:00Z", 3), vec![0]);
+        assert_eq!(tick("2026-10-02T16:45:00Z", 4), Vec::<usize>::new());
     }
 }
