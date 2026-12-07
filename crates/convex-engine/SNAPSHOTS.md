@@ -118,7 +118,8 @@ and equal fixings, curves, calibration and quote keys. Otherwise `changed_quotes
 none and every instrument is judged. `judge` returns an input set's quality together
 with the window of snapshot times it holds in. So an instrument whose entries are
 shared is judged again once that window ends, or at a snapshot time before the
-window's start (a clock regression).
+window's start (a clock regression). A floating rate note is judged again too once its
+carry ends: the fixing it carries moves with the cutoff alone.
 
 Each snapshot is bounded to 16 MiB, 256 instruments/selected quote keys, 1,024
 fixings, 64 total original/complete curves and **4,096 total original pillars,

@@ -397,11 +397,12 @@ impl Baseline {
     }
     /// Move to `snapshot`, which shares this baseline's frame, and select the pins
     /// it values. With `listed`, the instruments whose quotes changed by
-    /// [`MarketSnapshot::changed_quotes`], only their pins and the pins whose quality
-    /// window the snapshot's time has left are judged. Without it, every pin is.
-    /// A new reference section judges every pin. A judged pin is valued when its inputs or
-    /// its quality differ, or it is a callable that moved across the HW1F bound
-    /// ([`moved_across_callable_bound`]), and keeps the new quality and window. `check`
+    /// [`MarketSnapshot::changed_quotes`], only their pins, the pins whose quality window
+    /// the snapshot's time has left and the pins whose carry ended by its cutoff are judged.
+    /// Without it, every pin is. A new reference section judges every pin. A judged pin is
+    /// valued when its inputs, the fixings it reads or its quality differ, or it is a
+    /// callable that moved across the HW1F bound ([`moved_across_callable_bound`]), and
+    /// keeps the new quality, window and fixings. `check`
     /// runs on every judged pin first. Returns the pins to value, by plan index in plan
     /// order.
     fn advance(
@@ -770,17 +771,9 @@ pub(super) async fn calculate(
                     demo,
                 );
                 crate::telemetry::observe(crate::telemetry::VALUATION_SECONDS, started);
-                // Each Live record expires with its own instrument's inputs, and when a fixing
-                // it carries falls due.
                 let result = result.and_then(|result| {
                     let until = if live {
-                        let fixings = crate::snapshot::fixing_reads(snapshot, note.as_ref());
-                        let inputs =
-                            crate::snapshot::valuation_inputs(snapshot, ctx.spec(), &fixings.keys)?;
-                        expiry(snapshot, &inputs)?
-                            .into_iter()
-                            .chain(fixings.carry_ends_at)
-                            .min()
+                        live_expiry(snapshot, &ctx, note.as_ref())?
                     } else {
                         None
                     };
@@ -931,6 +924,21 @@ pub(super) fn restore_results(
         }
     }
     Ok(())
+}
+
+/// When a Live record of `context` valued on `snapshot` expires: when its own instrument's
+/// inputs stop being fresh ([`expiry`]), or when the fixing its note carries moves.
+fn live_expiry(
+    snapshot: &MarketSnapshot,
+    context: &ValuationContext,
+    note: Option<&NoteFixings>,
+) -> Result<Option<UtcTimestamp>, RuntimeError> {
+    let fixings = crate::snapshot::fixing_reads(snapshot, note);
+    let inputs = crate::snapshot::valuation_inputs(snapshot, context.spec(), &fixings.keys)?;
+    Ok(expiry(snapshot, &inputs)?
+        .into_iter()
+        .chain(fixings.carry_ends_at)
+        .min())
 }
 
 /// When one instrument's inputs stop being fresh: its quote fields, the overrides on its
@@ -1349,8 +1357,10 @@ mod tests {
         let mut content = fixture::content();
         content.schema_version = convex_ports::snapshot::SNAPSHOT_SCHEMA;
         content.references = SnapshotReferences::new(vec![note]);
-        // No quote, so the note's quality holds through the afternoon.
+        // No quote and a discount curve fresh for a day, so the note's quality holds
+        // through the afternoon.
         content.quotes.clear();
+        content.curves[0].max_age_ms = 86_400_000;
         let projection = CurveId::new("USD-SOFR-PROJECTION").unwrap();
         content.configuration.analytics_curves.frn_reference_curve =
             Some(convex_core::ids::CurveId::new(projection.as_str()));
@@ -1394,19 +1404,45 @@ mod tests {
         content.fixings = vec![held("2026-09-30", "0.042"), held("2026-10-01", "0.044")];
         let first = Arc::new(MarketSnapshot::new(content).unwrap());
         let pins = reversed_pins(first.content());
-        let friday = convex_core::Date::parse("2026-10-02").unwrap();
-        let reads = Reads::with_pins(
-            &pins,
-            vec![PinReads {
+        let content = first.content();
+        let plan = RuntimePlan {
+            schema_version: 1,
+            runtime_id: SourceId::new("runtime-test").unwrap(),
+            mode: convex_ports::configuration::RuntimeMode::Live,
+            assembly: convex_ports::configuration::SnapshotAssembly {
+                as_of: content.as_of,
+                known_at: content.known_at,
+                generation: content.generation,
+                configuration: convex_ports::configuration::ConfigurationPin {
+                    id: SourceId::new(&content.configuration.config_id).unwrap(),
+                    version: fixture::version(content.configuration.version),
+                },
+                configuration_capture: None,
+                instruments: pins.clone(),
+                quotes: Vec::new(),
+                fixings: Vec::new(),
+                required_curves: content.required_curves.clone(),
                 curves: Vec::new(),
-                note: crate::snapshot::note_fixings(&first, pins[0].instrument_id.as_str(), friday),
-            }],
-        );
-        let note = reads.by_pin[0].note.as_ref();
+                curve_recipes: content.curve_recipes.clone(),
+                calibration: None,
+                max_source_skew_ms: 1_000,
+            },
+            seed_events: Vec::new(),
+            settlement_date: BusinessDate::parse("2026-10-02").unwrap(),
+            build_id: ModelId::new("runtime-fixture-build").unwrap(),
+            measures: vec![MeasureId::new("clean_price_mid").unwrap()],
+            numerical_settings: convex_ports::configuration::NumericalSettings {
+                policy_id: ModelId::new(crate::snapshot::BOND_NUMERICAL_POLICY).unwrap(),
+                bump_bps: FiniteF64::new(10.0).unwrap(),
+            },
+        };
+        let reads = Reads::new(&plan, &first).unwrap();
         // The carry ends when Thursday's falls due: the result expires then.
         let thursday_due = time("2026-10-02T16:00:00Z");
+        let valued = context(&plan, &first, &pins[0]).unwrap();
+        let note = reads.by_pin[0].note.as_ref();
         assert_eq!(
-            crate::snapshot::fixing_reads(&first, note).carry_ends_at,
+            live_expiry(&first, &valued, note).unwrap(),
             Some(thursday_due)
         );
         let mut baseline = Baseline::first(&first, &pins, reads).unwrap();
