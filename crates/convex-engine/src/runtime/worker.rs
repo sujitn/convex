@@ -708,6 +708,7 @@ pub(super) async fn calculate(
     selected: &[usize],
     concurrency: usize,
     demo: bool,
+    clock: &dyn super::RuntimeClock,
 ) -> Result<Vec<Arc<PublishedValuation>>, RuntimeError> {
     let snapshot = built.snapshot();
     checkpoint
@@ -735,7 +736,7 @@ pub(super) async fn calculate(
                     checkpoint.generation.get()
                 ))
                 .map_err(|_| RuntimeError::Worker)?;
-                let calculated = UtcTimestamp::from_datetime(chrono::Utc::now())
+                let calculated = UtcTimestamp::from_datetime(clock.now())
                     .map_err(|_| RuntimeError::Worker)?
                     .max(snapshot.content().as_of)
                     .max(snapshot.content().known_at);
@@ -1035,6 +1036,7 @@ pub(super) fn restore_good(
 pub(super) fn lost_record(
     prior: &PublishedValuation,
     revision: u64,
+    now: UtcTimestamp,
 ) -> Result<PublishedValuation, RuntimeError> {
     let errors = prior
         .result
@@ -1059,9 +1061,7 @@ pub(super) fn lost_record(
         .collect::<Result<Vec<_>, _>>()
         .map_err(|_| RuntimeError::Worker)?;
     let mut provenance = prior.result.provenance().clone();
-    provenance.calculated_at = UtcTimestamp::from_datetime(chrono::Utc::now())
-        .map_err(|_| RuntimeError::Worker)?
-        .max(provenance.calculated_at);
+    provenance.calculated_at = now.max(provenance.calculated_at);
     let result = ResultEnvelope::new(
         prior.result.request_id().clone(),
         ResultStatus::Failed,

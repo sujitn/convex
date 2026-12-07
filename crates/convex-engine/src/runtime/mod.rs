@@ -208,6 +208,21 @@ pub struct RuntimeServices {
     /// Owned input path.
     pub input: RuntimeInput,
 }
+/// The time a runtime reads: a Live runtime's cutoffs, its deadlines and the moment it
+/// stamps each result calculated at. The wall clock unless the engine is built with
+/// another ([`crate::PricingEngineBuilder::with_runtime_clock`]).
+pub trait RuntimeClock: Send + Sync {
+    /// The current time.
+    fn now(&self) -> chrono::DateTime<chrono::Utc>;
+}
+/// The system's UTC clock.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct WallClock;
+impl RuntimeClock for WallClock {
+    fn now(&self) -> chrono::DateTime<chrono::Utc> {
+        chrono::Utc::now()
+    }
+}
 /// Setup refusal when no plan measure is published by an instrument's own model.
 pub(crate) const NO_APPLICABLE_MEASURE: &str =
     "no requested measure applies to this instrument's product";
@@ -383,6 +398,7 @@ pub(crate) struct RuntimeController {
     settlement_date: Option<BusinessDate>,
     configuration_id: Option<SourceId>,
     interactive_slots: Arc<tokio::sync::Semaphore>,
+    clock: Arc<dyn RuntimeClock>,
 }
 /// The record of instrument `id`, which the plan pins at `place`. The table is in pin
 /// order, as each tick's merge requires; a record found elsewhere is still the
@@ -405,7 +421,12 @@ fn record_of<'t>(
         .or_else(|| table.iter().find(values))
 }
 impl RuntimeController {
-    pub(crate) fn new(services: Option<RuntimeServices>, demo: bool, concurrency: usize) -> Self {
+    pub(crate) fn new(
+        services: Option<RuntimeServices>,
+        demo: bool,
+        concurrency: usize,
+        clock: Arc<dyn RuntimeClock>,
+    ) -> Self {
         let build_id = services.as_ref().map(|s| s.plan.build_id.clone());
         let settlement_date = services.as_ref().map(|s| s.plan.settlement_date);
         let configuration_id = services
@@ -459,6 +480,7 @@ impl RuntimeController {
                     0
                 },
             )),
+            clock,
         }
     }
     pub(crate) async fn evaluate_context(
@@ -626,6 +648,7 @@ impl RuntimeController {
         };
         let started = Actor::restore(
             services,
+            self.clock.clone(),
             engine,
             self.health.clone(),
             self.results.clone(),

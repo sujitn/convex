@@ -958,6 +958,10 @@ the changes that matter when you upgrade.
 
 ### convex-engine
 
+- **`PricingEngineBuilder::with_runtime_clock`** sets the `RuntimeClock` a runtime reads
+  in place of the wall clock (`WallClock`): a Live runtime's cutoffs, deadlines and the
+  times it stamps results calculated at follow it. Request-time valuations still read the
+  wall clock.
 - **Breaking:** `capture_calibration` returns a `SharedCalibration` holding its fit, and
   `replay_calibration` takes one and returns the shared `FittedCalibration`, whose
   `replay()` is the curves. A capture's section fits it once and holds the fit.

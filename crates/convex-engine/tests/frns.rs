@@ -24,7 +24,7 @@ use convex_ports::{
 use products::{convention, index, published, published_between, sofr_fixing};
 use rust_decimal::Decimal;
 use std::str::FromStr;
-use subscription_source::{monotone_stamp, SubscriptionSource};
+use subscription_source::SubscriptionSource;
 
 /// Version 2 of BOND-001 is the note; configuration version 2 names the projection curve.
 /// The plan requests every router measure and the discount margin, over stored recipes.
@@ -335,8 +335,7 @@ async fn a_request_time_note_valuation_matches_the_stream_and_fails_as_it_does()
 async fn a_runtime_settling_before_a_payment_pins_that_coupons_fixings() {
     let april = Date::parse("2026-04-13").unwrap();
     for (first, complete) in [("2026-04-01", true), ("2026-07-01", false)] {
-        let fixings = published_between(first, "2026-10-01", "13:00:00");
-        let mut setup = frn_setup(fixings, true).await;
+        let mut setup = frn_setup(published_between(first, "2026-10-01"), true).await;
         setup.plan.settlement_date = BusinessDate::parse("2026-07-10").unwrap();
         // Curves from the settlement discount its payments.
         let recorded = setup.plan.assembly.as_of.datetime() - chrono::Duration::hours(1);
@@ -369,7 +368,7 @@ async fn a_runtime_settling_before_a_payment_pins_that_coupons_fixings() {
 /// July's missing from the store it is invalid.
 #[tokio::test]
 async fn a_request_settling_before_a_payment_pins_that_coupons_fixings() {
-    let all = published_between("2026-07-01", "2026-10-19", "13:00:00");
+    let all = published_between("2026-07-01", "2026-10-19");
     let mut missing = all.clone();
     missing.retain(|f| f.key.observation_date.date() != Date::parse("2026-07-13").unwrap());
     for (fixings, complete) in [(all, true), (missing, false)] {
@@ -380,63 +379,61 @@ async fn a_request_settling_before_a_payment_pins_that_coupons_fixings() {
     }
 }
 
-/// A Live note over curves that start after its date carries, for each observation awaiting
-/// publication, the latest fixing due, so its measures are indicative. Its result expires
-/// when its inputs do, a day after they were recorded, or at the index's next publication,
-/// when the fixing it carries moves, if that is sooner, as it is on a business day. The
-/// index publishes twelve hours from the test's clock, so none falls while it runs.
+/// A Live note whose projection curve starts after its date carries, for each observation
+/// awaiting publication, the latest fixing due, so its measures are indicative. Its result
+/// expires at the index's next publication, when the fixing it carries moves, unless its
+/// inputs, fresh for a day, expire first.
 #[tokio::test]
 async fn a_live_note_carrying_a_fixing_expires_when_its_carry_or_inputs_do() {
+    for (now, expires_at) in [
+        // On a Wednesday the carry ends first: Wednesday's fixing publishes Thursday.
+        ("2026-10-14T15:00:00Z", "2026-10-15T13:00:00Z"),
+        // On a Friday the inputs expire first: Friday's fixing publishes on Monday.
+        ("2026-10-16T15:00:00Z", "2026-10-17T15:00:00Z"),
+    ] {
+        let now = fixture::time(now);
+        let valued = value_live_carrying(now).await;
+        let provenance = valued.result.provenance();
+        // The runtime read its clock, not the wall's.
+        for read in [provenance.valuation_time, provenance.calculated_at] {
+            assert_eq!(read.datetime().date_naive(), now.datetime().date_naive());
+        }
+        assert_measure_quality(
+            std::slice::from_ref(&valued.result),
+            &[DataQuality::Indicative],
+        );
+        assert_eq!(valued.live_valid_until, Some(fixture::time(expires_at)));
+    }
+}
+
+/// The note valued by a Live runtime whose clock starts at `now`, over curves that start
+/// the next day, on one quote at `now`. Its quote and curves are fresh for a day.
+async fn value_live_carrying(
+    now: UtcTimestamp,
+) -> std::sync::Arc<convex_ports::runtime::PublishedValuation> {
     use convex_core::calendars::{Calendar, SIFMACalendar};
-    let calendar = SIFMACalendar::new();
-    let now = UtcTimestamp::from_datetime(chrono::Utc::now()).unwrap();
     let today = Date::from(now.datetime().date_naive());
-    let seconds =
-        (chrono::Timelike::num_seconds_from_midnight(&now.datetime()) + 12 * 3600) % 86_400;
-    let at = format!(
-        "{:02}:{:02}:{:02}",
-        seconds / 3600,
-        seconds / 60 % 60,
-        seconds % 60
-    );
-    let published_on = |day: Date| UtcTimestamp::parse(&format!("{day}T{at}Z")).unwrap();
-    // Every observation of the last 200 days published by now.
-    let mut fixings = published_between(&today.add_days(-200).to_string(), &today.to_string(), &at);
+    let mut fixings = published_between("2026-07-01", &today.to_string());
     fixings.retain(|fixing| fixing.published_at <= now);
-    // The latest fixing due moves at the index's next publication.
-    let mut next = calendar.next_business_day(today);
-    if published_on(next) <= now {
-        next = calendar.add_business_days(next, 1);
-    }
-    // A note owed a coupon whenever the test runs.
-    let mut bond = products::frn(fixture::bond());
-    bond.maturity_date = Some(Date::parse("2050-01-15").unwrap());
-    let mut rate_index = index(&bond);
-    if let convex_ports::reference_master::MasterDefinition::RateIndex(definition) =
-        &mut rate_index.definition
-    {
-        definition.publication_utc_seconds = seconds;
-    }
+    let bond = products::frn(fixture::bond());
+    let rate_index = index(&bond);
     let setup = note_setup(setup().await, bond, rate_index, fixings, true).await;
     let mut plan = setup.plan.clone();
     plan.mode = convex_ports::configuration::RuntimeMode::Live;
     plan.seed_events.clear();
     (plan.assembly.as_of, plan.assembly.known_at) = (now, now);
-    // The curves start tomorrow, and the note settles on or after their start.
     let curves_start = today.add_days(1);
     plan.settlement_date =
-        BusinessDate::try_from(calendar.next_business_day(curves_start)).unwrap();
-    // Every input fresh for the longest a snapshot allows, a day.
+        BusinessDate::try_from(SIFMACalendar::new().next_business_day(curves_start)).unwrap();
     let fresh = 86_400_000;
     plan.assembly.quotes[0].max_age_ms = fresh;
-    let recorded =
-        UtcTimestamp::from_datetime(now.datetime() - chrono::Duration::minutes(1)).unwrap();
     for record in &mut plan.assembly.curve_recipes {
-        start_on(record, &curves_start.to_string(), recorded);
+        start_on(record, &curves_start.to_string(), now);
         record.max_age_ms = fresh;
     }
     let source = std::sync::Arc::new(SubscriptionSource::new());
-    let engine = make_engine(
+    let engine = make_engine_on(
+        std::sync::Arc::new(ShiftedClock::starting_at(now)),
         &setup,
         archive(&setup),
         plan,
@@ -445,23 +442,14 @@ async fn a_live_note_carrying_a_fixing_expires_when_its_carry_or_inputs_do() {
     );
     engine.start().await.unwrap();
     let mut updates = engine.subscribe_results();
-    let stamp = monotone_stamp();
+    let stamp = now.datetime().timestamp_millis();
     source.send(fixture::event(1, stamp, stamp, "99.25"));
     let valued = tokio::time::timeout(std::time::Duration::from_secs(10), updates.recv())
         .await
         .unwrap()
         .unwrap();
     engine.shutdown().await.unwrap();
-    assert_measure_quality(
-        std::slice::from_ref(&valued.result),
-        &[DataQuality::Indicative],
-    );
-    let inputs_expire =
-        UtcTimestamp::from_datetime(recorded.datetime() + chrono::Duration::days(1)).unwrap();
-    assert_eq!(
-        valued.live_valid_until,
-        Some(published_on(next).min(inputs_expire))
-    );
+    valued
 }
 
 /// The note valued at request time at a clean mid of 99.25 for `settlement`, at each of

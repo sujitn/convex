@@ -17,6 +17,7 @@ pub struct PricingEngineBuilder {
     demo: bool,
     market_data_set_id: Option<convex_ports::market_data_set::MarketDataSetId>,
     observations: Option<Arc<dyn convex_ports::market_data_rules::ObservationSource>>,
+    clock: Arc<dyn crate::runtime::RuntimeClock>,
 }
 
 impl PricingEngineBuilder {
@@ -30,6 +31,7 @@ impl PricingEngineBuilder {
             demo: false,
             market_data_set_id: None,
             observations: None,
+            clock: Arc::new(crate::runtime::WallClock),
         }
     }
 
@@ -63,6 +65,13 @@ impl PricingEngineBuilder {
         observations: Arc<dyn convex_ports::market_data_rules::ObservationSource>,
     ) -> Self {
         self.observations = Some(observations);
+        self
+    }
+
+    /// The clock the runtime reads in place of the wall clock: a Live runtime's cutoffs,
+    /// deadlines and calculation times follow it.
+    pub fn with_runtime_clock(mut self, clock: Arc<dyn crate::runtime::RuntimeClock>) -> Self {
+        self.clock = clock;
         self
     }
 
@@ -132,6 +141,7 @@ impl PricingEngineBuilder {
             self.runtime,
             self.demo,
             engine.config.max_concurrent_calcs,
+            self.clock,
         );
         Ok(engine)
     }

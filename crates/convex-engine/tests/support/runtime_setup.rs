@@ -110,9 +110,21 @@ pub fn make_engine(
     store: Arc<dyn RuntimeStore>,
     input: RuntimeInput,
 ) -> Arc<PricingEngine> {
+    make_engine_on(Arc::new(WallClock), s, publisher, plan, store, input)
+}
+/// As [`make_engine`], with the runtime reading `clock`.
+pub fn make_engine_on(
+    clock: Arc<dyn RuntimeClock>,
+    s: &Setup,
+    publisher: Arc<dyn ResultPublisher>,
+    plan: RuntimePlan,
+    store: Arc<dyn RuntimeStore>,
+    input: RuntimeInput,
+) -> Arc<PricingEngine> {
     Arc::new(
         PricingEngineBuilder::new()
             .with_storage(s.storage.clone())
+            .with_runtime_clock(clock)
             .with_runtime(RuntimeServices {
                 plan,
                 snapshots: s.snapshots.clone(),
@@ -124,6 +136,25 @@ pub fn make_engine(
             .build()
             .unwrap(),
     )
+}
+/// The wall clock moved to read `start` when made: a runtime on it runs at the wall's pace
+/// from a fixed instant.
+pub struct ShiftedClock {
+    start: chrono::DateTime<chrono::Utc>,
+    made: std::time::Instant,
+}
+impl ShiftedClock {
+    pub fn starting_at(start: UtcTimestamp) -> Self {
+        Self {
+            start: start.datetime(),
+            made: std::time::Instant::now(),
+        }
+    }
+}
+impl RuntimeClock for ShiftedClock {
+    fn now(&self) -> chrono::DateTime<chrono::Utc> {
+        self.start + chrono::Duration::from_std(self.made.elapsed()).unwrap()
+    }
 }
 /// Widen `plan` to `width` bonds: copies of the fixture bond under new identities
 /// (`BOND-W001`...), stored in `s`, each quoted under its own key.

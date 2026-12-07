@@ -267,19 +267,18 @@ pub fn projection(mut recipe: serde_json::Value) -> serde_json::Value {
 
 /// Every SIFMA business day from 1 July to 1 October at 4.30%, on the rule's schedule.
 pub fn published() -> Vec<PublishedFixing> {
-    published_between("2026-07-01", "2026-10-01", "13:00:00")
+    published_between("2026-07-01", "2026-10-01")
 }
 
-/// Every SIFMA business day from `first` to `last` at 4.30%, published the next business
-/// day at `at` UTC.
-pub fn published_between(first: &str, last: &str, at: &str) -> Vec<PublishedFixing> {
+/// Every SIFMA business day from `first` to `last` at 4.30%, on the rule's schedule.
+pub fn published_between(first: &str, last: &str) -> Vec<PublishedFixing> {
     let calendar = SIFMACalendar::new();
     let mut fixings = Vec::new();
     let mut day = Date::parse(first).unwrap();
     while day <= Date::parse(last).unwrap() {
         if calendar.is_business_day(day) {
-            let published = format!("{}T{at}Z", calendar.add_business_days(day, 1));
-            fixings.push(sofr_fixing(&day.to_string(), "0.043", &published));
+            let at = format!("{}T13:00:00Z", calendar.add_business_days(day, 1));
+            fixings.push(sofr_fixing(&day.to_string(), "0.043", &at));
         }
         day = day.add_days(1);
     }
