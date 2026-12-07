@@ -101,6 +101,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "approx"
+version = "0.7.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b26ef1abb587d09002f7f3167b3fffc877cbcbb4639fb6c1a701579b4510757a"
+dependencies = [
+ "paste",
+]
+
+[[package]]
 name = "arrayvec"
 version = "0.7.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -549,7 +558,7 @@ dependencies = [
 name = "convex-analytics"
 version = "0.14.0"
 dependencies = [
- "approx",
+ "approx 0.7.0",
  "chrono",
  "convex-bonds",
  "convex-core",
@@ -574,7 +583,7 @@ dependencies = [
 name = "convex-bonds"
 version = "0.14.0"
 dependencies = [
- "approx",
+ "approx 0.7.0",
  "convex-core",
  "convex-curves",
  "convex-math",
@@ -596,7 +605,7 @@ dependencies = [
 name = "convex-core"
 version = "0.14.0"
 dependencies = [
- "approx",
+ "approx 0.7.0",
  "chrono",
  "convex-curves",
  "convex-math",
@@ -631,7 +640,7 @@ dependencies = [
 name = "convex-curves"
 version = "0.14.0"
 dependencies = [
- "approx",
+ "approx 0.7.0",
  "chrono",
  "convex-core",
  "convex-math",
@@ -732,7 +741,7 @@ dependencies = [
 name = "convex-math"
 version = "0.14.0"
 dependencies = [
- "approx",
+ "approx 0.7.0",
  "criterion 0.8.1",
  "libm",
  "log",
@@ -773,7 +782,7 @@ dependencies = [
 name = "convex-portfolio"
 version = "0.14.0"
 dependencies = [
- "approx",
+ "approx 0.7.0",
  "chrono",
  "convex-analytics",
  "convex-bonds",
@@ -2096,7 +2105,7 @@ version = "0.35.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "adc43a60c217b0c6ff46e47f26911015ad8d2e5a8be1af668c67e370d99a4346"
 dependencies = [
- "approx",
+ "approx 0.5.1",
  "glam 0.30.9",
  "glam 0.31.1",
  "glam 0.32.1",
@@ -2267,6 +2276,12 @@ dependencies = [
  "smallvec",
  "windows-link",
 ]
+
+[[package]]
+name = "paste"
+version = "1.0.15"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "57c0d7b74b563b49d38dae00a0c37d4d6de9b432382b2892f0574ddcae73fd0a"
 
 [[package]]
 name = "pastey"
@@ -3260,7 +3275,7 @@ version = "0.10.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8f45c644a9f3a386f9288625d9f0c1e999e1acf07a37df35d0516c7f199d9cb2"
 dependencies = [
- "approx",
+ "approx 0.5.1",
  "libm",
  "num-complex",
  "num-traits",
