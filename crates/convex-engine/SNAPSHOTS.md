@@ -367,10 +367,12 @@ The inputs are exactly the pinned ones:
 - **Publications:** the index's rule, expanded into the library's explicit expected
   publication for every unpaid observation.
 - **Fixings:** derived at each snapshot from the built contract. Every observation up
-  to `as_of` whose expected publication is at or before `known_at` is captured from
-  the durable fixing store under the index's `fixing_source`. Missing ones stay
-  explicit, at most 1,024 in a snapshot. Later observations are forecast from the
-  projection curve. Preliminary revisions are not used.
+  to `as_of` of the coupons owed at the request's `settlement_date` whose expected
+  publication is at or before `known_at` is captured from the durable fixing store
+  under the index's `fixing_source`. Every request names its settlement: a runtime's
+  its plan's, a request-time valuation's its own; assembly refuses one that names none.
+  Missing ones stay explicit, at most 1,024 in a snapshot. Later observations are
+  forecast from the projection curve. Preliminary revisions are not used.
 
 An explicitly missing due fixing marks the snapshot incomplete, and with it each note
 that observes it. A note's quality judges only the fixings it reads: its index's on the

@@ -69,6 +69,7 @@ pub async fn setup() -> Setup {
             }],
             quotes: vec![fixture::quote_requirement()],
             fixings: vec![],
+            settlement_date: None,
             required_curves: content.required_curves,
             curves: content.curves,
             curve_recipes: vec![],

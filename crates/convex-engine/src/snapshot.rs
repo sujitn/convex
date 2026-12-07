@@ -1012,6 +1012,7 @@ fn validate_frame(
     {
         return Err(TraitError::CapacityExceeded);
     }
+    settlement_date(request)?;
     crate::calibration_replay::rebuild_captured_curves(
         &request.curve_recipes,
         request.calibration.as_ref(),
@@ -1828,6 +1829,16 @@ struct RequiredFixings {
     carries: Vec<FixingCarry>,
 }
 
+/// The settlement `request` is valued for, which every request names.
+fn settlement_date(request: &SnapshotAssembly) -> Result<convex_core::Date, TraitError> {
+    request
+        .settlement_date
+        .map(|settlement| settlement.date())
+        .ok_or(TraitError::InvalidInput(
+            "a snapshot request names the settlement it is valued for",
+        ))
+}
+
 /// The fixings `request` reads for its floating rate notes. A note the adapter cannot build
 /// adds none; its valuation reports why.
 fn required_fixings(
@@ -1836,12 +1847,14 @@ fn required_fixings(
     references: &SnapshotReferences,
 ) -> Result<RequiredFixings, TraitError> {
     let projection_start = projection_start(configuration, &request.curve_recipes);
-    // Assembly knows no settlement: it pins the observations of coupons owed at its date.
+    // The observations of the coupons owed at the request's settlement, as the valuation
+    // reads them.
     let as_of = as_of_date(request.as_of);
+    let settlement = settlement_date(request)?;
     let mut keys = request.fixings.iter().cloned().collect::<BTreeSet<_>>();
     let mut carries = Vec::new();
     for reference in references.floating() {
-        let Some(note) = note_at(reference, as_of, as_of) else {
+        let Some(note) = note_at(reference, as_of, settlement) else {
             continue;
         };
         if let Ok(due) = note.due_fixings(request.known_at) {

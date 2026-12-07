@@ -1421,6 +1421,7 @@ mod tests {
                 instruments: pins.clone(),
                 quotes: Vec::new(),
                 fixings: Vec::new(),
+                settlement_date: None,
                 required_curves: content.required_curves.clone(),
                 curves: Vec::new(),
                 curve_recipes: content.curve_recipes.clone(),

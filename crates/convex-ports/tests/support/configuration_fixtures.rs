@@ -56,6 +56,7 @@ pub fn document(version: u64) -> ConfigurationDocument {
             }],
             quotes: vec![snapshot::quote_requirement()],
             fixings: vec![],
+            settlement_date: None,
             required_curves: content.required_curves,
             curves: content.curves,
             curve_recipes: vec![],

@@ -66,6 +66,11 @@ pub struct SnapshotAssembly {
     pub quotes: Vec<QuoteRequirement>,
     /// Required published fixing keys, at most 1,024.
     pub fixings: Vec<FixingKey>,
+    /// The settlement the snapshot is valued for: a floating rate note's fixings are those
+    /// of the coupons a holder settling then is owed. Every request names one; a document
+    /// or plan, which a runtime makes its requests from, names none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub settlement_date: Option<BusinessDate>,
     /// Required curve identities, at most 64.
     pub required_curves: Vec<CurveId>,
     /// Explicit resolved supplied curve revisions (not current builder pointers).
@@ -298,6 +303,7 @@ impl ConfigurationDocument {
             || self.assembly.configuration.id.as_str() != self.pricing.config_id
             || self.assembly.configuration.version.get() != self.pricing.version
             || self.assembly.configuration_capture.is_some()
+            || self.assembly.settlement_date.is_some()
             || self.assembly.generation.get() != 1
             || !(1..=64).contains(&self.process.max_concurrent_calcs)
             || self.providers.is_empty()
@@ -460,6 +466,7 @@ impl ConfigurationDocument {
         assembly.as_of = as_of;
         assembly.known_at = known_at;
         assembly.generation = generation;
+        assembly.settlement_date = Some(self.runtime.settlement_date);
         for override_ in &self.overrides {
             if override_.applies_at(as_of, known_at) {
                 for quote in &mut assembly.quotes {

@@ -118,8 +118,10 @@ async fn actual_runtime_uses_exact_product_ufr_capture_and_recovery() {
         std::sync::Arc::new(convex_ext_file::JsonFixingRepository::empty()),
         setup.snapshots.clone(),
     );
+    let mut request = setup.plan.assembly.clone();
+    request.settlement_date = Some(setup.plan.settlement_date);
     let resolved = assembler
-        .resolve(&setup.plan.assembly, &setup.plan.seed_events)
+        .resolve(&request, &setup.plan.seed_events)
         .await
         .unwrap();
     replay_snapshot_curves(&resolved).unwrap();

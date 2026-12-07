@@ -218,6 +218,7 @@ impl RequestValuer {
                 quoted_by: quoted_by.clone(),
             }],
             fixings: self.fixings.clone(),
+            settlement_date: Some(settlement_date),
             required_curves: roots
                 .iter()
                 .map(|id| CurveId::new(id.as_str()))

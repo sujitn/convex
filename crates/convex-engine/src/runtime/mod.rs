@@ -90,6 +90,8 @@ impl RuntimePlan {
             || self.seed_events.len() > MAX_RUNTIME_EVENTS
             || self.measures.is_empty()
             || !self.assembly.fixings.is_empty()
+            // Each snapshot request names the plan's settlement.
+            || self.assembly.settlement_date.is_some()
             || self.numerical_settings.policy_id.as_str() != crate::snapshot::BOND_NUMERICAL_POLICY
             || self.numerical_settings.bump_bps.get() <= 0.0
             || self.numerical_settings.bump_bps.get() > 10000.0

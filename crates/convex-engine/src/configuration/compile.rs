@@ -395,6 +395,7 @@ pub async fn assemble_from_repository(
             instruments,
             quotes,
             fixings: vec![],
+            settlement_date: None,
             required_curves: roots
                 .iter()
                 .map(|id| CurveId::new(id.as_str()))

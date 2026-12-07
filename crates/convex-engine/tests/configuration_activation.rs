@@ -10,6 +10,27 @@ use convex_ports::{configuration::*, snapshot::SnapshotRepository, storage::Pagi
 use std::time::Duration;
 use support::*;
 
+/// A selection's snapshot request names the runtime's settlement, by which a floating rate
+/// note's fixings are pinned; a document or a plan never names one itself.
+#[test]
+fn a_captured_request_names_the_runtimes_settlement() {
+    let document = fixture::staged(1).document;
+    let request = document
+        .effective_assembly(time(0), time(0), Version::new(1).unwrap())
+        .unwrap();
+    assert_eq!(
+        request.settlement_date,
+        Some(document.runtime.settlement_date)
+    );
+    let mut named = document.clone();
+    named.assembly.settlement_date = request.settlement_date;
+    assert!(named.validate().is_err());
+    let mut plan = plan(&document, Vec::new());
+    plan.validate().unwrap();
+    plan.assembly.settlement_date = request.settlement_date;
+    assert!(plan.validate().is_err());
+}
+
 #[tokio::test]
 async fn captured_selection_accepts_canonical_manifest_order_and_rejects_changed_curve_pin() {
     let mut setup = runtime::setup().await;

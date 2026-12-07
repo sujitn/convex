@@ -66,6 +66,7 @@ async fn setup(fixings: Vec<convex_ports::fixing::PublishedFixing>) -> Setup {
         }],
         quotes: vec![fixture::quote_requirement()],
         fixings: vec![],
+        settlement_date: Some(BusinessDate::parse("2026-10-06").unwrap()),
         required_curves: vec![fixture::curve().curve_id],
         curves: vec![fixture::curve()],
         curve_recipes: vec![],
@@ -413,6 +414,18 @@ async fn cvx008_ac2_assembly_excludes_later_published_and_later_recorded_fixings
         .issues
         .iter()
         .any(|issue| issue.reason == SnapshotIssueKind::MissingFixing));
+}
+#[tokio::test]
+async fn assembly_refuses_a_request_naming_no_settlement() {
+    let setup = setup(Vec::new()).await;
+    let mut request = setup.request.clone();
+    request.settlement_date = None;
+    assert!(matches!(
+        setup.assembler.assemble(&request, &setup.events).await,
+        Err(convex_ports::TraitError::InvalidInput(
+            "a snapshot request names the settlement it is valued for"
+        ))
+    ));
 }
 async fn setup_fixture_late(fixing: convex_ports::fixing::PublishedFixing) -> MarketSnapshot {
     let setup = setup(vec![fixing]).await;

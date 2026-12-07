@@ -459,6 +459,13 @@ the changes that matter when you upgrade.
   carried falls due, since the fixing carried moves to it then, held early or not. The
   desk demo builds its SOFR curve Live too. See
   [Live curves](docs/CURVE-DEFINITIONS.md#live-curves).
+- **A snapshot pins a floating rate note's fixings for its valuation's settlement:** the
+  coupons a holder settling then is owed, observed by the snapshot's date. A runtime
+  settling before a coupon is paid, valued after it, now holds that coupon's fixings,
+  where it failed with missing market data; a missing one makes it `Invalid`. A
+  checkpoint committed by an earlier build, for a runtime holding a note whose
+  settlement and snapshot date fall in different coupons, rebuilds to another snapshot,
+  so its recovery reports a conflict.
 - **A floating rate note's quality judges only the fixings it reads:** its index's on the
   dates observed by the valuation date for the coupons owed at its settlement, and the
   one it carries. A fixing that only another note on the same index observes, missing,
@@ -1253,6 +1260,10 @@ the changes that matter when you upgrade.
 
 ### convex-ports
 
+- **Breaking:** `SnapshotAssembly` names the `settlement_date` its snapshot is valued
+  for: a floating rate note's fixings are pinned for the coupons owed then. Assembly
+  refuses a request that names none; a configuration document's or runtime plan's
+  assembly, which requests are made from, names none.
 - **Breaking:** `MarketSnapshot::inputs` and `same_inputs` take the fixings a valuation
   reads, as they take its curves. An instrument's input set no longer holds every fixing
   on a floating note's index and fixing source.

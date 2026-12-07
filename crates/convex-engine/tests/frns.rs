@@ -8,6 +8,8 @@ mod configuration;
 mod products;
 #[path = "support/curve_replay.rs"]
 mod recipes;
+#[path = "support/subscription_source.rs"]
+mod subscription_source;
 use configuration::{measure, runtime::*};
 use convex_core::{contracts::*, Date};
 use convex_engine::{
@@ -19,9 +21,10 @@ use convex_ports::{
     reference_repository::{ReferenceChange, ReferenceCommand},
     snapshot::SnapshotRepository,
 };
-use products::{convention, index, published, sofr_fixing};
+use products::{convention, index, published, published_between, sofr_fixing};
 use rust_decimal::Decimal;
 use std::str::FromStr;
+use subscription_source::{monotone_stamp, SubscriptionSource};
 
 /// Version 2 of BOND-001 is the note; configuration version 2 names the projection curve.
 /// The plan requests every router measure and the discount margin, over stored recipes.
@@ -315,19 +318,150 @@ async fn a_request_time_note_valuation_matches_the_stream_and_fails_as_it_does()
                 .unwrap();
         engine.shutdown().await.unwrap();
         let result = valued.result.envelope();
-        assert_eq!(result.status() == ResultStatus::Complete, complete);
-        let quality = if complete {
-            DataQuality::Valid
-        } else {
-            DataQuality::Invalid
-        };
-        assert_eq!(result.quality(), quality);
+        assert_complete(result, complete);
         assert_eq!(result.status(), stream.status());
         assert_eq!(result.quality(), stream.quality());
         assert_eq!(result.results(), stream.results());
         assert_eq!(result.errors(), stream.errors());
         assert_eq!(valued.curves.len(), 2, "{:?}", valued.curves);
     }
+}
+
+/// A runtime settling on Friday 10 July is owed the coupon from 15 April, paid on the
+/// 17th, though its cutoff is 2 October: its snapshot pins that coupon's fixings from 13
+/// April, as its valuation reads them. With them published the note is valued; with
+/// April's missing from the store the snapshot holds them missing, and the note is invalid.
+#[tokio::test]
+async fn a_runtime_settling_before_a_payment_pins_that_coupons_fixings() {
+    let april = Date::parse("2026-04-13").unwrap();
+    for (first, complete) in [("2026-04-01", true), ("2026-07-01", false)] {
+        let fixings = published_between(first, "2026-10-01", "13:00:00");
+        let mut setup = frn_setup(fixings, true).await;
+        setup.plan.settlement_date = BusinessDate::parse("2026-07-10").unwrap();
+        // Curves from the settlement discount its payments.
+        let recorded = setup.plan.assembly.as_of.datetime() - chrono::Duration::hours(1);
+        let recorded = UtcTimestamp::from_datetime(recorded).unwrap();
+        for record in &mut setup.plan.assembly.curve_recipes {
+            start_on(record, "2026-07-10", recorded);
+        }
+        let outcome = run(&setup).await;
+        let result = &outcome[0].result;
+        assert_complete(result, complete);
+        let snapshot = setup
+            .snapshots
+            .get(&result.provenance().snapshot_id)
+            .await
+            .unwrap()
+            .unwrap();
+        let held = snapshot
+            .content()
+            .fixings
+            .iter()
+            .find(|f| f.key.observation_date.date() == april)
+            .unwrap();
+        assert_eq!(held.fixing.is_some(), complete);
+    }
+}
+
+/// A request settling on Friday 16 October is owed the coupon from 15 July, paid on Monday
+/// the 19th, though its cutoff is the 20th: its snapshot pins that coupon's fixings from 13
+/// July, as its valuation reads them. With them published the note is valued; with 13
+/// July's missing from the store it is invalid.
+#[tokio::test]
+async fn a_request_settling_before_a_payment_pins_that_coupons_fixings() {
+    let all = published_between("2026-07-01", "2026-10-19", "13:00:00");
+    let mut missing = all.clone();
+    missing.retain(|f| f.key.observation_date.date() != Date::parse("2026-07-13").unwrap());
+    for (fixings, complete) in [(all, true), (missing, false)] {
+        let setup = frn_setup(fixings, true).await;
+        let cutoffs = ["2026-10-20T15:00:00Z"];
+        let results = valued_over_curves_from(&setup, "2026-10-16", "2026-10-16", &cutoffs).await;
+        assert_complete(&results[0], complete);
+    }
+}
+
+/// A Live note over curves that start after its date carries, for each observation awaiting
+/// publication, the latest fixing due, so its measures are indicative. Its result expires
+/// when its inputs do, a day after they were recorded, or at the index's next publication,
+/// when the fixing it carries moves, if that is sooner, as it is on a business day. The
+/// index publishes twelve hours from the test's clock, so none falls while it runs.
+#[tokio::test]
+async fn a_live_note_carrying_a_fixing_expires_when_its_carry_or_inputs_do() {
+    use convex_core::calendars::{Calendar, SIFMACalendar};
+    let calendar = SIFMACalendar::new();
+    let now = UtcTimestamp::from_datetime(chrono::Utc::now()).unwrap();
+    let today = Date::from(now.datetime().date_naive());
+    let seconds =
+        (chrono::Timelike::num_seconds_from_midnight(&now.datetime()) + 12 * 3600) % 86_400;
+    let at = format!(
+        "{:02}:{:02}:{:02}",
+        seconds / 3600,
+        seconds / 60 % 60,
+        seconds % 60
+    );
+    let published_on = |day: Date| UtcTimestamp::parse(&format!("{day}T{at}Z")).unwrap();
+    // Every observation of the last 200 days published by now.
+    let mut fixings = published_between(&today.add_days(-200).to_string(), &today.to_string(), &at);
+    fixings.retain(|fixing| fixing.published_at <= now);
+    // The latest fixing due moves at the index's next publication.
+    let mut next = calendar.next_business_day(today);
+    if published_on(next) <= now {
+        next = calendar.add_business_days(next, 1);
+    }
+    // A note owed a coupon whenever the test runs.
+    let mut bond = products::frn(fixture::bond());
+    bond.maturity_date = Some(Date::parse("2050-01-15").unwrap());
+    let mut rate_index = index(&bond);
+    if let convex_ports::reference_master::MasterDefinition::RateIndex(definition) =
+        &mut rate_index.definition
+    {
+        definition.publication_utc_seconds = seconds;
+    }
+    let setup = note_setup(setup().await, bond, rate_index, fixings, true).await;
+    let mut plan = setup.plan.clone();
+    plan.mode = convex_ports::configuration::RuntimeMode::Live;
+    plan.seed_events.clear();
+    (plan.assembly.as_of, plan.assembly.known_at) = (now, now);
+    // The curves start tomorrow, and the note settles on or after their start.
+    let curves_start = today.add_days(1);
+    plan.settlement_date =
+        BusinessDate::try_from(calendar.next_business_day(curves_start)).unwrap();
+    // Every input fresh for the longest a snapshot allows, a day.
+    let fresh = 86_400_000;
+    plan.assembly.quotes[0].max_age_ms = fresh;
+    let recorded =
+        UtcTimestamp::from_datetime(now.datetime() - chrono::Duration::minutes(1)).unwrap();
+    for record in &mut plan.assembly.curve_recipes {
+        start_on(record, &curves_start.to_string(), recorded);
+        record.max_age_ms = fresh;
+    }
+    let source = std::sync::Arc::new(SubscriptionSource::new());
+    let engine = make_engine(
+        &setup,
+        archive(&setup),
+        plan,
+        setup.store.clone(),
+        RuntimeInput::Live(source.clone()),
+    );
+    engine.start().await.unwrap();
+    let mut updates = engine.subscribe_results();
+    let stamp = monotone_stamp();
+    source.send(fixture::event(1, stamp, stamp, "99.25"));
+    let valued = tokio::time::timeout(std::time::Duration::from_secs(10), updates.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    engine.shutdown().await.unwrap();
+    assert_measure_quality(
+        std::slice::from_ref(&valued.result),
+        &[DataQuality::Indicative],
+    );
+    let inputs_expire =
+        UtcTimestamp::from_datetime(recorded.datetime() + chrono::Duration::days(1)).unwrap();
+    assert_eq!(
+        valued.live_valid_until,
+        Some(published_on(next).min(inputs_expire))
+    );
 }
 
 /// The note valued at request time at a clean mid of 99.25 for `settlement`, at each of
@@ -379,6 +513,23 @@ fn start_on(
     record.recipe["source"]["FlatForward"]["nodes"][0]["pillar"]["Date"] = start.into();
     (record.source_time, record.recorded_at) = (recorded, recorded);
     record.max_age_ms = 7_200_000;
+}
+
+/// `result` complete with inputs of `Valid` quality when `is_complete`, else incomplete
+/// with `Invalid` inputs.
+fn assert_complete(result: &ResultEnvelope, is_complete: bool) {
+    assert_eq!(
+        result.status() == ResultStatus::Complete,
+        is_complete,
+        "{:?}",
+        result.errors()
+    );
+    let quality = if is_complete {
+        DataQuality::Valid
+    } else {
+        DataQuality::Invalid
+    };
+    assert_eq!(result.quality(), quality);
 }
 
 /// Each result complete with inputs of `Valid` quality, and its measures of quality
@@ -458,6 +609,7 @@ async fn a_known_final_fixing_ends_the_carry_and_a_preliminary_one_does_not() {
         let mut assembly = setup.plan.assembly.clone();
         let cutoff = fixture::time("2026-10-16T12:59:59Z");
         (assembly.as_of, assembly.known_at) = (cutoff, cutoff);
+        assembly.settlement_date = Some(setup.plan.settlement_date);
         assembly.fixings = vec![wednesday.key.clone()];
         let recorded =
             UtcTimestamp::from_datetime(cutoff.datetime() - chrono::Duration::hours(1)).unwrap();

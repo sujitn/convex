@@ -388,6 +388,8 @@ impl Actor {
         actor.refresh_health();
         Ok(actor)
     }
+    /// The snapshot request at the checkpoint's cutoffs, for the plan's settlement: a
+    /// selection's capture names its runtime's, which the plan's must equal.
     fn request(&self) -> Result<SnapshotAssembly, RuntimeError> {
         if let Some(selected) = &self.selected {
             return selected
@@ -402,6 +404,7 @@ impl Actor {
         request.generation = self.checkpoint.generation;
         request.as_of = self.checkpoint.as_of;
         request.known_at = self.checkpoint.known_at;
+        request.settlement_date = Some(self.services.plan.settlement_date);
         Ok(request)
     }
     async fn save(&mut self, mut next: RuntimeCheckpoint) -> Result<(), RuntimeError> {
