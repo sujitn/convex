@@ -466,9 +466,10 @@ the changes that matter when you upgrade.
   checkpoint committed by an earlier build, for a runtime holding a note whose
   settlement and snapshot date fall in different coupons, rebuilds to another snapshot,
   so its recovery reports a conflict.
-- **Assembly reads a snapshot's fixings in one store read**, where it read each on its
-  own, and a Live selection builds each floating rate note's observations once for each
-  date and settlement, where it built them at every tick.
+- **Assembly reads a snapshot's fixings in one store read, and those it carries in a
+  second**, where it read each on its own. For a Live selection it builds each floating
+  rate note's observations once for each date and settlement, where it built them at
+  every tick.
 - **A floating rate note valued on a snapshot assembled for another settlement is
   `Invalid`:** a fixing it reads that the snapshot does not hold is missing, as one the
   snapshot holds missing is. It reads a fixing awaiting publication only when the

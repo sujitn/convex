@@ -1738,13 +1738,31 @@ pub(crate) mod tests {
         );
     }
 
+    /// The missing and the unentitled fixings among those a valuation of `id` settling on
+    /// `settlement` reads on `snapshot`.
+    fn fixing_issues(
+        snapshot: &convex_ports::snapshot::MarketSnapshot,
+        id: &str,
+        settlement: Date,
+    ) -> (usize, usize) {
+        use convex_ports::snapshot::SnapshotIssueKind;
+        let note = crate::snapshot::note_fixings(snapshot, id, settlement);
+        let keys = crate::snapshot::fixing_reads(snapshot, note.as_ref()).keys;
+        let quality = snapshot.quality_of(&snapshot.inputs(id, &[], &keys));
+        let count = |kind| quality.issues.iter().filter(|i| i.reason == kind).count();
+        (
+            count(SnapshotIssueKind::MissingFixing),
+            count(SnapshotIssueKind::Unauthorized),
+        )
+    }
+
     /// Notes on one index read only the fixings they observe. A second note, looking back
     /// five business days, observes dates the first does not: their fixings missing, or
     /// one on another index, fail the snapshot and the second note but not the first. The
     /// first's own fixing missing fails it, and one it holds before it falls due is read.
     #[test]
     fn a_note_reads_only_the_fixings_it_observes() {
-        use convex_ports::snapshot::{MarketSnapshot, SnapshotIssueKind, SnapshotReferences};
+        use convex_ports::snapshot::{MarketSnapshot, SnapshotReferences};
         let known_at = UtcTimestamp::parse(KNOWN_AT).unwrap();
         let first = reference(frn(), index(sofr()));
         let mut bond = frn();
@@ -1784,14 +1802,7 @@ pub(crate) mod tests {
             .collect();
         let issues = |content: &convex_ports::snapshot::SnapshotContent, id: &str| {
             let snapshot = MarketSnapshot::new(content.clone()).unwrap();
-            let note = crate::snapshot::note_fixings(&snapshot, id, date(SETTLEMENT));
-            let keys = crate::snapshot::fixing_reads(&snapshot, note.as_ref()).keys;
-            let quality = snapshot.quality_of(&snapshot.inputs(id, &[], &keys));
-            let count = |kind| quality.issues.iter().filter(|i| i.reason == kind).count();
-            (
-                count(SnapshotIssueKind::MissingFixing),
-                count(SnapshotIssueKind::Unauthorized),
-            )
+            fixing_issues(&snapshot, id, date(SETTLEMENT))
         };
         let snapshot = MarketSnapshot::new(content.clone()).unwrap();
         assert!(!snapshot.quality().complete);
@@ -1832,7 +1843,7 @@ pub(crate) mod tests {
     /// reads: they are missing.
     #[test]
     fn a_snapshot_assembled_for_another_settlement_misses_the_fixings_it_does_not_hold() {
-        use convex_ports::snapshot::{MarketSnapshot, SnapshotIssueKind, SnapshotReferences};
+        use convex_ports::snapshot::{MarketSnapshot, SnapshotReferences};
         let note = FloatingNote::new(&reference(frn(), index(sofr()))).unwrap();
         // The coupon from 15 July is paid on Monday 19 October.
         let (as_of, before) = (date("2026-10-20"), date("2026-10-16"));
@@ -1858,17 +1869,8 @@ pub(crate) mod tests {
             .map(|key| fixing_of(&note, key.observation_date.date(), "0.043", known_at))
             .collect();
         let snapshot = MarketSnapshot::new(content).unwrap();
-        let missing = |settlement| {
-            let note = crate::snapshot::note_fixings(&snapshot, "BOND-001", settlement);
-            let keys = crate::snapshot::fixing_reads(&snapshot, note.as_ref()).keys;
-            let quality = snapshot.quality_of(&snapshot.inputs("BOND-001", &[], &keys));
-            let issues = quality.issues.iter();
-            issues
-                .filter(|issue| issue.reason == SnapshotIssueKind::MissingFixing)
-                .count()
-        };
-        assert_eq!(missing(as_of), 0);
-        assert_eq!(missing(before), unheld);
+        assert_eq!(fixing_issues(&snapshot, "BOND-001", as_of), (0, 0));
+        assert_eq!(fixing_issues(&snapshot, "BOND-001", before), (unheld, 0));
     }
 
     /// Assembly builds a set's floating notes once for each valuation date and settlement,
@@ -1882,8 +1884,6 @@ pub(crate) mod tests {
         let mut notes = crate::snapshot::FloatingNotes::default();
         let mut observes = |as_of, settlement, observed| {
             notes.of(&references, date(as_of), date(settlement))[0]
-                .as_ref()
-                .unwrap()
                 .due_fixings(late)
                 .unwrap()
                 .iter()

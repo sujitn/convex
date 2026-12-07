@@ -210,7 +210,8 @@ pub struct RuntimeServices {
 }
 /// The time a runtime reads: a Live runtime's cutoffs, its deadlines and the moment it
 /// stamps each result calculated at. The wall clock unless the engine is built with
-/// another ([`crate::PricingEngineBuilder::with_runtime_clock`]).
+/// another ([`crate::PricingEngineBuilder::with_runtime_clock`]), which must advance at
+/// the wall clock's pace: the runtime waits for a deadline on a monotonic timer.
 pub trait RuntimeClock: Send + Sync {
     /// The current time.
     fn now(&self) -> chrono::DateTime<chrono::Utc>;
@@ -222,6 +223,10 @@ impl RuntimeClock for WallClock {
     fn now(&self) -> chrono::DateTime<chrono::Utc> {
         chrono::Utc::now()
     }
+}
+/// `clock`'s time as a timestamp.
+pub(super) fn time_of(clock: &dyn RuntimeClock) -> Result<UtcTimestamp, RuntimeError> {
+    UtcTimestamp::from_datetime(clock.now()).map_err(|_| RuntimeError::Source)
 }
 /// Setup refusal when no plan measure is published by an instrument's own model.
 pub(crate) const NO_APPLICABLE_MEASURE: &str =

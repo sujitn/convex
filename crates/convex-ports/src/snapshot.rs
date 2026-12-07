@@ -1340,16 +1340,12 @@ impl MarketSnapshot {
         let held = &self.0.content.fixings;
         let mut fixings = Vec::new();
         let mut unheld = Vec::new();
-        for key in keys {
+        for key in keys.iter().collect::<BTreeSet<_>>() {
             match held.binary_search_by(|f| f.key.cmp(key)) {
                 Ok(position) => fixings.push(&held[position]),
                 Err(_) => unheld.push(key.clone()),
             }
         }
-        fixings.sort_by(|a, b| a.key.cmp(&b.key));
-        fixings.dedup_by(|a, b| a.key == b.key);
-        unheld.sort();
-        unheld.dedup();
         (fixings, unheld)
     }
     /// The benchmark set `id` names, when this snapshot holds it.

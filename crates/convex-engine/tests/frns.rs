@@ -415,9 +415,7 @@ async fn value_live_carrying(
     let today = Date::from(now.datetime().date_naive());
     let mut fixings = published_between("2026-07-01", &today.to_string());
     fixings.retain(|fixing| fixing.published_at <= now);
-    let bond = products::frn(fixture::bond());
-    let rate_index = index(&bond);
-    let setup = note_setup(setup().await, bond, rate_index, fixings, true).await;
+    let setup = frn_setup(fixings, true).await;
     let mut plan = setup.plan.clone();
     plan.mode = convex_ports::configuration::RuntimeMode::Live;
     plan.seed_events.clear();

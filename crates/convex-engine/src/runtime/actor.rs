@@ -83,7 +83,7 @@ pub(super) struct Actor {
 impl Actor {
     /// The runtime clock's time.
     fn now(&self) -> Result<UtcTimestamp, RuntimeError> {
-        UtcTimestamp::from_datetime(self.clock.now()).map_err(|_| RuntimeError::Source)
+        super::time_of(self.clock.as_ref())
     }
     /// The monotonic instant at which the runtime clock reads `time`; now, for a time
     /// passed.
@@ -193,7 +193,7 @@ impl Actor {
             // Live values at the current time: a new runtime starts there, after the plan
             // cutoff, and never before the activation that selected the plan even if the
             // clock has stepped back since.
-            let now = UtcTimestamp::from_datetime(clock.now()).map_err(|_| RuntimeError::Source)?;
+            let now = super::time_of(clock.as_ref())?;
             let start = selected
                 .as_ref()
                 .map_or(now, |s| now.max(s.activation.command.activated_at));
