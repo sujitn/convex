@@ -36,8 +36,8 @@ a port already in use. Each process logs to the work directory's `logs/`.
      yield to worst;
    - three books, `BOOK-IG`, `BOOK-HY` and `BOOK-FLOW`, holding them, and the discount and
      SOFR curves of the showcase recorded fresh;
-   - a definition of the discount curve, read off its recipe, in the group `USD`, which
-     the `DESK-CLOSE` market data set reads from the feed's source.
+   - definitions of the discount and SOFR curves, read off their recipes, in the group
+     `USD`, which the `DESK-CLOSE` market data set reads from the feed's source.
 2. **Activation.** `convex-core-inputs` imports the seed; `convex-config --demo` compiles
    the books into `DESK-USD`, then stages and activates it. Its fixture asserts every
    bond's opening quote back exactly. A bond on a spread to a Treasury is asserted at
@@ -45,12 +45,11 @@ a port already in use. Each process logs to the work directory's `logs/`.
    street-convention price, so a wrong convention fails the launch.
 3. **The server** in the demo profile, serving the desk app, with the desk's levels on
    source `desk`, saved in the `DESK-CLOSE` market data set. Its Live runtime builds the
-   discount curve from the feed's observations through that set, and builds it again on
-   each one. The SOFR curve is read as stored.
+   discount and SOFR curves from the feed's observations through that set, and builds
+   them again on each one.
 4. **The feed** (`convex-feed-sim`): once a second it moves credit spreads, and every
    10 seconds Treasury yields with the discount and SOFR curves, each curve posted as a
-   new revision shifted by the same move and the discount curve's node observed at its
-   moved value.
+   new revision shifted by the same move and its nodes observed at their moved values.
    It posts each priced bond's mid and publishes each SOFR fixing when it falls due. It
    leaves the desk's marks alone.
 5. **Once every bond is valued**, each book's limits (market value, DV01, CS01, a key
@@ -76,6 +75,11 @@ a port already in use. Each process logs to the work directory's `logs/`.
   worst, with no curve. The floaters in `BOOK-FLOW` are valued by margin: their DV01 is
   their curves' and counts in the book's DV01 and duration, and their P&L is spread by
   their margin, with the curves' effect in the residual.
+- **The floaters' fixings.** The SOFR curve built Live starts on the day, so it cannot
+  forecast a fixing observed before then and not yet published: the previous business
+  day's before 13:00 UTC, or Friday's until Monday at 13:00. The floaters carry the latest
+  SOFR due until the awaited one falls due, and each of their measures is `Indicative` meanwhile in
+  `GET /api/v1/runtime/results` (the result itself stays `Valid`, so the books keep them).
 
 ## Not covered
 
@@ -84,7 +88,7 @@ a port already in use. Each process logs to the work directory's `logs/`.
 - A restart: the database is the work directory's, and a launch begins it again.
 - Request-time pricing on the built curve: an RFQ's price and a curve query read the
   stored revisions, which the feed moves with the same values.
-- A SOFR curve built Live: it cannot forecast a fixing observed before it starts and not
-  yet published, such as Friday's over a weekend, so the floaters would fail.
+- A floater's indicative measures on the pricing sheet, which shows a result's quality,
+  not a measure's.
 - Holidays: the seed settles on the next SIFMA business day and its SOFR fixings are for
   every weekday before it; the feed publishes later ones on the SIFMA calendar.

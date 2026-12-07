@@ -481,11 +481,23 @@ impl SnapshotAssembler {
             references,
             benchmark_sets,
         } = resolved;
-        let keys = required_fixings(request, &references)?;
+        let RequiredFixings { keys, carries } =
+            required_fixings(request, &configuration, &references)?;
         let mut fixings = Vec::with_capacity(keys.len());
         for key in keys {
             let fixing = self.fixings.get_at(&key, request.known_at).await?;
             fixings.push(SnapshotFixing { key, fixing });
+        }
+        // A carried fixing is read only for a date the snapshot holds no final fixing of.
+        for carry in carries {
+            if let Some(key) = carry.carried_to_pin(&fixings).cloned() {
+                // The bound on the keys read leaves out the carried ones.
+                if fixings.len() >= convex_ports::snapshot::MAX_SNAPSHOT_FIXINGS {
+                    return Err(TraitError::CapacityExceeded);
+                }
+                let fixing = self.fixings.get_at(&key, request.known_at).await?;
+                fixings.push(SnapshotFixing { key, fixing });
+            }
         }
         Ok(SnapshotContent {
             // The sectioned identity, whatever the curves.
@@ -1783,26 +1795,86 @@ fn outside_valuation_slice() -> crate::optional_valuation::Failure {
     )
 }
 
-/// The plan's explicit fixings plus each floating rate note's observations that are due by
-/// the cutoff, derived from its built contract. A note the adapter cannot build adds
-/// none; its valuation reports why.
+/// The fixings an assembly reads, and the carries that may add to them.
+struct RequiredFixings {
+    /// The plan's explicit fixings plus each floating rate note's observations that are due
+    /// by the cutoff, derived from its built contract.
+    keys: Vec<convex_ports::fixing::FixingKey>,
+    /// The fixing each note carries over the configuration's projection curve, read only
+    /// while one of its dates has no final fixing among those read.
+    carries: Vec<crate::floating_valuation::FixingCarry>,
+}
+
+/// The fixings `request` reads for its floating rate notes. A note the adapter cannot build
+/// adds none; its valuation reports why.
 fn required_fixings(
     request: &SnapshotAssembly,
+    configuration: &convex_ports::storage::BondPricingConfig,
     references: &SnapshotReferences,
-) -> Result<Vec<convex_ports::fixing::FixingKey>, TraitError> {
+) -> Result<RequiredFixings, TraitError> {
     let as_of = convex_core::Date::from(request.as_of.datetime().date_naive());
+    let projection_start = projection_start(configuration, &request.curve_recipes);
     let mut keys = request.fixings.iter().cloned().collect::<BTreeSet<_>>();
+    let mut carries = Vec::new();
     for reference in references.floating() {
-        let due = crate::floating_valuation::FloatingNote::new(reference)
-            .and_then(|note| note.due_fixings(as_of, request.known_at));
-        if let Ok(due) = due {
+        let Ok(note) = crate::floating_valuation::FloatingNote::new(reference) else {
+            continue;
+        };
+        if let Ok(due) = note.due_fixings(as_of, request.known_at) {
             keys.extend(due);
+        }
+        if let Ok(Some(carry)) = note.carry_at(as_of, request.known_at, projection_start) {
+            carries.push(carry);
         }
         if keys.len() > convex_ports::snapshot::MAX_SNAPSHOT_FIXINGS {
             return Err(TraitError::CapacityExceeded);
         }
     }
-    Ok(keys.into_iter().collect())
+    Ok(RequiredFixings {
+        keys: keys.into_iter().collect(),
+        carries,
+    })
+}
+
+/// When the floating rate note `spec` values stops carrying on `snapshot`: the earliest
+/// expected publication of an observation its carry stands in for. A Live result expires
+/// then, and is valued again with that fixing due. The carry is the one assembly found
+/// ([`required_fixings`]), from the same snapshot inputs.
+pub(crate) fn carry_ends_at(
+    snapshot: &MarketSnapshot,
+    spec: &ValuationContextSpec,
+) -> Option<UtcTimestamp> {
+    let ValuationSubject::InstrumentVersion { instrument_id, .. } = &spec.subject else {
+        return None;
+    };
+    let reference = snapshot
+        .reference(instrument_id.as_str())
+        .filter(|reference| reference.floating.is_some())?;
+    let content = snapshot.content();
+    let as_of = convex_core::Date::from(content.as_of.datetime().date_naive());
+    let projection_start = projection_start(&content.configuration, &content.curve_recipes);
+    let Ok(Some(carry)) = crate::floating_valuation::FloatingNote::new(reference)
+        .and_then(|note| note.carry_at(as_of, content.known_at, projection_start))
+    else {
+        return None;
+    };
+    carry.ends_at(&content.fixings)
+}
+
+/// Where `configuration`'s floating rate note projection curve starts: the reference date
+/// of its recipe among `recipes`. Read alone, since assembly decodes no recipe.
+fn projection_start(
+    configuration: &convex_ports::storage::BondPricingConfig,
+    recipes: &[convex_ports::snapshot::SnapshotCurveRecipe],
+) -> Option<convex_core::Date> {
+    let curve_id = configuration
+        .analytics_curves
+        .frn_reference_curve
+        .as_ref()?;
+    let record = recipes
+        .iter()
+        .find(|record| record.curve_id.as_str() == curve_id.as_str())?;
+    serde::Deserialize::deserialize(record.recipe.get("reference_date")?).ok()
 }
 
 /// Floating rate note measures from `convex::library`, at its `mark` quoted by `method`:
@@ -1920,6 +1992,14 @@ fn floating_measures(
         FiniteF64::new(value)
             .map_err(|_| failure(ErrorCode::InvalidInput, "nonfinite floating measure"))
     };
+    // A note valued on a carried fixing is no better than indicative until its own falls
+    // due; the envelope keeps its inputs' quality.
+    let quality = match &valued {
+        Ok(valued) if valued.is_fixing_carried => {
+            crate::curve_instances::worse(quality, DataQuality::Indicative)
+        }
+        _ => quality,
+    };
     model_measures(spec, quality, |measure| {
         let valued = valued.as_ref().map_err(Failure::clone)?;
         Ok(match measure {
@@ -1944,8 +2024,8 @@ fn floating_measures(
                 valued.margin_cs01.clone()? * 1e4 / valued.dirty,
             )?)),
             // A basis point up in the discount and projection continuous zeros together, at
-            // the margin, with every rate not yet published projected again: the note has no
-            // yield, so its DV01 is its curves'.
+            // the margin, with every rate not yet published, other than a carried one,
+            // projected again: the note has no yield, so its DV01 is its curves'.
             "dv01_mid" => {
                 MeasureValue::ModelPrice(ModelPricePer100::new(finite(valued.rate_dv01.clone()?)?))
             }

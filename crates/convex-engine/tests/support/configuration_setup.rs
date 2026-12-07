@@ -151,11 +151,25 @@ pub async fn value_quoted_at(
     convex_engine::request_valuation::RequestValuation,
     convex_engine::request_valuation::RequestValuationError,
 > {
-    let known_at = stream.provenance().known_at;
     let ValuationSubject::InstrumentVersion { instrument_id, .. } = &stream.provenance().subject
     else {
         panic!("instrument valuation")
     };
+    let known_at = stream.provenance().known_at;
+    value_known_at(engine, instrument_id, settlement, known_at, mark).await
+}
+/// Value `instrument_id` at request time at `known_at` and `settlement`, with `mark` as
+/// quoted, under the runtime's configuration.
+pub async fn value_known_at(
+    engine: &PricingEngine,
+    instrument_id: &InstrumentId,
+    settlement: BusinessDate,
+    known_at: UtcTimestamp,
+    mark: Option<convex_engine::level_pricing::QuotedInput>,
+) -> Result<
+    convex_engine::request_valuation::RequestValuation,
+    convex_engine::request_valuation::RequestValuationError,
+> {
     let mut context = engine.request_context(None, known_at).await.unwrap();
     let reference = engine
         .reference_at_for_pricing(

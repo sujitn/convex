@@ -364,11 +364,21 @@ read from the same place, so a snapshot never holds one curve twice: a stored cu
 on a curve a group builds is not read, and neither is a built curve built on one that two
 groups define.
 
-A projection curve built Live cannot value a floating rate note while a fixing observed
-before the curve starts is still unpublished: Friday's SOFR over a weekend, or yesterday's
-before its publication hour. The note fails then, since the library forecasts that fixing
-from the curve and refuses a date before its start. The desk demo builds only its discount
-curve for this reason.
+A projection curve built Live cannot forecast a fixing observed before it starts and not
+yet published: Friday's SOFR over a weekend, or yesterday's before its publication hour. A
+floating rate note carries the index's latest fixing due by the cutoff for each such
+fixing until it falls due for publication, as ISDA values a SOFR not yet published on the
+last one that was. A term coupon carries when its reset starts before the curve. Any
+projection curve that starts after a fixing awaiting publication carries the same way, a
+stored one at request time too.
+
+- **The snapshot pins the fixing carried,** only while a note carries it. If it is
+  missing, the note fails, as it does when a due fixing is missing. So does the awaited
+  fixing itself once it falls due: a late fixing is missing, not carried further. A Live
+  result valued on a carried fixing expires then, and the runtime values it again.
+- **Each measure of the note is no better than `Indicative`** meanwhile: its quality is the
+  worse of its inputs' and `Indicative`. The result keeps its inputs' quality, so books,
+  limits and RFQs, which take a `Valid` result, keep a note whose inputs are valid.
 
 Built curves are held in memory, not stored, so a restart builds them again.
 Request-time pricing and `GET /api/v1/curves` read the stored recipes. A Live result's

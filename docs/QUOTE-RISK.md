@@ -162,8 +162,9 @@ in that currency. Graph scenarios and the library's bond quote risk share it.
 For a floating note at a discount margin, the library's bond `quote_risk` and
 `price_with_quote_risk` reprice the note on each move: the rates not yet
 published are projected again from the moved projection curve, published
-fixings are held, and the cash is discounted at the unchanged margin over the
-moved discount curve. The result is the note's rate DV01 (minus `value`). The
+fixings are held, as is a fixing the engine carries for one awaiting publication
+(see [Live curves](CURVE-DEFINITIONS.md#live-curves)), and the cash is
+discounted at the unchanged margin over the moved discount curve. The result is the note's rate DV01 (minus `value`). The
 corpus checks two approximations for its own notes, as sanity checks rather than
 rules: the note fixed in advance carries within 2% of its dirty price times the
 years to its next payment times 1e-4, and the note compounding in arrears less

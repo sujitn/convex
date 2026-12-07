@@ -19,7 +19,7 @@ use convex_ports::{
     reference_repository::{ReferenceChange, ReferenceCommand},
     snapshot::SnapshotRepository,
 };
-use products::{convention, index, published};
+use products::{convention, index, published, sofr_fixing};
 use rust_decimal::Decimal;
 use std::str::FromStr;
 
@@ -31,11 +31,23 @@ async fn frn_setup(fixings: Vec<PublishedFixing>, projection_role: bool) -> Setu
 
 /// [`frn_setup`] over `setup`, whose BOND-001 is still the fixed bullet.
 async fn frn_setup_from(
-    mut setup: Setup,
+    setup: Setup,
     fixings: Vec<PublishedFixing>,
     projection_role: bool,
 ) -> Setup {
     let bond = products::frn(fixture::bond());
+    let index = index(&bond);
+    note_setup(setup, bond, index, fixings, projection_role).await
+}
+
+/// [`frn_setup_from`] with `bond` as the note, on `index`.
+async fn note_setup(
+    mut setup: Setup,
+    bond: convex_ports::reference_data::BondReferenceData,
+    index: convex_ports::reference_master::MasterChange,
+    fixings: Vec<PublishedFixing>,
+    projection_role: bool,
+) -> Setup {
     setup
         .storage
         .bonds
@@ -46,7 +58,7 @@ async fn frn_setup_from(
                     bond: Box::new(bond.clone()),
                     expected_version: fixture::version(1),
                 }],
-                master_changes: vec![convention(&bond), index(&bond)],
+                master_changes: vec![convention(&bond), index],
             },
             fixture::time("2025-06-01T00:00:00Z"),
         )
@@ -109,11 +121,15 @@ async fn margin_setup(margin: Decimal) -> Setup {
     setup
 }
 
+/// The note's discount and projection recipes.
+fn note_recipes() -> [serde_json::Value; 2] {
+    [recipes::recipe(), products::projection(recipes::recipe())]
+}
+
 /// A started captured runtime over `setup`'s plan, with its discount and projection
 /// recipes stored and configuration version 2 activated.
 async fn request_runtime(setup: &Setup) -> std::sync::Arc<convex_engine::PricingEngine> {
-    let recipes = [recipes::recipe(), products::projection(recipes::recipe())];
-    configuration::request_runtime(setup, recipes.map(recipes::record).to_vec()).await
+    configuration::request_runtime(setup, note_recipes().map(recipes::record).to_vec()).await
 }
 
 async fn run(setup: &Setup) -> Vec<convex_ports::runtime::PublishedValuation> {
@@ -333,6 +349,176 @@ async fn a_request_time_note_valuation_matches_the_stream_and_fails_as_it_does()
         assert_eq!(result.errors(), stream.errors());
         assert_eq!(valued.curves.len(), 2, "{:?}", valued.curves);
     }
+}
+
+/// The note valued at request time at a clean mid of 99.25 for `settlement`, at each of
+/// `cutoffs`, over discount and projection curves starting on `start`, recorded an hour
+/// before the first cutoff.
+async fn valued_over_curves_from(
+    setup: &Setup,
+    start: &str,
+    settlement: &str,
+    cutoffs: &[&str],
+) -> Vec<ResultEnvelope> {
+    let engine = request_runtime(setup).await;
+    let recorded = fixture::time(cutoffs[0]).datetime() - chrono::Duration::hours(1);
+    let recorded = UtcTimestamp::from_datetime(recorded).unwrap();
+    for recipe in note_recipes() {
+        let mut record = recipes::record(recipe);
+        start_on(&mut record, start, recorded);
+        record.version = fixture::version(8);
+        setup.storage.curves.save_recipe(&record).await.unwrap();
+    }
+    let mut results = Vec::new();
+    for cutoff in cutoffs {
+        let valued = configuration::value_known_at(
+            &engine,
+            &InstrumentId::new(fixture::bond().instrument_id.as_str()).unwrap(),
+            BusinessDate::try_from(Date::parse(settlement).unwrap()).unwrap(),
+            fixture::time(cutoff),
+            Some(QuotedInput::Price(Decimal::from_str("99.25").unwrap())),
+        )
+        .await
+        .unwrap();
+        assert!(valued
+            .curves
+            .iter()
+            .all(|(_, version)| *version == fixture::version(8)));
+        results.push(valued.result.envelope().clone());
+    }
+    engine.shutdown().await.unwrap();
+    results
+}
+
+/// `record`'s curve starting on `start`, recorded at `recorded` and fresh for two hours.
+fn start_on(
+    record: &mut convex_ports::snapshot::SnapshotCurveRecipe,
+    start: &str,
+    recorded: UtcTimestamp,
+) {
+    record.recipe["reference_date"] = start.into();
+    record.recipe["source"]["FlatForward"]["nodes"][0]["pillar"]["Date"] = start.into();
+    (record.source_time, record.recorded_at) = (recorded, recorded);
+    record.max_age_ms = 7_200_000;
+}
+
+/// Each result complete with inputs of `Valid` quality, and its measures of quality
+/// `measures`.
+fn assert_measure_quality(results: &[ResultEnvelope], measures: &[DataQuality]) {
+    for (result, quality) in results.iter().zip(measures) {
+        assert_eq!(
+            result.status(),
+            ResultStatus::Complete,
+            "{:?}",
+            result.errors()
+        );
+        assert_eq!(result.quality(), DataQuality::Valid);
+        assert!(result.results().values().all(|m| m.quality == *quality));
+    }
+}
+
+/// Curves that start on Monday cannot forecast Friday's SOFR, published at 13:00 that
+/// day: until then a request values the note on Thursday's, the latest due, and every
+/// measure is indicative while the result keeps its inputs' quality. From 13:00 Friday's
+/// own fixing is read, and the measures are valid.
+#[tokio::test]
+async fn a_note_carries_the_latest_due_fixing_until_its_own_falls_due() {
+    let friday = sofr_fixing("2026-10-02", "0.044", "2026-10-05T13:00:00Z");
+    let setup = frn_setup(published().into_iter().chain([friday]).collect(), true).await;
+    let cutoffs = ["2026-10-05T12:59:59Z", "2026-10-05T13:00:00Z"];
+    let results = valued_over_curves_from(&setup, "2026-10-05", "2026-10-06", &cutoffs).await;
+    assert_measure_quality(&results, &[DataQuality::Indicative, DataQuality::Valid]);
+    // Friday's own fixing, 10 bp over Thursday's, moves the margin solved from the price.
+    let margin = |result| measure(result, "discount_margin_mid");
+    assert!(margin(&results[0]) != margin(&results[1]));
+}
+
+/// A term note fixed a business day before each reset and published two business days
+/// after the fixing: on Friday 16 October, before 13:00, the coupon from Thursday awaits
+/// Wednesday's fixing, and curves starting on Friday cannot forecast a rate from Thursday.
+/// It carries Tuesday's, which no coupon of the note reads, so the snapshot holds it only
+/// for the carry; without it the note fails.
+#[tokio::test]
+async fn a_term_note_pins_the_fixing_it_carries() {
+    let (bond, term) = term_note();
+    let tuesday = sofr_fixing("2026-10-13", "0.043", "2026-10-15T13:00:00Z");
+    let cutoffs = ["2026-10-16T12:59:59Z"];
+    for (fixings, complete) in [(vec![tuesday], true), (vec![], false)] {
+        let fixings = published().into_iter().chain(fixings).collect();
+        let setup = note_setup(setup().await, bond.clone(), term.clone(), fixings, true).await;
+        let results = valued_over_curves_from(&setup, "2026-10-16", "2026-10-20", &cutoffs).await;
+        if complete {
+            assert_measure_quality(&results, &[DataQuality::Indicative]);
+        } else {
+            assert_eq!(results[0].status(), ResultStatus::Failed);
+            assert!(results[0]
+                .errors()
+                .iter()
+                .all(|error| error.code() == ErrorCode::MissingMarketData));
+        }
+    }
+}
+
+/// An assembly naming the term note's own Wednesday fixing reads it once it is known,
+/// though not yet due. A final one, published early, ends the carry, so the snapshot does
+/// not pin Tuesday's; a preliminary one does not, since the library values only final
+/// fixings.
+#[tokio::test]
+async fn a_known_final_fixing_ends_the_carry_and_a_preliminary_one_does_not() {
+    let (bond, term) = term_note();
+    let wednesday = sofr_fixing("2026-10-14", "0.044", "2026-10-16T12:00:00Z");
+    let mut preliminary = wednesday.clone();
+    preliminary.is_preliminary = true;
+    let tuesday = sofr_fixing("2026-10-13", "0.043", "2026-10-15T13:00:00Z");
+    for (own, is_carried) in [(wednesday.clone(), false), (preliminary, true)] {
+        let fixings = published()
+            .into_iter()
+            .chain([own, tuesday.clone()])
+            .collect();
+        let setup = note_setup(setup().await, bond.clone(), term.clone(), fixings, true).await;
+        let mut assembly = setup.plan.assembly.clone();
+        let cutoff = fixture::time("2026-10-16T12:59:59Z");
+        (assembly.as_of, assembly.known_at) = (cutoff, cutoff);
+        assembly.fixings = vec![wednesday.key.clone()];
+        let recorded =
+            UtcTimestamp::from_datetime(cutoff.datetime() - chrono::Duration::hours(1)).unwrap();
+        for record in &mut assembly.curve_recipes {
+            start_on(record, "2026-10-16", recorded);
+        }
+        let assembler = convex_engine::snapshot::SnapshotAssembler::new(
+            setup.storage.bonds.clone(),
+            setup.storage.configs.clone(),
+            setup.fixings.clone(),
+            setup.snapshots.clone(),
+        );
+        let snapshot = assembler.resolve(&assembly, &[]).await.unwrap();
+        let held = |key| snapshot.content().fixings.iter().any(|f| &f.key == key);
+        assert!(held(&wednesday.key));
+        assert_eq!(held(&tuesday.key), is_carried);
+    }
+}
+
+/// A term note fixed a business day before each reset and published two business days
+/// after the fixing, and its index.
+fn term_note() -> (
+    convex_ports::reference_data::BondReferenceData,
+    convex_ports::reference_master::MasterChange,
+) {
+    let mut bond = products::frn(fixture::bond());
+    bond.floating_terms.as_mut().unwrap().index =
+        convex_core::ids::FloatingRateIndex::TermSofr(convex_core::ids::Tenor::Months(3));
+    let mut term = index(&bond);
+    let convex_ports::reference_master::MasterDefinition::RateIndex(index) = &mut term.definition
+    else {
+        panic!("a rate index")
+    };
+    index.kind = convex_ports::reference_master::RateIndexKind::Term;
+    index.publication_lag_business_days = 2;
+    index.conventions = convex_ports::reference_master::FloatingConventions {
+        fixing_offset_business_days: Some(-1),
+        ..Default::default()
+    };
+    (bond, term)
 }
 
 /// A stored note's entitled cash between two settlement dates, resolved from its pinned
