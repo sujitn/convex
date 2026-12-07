@@ -16,6 +16,7 @@ namespace Convex.Excel.Tests
     /// CX.LIMIT against FakeConvexServer: books follow on the
     /// valuations' session, are read from the status route once subscribed,
     /// and change with each recorded status change.
+    [Collection("server link")]
     public sealed class LimitLinkTests : IDisposable
     {
         private readonly FakeConvexServer _server = new();
