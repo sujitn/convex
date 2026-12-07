@@ -4,7 +4,7 @@
 use convex_core::contracts::*;
 use convex_ports::{
     configuration::ConfigurationPin,
-    fixing::FixingRepository,
+    fixing::{FixingKey, FixingRepository},
     level_pricing::{PricingMethod, MAX_SNAPSHOT_BENCHMARK_SETS, RULE_DOES_NOT_APPLY},
     quote_event::{QuoteEvent, QuoteField, QuoteInput, QuoteKey},
     reference_master::{ReferenceLookup, ResolvedBondReference},
@@ -22,6 +22,7 @@ use std::{
 use crate::{
     cache::ValuationCache,
     context::*,
+    floating_valuation::{FixingCarry, FloatingNote, NoteFixings},
     market_ingestion::{IngestionOutcome, IngestionPolicy, MarketDataAssembler},
     market_overrides::LevelOverride,
     pricing_router::{PricingInput, PricingRouter},
@@ -128,10 +129,12 @@ pub(crate) fn read_curve_ids<'c>(
         .map(|id| id.as_str())
         .collect()
 }
-/// The snapshot inputs one valuation context reads.
+/// The snapshot inputs one valuation context reads, with `fixings` the fixings its floating
+/// rate note reads ([`fixing_reads`]).
 pub(crate) fn valuation_inputs<'a>(
     snapshot: &'a MarketSnapshot,
     spec: &ValuationContextSpec,
+    fixings: &[FixingKey],
 ) -> Result<convex_ports::snapshot::InputSet<'a>, TraitError> {
     let ValuationSubject::InstrumentVersion { instrument_id, .. } = &spec.subject else {
         return Err(TraitError::Unsupported("trade economics unavailable"));
@@ -144,14 +147,32 @@ pub(crate) fn valuation_inputs<'a>(
             .map(|rule| &rule.method),
         &snapshot.content().configuration.analytics_curves,
     );
-    Ok(snapshot.inputs(instrument_id.as_str(), &curves))
+    Ok(snapshot.inputs(instrument_id.as_str(), &curves, fixings))
 }
-/// Quality of the inputs one valuation context reads, never the whole snapshot's.
+/// Quality of the inputs one valuation context reads, never the whole snapshot's, with
+/// `note` its floating rate note's observations ([`valued_note`]).
 pub(crate) fn valuation_quality(
     snapshot: &MarketSnapshot,
     spec: &ValuationContextSpec,
+    note: Option<&NoteFixings>,
 ) -> Result<convex_ports::snapshot::SnapshotQuality, TraitError> {
-    Ok(snapshot.quality_of(&valuation_inputs(snapshot, spec)?))
+    let fixings = fixing_reads(snapshot, note).keys;
+    Ok(snapshot.quality_of(&valuation_inputs(snapshot, spec, &fixings)?))
+}
+/// The observations of the floating rate note one valuation context values, by the
+/// snapshot's date; none for any other subject.
+pub(crate) fn valued_note(
+    snapshot: &MarketSnapshot,
+    spec: &ValuationContextSpec,
+) -> Option<NoteFixings> {
+    match &spec.subject {
+        ValuationSubject::InstrumentVersion { instrument_id, .. } => note_fixings(
+            snapshot,
+            instrument_id.as_str(),
+            spec.settlement_date.date(),
+        ),
+        _ => None,
+    }
 }
 /// Why each measure of one valuation context fails whatever its market data: the bond's
 /// terms changed since its rule was committed so that the rule no longer applies, or it is
@@ -1154,7 +1175,8 @@ impl SnapshotValuator {
         let recipe_curves = crate::curve_replay::replay_snapshot_curves(snapshot);
         crate::telemetry::observe_curve_build(crate::telemetry::CurvePath::Valuation, started);
         let recipe_curves = recipe_curves.map_err(TraitError::from)?;
-        let quality = valuation_quality(snapshot, context.spec())?.quality;
+        let note = valued_note(snapshot, context.spec());
+        let quality = valuation_quality(snapshot, context.spec(), note.as_ref())?.quality;
         self.price(
             snapshot,
             &recipe_curves,
@@ -1173,7 +1195,8 @@ impl SnapshotValuator {
         request_id: RequestId,
         calculated_at: UtcTimestamp,
     ) -> Result<SnapshotValuationResult, TraitError> {
-        let quality = valuation_quality(built.snapshot(), context.spec())?.quality;
+        let note = valued_note(built.snapshot(), context.spec());
+        let quality = valuation_quality(built.snapshot(), context.spec(), note.as_ref())?.quality;
         self.value_built_judged(built, context, request_id, calculated_at, quality)
     }
     /// [`Self::value_built`] for a caller that already derived the instrument's quality,
@@ -1799,10 +1822,10 @@ fn outside_valuation_slice() -> crate::optional_valuation::Failure {
 struct RequiredFixings {
     /// The plan's explicit fixings plus each floating rate note's observations that are due
     /// by the cutoff, derived from its built contract.
-    keys: Vec<convex_ports::fixing::FixingKey>,
+    keys: Vec<FixingKey>,
     /// The fixing each note carries over the configuration's projection curve, read only
     /// while one of its dates has no final fixing among those read.
-    carries: Vec<crate::floating_valuation::FixingCarry>,
+    carries: Vec<FixingCarry>,
 }
 
 /// The fixings `request` reads for its floating rate notes. A note the adapter cannot build
@@ -1812,18 +1835,19 @@ fn required_fixings(
     configuration: &convex_ports::storage::BondPricingConfig,
     references: &SnapshotReferences,
 ) -> Result<RequiredFixings, TraitError> {
-    let as_of = convex_core::Date::from(request.as_of.datetime().date_naive());
     let projection_start = projection_start(configuration, &request.curve_recipes);
+    // Assembly knows no settlement: it pins the observations of coupons owed at its date.
+    let as_of = as_of_date(request.as_of);
     let mut keys = request.fixings.iter().cloned().collect::<BTreeSet<_>>();
     let mut carries = Vec::new();
     for reference in references.floating() {
-        let Ok(note) = crate::floating_valuation::FloatingNote::new(reference) else {
+        let Some(note) = note_at(reference, as_of, as_of) else {
             continue;
         };
-        if let Ok(due) = note.due_fixings(as_of, request.known_at) {
+        if let Ok(due) = note.due_fixings(request.known_at) {
             keys.extend(due);
         }
-        if let Ok(Some(carry)) = note.carry_at(as_of, request.known_at, projection_start) {
+        if let Ok(Some(carry)) = note.carry(request.known_at, projection_start) {
             carries.push(carry);
         }
         if keys.len() > convex_ports::snapshot::MAX_SNAPSHOT_FIXINGS {
@@ -1836,29 +1860,73 @@ fn required_fixings(
     })
 }
 
-/// When the floating rate note `spec` values stops carrying on `snapshot`: the earliest
-/// expected publication of an observation its carry stands in for. A Live result expires
-/// then, and is valued again with that fixing due. The carry is the one assembly found
-/// ([`required_fixings`]), from the same snapshot inputs.
-pub(crate) fn carry_ends_at(
+/// The floating rate note `instrument_id`'s observations by `snapshot`'s date, for a
+/// holder settling on `settlement`; none for a bond with a fixed coupon.
+pub(crate) fn note_fixings(
     snapshot: &MarketSnapshot,
-    spec: &ValuationContextSpec,
-) -> Option<UtcTimestamp> {
-    let ValuationSubject::InstrumentVersion { instrument_id, .. } = &spec.subject else {
-        return None;
-    };
+    instrument_id: &str,
+    settlement: convex_core::Date,
+) -> Option<NoteFixings> {
     let reference = snapshot
-        .reference(instrument_id.as_str())
+        .reference(instrument_id)
         .filter(|reference| reference.floating.is_some())?;
+    note_at(reference, as_of_date(snapshot.content().as_of), settlement)
+}
+
+/// `reference`'s note and its observations by `as_of` for a holder settling on
+/// `settlement`; none for a note whose terms cannot be built, which assembly pins no
+/// fixing of.
+fn note_at(
+    reference: &ResolvedBondReference,
+    as_of: convex_core::Date,
+    settlement: convex_core::Date,
+) -> Option<NoteFixings> {
+    FloatingNote::new(reference)
+        .and_then(|note| NoteFixings::new(note, as_of, settlement))
+        .ok()
+}
+
+fn as_of_date(as_of: UtcTimestamp) -> convex_core::Date {
+    convex_core::Date::from(as_of.datetime().date_naive())
+}
+
+/// `note`'s carry on `snapshot`, over the configuration's projection curve.
+fn note_carry(snapshot: &MarketSnapshot, note: &NoteFixings) -> Option<FixingCarry> {
     let content = snapshot.content();
-    let as_of = convex_core::Date::from(content.as_of.datetime().date_naive());
-    let projection_start = projection_start(&content.configuration, &content.curve_recipes);
-    let Ok(Some(carry)) = crate::floating_valuation::FloatingNote::new(reference)
-        .and_then(|note| note.carry_at(as_of, content.known_at, projection_start))
-    else {
-        return None;
+    note.carry(
+        content.known_at,
+        projection_start(&content.configuration, &content.curve_recipes),
+    )
+    .ok()
+    .flatten()
+}
+
+/// The fixings a valuation of a floating rate note reads on one snapshot, and when the
+/// carry among them ends.
+#[derive(Default)]
+#[cfg_attr(test, derive(Clone))]
+pub(crate) struct FixingReads {
+    /// Its index's fixings on the dates it has observed, and the one it carries
+    /// ([`NoteFixings::read_fixings`]).
+    pub(crate) keys: Vec<FixingKey>,
+    /// When its carry ends ([`FixingCarry::ends_at`]): the fixing it carries moves then,
+    /// with no change to the snapshot. A Live result expires then, and is valued again. The
+    /// carry is the one assembly found ([`required_fixings`]), from the same inputs.
+    pub(crate) carry_ends_at: Option<UtcTimestamp>,
+}
+
+/// What a valuation of `note` reads on `snapshot`, from the fixings it holds; nothing for
+/// a bond without a note.
+pub(crate) fn fixing_reads(snapshot: &MarketSnapshot, note: Option<&NoteFixings>) -> FixingReads {
+    let Some(note) = note else {
+        return FixingReads::default();
     };
-    carry.ends_at(&content.fixings)
+    let fixings = &snapshot.content().fixings;
+    let carry = note_carry(snapshot, note);
+    FixingReads {
+        keys: note.read_fixings(carry.as_ref(), fixings),
+        carry_ends_at: carry.and_then(|carry| carry.ends_at(fixings)),
+    }
 }
 
 /// Where `configuration`'s floating rate note projection curve starts: the reference date
@@ -1905,7 +1973,7 @@ fn floating_measures(
     };
     let valued = mark.ok_or_else(missing).and_then(|mark| {
         let quote = FloatingQuote::quoted_by(method, mark).map_err(level_failure)?;
-        let note = crate::floating_valuation::FloatingNote::new(reference)?;
+        let note = FloatingNote::new(reference)?;
         // The library builds curves from recipes: the discount role must be a collateral
         // recipe and `frn_reference_curve` a projection recipe of the note's own index.
         let recipe = |id: &str, discount: bool| -> Result<convex_curves::contracts::CurveKey, Failure> {
@@ -1979,7 +2047,7 @@ fn floating_measures(
             &discount,
             &projection,
             spec.settlement_date.date(),
-            convex_core::Date::from(snapshot.content().as_of.datetime().date_naive()),
+            as_of_date(snapshot.content().as_of),
             snapshot.content().known_at,
             &snapshot.content().fixings,
             quote,

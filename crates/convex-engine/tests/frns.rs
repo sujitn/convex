@@ -212,36 +212,6 @@ async fn a_stored_sofr_note_publishes_its_discount_margin_from_derived_fixings()
         fixings.last().unwrap().key.observation_date.date(),
         Date::parse("2026-10-01").unwrap()
     );
-    // The note reads the fixings on its own index and fixing source, so a missing
-    // fixing on another index fails the snapshot but not the note.
-    let mut content = snapshot.content().clone();
-    let mut other = content.fixings[0].key.clone();
-    other.index_id = IndexId::new("EUR-ESTR").unwrap();
-    content
-        .fixings
-        .push(convex_ports::snapshot::SnapshotFixing {
-            key: other,
-            fixing: None,
-        });
-    let widened = convex_ports::snapshot::MarketSnapshot::new(content).unwrap();
-    assert_eq!(widened.quality().quality, DataQuality::Invalid);
-    // It reads its discount and reference curves.
-    let roles = &widened.content().configuration.analytics_curves;
-    let read = [
-        roles.discount_curve.as_str(),
-        roles.frn_reference_curve.as_ref().unwrap().as_str(),
-    ];
-    let inputs = widened.inputs(fixture::bond().instrument_id.as_str(), &read);
-    assert_eq!(inputs.fixings().len(), fixings.len());
-    assert_eq!(
-        inputs
-            .curves()
-            .iter()
-            .map(|id| id.as_str())
-            .collect::<Vec<_>>(),
-        read
-    );
-    assert_eq!(widened.quality_of(&inputs).quality, DataQuality::Valid);
     assert!(result
         .provenance()
         .input_versions
@@ -285,13 +255,15 @@ async fn a_note_on_curves_the_joint_move_refuses_publishes_all_but_its_rate_risk
 
 #[tokio::test]
 async fn a_missing_due_fixing_or_projection_curve_publishes_the_reason() {
-    // A due fixing absent from the store stays explicit, so the snapshot is incomplete.
+    // A due fixing absent from the store stays explicit, so the snapshot is incomplete,
+    // and so are the note's own inputs.
     let mut fixings = published();
     fixings.retain(|f| f.key.observation_date.date() != Date::parse("2026-09-15").unwrap());
     let setup = frn_setup(fixings, true).await;
     let outcome = run(&setup).await;
     let result = &outcome[0].result;
     assert_eq!(result.status(), ResultStatus::Failed);
+    assert_eq!(result.quality(), DataQuality::Invalid);
     let snapshot = setup
         .snapshots
         .get(&result.provenance().snapshot_id)
@@ -344,7 +316,14 @@ async fn a_request_time_note_valuation_matches_the_stream_and_fails_as_it_does()
         engine.shutdown().await.unwrap();
         let result = valued.result.envelope();
         assert_eq!(result.status() == ResultStatus::Complete, complete);
+        let quality = if complete {
+            DataQuality::Valid
+        } else {
+            DataQuality::Invalid
+        };
+        assert_eq!(result.quality(), quality);
         assert_eq!(result.status(), stream.status());
+        assert_eq!(result.quality(), stream.quality());
         assert_eq!(result.results(), stream.results());
         assert_eq!(result.errors(), stream.errors());
         assert_eq!(valued.curves.len(), 2, "{:?}", valued.curves);

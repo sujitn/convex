@@ -375,7 +375,9 @@ stored one at request time too.
 - **The snapshot pins the fixing carried,** only while a note carries it. If it is
   missing, the note fails, as it does when a due fixing is missing. So does the awaited
   fixing itself once it falls due: a late fixing is missing, not carried further. A Live
-  result valued on a carried fixing expires then, and the runtime values it again.
+  result valued on a carried fixing expires when the index's fixing after the one carried
+  falls due, since the fixing carried moves to it then, held early or not. The runtime
+  then values it again.
 - **Each measure of the note is no better than `Indicative`** meanwhile: its quality is the
   worse of its inputs' and `Indicative`. The result keeps its inputs' quality, so books,
   limits and RFQs, which take a `Valid` result, keep a note whose inputs are valid.

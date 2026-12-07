@@ -3,8 +3,9 @@ use super::{RuntimeError, RuntimePlan, NO_APPLICABLE_MEASURE};
 use crate::{
     context::*,
     curve_replay::BuiltSnapshot,
+    floating_valuation::NoteFixings,
     optional_valuation::{callables_beyond_bound, product_measures, product_model},
-    snapshot::{SnapshotValuationResult, SnapshotValuator},
+    snapshot::{FixingReads, SnapshotValuationResult, SnapshotValuator},
     CalculationGraph, CommitOutcome, NodeId, NodeSpec, NodeValue,
 };
 use convex_core::contracts::*;
@@ -147,29 +148,44 @@ pub(super) fn rebind(
     Ok(built)
 }
 /// What a Live tick keeps for the next one: its snapshot, what each pin reads, and
-/// each pin's derived quality with the window it holds in, by plan index.
+/// each pin's derived quality with the window it holds in and the fixings it read when last
+/// judged, by plan index.
 #[cfg_attr(test, derive(Clone))]
 pub(super) struct Baseline {
     snapshot: Arc<MarketSnapshot>,
     reads: Reads,
     qualities: Vec<SnapshotQuality>,
     windows: Vec<QualityWindow>,
+    /// A floating note's read fixings move with the cutoff when its carry ends, from one
+    /// held fixing to another, so a pin's are compared with those it last read, not only
+    /// by value.
+    fixings: Vec<FixingReads>,
+    /// The carries, by plan index, ordered by the time each ends, so a tick finds the
+    /// pins whose carry ended without walking every pin.
+    carry_ends: BTreeSet<(UtcTimestamp, usize)>,
     /// The windows, by plan index, ordered by the millisecond each ends at and by the
     /// time each was judged at, so a tick finds the pins whose window it left without
     /// walking every window.
     ends: BTreeSet<(i64, usize)>,
     starts: BTreeSet<(UtcTimestamp, usize)>,
 }
-/// What each pin's valuation reads while the frame and the pinned reference section hold:
-/// its curves, by plan index. They follow from the pin's model, the plan's
-/// measures and the configured curves. With them, the plan indices sorted by instrument
-/// id, so an instrument whose quotes changed finds its pin, and each pin's dependents:
-/// the pins priced against it as a benchmark, whose inputs hold its quotes. The section
-/// pins each rule, so the dependents are found again only when it changes, at each
-/// activation.
+/// What one pin's valuation reads while the frame and the pinned reference section hold:
+/// its curves, from its model, the plan's measures and the configured curves, and a
+/// floating note's observations, which the fixings it reads at each snapshot's cutoff
+/// follow from.
+#[cfg_attr(test, derive(Clone))]
+struct PinReads {
+    curves: Vec<String>,
+    note: Option<NoteFixings>,
+}
+/// What each pin's valuation reads, by plan index. With them, the plan indices sorted by
+/// instrument id, so an instrument whose quotes changed finds its pin, and each pin's
+/// dependents: the pins priced against it as a benchmark, whose inputs hold its quotes.
+/// The section pins each rule, so the dependents are found again only when it changes, at
+/// each activation.
 #[cfg_attr(test, derive(Clone))]
 struct Reads {
-    curves: Vec<Vec<String>>,
+    by_pin: Vec<PinReads>,
     by_instrument: Vec<usize>,
     dependents: Vec<Vec<usize>>,
 }
@@ -178,7 +194,7 @@ impl Reads {
     /// here too.
     fn new(plan: &RuntimePlan, snapshot: &MarketSnapshot) -> Result<Self, RuntimeError> {
         let configured = &snapshot.content().configuration.analytics_curves;
-        let curves = plan
+        let by_pin = plan
             .assembly
             .instruments
             .iter()
@@ -193,15 +209,18 @@ impl Reads {
                         .map(|rule| &rule.method),
                     configured,
                 );
-                Ok(curves.into_iter().map(str::to_owned).collect())
+                Ok(PinReads {
+                    curves: curves.into_iter().map(str::to_owned).collect(),
+                    note: crate::snapshot::valued_note(snapshot, spec),
+                })
             })
             .collect::<Result<_, RuntimeError>>()?;
-        let mut reads = Self::with_curves(&plan.assembly.instruments, curves);
+        let mut reads = Self::with_pins(&plan.assembly.instruments, by_pin);
         reads.index_dependents(&plan.assembly.instruments, snapshot);
         Ok(reads)
     }
-    /// `curves[i]` names the curves pin `i` reads.
-    fn with_curves(pins: &[InstrumentPin], curves: Vec<Vec<String>>) -> Self {
+    /// `by_pin[i]` is what pin `i` reads.
+    fn with_pins(pins: &[InstrumentPin], by_pin: Vec<PinReads>) -> Self {
         let mut by_instrument: Vec<usize> = (0..pins.len()).collect();
         by_instrument.sort_unstable_by(|&a, &b| {
             pins[a]
@@ -211,9 +230,18 @@ impl Reads {
         });
         Self {
             dependents: vec![Vec::new(); pins.len()],
-            curves,
+            by_pin,
             by_instrument,
         }
+    }
+    /// `curves[i]` names the curves pin `i` reads; no pin is a floating note.
+    #[cfg(test)]
+    fn with_curves(pins: &[InstrumentPin], curves: Vec<Vec<String>>) -> Self {
+        let by_pin = curves
+            .into_iter()
+            .map(|curves| PinReads { curves, note: None })
+            .collect();
+        Self::with_pins(pins, by_pin)
     }
     /// Index each benchmark pin's dependents from the rules `snapshot`'s references pin, in
     /// plan order; a set's securities are distinct, so each dependent once. A benchmark
@@ -240,7 +268,14 @@ impl Reads {
             .map(|found| self.by_instrument[found])
     }
     fn curves(&self, index: usize) -> Vec<&str> {
-        self.curves[index].iter().map(String::as_str).collect()
+        self.by_pin[index]
+            .curves
+            .iter()
+            .map(String::as_str)
+            .collect()
+    }
+    fn fixings(&self, index: usize, snapshot: &MarketSnapshot) -> FixingReads {
+        crate::snapshot::fixing_reads(snapshot, self.by_pin[index].note.as_ref())
     }
 }
 impl Baseline {
@@ -250,21 +285,36 @@ impl Baseline {
         pins: &[InstrumentPin],
         reads: Reads,
     ) -> Result<Self, RuntimeError> {
-        if reads.curves.len() != pins.len() {
+        if reads.by_pin.len() != pins.len() {
             return Err(RuntimeError::RecoveryConflict);
         }
+        let fixings: Vec<FixingReads> = (0..pins.len())
+            .map(|index| reads.fixings(index, snapshot))
+            .collect();
         let (qualities, windows): (_, Vec<QualityWindow>) = pins
             .iter()
+            .zip(&fixings)
             .enumerate()
-            .map(|(index, pin)| {
-                snapshot.judge(&snapshot.inputs(pin.instrument_id.as_str(), &reads.curves(index)))
+            .map(|(index, (pin, fixings))| {
+                snapshot.judge(&snapshot.inputs(
+                    pin.instrument_id.as_str(),
+                    &reads.curves(index),
+                    &fixings.keys,
+                ))
             })
             .unzip();
+        let carry_ends = fixings
+            .iter()
+            .enumerate()
+            .filter_map(|(index, fixings)| Some((fixings.carry_ends_at?, index)))
+            .collect();
         let mut baseline = Self {
             snapshot: snapshot.clone(),
             reads,
             qualities,
             windows: Vec::new(),
+            fixings,
+            carry_ends,
             ends: BTreeSet::new(),
             starts: BTreeSet::new(),
         };
@@ -298,6 +348,24 @@ impl Baseline {
         self.index(index, &window);
         Ok(())
     }
+    /// Give pin `index` the fixings it now reads, ordered by when its carry ends in place
+    /// of its last.
+    fn set_fixings(&mut self, index: usize, fixings: FixingReads) -> Result<(), RuntimeError> {
+        let last = self
+            .fixings
+            .get_mut(index)
+            .ok_or(RuntimeError::RecoveryConflict)?;
+        if last.carry_ends_at != fixings.carry_ends_at {
+            if let Some(end) = last.carry_ends_at {
+                self.carry_ends.remove(&(end, index));
+            }
+            if let Some(end) = fixings.carry_ends_at {
+                self.carry_ends.insert((end, index));
+            }
+        }
+        *last = fixings;
+        Ok(())
+    }
     /// The pins whose window `snapshot`'s time has left, as `MarketSnapshot::within` judges
     /// it: their window ends by that millisecond, or was judged after it. Each is named
     /// once, by plan index.
@@ -320,13 +388,21 @@ impl Baseline {
             })
             .collect()
     }
+    /// The pins whose carry ended by `snapshot`'s cutoff, by plan index.
+    fn carry_ended(&self, snapshot: &MarketSnapshot) -> BTreeSet<usize> {
+        self.carry_ends
+            .range(..=(snapshot.content().known_at, usize::MAX))
+            .map(|&(_, index)| index)
+            .collect()
+    }
     /// Move to `snapshot`, which shares this baseline's frame, and select the pins
     /// it values. With `listed`, the instruments whose quotes changed by
-    /// [`MarketSnapshot::changed_quotes`], only their pins and the pins whose quality
-    /// window the snapshot's time has left are judged. Without it, every pin is.
-    /// A new reference section judges every pin. A judged pin is valued when its inputs or
-    /// its quality differ, or it is a callable that moved across the HW1F bound
-    /// ([`moved_across_callable_bound`]), and keeps the new quality and window. `check`
+    /// [`MarketSnapshot::changed_quotes`], only their pins, the pins whose quality window
+    /// the snapshot's time has left and the pins whose carry ended by its cutoff are judged.
+    /// Without it, every pin is. A new reference section judges every pin. A judged pin is
+    /// valued when its inputs, the fixings it reads or its quality differ, or it is a
+    /// callable that moved across the HW1F bound ([`moved_across_callable_bound`]), and
+    /// keeps the new quality, window and fixings. `check`
     /// runs on every judged pin first. Returns the pins to value, by plan index in plan
     /// order.
     fn advance(
@@ -337,9 +413,10 @@ impl Baseline {
         check: impl Fn(usize) -> Result<(), RuntimeError>,
     ) -> Result<Vec<usize>, RuntimeError> {
         let count = pins.len();
-        if self.reads.curves.len() != count
+        if self.reads.by_pin.len() != count
             || self.qualities.len() != count
             || self.windows.len() != count
+            || self.fixings.len() != count
         {
             return Err(RuntimeError::RecoveryConflict);
         }
@@ -353,7 +430,8 @@ impl Baseline {
         } else {
             moved_across_callable_bound(pins, previous, now)
         };
-        // In plan order: every pin, or the listed ones and those whose window was left.
+        // In plan order: every pin, or the listed ones and those whose window was left or
+        // whose carry ended.
         let judged: Vec<usize> = match listed.filter(|_| same_section) {
             None => (0..count).collect(),
             Some(instruments) => {
@@ -366,6 +444,7 @@ impl Baseline {
                     .filter(|(_, window)| !snapshot.within(window))
                     .map(|(index, _)| index)
                     .eq(judge.iter().copied()));
+                judge.extend(self.carry_ended(snapshot));
                 for instrument in instruments {
                     let pin = self
                         .reads
@@ -384,14 +463,18 @@ impl Baseline {
             check(index)?;
             let instrument = pin.instrument_id.as_str();
             let curves = self.reads.curves(index);
-            let (quality, window) = snapshot.judge(&snapshot.inputs(instrument, &curves));
+            let fixings = self.reads.fixings(index, snapshot);
+            let (quality, window) =
+                snapshot.judge(&snapshot.inputs(instrument, &curves, &fixings.keys));
             if self.qualities[index] != quality
                 || moved.contains(&index)
-                || !snapshot.same_inputs(&self.snapshot, instrument, &curves)
+                || self.fixings[index].keys != fixings.keys
+                || !snapshot.same_inputs(&self.snapshot, instrument, &curves, &fixings.keys)
             {
                 valued.push(index);
             }
             self.qualities[index] = quality;
+            self.set_fixings(index, fixings)?;
             self.set_window(index, window)?;
         }
         self.snapshot = snapshot.clone();
@@ -531,10 +614,13 @@ pub(super) enum Input<'a> {
     Built(&'a BuiltSnapshot),
     Supplied(&'a MarketSnapshot),
 }
+/// Value `context` on `input`, with `note` its floating rate note's observations
+/// ([`crate::snapshot::valued_note`]).
 pub(super) fn value(
     valuator: &SnapshotValuator,
     input: Input<'_>,
     context: &ValuationContext,
+    note: Option<&NoteFixings>,
     request: RequestId,
     calculated: UtcTimestamp,
     demo: bool,
@@ -557,7 +643,7 @@ pub(super) fn value(
     }
     // Each instrument is judged only on the inputs its own valuation reads. A refusal that
     // holds whatever the market data is reported ahead of them.
-    let quality = crate::snapshot::valuation_quality(snapshot, context.spec())?;
+    let quality = crate::snapshot::valuation_quality(snapshot, context.spec(), note)?;
     if let Some((code, reason)) = crate::snapshot::valuation_refusal(snapshot, context.spec()) {
         failed(
             context,
@@ -673,23 +759,21 @@ pub(super) async fn calculate(
             let built = built.clone();
             jobs.spawn_blocking(move || {
                 let started = std::time::Instant::now();
+                let snapshot = built.snapshot();
+                let note = crate::snapshot::valued_note(snapshot, ctx.spec());
                 let result = value(
                     &valuator,
                     Input::Built(&built),
                     &ctx,
+                    note.as_ref(),
                     request,
                     calculated,
                     demo,
                 );
                 crate::telemetry::observe(crate::telemetry::VALUATION_SECONDS, started);
-                // Each Live record expires with its own instrument's inputs, and when a fixing
-                // it carries falls due.
                 let result = result.and_then(|result| {
                     let until = if live {
-                        let snapshot = built.snapshot();
-                        let inputs = crate::snapshot::valuation_inputs(snapshot, ctx.spec())?;
-                        let carry = crate::snapshot::carry_ends_at(snapshot, ctx.spec());
-                        expiry(snapshot, &inputs)?.into_iter().chain(carry).min()
+                        live_expiry(snapshot, &ctx, note.as_ref())?
                     } else {
                         None
                     };
@@ -842,6 +926,21 @@ pub(super) fn restore_results(
     Ok(())
 }
 
+/// When a Live record of `context` valued on `snapshot` expires: when its own instrument's
+/// inputs stop being fresh ([`expiry`]), or when the fixing its note carries moves.
+fn live_expiry(
+    snapshot: &MarketSnapshot,
+    context: &ValuationContext,
+    note: Option<&NoteFixings>,
+) -> Result<Option<UtcTimestamp>, RuntimeError> {
+    let fixings = crate::snapshot::fixing_reads(snapshot, note);
+    let inputs = crate::snapshot::valuation_inputs(snapshot, context.spec(), &fixings.keys)?;
+    Ok(expiry(snapshot, &inputs)?
+        .into_iter()
+        .chain(fixings.carry_ends_at)
+        .min())
+}
+
 /// When one instrument's inputs stop being fresh: its quote fields, the overrides on its
 /// quote keys, and the curves or calibration it reads.
 pub(super) fn expiry(
@@ -992,7 +1091,7 @@ mod fixture;
 mod tests {
     use super::*;
     use convex_ports::snapshot::{
-        SnapshotContent, SnapshotFixing, SnapshotQuote, SnapshotReferences,
+        SnapshotContent, SnapshotCurveRecipe, SnapshotFixing, SnapshotQuote, SnapshotReferences,
     };
 
     /// The fixture's day, `ms` milliseconds and `nanos` nanoseconds after its 15:00 as-of.
@@ -1240,5 +1339,132 @@ mod tests {
             )),
             (true, names(&["BOND-002", "BOND-001"]))
         );
+    }
+
+    /// A floating note is valued again when the fixings it reads move with only the time,
+    /// though each fixing it holds is unchanged. On Friday afternoon over a projection
+    /// curve from Saturday, it carries for Friday's fixing the latest one due: Wednesday's
+    /// until Thursday's falls due at 16:00, though Thursday's was published early. Its
+    /// result expires then, and the tick at that time judges and values it, as judging
+    /// every pin does.
+    #[test]
+    fn a_note_whose_carry_moves_is_valued_again() {
+        use crate::floating_valuation::tests::{frn, index, reference, sofr};
+        let time = |text: &str| UtcTimestamp::parse(text).unwrap();
+        let mut sofr_index = index(sofr());
+        sofr_index.publication_utc_seconds = 16 * 3_600;
+        let note = reference(frn(), sofr_index);
+        let mut content = fixture::content();
+        content.schema_version = convex_ports::snapshot::SNAPSHOT_SCHEMA;
+        content.references = SnapshotReferences::new(vec![note]);
+        // No quote and a discount curve fresh for a day, so the note's quality holds
+        // through the afternoon.
+        content.quotes.clear();
+        content.curves[0].max_age_ms = 86_400_000;
+        let projection = CurveId::new("USD-SOFR-PROJECTION").unwrap();
+        content.configuration.analytics_curves.frn_reference_curve =
+            Some(convex_core::ids::CurveId::new(projection.as_str()));
+        content.required_curves.push(projection.clone());
+        content.curve_recipes = vec![SnapshotCurveRecipe {
+            schema_version: 1,
+            curve_id: projection,
+            version: fixture::version(1),
+            source_time: time("2026-10-02T14:00:00Z"),
+            recorded_at: time("2026-10-02T14:00:00Z"),
+            source: SourceId::new("DESK").unwrap(),
+            model_id: ModelId::new("curve-definitions-v1").unwrap(),
+            input_versions: Vec::new(),
+            quality: DataQuality::Valid,
+            max_age_ms: 86_400_000,
+            recipe: serde_json::json!({
+                "key": {"id": "USD-SOFR-PROJECTION", "version": "v1"},
+                "reference_date": "2026-10-03", "currency": "USD", "time_basis": "Act360",
+                "role": {"kind": "Projection", "index_id": "USD-SOFR"},
+                "representation": {"ZeroRates": {"compounding": "Continuous"}},
+                "interpolation": "FlatForward", "extrapolation": "FlatForward",
+                "dependencies": [], "calibration": "Direct",
+                "source": {"FlatForward": {"nodes": [
+                    {"pillar": {"Date": "2026-10-03"},
+                     "quote": {"unit": "DecimalRate", "value": 0.04}},
+                    {"pillar": {"Date": "2036-10-03"},
+                     "quote": {"unit": "DecimalRate", "value": 0.04}},
+                ]}},
+            }),
+        }];
+        let held = |observed: &str, rate: &str| {
+            let mut fixing =
+                fixture::fixing(1, "2026-10-02T14:00:00Z", "2026-10-02T14:00:00Z", rate);
+            fixing.key.observation_date = BusinessDate::parse(observed).unwrap();
+            fixing.key.source = SourceId::new("fixture-administrator").unwrap();
+            SnapshotFixing {
+                key: fixing.key.clone(),
+                fixing: Some(fixing),
+            }
+        };
+        content.fixings = vec![held("2026-09-30", "0.042"), held("2026-10-01", "0.044")];
+        let first = Arc::new(MarketSnapshot::new(content).unwrap());
+        let pins = reversed_pins(first.content());
+        let content = first.content();
+        let plan = RuntimePlan {
+            schema_version: 1,
+            runtime_id: SourceId::new("runtime-test").unwrap(),
+            mode: convex_ports::configuration::RuntimeMode::Live,
+            assembly: convex_ports::configuration::SnapshotAssembly {
+                as_of: content.as_of,
+                known_at: content.known_at,
+                generation: content.generation,
+                configuration: convex_ports::configuration::ConfigurationPin {
+                    id: SourceId::new(&content.configuration.config_id).unwrap(),
+                    version: fixture::version(content.configuration.version),
+                },
+                configuration_capture: None,
+                instruments: pins.clone(),
+                quotes: Vec::new(),
+                fixings: Vec::new(),
+                required_curves: content.required_curves.clone(),
+                curves: Vec::new(),
+                curve_recipes: content.curve_recipes.clone(),
+                calibration: None,
+                max_source_skew_ms: 1_000,
+            },
+            seed_events: Vec::new(),
+            settlement_date: BusinessDate::parse("2026-10-02").unwrap(),
+            build_id: ModelId::new("runtime-fixture-build").unwrap(),
+            measures: vec![MeasureId::new("clean_price_mid").unwrap()],
+            numerical_settings: convex_ports::configuration::NumericalSettings {
+                policy_id: ModelId::new(crate::snapshot::BOND_NUMERICAL_POLICY).unwrap(),
+                bump_bps: FiniteF64::new(10.0).unwrap(),
+            },
+        };
+        let reads = Reads::new(&plan, &first).unwrap();
+        // The carry ends when Thursday's falls due: the result expires then.
+        let thursday_due = time("2026-10-02T16:00:00Z");
+        let valued = context(&plan, &first, &pins[0]).unwrap();
+        let note = reads.by_pin[0].note.as_ref();
+        assert_eq!(
+            live_expiry(&first, &valued, note).unwrap(),
+            Some(thursday_due)
+        );
+        let mut baseline = Baseline::first(&first, &pins, reads).unwrap();
+        // Only the time moves: no quote, fixing or curve changes.
+        let mut tick = |at: UtcTimestamp, generation: u64| {
+            let mut content = baseline.snapshot.content().clone();
+            content.generation = fixture::version(generation);
+            (content.as_of, content.known_at) = (at, at);
+            let snapshot = Arc::new(MarketSnapshot::new(content).unwrap());
+            let listed = snapshot.changed_quotes(&baseline.snapshot);
+            assert_eq!(listed, Some(Vec::new()));
+            let mut every = baseline.clone();
+            let all = every.advance(&snapshot, &pins, None, |_| Ok(())).unwrap();
+            let some = baseline
+                .advance(&snapshot, &pins, listed, |_| Ok(()))
+                .unwrap();
+            assert_eq!(some, all, "at {at:?}");
+            some
+        };
+        let just_before = time("2026-10-02T15:59:59.999999999Z");
+        assert_eq!(tick(just_before, 2), Vec::<usize>::new());
+        assert_eq!(tick(thursday_due, 3), vec![0]);
+        assert_eq!(tick(time("2026-10-02T16:45:00Z"), 4), Vec::<usize>::new());
     }
 }
