@@ -3,6 +3,7 @@ use super::{RuntimeError, RuntimePlan, NO_APPLICABLE_MEASURE};
 use crate::{
     context::*,
     curve_replay::BuiltSnapshot,
+    floating_valuation::NoteFixings,
     optional_valuation::{callables_beyond_bound, product_measures, product_model},
     snapshot::{SnapshotValuationResult, SnapshotValuator},
     CalculationGraph, CommitOutcome, NodeId, NodeSpec, NodeValue,
@@ -10,6 +11,7 @@ use crate::{
 use convex_core::contracts::*;
 use convex_ports::{
     configuration::InstrumentPin,
+    fixing::FixingKey,
     runtime::{PublishedValuation, RuntimeCheckpoint},
     snapshot::{
         InputSet, MarketSnapshot, QualityWindow, SnapshotIssueKind, SnapshotQuality,
@@ -160,16 +162,23 @@ pub(super) struct Baseline {
     ends: BTreeSet<(i64, usize)>,
     starts: BTreeSet<(UtcTimestamp, usize)>,
 }
-/// What each pin's valuation reads while the frame and the pinned reference section hold:
-/// its curves, by plan index. They follow from the pin's model, the plan's
-/// measures and the configured curves. With them, the plan indices sorted by instrument
-/// id, so an instrument whose quotes changed finds its pin, and each pin's dependents:
-/// the pins priced against it as a benchmark, whose inputs hold its quotes. The section
-/// pins each rule, so the dependents are found again only when it changes, at each
-/// activation.
+/// What one pin's valuation reads while the frame and the pinned reference section hold:
+/// its curves, from its model, the plan's measures and the configured curves, and a
+/// floating note's observations, which the fixings it reads at each snapshot's cutoff
+/// follow from.
+#[cfg_attr(test, derive(Clone))]
+struct PinReads {
+    curves: Vec<String>,
+    note: Option<NoteFixings>,
+}
+/// What each pin's valuation reads, by plan index. With them, the plan indices sorted by
+/// instrument id, so an instrument whose quotes changed finds its pin, and each pin's
+/// dependents: the pins priced against it as a benchmark, whose inputs hold its quotes.
+/// The section pins each rule, so the dependents are found again only when it changes, at
+/// each activation.
 #[cfg_attr(test, derive(Clone))]
 struct Reads {
-    curves: Vec<Vec<String>>,
+    by_pin: Vec<PinReads>,
     by_instrument: Vec<usize>,
     dependents: Vec<Vec<usize>>,
 }
@@ -178,7 +187,7 @@ impl Reads {
     /// here too.
     fn new(plan: &RuntimePlan, snapshot: &MarketSnapshot) -> Result<Self, RuntimeError> {
         let configured = &snapshot.content().configuration.analytics_curves;
-        let curves = plan
+        let by_pin = plan
             .assembly
             .instruments
             .iter()
@@ -193,15 +202,18 @@ impl Reads {
                         .map(|rule| &rule.method),
                     configured,
                 );
-                Ok(curves.into_iter().map(str::to_owned).collect())
+                Ok(PinReads {
+                    curves: curves.into_iter().map(str::to_owned).collect(),
+                    note: crate::snapshot::valued_note(snapshot, spec),
+                })
             })
             .collect::<Result<_, RuntimeError>>()?;
-        let mut reads = Self::with_curves(&plan.assembly.instruments, curves);
+        let mut reads = Self::with_pins(&plan.assembly.instruments, by_pin);
         reads.index_dependents(&plan.assembly.instruments, snapshot);
         Ok(reads)
     }
-    /// `curves[i]` names the curves pin `i` reads.
-    fn with_curves(pins: &[InstrumentPin], curves: Vec<Vec<String>>) -> Self {
+    /// `by_pin[i]` is what pin `i` reads.
+    fn with_pins(pins: &[InstrumentPin], by_pin: Vec<PinReads>) -> Self {
         let mut by_instrument: Vec<usize> = (0..pins.len()).collect();
         by_instrument.sort_unstable_by(|&a, &b| {
             pins[a]
@@ -211,9 +223,18 @@ impl Reads {
         });
         Self {
             dependents: vec![Vec::new(); pins.len()],
-            curves,
+            by_pin,
             by_instrument,
         }
+    }
+    /// `curves[i]` names the curves pin `i` reads; no pin is a floating note.
+    #[cfg(test)]
+    fn with_curves(pins: &[InstrumentPin], curves: Vec<Vec<String>>) -> Self {
+        let by_pin = curves
+            .into_iter()
+            .map(|curves| PinReads { curves, note: None })
+            .collect();
+        Self::with_pins(pins, by_pin)
     }
     /// Index each benchmark pin's dependents from the rules `snapshot`'s references pin, in
     /// plan order; a set's securities are distinct, so each dependent once. A benchmark
@@ -240,7 +261,14 @@ impl Reads {
             .map(|found| self.by_instrument[found])
     }
     fn curves(&self, index: usize) -> Vec<&str> {
-        self.curves[index].iter().map(String::as_str).collect()
+        self.by_pin[index]
+            .curves
+            .iter()
+            .map(String::as_str)
+            .collect()
+    }
+    fn fixings(&self, index: usize, snapshot: &MarketSnapshot) -> Vec<FixingKey> {
+        crate::snapshot::read_fixings(snapshot, self.by_pin[index].note.as_ref())
     }
 }
 impl Baseline {
@@ -250,14 +278,19 @@ impl Baseline {
         pins: &[InstrumentPin],
         reads: Reads,
     ) -> Result<Self, RuntimeError> {
-        if reads.curves.len() != pins.len() {
+        if reads.by_pin.len() != pins.len() {
             return Err(RuntimeError::RecoveryConflict);
         }
         let (qualities, windows): (_, Vec<QualityWindow>) = pins
             .iter()
             .enumerate()
             .map(|(index, pin)| {
-                snapshot.judge(&snapshot.inputs(pin.instrument_id.as_str(), &reads.curves(index)))
+                let fixings = reads.fixings(index, snapshot);
+                snapshot.judge(&snapshot.inputs(
+                    pin.instrument_id.as_str(),
+                    &reads.curves(index),
+                    &fixings,
+                ))
             })
             .unzip();
         let mut baseline = Self {
@@ -337,7 +370,7 @@ impl Baseline {
         check: impl Fn(usize) -> Result<(), RuntimeError>,
     ) -> Result<Vec<usize>, RuntimeError> {
         let count = pins.len();
-        if self.reads.curves.len() != count
+        if self.reads.by_pin.len() != count
             || self.qualities.len() != count
             || self.windows.len() != count
         {
@@ -384,10 +417,11 @@ impl Baseline {
             check(index)?;
             let instrument = pin.instrument_id.as_str();
             let curves = self.reads.curves(index);
-            let (quality, window) = snapshot.judge(&snapshot.inputs(instrument, &curves));
+            let fixings = self.reads.fixings(index, snapshot);
+            let (quality, window) = snapshot.judge(&snapshot.inputs(instrument, &curves, &fixings));
             if self.qualities[index] != quality
                 || moved.contains(&index)
-                || !snapshot.same_inputs(&self.snapshot, instrument, &curves)
+                || !snapshot.same_inputs(&self.snapshot, instrument, &curves, &fixings)
             {
                 valued.push(index);
             }
@@ -531,10 +565,13 @@ pub(super) enum Input<'a> {
     Built(&'a BuiltSnapshot),
     Supplied(&'a MarketSnapshot),
 }
+/// Value `context` on `input`, with `note` its floating rate note's observations
+/// ([`crate::snapshot::valued_note`]).
 pub(super) fn value(
     valuator: &SnapshotValuator,
     input: Input<'_>,
     context: &ValuationContext,
+    note: Option<&NoteFixings>,
     request: RequestId,
     calculated: UtcTimestamp,
     demo: bool,
@@ -557,7 +594,7 @@ pub(super) fn value(
     }
     // Each instrument is judged only on the inputs its own valuation reads. A refusal that
     // holds whatever the market data is reported ahead of them.
-    let quality = crate::snapshot::valuation_quality(snapshot, context.spec())?;
+    let quality = crate::snapshot::valuation_quality(snapshot, context.spec(), note)?;
     if let Some((code, reason)) = crate::snapshot::valuation_refusal(snapshot, context.spec()) {
         failed(
             context,
@@ -673,10 +710,13 @@ pub(super) async fn calculate(
             let built = built.clone();
             jobs.spawn_blocking(move || {
                 let started = std::time::Instant::now();
+                let snapshot = built.snapshot();
+                let note = crate::snapshot::valued_note(snapshot, ctx.spec());
                 let result = value(
                     &valuator,
                     Input::Built(&built),
                     &ctx,
+                    note.as_ref(),
                     request,
                     calculated,
                     demo,
@@ -686,9 +726,10 @@ pub(super) async fn calculate(
                 // it carries falls due.
                 let result = result.and_then(|result| {
                     let until = if live {
-                        let snapshot = built.snapshot();
-                        let inputs = crate::snapshot::valuation_inputs(snapshot, ctx.spec())?;
-                        let carry = crate::snapshot::carry_ends_at(snapshot, ctx.spec());
+                        let note = note.as_ref();
+                        let inputs = crate::snapshot::valuation_inputs(snapshot, ctx.spec(), note)?;
+                        let carry =
+                            note.and_then(|note| crate::snapshot::carry_ends_at(snapshot, note));
                         expiry(snapshot, &inputs)?.into_iter().chain(carry).min()
                     } else {
                         None

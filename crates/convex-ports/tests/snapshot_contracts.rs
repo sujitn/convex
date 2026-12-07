@@ -298,8 +298,8 @@ fn instrument_lookups_find_each_reference_and_every_source_in_canonical_order() 
     }
 }
 
-/// One instrument's quality reads its own quotes, a floating note's fixings and the
-/// required curves its valuation reads.
+/// One instrument's quality reads its own quotes and the fixings and required curves its
+/// valuation reads.
 #[test]
 fn instrument_quality_reads_only_that_instruments_inputs() {
     let mut content = fixture::content();
@@ -320,14 +320,14 @@ fn instrument_quality_reads_only_that_instruments_inputs() {
         assert!(reasons.contains(&reason), "{reasons:?}");
     }
     // A fixed-coupon bond reads no fixing; its own fresh quote and curve are valid.
-    let fresh = snapshot.inputs("BOND-001", &["USD-FIXTURE"]);
+    let fresh = snapshot.inputs("BOND-001", &["USD-FIXTURE"], &[]);
     assert!(fresh.fixings().is_empty());
     assert_eq!(fresh.quotes().count(), 1);
     assert_eq!(fresh.curves(), [&snapshot.content().required_curves[0]]);
     let quality = snapshot.quality_of(&fresh);
     assert!(quality.complete && quality.issues.is_empty());
     assert_eq!(quality.quality, DataQuality::Valid);
-    let stale = snapshot.quality_of(&snapshot.inputs("BOND-002", &[]));
+    let stale = snapshot.quality_of(&snapshot.inputs("BOND-002", &[], &[]));
     assert_eq!(stale.quality, DataQuality::Stale);
     assert_eq!(
         stale.issues,
@@ -336,7 +336,24 @@ fn instrument_quality_reads_only_that_instruments_inputs() {
             reason: SnapshotIssueKind::Stale,
         }]
     );
-    assert_eq!(snapshot.inputs("BOND-404", &[]).quotes().count(), 0);
+    assert_eq!(snapshot.inputs("BOND-404", &[], &[]).quotes().count(), 0);
+    // A fixing counts only for a valuation that reads it, once however often it is
+    // named; a fixing the snapshot does not hold is not judged.
+    let mut absent = fixture::fixing_key();
+    absent.observation_date = BusinessDate::parse("2026-09-30").unwrap();
+    let named = [absent, fixture::fixing_key(), fixture::fixing_key()];
+    let reads = snapshot.inputs("BOND-001", &["USD-FIXTURE"], &named);
+    assert_eq!(reads.fixings(), [&snapshot.content().fixings[0]]);
+    let missing = snapshot.quality_of(&reads);
+    assert!(!missing.complete);
+    assert_eq!(missing.quality, DataQuality::Invalid);
+    assert_eq!(
+        missing.issues,
+        [SnapshotIssue {
+            dependency: "fixing:USD-SOFR:2026-10-01:administrator".into(),
+            reason: SnapshotIssueKind::MissingFixing,
+        }]
+    );
 
     // A curve counts only for a valuation that reads it. A one-instrument set that reads
     // the stale curve gives the snapshot-wide answer; a curve no snapshot requires is
@@ -351,11 +368,11 @@ fn instrument_quality_reads_only_that_instruments_inputs() {
     content.curves[0].recorded_at = old;
     let snapshot = MarketSnapshot::new(content).unwrap();
     assert_eq!(snapshot.quality().quality, DataQuality::Stale);
-    let reads = snapshot.inputs("BOND-001", &["USD-FIXTURE", "USD-ABSENT"]);
+    let reads = snapshot.inputs("BOND-001", &["USD-FIXTURE", "USD-ABSENT"], &[]);
     assert_eq!(reads.curves(), [&snapshot.content().required_curves[0]]);
     assert_eq!(snapshot.quality_of(&reads), *snapshot.quality());
     for unread in [&["USD-OTHER"][..], &[]] {
-        let quality = snapshot.quality_of(&snapshot.inputs("BOND-001", unread));
+        let quality = snapshot.quality_of(&snapshot.inputs("BOND-001", unread, &[]));
         assert!(quality.issues.is_empty(), "{unread:?}");
         assert_eq!(quality.quality, DataQuality::Valid);
     }
@@ -365,7 +382,7 @@ fn instrument_quality_reads_only_that_instruments_inputs() {
 }
 
 /// A later snapshot keeps one instrument's result when its frame, reference, quotes,
-/// fixings and read curves are those of the snapshot before.
+/// read fixings and read curves are those of the snapshot before.
 #[test]
 fn an_instrument_reads_the_same_inputs_until_its_own_change() {
     let base = || {
@@ -393,7 +410,7 @@ fn an_instrument_reads_the_same_inputs_until_its_own_change() {
         let snapshot = MarketSnapshot::new(content).unwrap();
         (
             snapshot.same_frame(&previous),
-            snapshot.same_inputs(&previous, id, curves),
+            snapshot.same_inputs(&previous, id, curves, &[]),
         )
     };
     // Later the same day, with another generation: the same frame and inputs.
@@ -421,6 +438,15 @@ fn an_instrument_reads_the_same_inputs_until_its_own_change() {
     let mut reference = base();
     reference.references.make_mut()[0].record.version = fixture::version(2);
     assert_eq!(same(reference, &[]), (true, false));
+    // A fixing, for a valuation that reads it.
+    let mut fixing = base();
+    fixing.fixings.push(SnapshotFixing {
+        key: fixture::fixing_key(),
+        fixing: None,
+    });
+    let fixing = MarketSnapshot::new(fixing).unwrap();
+    assert!(fixing.same_inputs(&previous, id, &[], &[]));
+    assert!(!fixing.same_inputs(&previous, id, &[], &[fixture::fixing_key()]));
 
     // A shared reference section is the same section; a copy made to change it is not.
     let mut shared = base();
@@ -657,17 +683,17 @@ fn a_quality_window_holds_until_one_of_its_time_comparisons_can_turn() {
         ("BOND-003", &[][..], as_of_ms + 7_000),
         ("BOND-001", &["USD-FIXTURE"][..], as_of_ms + 2_000),
     ] {
-        let (quality, window) = snapshot.judge(&snapshot.inputs(instrument, curves));
+        let (quality, window) = snapshot.judge(&snapshot.inputs(instrument, curves, &[]));
         assert_eq!(
             quality,
-            snapshot.quality_of(&snapshot.inputs(instrument, curves))
+            snapshot.quality_of(&snapshot.inputs(instrument, curves, &[]))
         );
         assert_eq!(quality.quality, DataQuality::Valid, "{instrument}");
         assert_eq!(window.judged_at(), snapshot.content().as_of);
         assert_eq!(window.until_ms(), Some(until), "{instrument}");
         let quality_at = |time| {
             let later = snapshot_at(&content, time);
-            let judged = later.quality_of(&later.inputs(instrument, curves));
+            let judged = later.quality_of(&later.inputs(instrument, curves, &[]));
             (later.within(&window), judged.quality)
         };
         let deadline = until - as_of_ms;
@@ -690,7 +716,7 @@ fn a_quality_window_holds_until_one_of_its_time_comparisons_can_turn() {
 
     // Inputs with nothing time-bound hold at every later time, but not before.
     let later = snapshot_at(&content, after_as_of(1_000, 0));
-    let (quality, window) = later.judge(&later.inputs("BOND-404", &[]));
+    let (quality, window) = later.judge(&later.inputs("BOND-404", &[], &[]));
     assert_eq!(quality.quality, DataQuality::Valid);
     assert_eq!(window.until_ms(), None);
     assert!(snapshot_at(&content, after_as_of(28_800_000, 0)).within(&window));

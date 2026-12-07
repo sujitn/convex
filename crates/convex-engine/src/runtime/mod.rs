@@ -500,6 +500,7 @@ impl RuntimeController {
                                 &valuator,
                                 worker::Input::Supplied(&snapshot),
                                 &context,
+                                crate::snapshot::valued_note(&snapshot, context.spec()).as_ref(),
                                 request,
                                 calculated,
                                 false,

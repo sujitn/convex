@@ -458,6 +458,10 @@ the changes that matter when you upgrade.
   inputs' quality, and a Live result expires when the awaited fixing falls due. The desk
   demo builds its SOFR curve Live too. See
   [Live curves](docs/CURVE-DEFINITIONS.md#live-curves).
+- **A floating rate note's quality judges only the fixings it reads:** its index's on the
+  dates it has observed, and the one it carries. A fixing that only another note on the
+  same index observes, missing, no longer makes it `Invalid`, and no longer values it
+  again in Live when it changes.
 - **A Live runtime fits a calibrated curve group.** It fits the group off its loop, once
   for each build, and its ticks price on the last fit while the next one runs. It fits
   one calibrated group, the first by group ID, and none once it outlives its settlement
@@ -1248,6 +1252,9 @@ the changes that matter when you upgrade.
 
 ### convex-ports
 
+- **Breaking:** `MarketSnapshot::inputs` and `same_inputs` take the fixings a valuation
+  reads, as they take its curves. An instrument's input set no longer holds every fixing
+  on a floating note's index and fixing source.
 - **Breaking:** snapshot schema 5 hashes a calibration capture as its own section, by
   digest, and assembly writes it; schemas 1–4 still verify. `SnapshotContent::calibration`
   and `SnapshotAssembly::calibration` are a `SharedCalibration`, a shared capture that

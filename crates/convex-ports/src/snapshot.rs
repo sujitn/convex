@@ -26,8 +26,7 @@ use crate::quote_event::{
 #[cfg(doc)]
 use crate::reference_master::validate_resolved_bond_at;
 use crate::reference_master::{
-    validate_resolved_bond, EffectiveInterval, MasterDefinition, ReferenceLookup,
-    ResolvedBondReference,
+    validate_resolved_bond, EffectiveInterval, ReferenceLookup, ResolvedBondReference,
 };
 use crate::storage::BondPricingConfig;
 use crate::TraitError;
@@ -1293,20 +1292,18 @@ impl MarketSnapshot {
         &quotes[start..end]
     }
     /// What one instrument's valuation reads: its selected quotes, the quotes of
-    /// the benchmark securities its pricing rule's set names, a floating note's fixings
-    /// on its pinned index and fixing source, and the required curves named in `curves`,
-    /// the ones its valuation reads. A named curve the snapshot does not require is not
+    /// the benchmark securities its pricing rule's set names, the fixings named in
+    /// `fixings` and the required curves named in `curves`, the ones its valuation reads.
+    /// A named fixing the snapshot does not hold, or curve it does not require, is not
     /// judged.
-    pub fn inputs(&self, instrument_id: &str, curves: &[&str]) -> InputSet<'_> {
+    pub fn inputs(
+        &self,
+        instrument_id: &str,
+        curves: &[&str],
+        fixings: &[FixingKey],
+    ) -> InputSet<'_> {
         let content = &self.0.content;
-        let reference = self.reference(instrument_id);
-        let index = reference
-            .and_then(|reference| reference.floating.as_ref())
-            .and_then(|floating| match &floating.index.definition {
-                MasterDefinition::RateIndex(index) => Some(index),
-                _ => None,
-            });
-        let rule = reference.and_then(|reference| reference.pricing_rule.as_ref());
+        let rule = self.pricing_rule(instrument_id);
         InputSet {
             own_quotes: self.quotes_for(instrument_id),
             own_level: OwnLevel::Rule(rule.map(|rule| &rule.method)),
@@ -1318,21 +1315,29 @@ impl MarketSnapshot {
                     .map(|security| self.quotes_for(security.instrument_id.as_str()))
                     .collect()
             }),
-            fixings: index.map_or_else(Vec::new, |index| {
-                content
-                    .fixings
-                    .iter()
-                    .filter(|f| {
-                        f.key.index_id == index.index_id && f.key.source == index.fixing_source
-                    })
-                    .collect()
-            }),
+            fixings: self.fixings_of(fixings),
             curves: content
                 .required_curves
                 .iter()
                 .filter(|id| curves.contains(&id.as_str()))
                 .collect(),
         }
+    }
+    /// The fixings among `keys` this snapshot holds, in snapshot order and each once.
+    /// Every snapshot holds its fixings sorted by key without duplicates.
+    fn fixings_of(&self, keys: &[FixingKey]) -> Vec<&SnapshotFixing> {
+        let held = &self.0.content.fixings;
+        let mut fixings: Vec<&SnapshotFixing> = keys
+            .iter()
+            .filter_map(|key| {
+                held.binary_search_by(|f| f.key.cmp(key))
+                    .ok()
+                    .map(|position| &held[position])
+            })
+            .collect();
+        fixings.sort_by(|a, b| a.key.cmp(&b.key));
+        fixings.dedup_by(|a, b| a.key == b.key);
+        fixings
     }
     /// The benchmark set `id` names, when this snapshot holds it.
     pub fn benchmark_set(&self, id: &ReferenceDataId) -> Option<&ResolvedBenchmarkSet> {
@@ -1367,7 +1372,7 @@ impl MarketSnapshot {
                 || now.benchmark_sets == then.benchmark_sets)
     }
     /// Whether one instrument's valuation reads the same inputs here as in `previous`:
-    /// its reference, its quotes, a floating note's fixings, and each curve in
+    /// its reference, its quotes, the fixings in `fixings`, and each curve in
     /// `curves` with its record, recipe or calibration. A recipe pins the versions of
     /// the curves it is built on. The frame is compared once, by `same_frame`. A shared
     /// reference section or quote entry is the same one, so it is not compared.
@@ -1376,10 +1381,11 @@ impl MarketSnapshot {
         previous: &MarketSnapshot,
         instrument_id: &str,
         curves: &[&str],
+        fixings: &[FixingKey],
     ) -> bool {
         let (now, then) = (
-            self.inputs(instrument_id, curves),
-            previous.inputs(instrument_id, curves),
+            self.inputs(instrument_id, curves, fixings),
+            previous.inputs(instrument_id, curves, fixings),
         );
         let references = &self.0.content.references;
         (references.ptr_eq(&previous.0.content.references)
