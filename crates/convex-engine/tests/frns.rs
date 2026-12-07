@@ -255,13 +255,15 @@ async fn a_note_on_curves_the_joint_move_refuses_publishes_all_but_its_rate_risk
 
 #[tokio::test]
 async fn a_missing_due_fixing_or_projection_curve_publishes_the_reason() {
-    // A due fixing absent from the store stays explicit, so the snapshot is incomplete.
+    // A due fixing absent from the store stays explicit, so the snapshot is incomplete,
+    // and so are the note's own inputs.
     let mut fixings = published();
     fixings.retain(|f| f.key.observation_date.date() != Date::parse("2026-09-15").unwrap());
     let setup = frn_setup(fixings, true).await;
     let outcome = run(&setup).await;
     let result = &outcome[0].result;
     assert_eq!(result.status(), ResultStatus::Failed);
+    assert_eq!(result.quality(), DataQuality::Invalid);
     let snapshot = setup
         .snapshots
         .get(&result.provenance().snapshot_id)
@@ -314,7 +316,14 @@ async fn a_request_time_note_valuation_matches_the_stream_and_fails_as_it_does()
         engine.shutdown().await.unwrap();
         let result = valued.result.envelope();
         assert_eq!(result.status() == ResultStatus::Complete, complete);
+        let quality = if complete {
+            DataQuality::Valid
+        } else {
+            DataQuality::Invalid
+        };
+        assert_eq!(result.quality(), quality);
         assert_eq!(result.status(), stream.status());
+        assert_eq!(result.quality(), stream.quality());
         assert_eq!(result.results(), stream.results());
         assert_eq!(result.errors(), stream.errors());
         assert_eq!(valued.curves.len(), 2, "{:?}", valued.curves);
