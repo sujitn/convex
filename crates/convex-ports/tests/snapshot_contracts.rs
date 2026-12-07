@@ -338,21 +338,22 @@ fn instrument_quality_reads_only_that_instruments_inputs() {
     );
     assert_eq!(snapshot.inputs("BOND-404", &[], &[]).quotes().count(), 0);
     // A fixing counts only for a valuation that reads it, once however often it is
-    // named; a fixing the snapshot does not hold is not judged.
+    // named; one the snapshot does not hold is missing, as one it holds missing is.
     let mut absent = fixture::fixing_key();
     absent.observation_date = BusinessDate::parse("2026-09-30").unwrap();
-    let named = [absent, fixture::fixing_key(), fixture::fixing_key()];
+    let named = [absent.clone(), fixture::fixing_key(), absent.clone()];
     let reads = snapshot.inputs("BOND-001", &["USD-FIXTURE"], &named);
     assert_eq!(reads.fixings(), [&snapshot.content().fixings[0]]);
+    assert_eq!(reads.unheld_fixings(), [absent]);
     let missing = snapshot.quality_of(&reads);
     assert!(!missing.complete);
     assert_eq!(missing.quality, DataQuality::Invalid);
     assert_eq!(
         missing.issues,
-        [SnapshotIssue {
-            dependency: "fixing:USD-SOFR:2026-10-01:administrator".into(),
+        ["2026-09-30", "2026-10-01"].map(|date| SnapshotIssue {
+            dependency: format!("fixing:USD-SOFR:{date}:administrator"),
             reason: SnapshotIssueKind::MissingFixing,
-        }]
+        })
     );
 
     // A curve counts only for a valuation that reads it. A one-instrument set that reads

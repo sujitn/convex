@@ -466,6 +466,10 @@ the changes that matter when you upgrade.
   checkpoint committed by an earlier build, for a runtime holding a note whose
   settlement and snapshot date fall in different coupons, rebuilds to another snapshot,
   so its recovery reports a conflict.
+- **A floating rate note valued on a snapshot assembled for another settlement is
+  `Invalid`:** a fixing it reads that the snapshot does not hold is missing, as one the
+  snapshot holds missing is. It reads a fixing awaiting publication only when the
+  snapshot holds it.
 - **A floating rate note's quality judges only the fixings it reads:** its index's on the
   dates observed by the valuation date for the coupons owed at its settlement, and the
   one it carries. A fixing that only another note on the same index observes, missing,
@@ -1268,6 +1272,9 @@ the changes that matter when you upgrade.
   for: a floating rate note's fixings are pinned for the coupons owed then. Assembly
   refuses a request that names none; a configuration document's or runtime plan's
   assembly, which requests are made from, names none.
+- **Breaking:** `MarketSnapshot::inputs` judges a named fixing the snapshot does not hold
+  as missing, where it left it unjudged; `InputSet::unheld_fixings` lists them, and
+  `same_inputs` compares them.
 - **Breaking:** `MarketSnapshot::inputs` and `same_inputs` take the fixings a valuation
   reads, as they take its curves. An instrument's input set no longer holds every fixing
   on a floating note's index and fixing source.

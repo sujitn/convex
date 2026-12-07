@@ -1937,7 +1937,7 @@ pub(crate) fn fixing_reads(snapshot: &MarketSnapshot, note: Option<&NoteFixings>
     let fixings = &snapshot.content().fixings;
     let carry = note_carry(snapshot, note);
     FixingReads {
-        keys: note.read_fixings(carry.as_ref(), fixings),
+        keys: note.read_fixings(snapshot.content().known_at, carry.as_ref(), fixings),
         carry_ends_at: carry.and_then(|carry| carry.ends_at(fixings)),
     }
 }
