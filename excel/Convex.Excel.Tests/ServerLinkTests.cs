@@ -15,8 +15,17 @@ using Xunit;
 
 namespace Convex.Excel.Tests
 {
+    /// The tests that drive a server link, run apart from the rest. Each step of
+    /// a link runs on the thread pool, as test bodies do, and the synchronous
+    /// tests hold pool threads while they run. Whether a starved pool held these
+    /// waits past their deadline on CI is unconfirmed; a wait that runs out
+    /// reports the pool's busy threads.
+    [CollectionDefinition("server link", DisableParallelization = true)]
+    public class ServerLinkCollection { }
+
     /// The server link against FakeConvexServer: real ClientWebSocket, real
     /// HTTP, short timings.
+    [Collection("server link")]
     public sealed class ServerLinkTests : IDisposable
     {
         private readonly FakeConvexServer _server = new();
@@ -506,22 +515,19 @@ namespace Convex.Excel.Tests
 
         // ------------------------------------------------------------------
 
-        internal static async Task Eventually(Func<bool> condition, TimeSpan? timeout = null)
-        {
-            var until = DateTime.UtcNow + (timeout ?? TimeSpan.FromSeconds(4));
-            while (!condition())
-            {
-                if (DateTime.UtcNow > until) Assert.Fail("condition not met in time");
-                await Task.Delay(20);
-            }
-        }
+        internal static Task Eventually(Func<bool> condition, TimeSpan? timeout = null) =>
+            Eventually(() => Assert.True(condition(), "condition not met in time"), timeout);
 
         /// Retry assertions until they all hold. Each cell is pushed on its own,
-        /// so one cell's value says nothing yet about its neighbours'. At the
-        /// deadline the last failure is thrown, so its message survives.
+        /// so one cell's value says nothing yet about its neighbours'. The default
+        /// wait is shorter than the 5 s connect and watchdog timeouts, so a link
+        /// that hangs until one fires fails. At the deadline the last failure is
+        /// reported as WaitRanOut describes it.
         internal static async Task Eventually(Action assertions, TimeSpan? timeout = null)
         {
-            var until = DateTime.UtcNow + (timeout ?? TimeSpan.FromSeconds(4));
+            var started = DateTime.UtcNow;
+            var until = started + (timeout ?? TimeSpan.FromSeconds(4));
+            var longestGap = TimeSpan.Zero;
             while (true)
             {
                 try
@@ -529,9 +535,36 @@ namespace Convex.Excel.Tests
                     assertions();
                     return;
                 }
-                catch (Xunit.Sdk.XunitException) when (DateTime.UtcNow <= until) { }
+                catch (Xunit.Sdk.XunitException failure)
+                {
+                    if (DateTime.UtcNow > until)
+                        Assert.Fail(WaitRanOut(failure, started, longestGap));
+                }
+                var slept = DateTime.UtcNow;
                 await Task.Delay(20);
+                var gap = DateTime.UtcNow - slept;
+                if (gap > longestGap) longestGap = gap;
             }
+        }
+
+        /// A wait's last failure, where it failed, and what the process was doing:
+        /// when the wait ran; its longest gap between checks, which is far over
+        /// the 20 ms poll when nothing ran it for that long; the thread pool's
+        /// busy threads against its minimum; and the recent connection history,
+        /// newest first, to read against the wait's times.
+        private static string WaitRanOut(Exception failure, DateTime started, TimeSpan longestGap)
+        {
+            ThreadPool.GetMinThreads(out var minWorkers, out var minIo);
+            ThreadPool.GetMaxThreads(out var maxWorkers, out var maxIo);
+            ThreadPool.GetAvailableThreads(out var freeWorkers, out var freeIo);
+            var history = CxLog.Events.Snapshot().Take(30)
+                .Select(e => $"  {e.Utc:HH:mm:ss.fff} {e.Text}");
+            return $"{failure.Message}\n{failure.StackTrace}\n" +
+                   $"waited from {started:HH:mm:ss.fff} to {DateTime.UtcNow:HH:mm:ss.fff}; " +
+                   $"longest gap between checks {longestGap.TotalMilliseconds:F0} ms\n" +
+                   $"busy pool threads: {maxWorkers - freeWorkers} worker (minimum {minWorkers}), " +
+                   $"{maxIo - freeIo} IO (minimum {minIo})\n" +
+                   "connection history, newest first:\n" + string.Join("\n", history);
         }
 
         internal sealed class Cell : ITopicSink
