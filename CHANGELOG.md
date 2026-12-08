@@ -450,6 +450,18 @@ the changes that matter when you upgrade.
 
 ### convex-server
 
+- **Calendar changes are approved.** A calendar is written through
+  `PUT /api/v1/reference/calendars`. With no policy in force, one reference writer proposes it
+  and a second, who must be a person, approves it through `.../calendars/approve`; `.../withdraw`
+  closes a proposal, and `GET .../calendars/proposals` lists the open ones. What commits is the
+  definition as proposed. A policy for `{"governed_kind": "calendar", "scope": "reference_data"}`
+  can make it one step. `POST /api/v1/reference/transactions` and `/api/v1/reference/import`
+  take a calendar only where its rule commits it at once for the caller, as under local
+  development; elsewhere they refuse with `APPROVAL_ROUTE_REQUIRED`. **Upgrade:** under
+  required access, a calendar write that committed before now waits for a second reference
+  writer, so a deployment with one needs a second, or a one-step policy. The offline
+  `convex-core-inputs` importer is outside approval. See
+  [Calendars](docs/MARKET-OVERRIDES.md#calendars).
 - **A floating rate note carries the latest fixing due** for a fixing awaiting publication
   that its projection curve starts after, such as Friday's SOFR over a weekend on a curve
   built Live, rather than failing. A term coupon carries when its reset starts before the

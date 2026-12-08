@@ -27,6 +27,8 @@ pub enum ApprovalScope {
     DeskMarks,
     /// Changes to market data sets of one purpose, other than the desk's marks.
     Purpose(SetPurpose),
+    /// Every change of a reference data kind, such as a calendar.
+    ReferenceData,
 }
 
 /// The kind of identity that may approve.
@@ -58,6 +60,7 @@ impl ApprovalPolicyKey {
             ApprovalScope::Purpose(SetPurpose::DeskClose) => "desk_close",
             ApprovalScope::Purpose(SetPurpose::Control) => "control",
             ApprovalScope::Purpose(SetPurpose::Scenario) => "scenario",
+            ApprovalScope::ReferenceData => "reference_data",
         };
         format!("{}|{scope}", self.governed_kind.prefix())
     }
@@ -109,7 +112,8 @@ impl ApprovalRule {
     }
 
     /// The rule for changes in `scope` where no policy is in force: a trader's marks apply at
-    /// once, a control set takes two controllers and any other set two traders.
+    /// once, a control set takes two controllers, any other set two traders, and reference
+    /// data two reference writers, the second a person.
     #[must_use]
     pub const fn default_for(scope: ApprovalScope) -> Self {
         match scope {
@@ -121,6 +125,9 @@ impl ApprovalRule {
                 Self::two_subjects(Role::Controller, ApproverIdentity::Human)
             }
             ApprovalScope::Purpose(_) => Self::two_subjects(Role::Trader, ApproverIdentity::Human),
+            ApprovalScope::ReferenceData => {
+                Self::two_subjects(Role::ReferenceWriter, ApproverIdentity::Human)
+            }
         }
     }
 
@@ -183,13 +190,14 @@ pub struct ApprovalPolicyDefinition {
 }
 
 impl ApprovalPolicyDefinition {
-    /// Validate the policy on its own: it governs overrides or the sets frozen each day, its
-    /// roles are ones that may override market data, a change one subject commits has one
-    /// role, only traders propose the desk's marks, and only controllers propose and approve a
-    /// control set's changes.
+    /// Validate the policy on its own: it governs overrides, the sets frozen each day or
+    /// calendars; reference writers propose and approve calendars, and roles that may override
+    /// market data the rest; a change one subject commits has one role, only traders propose
+    /// the desk's marks, and only controllers propose and approve a control set's changes.
     pub fn validate(&self) -> Result<(), ReferenceError> {
         match (self.governs.governed_kind, self.governs.scope) {
-            (MasterKind::MarketOverride, _) => {}
+            (MasterKind::MarketOverride, ApprovalScope::DeskMarks | ApprovalScope::Purpose(_))
+            | (MasterKind::Calendar, ApprovalScope::ReferenceData) => {}
             (MasterKind::DatedMarketDataSet, ApprovalScope::Purpose(purpose))
                 if purpose.is_frozen_daily() =>
             {
@@ -201,7 +209,7 @@ impl ApprovalPolicyDefinition {
             }
             _ => {
                 return Err(invalid(
-                    "an approval policy governs market overrides, or desk close or control sets",
+                    "an approval policy governs market overrides, desk close or control sets, or calendars",
                 ))
             }
         }
@@ -213,7 +221,13 @@ impl ApprovalPolicyDefinition {
             return Err(invalid("a proposal stays open for at most thirty days"));
         }
         let (proposer, approver) = (self.rule.proposer_role, self.rule.approver_role);
-        if !proposer.overrides_market_data() || !approver.overrides_market_data() {
+        if self.governs.scope == ApprovalScope::ReferenceData {
+            if (proposer, approver) != (Role::ReferenceWriter, Role::ReferenceWriter) {
+                return Err(invalid(
+                    "reference data is proposed and approved by reference writers",
+                ));
+            }
+        } else if !proposer.overrides_market_data() || !approver.overrides_market_data() {
             return Err(invalid(
                 "overrides are proposed and approved by traders or controllers",
             ));
@@ -291,17 +305,19 @@ impl ProposalDefinition {
         self.closed.is_none()
     }
 
-    /// Validate the proposal on its own: the override it would commit, its subjects, and
-    /// that it ends exactly when it is closed.
+    /// Validate the proposal on its own: the override, policy or calendar it would commit, its
+    /// subjects, and that it ends exactly when it is closed.
     pub fn validate(&self) -> Result<(), ReferenceError> {
         // A proposal never holds another, so this does not recurse.
         match self.change.as_ref() {
-            MasterDefinition::MarketOverride(_) | MasterDefinition::ApprovalPolicy(_) => {
+            MasterDefinition::MarketOverride(_)
+            | MasterDefinition::ApprovalPolicy(_)
+            | MasterDefinition::Calendar(_) => {
                 self.change.validate()?;
             }
             _ => {
                 return Err(invalid(
-                    "a proposal changes a market override or an approval policy",
+                    "a proposal changes a market override, an approval policy or a calendar",
                 ))
             }
         }

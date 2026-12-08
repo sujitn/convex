@@ -492,7 +492,8 @@ Bond reference decimal fields are plain decimal **strings**, including coupon (d
 | DELETE /api/v1/bonds/{id} | Append a deletion version; return 204 after commit |
 | POST /api/v1/bonds/batch | Atomic create of 1–256 complete terms; any conflict rejects the batch |
 | GET /api/v1/bonds/{id}/versions/{version} | Full immutable record including version, commit time and possible tombstone |
-| POST /api/v1/reference/transactions | Atomically commit bond and master changes; header/body idempotency keys must match |
+| POST /api/v1/reference/transactions | Atomically commit bond and master changes; header/body idempotency keys must match. A calendar commits here only where its approval rule commits it at once for the caller |
+| PUT /api/v1/reference/calendars | Propose a calendar's whole definition, or commit it where its rule needs no second writer; approve or withdraw at `.../approve` and `.../withdraw`, list open proposals at `GET .../proposals` ([Calendars](../../docs/MARKET-OVERRIDES.md#calendars)) |
 | POST /api/v1/reference/resolve | Resolve an identifier with supplied as_of and known_at; return mapping and target versions |
 | GET /api/v1/reference/commits/{key} | Original receipt for lost-reply/unknown-outcome recovery |
 | GET /api/v1/bonds/isin/{value} or /cusip/{value} | Current mapping; ambiguity returns 409 |

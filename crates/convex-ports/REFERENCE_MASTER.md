@@ -102,7 +102,9 @@ Calendar dispatch is restricted to the actually implemented `weekends_only`,
 that rule version and a declared inclusive date coverage. Custom/joint calendars,
 dated holiday revisions and certification of those compiled rules remain separate
 work. Bump the rule version when their semantics change; do not replay an older pin
-through a changed implementation.
+through a changed implementation. A calendar change is approved: `ProposalDefinition`
+holds a calendar as well as an override or a policy, and an approval policy governs
+calendars under `ApprovalScope::ReferenceData`.
 
 Resource IDs, versions, issuer identity, calendar code, date coverage and convention
 settings must agree. Resources must exist, be known by the information cutoff and

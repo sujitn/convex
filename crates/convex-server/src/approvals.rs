@@ -1,9 +1,10 @@
 //! The approval flow: who may propose a governed change, and who may approve it.
 //!
-//! Market overrides and approval policies are written only here. Where the rule in force
-//! needs no second subject the change commits at once; otherwise it waits as a proposal,
-//! and approving it commits the change and closes the proposal together. Under local
-//! development requests carry no subject, so every change commits at once.
+//! Market overrides and approval policies are written only here, and calendars here or, where
+//! their rule commits them at once, through the generic reference routes. Where the rule in
+//! force needs no second subject the change commits at once; otherwise it waits as a
+//! proposal, and approving it commits the change and closes the proposal together. Under
+//! local development requests carry no subject, so every change commits at once.
 //!
 //! A book's limits keep their own routes and records, under the same rule type.
 #![forbid(unsafe_code)]
@@ -102,11 +103,14 @@ impl ApprovalWrites {
 /// The refusal of a generic reference write naming an override, a frozen market data set, an
 /// approval policy or a proposal: their approval rules hold only on their own routes.
 pub(crate) fn approval_route_required() -> Response {
-    typed_error(
-        StatusCode::FORBIDDEN,
-        "APPROVAL_ROUTE_REQUIRED",
+    route_required(
         "market overrides, frozen market data sets, approval policies and proposals are written only through their own routes",
     )
+}
+
+/// A generic reference write refused because a change it names is approved on its own route.
+fn route_required(message: &'static str) -> Response {
+    typed_error(StatusCode::FORBIDDEN, "APPROVAL_ROUTE_REQUIRED", message)
 }
 
 /// Who the caller is to an approval rule: their identity kind and roles.
@@ -139,21 +143,62 @@ pub(crate) fn evidence(idempotency_key: &RequestId) -> Result<ReferenceProvenanc
     })
 }
 
-/// The rule in force at `at` for `change`: its policy's, or the default where none is.
+/// The rule in force at `at` for `change`: its policy's, or the default where none is. Only
+/// overrides, approval policies and calendars are governed.
 async fn rule_for(
     repo: &dyn ReferenceRepository,
     change: &MasterDefinition,
     at: UtcTimestamp,
 ) -> Result<ApprovalRule, Response> {
-    let MasterDefinition::MarketOverride(change) = change else {
-        return Ok(ApprovalRule::POLICIES);
+    let scope = match change {
+        MasterDefinition::ApprovalPolicy(_) => return Ok(ApprovalRule::POLICIES),
+        MasterDefinition::Calendar(_) => ApprovalScope::ReferenceData,
+        MasterDefinition::MarketOverride(held) if held.is_desk_mark() => ApprovalScope::DeskMarks,
+        MasterDefinition::MarketOverride(held) => {
+            ApprovalScope::Purpose(market_data_set(repo, &held.set_id).await?.purpose)
+        }
+        _ => {
+            return Err(reference_error(ReferenceError::InvalidInput(
+                "no approval rule governs this kind of change",
+            )))
+        }
     };
-    let scope = if change.is_desk_mark() {
-        ApprovalScope::DeskMarks
+    policy_rule(repo, change.kind(), scope, at).await
+}
+
+/// Whether a change under `rule` by `caller`, who holds its proposer role, commits at once
+/// rather than waiting as a proposal: under local development, or where the rule needs no
+/// second subject and admits the caller.
+fn commits_at_once_for(state: &AppState, caller: &Grantee, rule: &ApprovalRule) -> bool {
+    state.access.is_local_development() || rule.commits_at_once(caller.kind)
+}
+
+/// Admit a generic reference write: one naming no calendar, or one whose calendar rule in
+/// force commits it at once for the caller. Any other calendar change is proposed and
+/// approved through its own route.
+pub(crate) async fn admit_reference_write(
+    state: &AppState,
+    ctx: &Option<Extension<AccessContext>>,
+    changes: &[MasterChange],
+) -> Result<(), Response> {
+    // A calendar's rule depends on its kind alone, so the first stands for every one.
+    let Some(calendar) = changes
+        .iter()
+        .find(|change| change.definition.kind() == MasterKind::Calendar)
+    else {
+        return Ok(());
+    };
+    let caller = grantee(state, ctx)?;
+    let repo: &dyn ReferenceRepository = state.engine.reference_repository().as_ref();
+    let rule = rule_for(repo, &calendar.definition, now().map_err(reference_error)?).await?;
+    require_role(&caller, rule.proposer_role)?;
+    if commits_at_once_for(state, &caller, &rule) {
+        Ok(())
     } else {
-        ApprovalScope::Purpose(market_data_set(repo, &change.set_id).await?.purpose)
-    };
-    policy_rule(repo, MasterKind::MarketOverride, scope, at).await
+        Err(route_required(
+            "this calendar change needs approval: write it through /api/v1/reference/calendars",
+        ))
+    }
 }
 
 /// The rule in force at `at` for changes of `governed_kind` in `scope`: its policy's, or the
@@ -206,6 +251,8 @@ fn approved(change: &MasterDefinition, approval: &Approval<'_>) -> MasterDefinit
             change.effective.from = approval.at;
             change.provenance = approval.provenance.clone();
         }
+        // A calendar commits as proposed: its effective dates and provenance are its
+        // holidays' own, and what commits is what was reviewed.
         _ => {}
     }
     change
@@ -234,7 +281,7 @@ pub(crate) async fn submit(
         .ok_or_else(|| reference_error(ReferenceError::InvalidInput("nothing to change")))?;
     let rule = rule_for(repo, &first.definition, now().map_err(reference_error)?).await?;
     require_role(&caller, rule.proposer_role)?;
-    let at_once = state.access.is_local_development() || rule.commits_at_once(caller.kind);
+    let at_once = commits_at_once_for(state, &caller, &rule);
     let mut proposals = Vec::with_capacity(changes.len());
     for change in &changes {
         let target = Box::new(change.definition.key());

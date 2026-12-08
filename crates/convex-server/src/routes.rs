@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use axum::routing::{get, post};
+use axum::routing::{get, post, put};
 use axum::Router;
 
 use convex_engine::ports::approval::ApprovalPolicyKey;
@@ -252,6 +252,22 @@ pub(crate) fn router_over(state: Arc<AppState>, websocket_enabled: bool) -> Rout
         .route(
             "/api/v1/reference/masters/:kind",
             get(reference::list_masters),
+        )
+        .route(
+            "/api/v1/reference/calendars",
+            put(crate::calendars::put_calendar),
+        )
+        .route(
+            "/api/v1/reference/calendars/approve",
+            post(approvals::approve::<crate::calendars::CalendarKey>),
+        )
+        .route(
+            "/api/v1/reference/calendars/withdraw",
+            post(approvals::withdraw::<crate::calendars::CalendarKey>),
+        )
+        .route(
+            "/api/v1/reference/calendars/proposals",
+            get(crate::calendars::get_proposals),
         )
         // Quotes (Pricing)
         .route(

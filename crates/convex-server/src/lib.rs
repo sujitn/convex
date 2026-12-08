@@ -29,6 +29,7 @@ mod book_close;
 mod book_summary;
 mod books;
 mod calculator;
+mod calendars;
 mod composition;
 pub mod config;
 pub mod configuration_admin;

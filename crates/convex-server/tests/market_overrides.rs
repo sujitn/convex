@@ -1,6 +1,8 @@
 //! Market overrides and their approval over the real router under required access: who may
 //! propose, who may approve, and what a policy changes; and who freezes and signs off a
 //! market data set. How a Live runtime prices an override is covered with the desk's levels.
+#[path = "support/approval_routes.rs"]
+mod approval_routes;
 #[allow(dead_code)] // This suite uses the issuer and policy subset.
 #[path = "support/access_fixture.rs"]
 mod fixture;
@@ -9,8 +11,7 @@ mod products;
 #[path = "../../convex-engine/tests/support/runtime_setup.rs"]
 mod support;
 
-use axum::body::Body;
-use axum::http::{Request, StatusCode};
+use axum::http::StatusCode;
 use axum::{Extension, Router};
 use convex_core::contracts::{ReferenceDataId, RequestId};
 use convex_engine::ports::market_data::QuoteSource;
@@ -23,11 +24,9 @@ use convex_server::access::*;
 use convex_server::desk_levels::DeskLevels;
 use convex_server::market::QuoteIngress;
 use fixture::*;
-use http_body_util::BodyExt;
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::sync::Arc;
-use tower::ServiceExt;
 
 const BOND: &str = "BOND-001";
 const DESK: &str = "desk";
@@ -49,7 +48,17 @@ async fn server() -> Server {
     let controller = vec![Role::Reader, Role::Controller];
     let operator = vec![Role::Reader, Role::Operator];
     let mut document = policy();
-    document.grants = [
+    let resources = BTreeMap::from([
+        (ResourceKind::Instrument, vec!["*".into()]),
+        (ResourceKind::Curve, vec!["*".into()]),
+        (ResourceKind::Observable, vec!["*".into()]),
+        (ResourceKind::Source, vec!["*".into()]),
+        (
+            ResourceKind::Configuration,
+            vec!["approval-policies".into()],
+        ),
+    ]);
+    let subjects = vec![
         ("trader-a", IdentityKind::Human, trader.clone()),
         ("trader-b", IdentityKind::Human, trader.clone()),
         ("trading-bot", IdentityKind::Service, trader),
@@ -57,31 +66,9 @@ async fn server() -> Server {
         ("controller-b", IdentityKind::Human, controller),
         ("operator-a", IdentityKind::Human, operator.clone()),
         ("operator-b", IdentityKind::Human, operator),
-    ]
-    .into_iter()
-    .map(|(subject, kind, roles)| {
-        issuer.change(subject, claims(subject));
-        Grant {
-            subject: subject.into(),
-            kind,
-            roles,
-            data: vec![DataScope::Market, DataScope::Configuration],
-            resources: BTreeMap::from([
-                (ResourceKind::Instrument, vec!["*".into()]),
-                (ResourceKind::Curve, vec!["*".into()]),
-                (ResourceKind::Observable, vec!["*".into()]),
-                (ResourceKind::Source, vec!["*".into()]),
-                (
-                    ResourceKind::Configuration,
-                    vec!["approval-policies".into()],
-                ),
-            ]),
-            token_scopes: vec!["convex.api".into()],
-            valid_until: now() + 3600,
-            quotas: Quotas::default(),
-        }
-    })
-    .collect();
+    ];
+    let data = [DataScope::Market, DataScope::Configuration];
+    document.grants = approval_routes::grants(&issuer, subjects, &data, &resources);
     let access = AccessControl::new(issuer.verifier.clone(), document).unwrap();
 
     let setup = support::setup().await;
@@ -139,28 +126,7 @@ impl Server {
         version: Option<u64>,
         body: Value,
     ) -> (StatusCode, Value) {
-        let mut request = Request::builder()
-            .method(method)
-            .uri(path)
-            .header("content-type", "application/json")
-            .header("authorization", format!("Bearer {subject}"))
-            .header("idempotency-key", key);
-        if let Some(version) = version {
-            request = request.header("if-match", version.to_string());
-        }
-        let body = Body::from(serde_json::to_vec(&body).unwrap());
-        let response = self
-            .router
-            .clone()
-            .oneshot(request.body(body).unwrap())
-            .await
-            .unwrap();
-        let status = response.status();
-        let bytes = response.into_body().collect().await.unwrap().to_bytes();
-        (
-            status,
-            serde_json::from_slice(&bytes).unwrap_or(Value::Null),
-        )
+        approval_routes::call(&self.router, subject, (method, path), key, version, body).await
     }
 
     async fn overrides(&self, set_id: &str) -> Value {
