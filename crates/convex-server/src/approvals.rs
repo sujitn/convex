@@ -32,8 +32,8 @@ use convex_engine::ports::reference_repository::*;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
-use crate::access::http::response;
-use crate::access::{recorded_subject, AccessContext, AccessError, Grantee};
+use crate::access::http::{authorize_resources, resources, response};
+use crate::access::{recorded_subject, AccessContext, AccessError, Action, DataScope, Grantee};
 use crate::books::{optional_expected, typed_error};
 use crate::handlers::AppState;
 use crate::limits::{after, commit, commit_time, conflict, current, different_payload};
@@ -61,6 +61,9 @@ const RETENTION_INTERVAL: Duration = Duration::from_secs(10 * 60);
 pub(crate) struct ApprovalWrites {
     last_retention: Option<Instant>,
 }
+
+/// The approval lock, held from an approval check until the write it admits commits.
+pub(crate) type ApprovalLock<'a> = tokio::sync::MutexGuard<'a, ApprovalWrites>;
 
 impl ApprovalWrites {
     /// Start a retention pass when none has started within [`RETENTION_INTERVAL`]. It runs
@@ -175,30 +178,65 @@ fn commits_at_once_for(state: &AppState, caller: &Grantee, rule: &ApprovalRule) 
 
 /// Admit a generic reference write: one naming no calendar, or one whose calendar rule in
 /// force commits it at once for the caller. Any other calendar change is proposed and
-/// approved through its own route.
-pub(crate) async fn admit_reference_write(
-    state: &AppState,
+/// approved through its own route. Where the command names a calendar, the approval lock
+/// is returned, for the caller to hold until it commits, so no policy changes in between.
+/// A command already committed under its key passes, for the repository to answer as it
+/// first answered or refuse a different payload.
+pub(crate) async fn admit_reference_write<'a>(
+    state: &'a AppState,
     ctx: &Option<Extension<AccessContext>>,
-    changes: &[MasterChange],
-) -> Result<(), Response> {
+    command: &ReferenceCommand,
+) -> Result<Option<ApprovalLock<'a>>, Response> {
     // A calendar's rule depends on its kind alone, so the first stands for every one.
-    let Some(calendar) = changes
+    let Some(calendar) = command
+        .master_changes
         .iter()
         .find(|change| change.definition.kind() == MasterKind::Calendar)
     else {
-        return Ok(());
+        return Ok(None);
     };
     let caller = grantee(state, ctx)?;
     let repo: &dyn ReferenceRepository = state.engine.reference_repository().as_ref();
+    let writes = state.approval_writes.lock().await;
+    let committed = repo
+        .get_commit(&command.idempotency_key)
+        .await
+        .map_err(reference_error)?;
+    if committed.is_some() {
+        return Ok(Some(writes));
+    }
     let rule = rule_for(repo, &calendar.definition, now().map_err(reference_error)?).await?;
     require_role(&caller, rule.proposer_role)?;
     if commits_at_once_for(state, &caller, &rule) {
-        Ok(())
+        Ok(Some(writes))
     } else {
         Err(route_required(
             "this calendar change needs approval: write it through /api/v1/reference/calendars",
         ))
     }
+}
+
+/// Refuse a decision on a calendar proposal by a caller without a grant for each source
+/// its definition names, as proposing it needed: the decision's body names only the
+/// calendar.
+fn authorize_decision(
+    state: &AppState,
+    ctx: &Option<Extension<AccessContext>>,
+    change: &MasterDefinition,
+) -> Result<(), Response> {
+    let MasterDefinition::Calendar(calendar) = change else {
+        return Ok(());
+    };
+    let named = serde_json::to_value(calendar)
+        .map_err(|_| reference_error(ReferenceError::Unavailable))
+        .and_then(|value| resources(&value).map_err(response))?;
+    authorize_resources(
+        &state.access,
+        ctx,
+        Action::ReferenceWrite,
+        &[DataScope::Reference],
+        &named,
+    )
 }
 
 /// The rule in force at `at` for changes of `governed_kind` in `scope`: its policy's, or the
@@ -506,6 +544,7 @@ async fn decide<K: Into<MasterKey>>(
     if !proposal.is_open() {
         return Err(conflict("PROPOSAL_CLOSED", "the proposal is closed"));
     }
+    authorize_decision(state, ctx, &proposal.change)?;
     let now = now().map_err(reference_error)?;
     let rule = rule_for(repo, &proposal.change, now).await?;
     let held = current(repo, target).await.map_err(reference_error)?;

@@ -158,7 +158,8 @@ override:
   calendar, and `Idempotency-Key` is required. It answers `202` with the open proposal, or
   `200` or `201` with the calendar where the rule commits it at once.
 - **Approve or withdraw:** `POST /api/v1/reference/calendars/approve` or `.../withdraw` with
-  `{"calendar_id": "USNY"}`, `If-Match` naming the proposal's version.
+  `{"calendar_id": "USNY"}`, `If-Match` naming the proposal's version. The caller needs a
+  grant for the source the proposed calendar names, as its proposer did.
 - **Read:** `GET /api/v1/reference/calendars/proposals` lists the open proposals.
   `GET /api/v1/reference/masters/calendar` lists the calendars.
 
@@ -169,7 +170,9 @@ who approved it.
 `POST /api/v1/reference/transactions` and `/api/v1/reference/import` take a calendar only
 where its rule commits it at once for the caller: under local development, or under a policy
 that needs no second subject. Elsewhere they refuse the whole command with
-`APPROVAL_ROUTE_REQUIRED`. The offline `convex-core-inputs` importer loads a store before the
+`APPROVAL_ROUTE_REQUIRED`. Such a command holds the approval lock from that check until it
+commits, so a policy approved meanwhile waits for it. A retry of a command already committed
+under its key answers as it first did, even after the policy has changed. The offline `convex-core-inputs` importer loads a store before the
 server serves it, under the operator's authority, and is outside approval.
 
 ## Refusals

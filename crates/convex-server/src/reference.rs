@@ -11,9 +11,7 @@ use convex_core::contracts::{RequestId, UtcTimestamp, Version};
 use convex_core::ids::InstrumentId;
 use convex_core::Currency;
 use convex_engine::ports::reference_data::{BondReferenceData, BondType, IssuerType};
-use convex_engine::ports::reference_master::{
-    ExternalIdentifier, MasterChange, MasterKind, ReferenceLookup,
-};
+use convex_engine::ports::reference_master::{ExternalIdentifier, MasterKind, ReferenceLookup};
 use convex_engine::ports::reference_repository::*;
 use convex_engine::ports::storage::{BondFilter, Pagination};
 use convex_ext_file::{parse_reference_import, preflight_reference_import, ReferenceImportError};
@@ -93,21 +91,23 @@ impl OwnRoute {
     }
 }
 
-/// Admit the master changes of a generic reference write: none that only its own routes
-/// write, and a calendar only where its approval rule commits it at once for the caller.
-async fn admit(
-    state: &AppState,
+/// Admit a generic reference write: no master change that only its own routes write, and
+/// a calendar only where its approval rule commits it at once for the caller. The approval
+/// lock it returns for a calendar is held until the command commits.
+async fn admit<'a>(
+    state: &'a AppState,
     ctx: &Option<Extension<AccessContext>>,
-    changes: &[MasterChange],
-) -> Result<(), Response> {
-    if let Some(own_route) = changes
+    command: &ReferenceCommand,
+) -> Result<Option<crate::approvals::ApprovalLock<'a>>, Response> {
+    if let Some(own_route) = command
+        .master_changes
         .iter()
         .filter_map(|change| OwnRoute::of(change.definition.kind()))
         .min()
     {
         return Err(own_route.refusal());
     }
-    crate::approvals::admit_reference_write(state, ctx, changes).await
+    crate::approvals::admit_reference_write(state, ctx, command).await
 }
 
 pub(crate) async fn commit_reference_transaction(
@@ -133,9 +133,10 @@ pub(crate) async fn commit_reference_transaction(
             "header/body idempotency keys differ",
         ));
     }
-    if let Err(refusal) = admit(&state, &ctx, &command.master_changes).await {
-        return refusal;
-    }
+    let _approval_writes = match admit(&state, &ctx, &command).await {
+        Ok(writes) => writes,
+        Err(refusal) => return refusal,
+    };
     let time = match now() {
         Ok(time) => time,
         Err(error) => return reference_error(error),
@@ -162,9 +163,10 @@ pub(crate) async fn import_reference(
         Ok(document) => document,
         Err(error) => return refused(error),
     };
-    if let Err(refusal) = admit(&state, &ctx, &document.command.master_changes).await {
-        return refusal;
-    }
+    let _approval_writes = match admit(&state, &ctx, &document.command).await {
+        Ok(writes) => writes,
+        Err(refusal) => return refusal,
+    };
     let repository = state.engine.reference_repository();
     if let Err(error) = preflight_reference_import(repository.as_ref(), &document).await {
         return refused(error);

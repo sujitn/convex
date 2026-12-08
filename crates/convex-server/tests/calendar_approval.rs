@@ -35,10 +35,14 @@ struct Server {
     router: Router,
 }
 
+fn writer_roles() -> Vec<Role> {
+    vec![Role::Reader, Role::ReferenceWriter]
+}
+
 /// One identity per token: the token is the subject's name.
 async fn server() -> Server {
     let issuer = IssuerFixture::start().await;
-    let writer = vec![Role::Reader, Role::ReferenceWriter];
+    let writer = writer_roles();
     let operator = vec![Role::Reader, Role::Operator];
     let mut document = policy();
     let subjects = vec![
@@ -50,16 +54,25 @@ async fn server() -> Server {
         ("operator-b", IdentityKind::Human, operator),
     ];
     let data = [DataScope::Reference, DataScope::Configuration];
-    let resources = BTreeMap::from([
-        (ResourceKind::Instrument, vec!["*".into()]),
-        // Each definition's provenance names its source.
-        (ResourceKind::Source, vec!["*".into()]),
-        (
-            ResourceKind::Configuration,
-            vec!["approval-policies".into()],
-        ),
-    ]);
-    document.grants = approval_routes::grants(&issuer, subjects, &data, &resources);
+    // Each definition's provenance names its source.
+    let resources = |sources: &str| {
+        BTreeMap::from([
+            (ResourceKind::Instrument, vec!["*".into()]),
+            (ResourceKind::Source, vec![sources.into()]),
+            (
+                ResourceKind::Configuration,
+                vec!["approval-policies".into()],
+            ),
+        ])
+    };
+    document.grants = approval_routes::grants(&issuer, subjects, &data, &resources("*"));
+    // A writer and a reader granted another source than the calendars'.
+    let public = vec![
+        ("writer-public", IdentityKind::Human, writer_roles()),
+        ("reader-public", IdentityKind::Human, vec![Role::Reader]),
+    ];
+    let public = approval_routes::grants(&issuer, public, &data, &resources("public"));
+    document.grants.extend(public);
     let access = AccessControl::new(issuer.verifier.clone(), document).unwrap();
     let setup = support::setup().await;
     let engine = PricingEngineBuilder::new()
@@ -109,11 +122,12 @@ impl Server {
             .await
     }
 
-    /// Make calendar changes commit in one step for a writer of `approver_identity`, the
-    /// policy proposed by one operator over `policy_version` and approved by another at
-    /// `proposal_version`.
-    async fn make_calendars_one_step(
+    /// Set the calendar rule: whether it `needs_second_subject`, and the `approver_identity`
+    /// it admits. The policy is proposed by one operator over `policy_version` and approved
+    /// by another at `proposal_version`.
+    async fn set_calendar_rule(
         &self,
+        needs_second_subject: bool,
         approver_identity: &str,
         policy_version: Option<u64>,
         proposal_version: u64,
@@ -121,11 +135,11 @@ impl Server {
         let governs = json!({"governed_kind": "calendar", "scope": "reference_data"});
         let rule = json!({
             "proposer_role": "reference_writer", "approver_role": "reference_writer",
-            "needs_second_subject": false, "approver_identity": approver_identity,
+            "needs_second_subject": needs_second_subject, "approver_identity": approver_identity,
         });
         let policies = ("PUT", "/api/v1/approval-policies");
         let request = json!({"governs": governs, "rule": rule});
-        let key = format!("one-step-{approver_identity}");
+        let key = format!("rule-{needs_second_subject}-{approver_identity}");
         let (status, body) = self
             .call("operator-a", policies, &key, policy_version, request)
             .await;
@@ -179,6 +193,33 @@ async fn a_calendar_change_waits_for_a_second_reference_writer() {
     assert_eq!(retried, (status, proposal));
     let open = server.proposals("reader").await;
     assert_eq!(open.len(), 1);
+    // A writer or reader without a grant for the calendar's source may neither decide on
+    // its proposal nor read it.
+    let (status, body) = server
+        .call("writer-public", approve, "public", Some(1), key("USNY"))
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    let withdraw = ("POST", WITHDRAW);
+    let (status, body) = server
+        .call(
+            "writer-public",
+            withdraw,
+            "public-withdraw",
+            Some(1),
+            key("USNY"),
+        )
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    let (status, body) = server
+        .call(
+            "reader-public",
+            ("GET", PROPOSALS),
+            "read",
+            None,
+            Value::Null,
+        )
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
     assert_eq!(
         open[0]["definition"]["definition"]["change"]["definition"],
         usny
@@ -309,7 +350,7 @@ async fn the_generic_routes_take_a_calendar_only_where_its_rule_commits_it_at_on
 
     // Under a one-step policy for people, a person commits a calendar directly and a
     // service is still sent to the calendar route.
-    server.make_calendars_one_step("human", None, 1).await;
+    server.set_calendar_rule(false, "human", None, 1).await;
     let (status, body) = server
         .transaction("writer-bot", "calendar-by-service", calendar_change("USNY"))
         .await;
@@ -324,11 +365,11 @@ async fn the_generic_routes_take_a_calendar_only_where_its_rule_commits_it_at_on
 
     // Under a one-step policy for any writer, a service commits one directly too, and the
     // calendar route commits at once.
-    server.make_calendars_one_step("any", Some(1), 3).await;
-    let (status, body) = server
+    server.set_calendar_rule(false, "any", Some(1), 3).await;
+    let (status, receipt) = server
         .transaction("writer-bot", "calendar-direct", calendar_change("GBLO"))
         .await;
-    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(status, StatusCode::OK, "{receipt}");
     let (status, body) = server
         .call(
             "writer-a",
@@ -340,4 +381,19 @@ async fn the_generic_routes_take_a_calendar_only_where_its_rule_commits_it_at_on
         .await;
     assert_eq!(status, StatusCode::CREATED, "{body}");
     assert!(server.proposals("reader").await.is_empty());
+
+    // Once a second writer is needed again, a retry of a command already committed answers
+    // as it first did, and a new one is refused.
+    server.set_calendar_rule(true, "human", Some(2), 5).await;
+    let retried = server
+        .transaction("writer-bot", "calendar-direct", calendar_change("GBLO"))
+        .await;
+    assert_eq!(retried, (StatusCode::OK, receipt));
+    let (status, body) = server
+        .transaction("writer-bot", "calendar-after", calendar_change("CATO"))
+        .await;
+    assert_eq!(
+        (status, &body["code"]),
+        (StatusCode::FORBIDDEN, &json!("APPROVAL_ROUTE_REQUIRED"))
+    );
 }
