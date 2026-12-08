@@ -66,13 +66,19 @@ async fn server() -> Server {
         ])
     };
     document.grants = approval_routes::grants(&issuer, subjects, &data, &resources("*"));
-    // A writer and a reader granted another source than the calendars'.
-    let public = vec![
-        ("writer-public", IdentityKind::Human, writer_roles()),
-        ("reader-public", IdentityKind::Human, vec![Role::Reader]),
-    ];
-    let public = approval_routes::grants(&issuer, public, &data, &resources("public"));
-    document.grants.extend(public);
+    // A writer and a reader granted the calendars' source alone, and a pair granted
+    // another source.
+    for (writer, reader, source) in [
+        ("writer-fixture", "reader-fixture", "fixture"),
+        ("writer-public", "reader-public", "public"),
+    ] {
+        let subjects = vec![
+            (writer, IdentityKind::Human, writer_roles()),
+            (reader, IdentityKind::Human, vec![Role::Reader]),
+        ];
+        let scoped = approval_routes::grants(&issuer, subjects, &data, &resources(source));
+        document.grants.extend(scoped);
+    }
     let access = AccessControl::new(issuer.verifier.clone(), document).unwrap();
     let setup = support::setup().await;
     let engine = PricingEngineBuilder::new()
@@ -275,6 +281,37 @@ async fn a_calendar_change_waits_for_a_second_reference_writer() {
         "withdrawn"
     );
     assert!(server.proposals("reader").await.is_empty());
+}
+
+#[tokio::test]
+async fn a_grant_for_the_calendars_source_alone_is_enough_to_propose_read_and_decide() {
+    let server = server().await;
+    let put = ("PUT", CALENDARS);
+    let (status, body) = server
+        .call("writer-fixture", put, "propose", None, calendar("USNY"))
+        .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    assert_eq!(server.proposals("reader-fixture").await.len(), 1);
+    let withdraw = ("POST", WITHDRAW);
+    let (status, body) = server
+        .call(
+            "writer-fixture",
+            withdraw,
+            "withdrawn",
+            Some(1),
+            key("USNY"),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, body) = server
+        .call("writer-a", put, "again", None, calendar("USNY"))
+        .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    let approve = ("POST", APPROVE);
+    let (status, body) = server
+        .call("writer-fixture", approve, "approved", Some(3), key("USNY"))
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
 }
 
 #[tokio::test]

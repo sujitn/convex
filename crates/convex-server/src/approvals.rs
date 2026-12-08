@@ -12,6 +12,7 @@
 // Internal early-return errors are the finished HTTP response itself.
 #![allow(clippy::result_large_err)]
 
+use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -32,8 +33,11 @@ use convex_engine::ports::reference_repository::*;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
-use crate::access::http::{authorize_resources, resources, response};
-use crate::access::{recorded_subject, AccessContext, AccessError, Action, DataScope, Grantee};
+use crate::access::http::{authorize_resources, response};
+use crate::access::{
+    recorded_subject, AccessContext, AccessError, Action, DataScope, Grantee, Resource,
+    ResourceKind,
+};
 use crate::books::{optional_expected, typed_error};
 use crate::handlers::AppState;
 use crate::limits::{after, commit, commit_time, conflict, current, different_payload};
@@ -216,27 +220,31 @@ pub(crate) async fn admit_reference_write<'a>(
     }
 }
 
-/// Refuse a decision on a calendar proposal by a caller without a grant for each source
-/// its definition names, as proposing it needed: the decision's body names only the
-/// calendar.
-fn authorize_decision(
+/// Refuse a caller without `action` on the source each calendar among `changes` names, the
+/// source of its holidays. A proposal's own provenance names the server, so the access
+/// layer does not scan these replies; a decision's body names only the calendar, and a
+/// listing names none.
+pub(crate) fn authorize_calendar_sources<'a>(
     state: &AppState,
     ctx: &Option<Extension<AccessContext>>,
-    change: &MasterDefinition,
+    action: Action,
+    changes: impl IntoIterator<Item = &'a MasterDefinition>,
 ) -> Result<(), Response> {
-    let MasterDefinition::Calendar(calendar) = change else {
+    let sources: BTreeSet<&str> = changes
+        .into_iter()
+        .filter_map(|change| match change {
+            MasterDefinition::Calendar(calendar) => Some(calendar.provenance.source.as_str()),
+            _ => None,
+        })
+        .collect();
+    if sources.is_empty() {
         return Ok(());
-    };
-    let named = serde_json::to_value(calendar)
-        .map_err(|_| reference_error(ReferenceError::Unavailable))
-        .and_then(|value| resources(&value).map_err(response))?;
-    authorize_resources(
-        &state.access,
-        ctx,
-        Action::ReferenceWrite,
-        &[DataScope::Reference],
-        &named,
-    )
+    }
+    let named: Vec<Resource> = sources
+        .into_iter()
+        .map(|source| Resource::new(ResourceKind::Source, source))
+        .collect();
+    authorize_resources(&state.access, ctx, action, &[DataScope::Reference], &named)
 }
 
 /// The rule in force at `at` for changes of `governed_kind` in `scope`: its policy's, or the
@@ -544,7 +552,12 @@ async fn decide<K: Into<MasterKey>>(
     if !proposal.is_open() {
         return Err(conflict("PROPOSAL_CLOSED", "the proposal is closed"));
     }
-    authorize_decision(state, ctx, &proposal.change)?;
+    authorize_calendar_sources(
+        state,
+        ctx,
+        Action::ReferenceWrite,
+        [proposal.change.as_ref()],
+    )?;
     let now = now().map_err(reference_error)?;
     let rule = rule_for(repo, &proposal.change, now).await?;
     let held = current(repo, target).await.map_err(reference_error)?;

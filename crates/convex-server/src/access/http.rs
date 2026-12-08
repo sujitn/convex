@@ -275,15 +275,17 @@ fn requirement(
             req.data = vec![D::Reference];
         }
         // Calendars and their approval: a calendar reprices any instrument that pins it, so
-        // writing or reading its proposals needs wildcard instrument grants. The response
-        // scan checks each source a listed proposal names; a decision checks its proposal's
-        // sources itself, before it writes. The approval policy names the role.
+        // writing or reading its proposals needs wildcard instrument grants. A proposal's own
+        // provenance names the server, so replies are not scanned: the body scan checks the
+        // source a proposed calendar names, and a decision or listing checks the sources of
+        // the calendars it reads. The approval policy names the role.
         "/api/v1/reference/calendars"
         | "/api/v1/reference/calendars/approve"
         | "/api/v1/reference/calendars/withdraw"
         | "/api/v1/reference/calendars/proposals" => {
             req.action = if read { ReferenceRead } else { ReferenceWrite };
             req.data = vec![D::Reference];
+            req.inspect_output_resources = false;
             req.resources.push(Resource::new(R::Instrument, "*"));
         }
         // Books keep their own listing and scope.

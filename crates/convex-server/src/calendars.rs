@@ -20,8 +20,8 @@ use convex_engine::ports::reference_master::{
 use convex_engine::ports::reference_repository::{ReferenceError, ReferenceRepository};
 use serde::{Deserialize, Serialize};
 
-use crate::access::AccessContext;
-use crate::approvals::{open_proposals, put};
+use crate::access::{AccessContext, Action};
+use crate::approvals::{authorize_calendar_sources, open_proposals, put};
 use crate::handlers::AppState;
 use crate::reference::reference_error;
 
@@ -60,12 +60,26 @@ struct ProposalList {
     proposals: Vec<MasterRecord>,
 }
 
-/// `GET /api/v1/reference/calendars/proposals`: the open proposals to change a calendar.
-pub(crate) async fn get_proposals(State(state): State<Arc<AppState>>) -> Response {
+/// `GET /api/v1/reference/calendars/proposals`: the open proposals to change a calendar,
+/// for a caller granted the source each one's calendar names.
+pub(crate) async fn get_proposals(
+    State(state): State<Arc<AppState>>,
+    ctx: Option<Extension<AccessContext>>,
+) -> Response {
     let repo: &dyn ReferenceRepository = state.engine.reference_repository().as_ref();
     let calendars = format!("{}/", MasterKind::Calendar.prefix());
-    match open_proposals(repo, &calendars).await {
-        Ok(proposals) => Json(ProposalList { proposals }).into_response(),
-        Err(error) => reference_error(error),
+    let proposals = match open_proposals(repo, &calendars).await {
+        Ok(proposals) => proposals,
+        Err(error) => return reference_error(error),
+    };
+    let changes = proposals
+        .iter()
+        .filter_map(|record| match &record.definition {
+            MasterDefinition::Proposal(proposal) => Some(proposal.change.as_ref()),
+            _ => None,
+        });
+    if let Err(refusal) = authorize_calendar_sources(&state, &ctx, Action::ReferenceRead, changes) {
+        return refusal;
     }
+    Json(ProposalList { proposals }).into_response()
 }
