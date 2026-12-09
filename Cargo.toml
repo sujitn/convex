@@ -80,7 +80,7 @@ anyhow = "1.0"
 # Mathematical dependencies
 nalgebra = { version = "0.35", features = ["libm-force"] }
 libm = { version = "=0.2.16", default-features = false, features = ["force-soft-floats"] }
-approx = "0.5"
+approx = "0.7"
 
 # Performance dependencies
 rayon = "1.12"
