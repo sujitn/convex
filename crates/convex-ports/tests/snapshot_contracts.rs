@@ -985,27 +985,63 @@ fn schema_six_writes_each_calendar_once() {
         serde_json::from_slice::<MarketSnapshot>(&wire).unwrap(),
         snapshot
     );
-    let refused = |change: &dyn Fn(&mut serde_json::Value)| {
+    let refused_for = |change: &dyn Fn(&mut serde_json::Value), reason: &str| {
         let mut changed = value.clone();
         change(&mut changed["content"]["references"]);
-        assert!(serde_json::from_value::<MarketSnapshot>(changed).is_err());
+        let error = serde_json::from_value::<MarketSnapshot>(changed).unwrap_err();
+        assert!(error.to_string().contains(reason), "{error}");
     };
-    refused(&|references| {
-        let calendar = references["calendars"][0].clone();
-        references["calendars"]
-            .as_array_mut()
-            .unwrap()
-            .push(calendar);
-    });
-    refused(&|references| {
-        let mut other = references["calendars"][0].clone();
-        other["definition"]["definition"]["calendar_id"] = "aaa-unread".into();
-        references["calendars"]
-            .as_array_mut()
-            .unwrap()
-            .insert(0, other);
-    });
-    refused(&|references| references["bonds"][0]["calendar"]["version"] = 2.into());
+    refused_for(
+        &|references| {
+            let calendar = references["calendars"][0].clone();
+            references["calendars"]
+                .as_array_mut()
+                .unwrap()
+                .push(calendar);
+        },
+        "a snapshot lists each calendar once, by id and version",
+    );
+    refused_for(
+        &|references| {
+            let mut other = references["calendars"][0].clone();
+            other["definition"]["definition"]["calendar_id"] = "aaa-unread".into();
+            references["calendars"]
+                .as_array_mut()
+                .unwrap()
+                .insert(0, other);
+        },
+        "a snapshot lists only the calendars its bonds name",
+    );
+    refused_for(
+        &|references| references["bonds"][0]["calendar"]["version"] = 2.into(),
+        "a bond names a calendar the snapshot lists",
+    );
+    // Past its bounds, before any calendar is put in place: a table of one holiday too
+    // many, and one bond too many.
+    refused_for(
+        &|references| {
+            let definition = &mut references["calendars"][0]["definition"]["definition"];
+            let calendar = definition.as_object_mut().unwrap();
+            calendar.remove("code");
+            calendar.remove("rule_version");
+            calendar.insert("weekend_days".into(), serde_json::json!([]));
+            let from = convex_core::Date::parse("2001-01-01").unwrap();
+            let too_many = convex_ports::reference_master::MAX_CALENDAR_HOLIDAYS as i64 + 1;
+            let holidays: Vec<String> = (0..too_many)
+                .map(|day| from.add_days(day).to_string())
+                .collect();
+            calendar.insert("holidays".into(), serde_json::json!(holidays));
+        },
+        "a snapshot's calendars are within their bounds",
+    );
+    refused_for(
+        &|references| {
+            let bond = references["bonds"][0].clone();
+            *references["bonds"].as_array_mut().unwrap() =
+                vec![bond; MAX_LIVE_SNAPSHOT_INSTRUMENTS + 1];
+        },
+        "a snapshot holds at most 4,096 bonds",
+    );
     // Schema 5's array under schema 6, and schema 6's object under schema 5.
     let five = snapshot.with_schema(5).unwrap();
     let five_wire: serde_json::Value =

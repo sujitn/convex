@@ -101,7 +101,9 @@ pub(super) fn calendar_by_id(
 }
 
 /// The calendar `reference` names, ready to take dates on. A calendar stored as an exact
-/// pin is the compiled calendar it declared.
+/// pin is the compiled calendar it declared. A calendar named by id is the version in
+/// force, whose compiled rules must be the ones this build implements: a revision to other
+/// rules is never taken on this build's.
 pub(super) fn resolved_calendar(
     reference: &CalendarReference,
     request: InstanceRequest<'_>,
@@ -111,6 +113,12 @@ pub(super) fn resolved_calendar(
         return Err(CurveInstanceError::Invalid(
             "a pinned calendar carries its declared code",
         ));
+    }
+    if reference.is_named_by_id() && definition.ensure_rules_implemented().is_err() {
+        return Err(CurveInstanceError::Unsupported {
+            kind: "calendar rule version",
+            reason: "a calendar named by id is compiled to the rules this build implements",
+        });
     }
     ready(reference.calendar_id(), version, definition)
 }

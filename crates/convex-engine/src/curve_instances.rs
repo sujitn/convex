@@ -193,6 +193,19 @@ impl<'a> InstanceRequest<'a> {
             .or_else(|| self.overrides.get(&of_key))
     }
 
+    /// The value `node` of `curve` reads: its override, else its key's observation on the
+    /// node's side. An optional node without one is left out of the build.
+    fn node_value(&self, curve: &CurveDefinition, node: &NodeDefinition) -> Option<NodeValue> {
+        match self.node_override(curve, node) {
+            Some(held) => Some(NodeValue::of_override(held, self.as_of)),
+            None => self
+                .observations
+                .values
+                .get(&node.market_data_key)
+                .and_then(|value| NodeValue::of_observation(value, node.side)),
+        }
+    }
+
     /// The shift of `curve`'s zero rates.
     fn shift(&self, curve: &CurveDefinition) -> Option<&'a OverrideVersion> {
         self.overrides.get(&OverrideTarget::CurveShift {
@@ -596,15 +609,7 @@ fn resolve_nodes<'a>(
                 .ok_or(CurveInstanceError::Invalid(
                     "every key a node reads has its definition",
                 ))?;
-        let supplied = match request.node_override(definition, node) {
-            Some(held) => Some(NodeValue::of_override(held, request.as_of)),
-            None => request
-                .observations
-                .values
-                .get(&node.market_data_key)
-                .and_then(|value| NodeValue::of_observation(value, node.side)),
-        };
-        let Some(value) = supplied else {
+        let Some(value) = request.node_value(definition, node) else {
             if node.required {
                 return Err(CurveInstanceError::Missing {
                     curve: definition.curve_id.clone(),
@@ -895,13 +900,17 @@ fn input_versions(
 }
 
 /// Each calendar `definition`'s dates are taken on, at the version the build reads: the
-/// calendars of its nodes' rates conventions' legs and of the rate indices they pay.
+/// calendars of the rates conventions' legs of its nodes that have a value, and of the
+/// rate indices they pay.
 fn calendars_read(
     definition: &CurveDefinition,
     request: InstanceRequest<'_>,
 ) -> Result<BTreeMap<ReferenceDataId, Version>, CurveInstanceError> {
     let mut named = BTreeSet::new();
     for node in &definition.nodes {
+        if request.node_value(definition, node).is_none() {
+            continue;
+        }
         let Some(pin) = request
             .observables
             .get(&node.market_data_key)

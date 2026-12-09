@@ -123,8 +123,12 @@ A calendar is revised, never ended: a new version is open-ended and covers every
 the version it replaces covers. A rate index and a rates leg name their calendar by id
 and read the version in force at the cutoff, so a revision reaches them from its
 effective start; the calendar must be in force when the record naming it starts. A
-record stored with an exact pin and code keeps it, and a new write in that form is
-refused. A bond pins its calendar's exact version and code, and a bond's calendar must
+curve build refuses a calendar named by id whose version in force is compiled to rules
+this build does not implement; a curve record stored with an exact pin builds on the
+compiled calendar its code names. A calibration capture holds a stored table whole, and
+a compiled calendar's holidays from 400 days before the build's reference date to 400
+days after the last date the capture reaches. A record stored with an exact pin and
+code keeps it, and a new write in that form is refused. A bond pins its calendar's exact version and code, and a bond's calendar must
 be compiled. A calendar change is approved: `ProposalDefinition` holds a calendar as
 well as an override or a policy, and an approval policy governs calendars under
 `ApprovalScope::ReferenceData`.

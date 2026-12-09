@@ -62,10 +62,11 @@ impl ResolvedCalendar {
         &self.pin
     }
 
-    /// The library's holiday table from `start` to `end`, both inclusive, a window the
-    /// caller has checked the calendar covers. A stored table lists its own holidays in the
-    /// window with its own weekend days; a compiled calendar is read day by day, and its
-    /// weekends must be Saturday and Sunday.
+    /// The library's holiday table for dates from `start` to `end`, both inclusive, a window
+    /// the caller has checked the calendar covers. A stored table is passed whole, every
+    /// holiday and its own weekend days, so a date walk that leaves the window reads the
+    /// days the table closes; a compiled calendar is read day by day over the window, and
+    /// its weekends must be Saturday and Sunday.
     pub(crate) fn holiday_table(
         &self,
         start: Date,
@@ -79,15 +80,7 @@ impl ResolvedCalendar {
                 end,
             )
             .map_err(|_| "a compiled calendar's weekends are Saturday and Sunday"),
-            BusinessDays::Table(table) => {
-                let first = table.holidays.partition_point(|day| *day < start);
-                let last = table.holidays.partition_point(|day| *day <= end);
-                Ok(CalendarInput {
-                    pin: table.pin.clone(),
-                    holidays: table.holidays[first..last].to_vec(),
-                    weekend_days: table.weekend_days.clone(),
-                })
-            }
+            BusinessDays::Table(table) => Ok(table.clone()),
         }
     }
 

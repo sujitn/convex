@@ -2448,8 +2448,9 @@ fn store_sifma_as_a_table(rates: &mut Rates) {
     held.validate().unwrap();
 }
 
-/// A stored table of compiled SIFMA's holidays builds what compiled SIFMA builds, bit for
-/// bit: the same dates, recipes and capture, its holiday tables included.
+/// A stored table of compiled SIFMA's holidays builds what compiled SIFMA builds: the same
+/// dates, recipes and capture, but for the capture's holiday tables. The stored table is
+/// passed whole, and over the window compiled SIFMA is read on, it lists the same holidays.
 #[test]
 fn a_stored_sifma_table_builds_what_compiled_sifma_builds() {
     for (curves, spot_lag) in [(usd_group(), 2), (vec![money_market_curve()], 0)] {
@@ -2466,12 +2467,108 @@ fn a_stored_sifma_table_builds_what_compiled_sifma_builds() {
         let compiled = rates();
         let mut stored = rates();
         store_sifma_as_a_table(&mut stored);
-        let (compiled, stored) = (
+        let (compiled, mut stored) = (
             build_group(&compiled, curves.clone()).unwrap(),
             build_group(&stored, curves).unwrap(),
         );
+        // A money-market curve is native, and has no capture.
+        if let (Some(table_capture), Some(window_capture)) =
+            (&mut stored.calibration, &compiled.calibration)
+        {
+            let windows = window_capture.inputs["calendars"].as_array().unwrap();
+            let tables = table_capture.make_mut().inputs["calendars"]
+                .as_array_mut()
+                .unwrap();
+            for (table, window) in tables.iter_mut().zip(windows) {
+                let held = table["holidays"].as_array().unwrap();
+                let read = window["holidays"].as_array().unwrap();
+                assert!(held.len() > read.len());
+                assert!(held.windows(read.len()).any(|days| days == read.as_slice()));
+                table["holidays"] = window["holidays"].clone();
+            }
+        }
         assert_eq!(stored, compiled);
     }
+}
+
+/// Every calendar of the USD group, the legs' and the indices', named by an exact pin to
+/// USNY version 1 with `code`, as a record stored before calendars were named by id.
+fn pin_usny_exactly(rates: &mut Rates, code: BondCalendar) {
+    let exact = CalendarReference::Exact {
+        pin: pin("USNY"),
+        code,
+    };
+    for definition in rates.references.values_mut() {
+        match definition {
+            MasterDefinition::Convention(convention) => {
+                if let ConventionSettings::Rates(settings) = &mut convention.settings {
+                    for leg in &mut settings.legs {
+                        leg.calendar = exact.clone();
+                    }
+                }
+            }
+            MasterDefinition::RateIndex(index) => index.calendar = exact.clone(),
+            _ => {}
+        }
+    }
+}
+
+/// A calendar named by id is refused when its revision is compiled to rules this build does
+/// not implement, so no build takes a revision's dates on another rule set. A record
+/// stored as an exact pin to that version builds as it did, on its declared calendar.
+#[test]
+fn a_calendar_named_by_id_is_compiled_to_the_rules_this_build_implements() {
+    let other_rules = || {
+        let mut rates = Rates::new();
+        rates.calendar_mut("USNY").rules = CalendarRules::Compiled {
+            code: BondCalendar::Sifma,
+            rule_version: ModelId::new("convex-calendar-v2").unwrap(),
+        };
+        rates
+    };
+    assert_eq!(
+        unsupported(build_group(&other_rules(), usd_group())),
+        "calendar rule version"
+    );
+    let mut pinned = other_rules();
+    pin_usny_exactly(&mut pinned, BondCalendar::Sifma);
+    assert_eq!(
+        build_group(&pinned, usd_group()).unwrap(),
+        build_group(&Rates::new(), usd_group()).unwrap()
+    );
+}
+
+/// An optional node without a value is left out of the lineage too: the calendars its
+/// convention names are not read, so one the build is not supplied does not refuse it.
+#[test]
+fn an_optional_node_without_a_value_reads_no_calendar() {
+    let mut rates = Rates::new();
+    rates.change("USD-3M-FRA", |convention| {
+        for leg in &mut convention.legs {
+            leg.calendar = CalendarReference::InForce(ReferenceDataId::new("UNHELD").unwrap());
+        }
+    });
+    let mut group = usd_group();
+    assert_eq!(
+        invalid(build_group(&rates, group.clone())),
+        "every calendar a build reads is supplied"
+    );
+    let fra = MarketDataKey::new("fra:USD.TERM3M:3M3M").unwrap();
+    let node = group
+        .iter_mut()
+        .flat_map(|curve| &mut curve.nodes)
+        .find(|node| node.market_data_key == fra)
+        .unwrap();
+    node.required = false;
+    rates.values.remove(&fra);
+    let capture = build_group(&rates, group).unwrap().calibration.unwrap();
+    let calendars: Vec<&str> = capture
+        .input_versions
+        .iter()
+        .filter(|input| input.kind.as_str() == "calendar")
+        .map(|input| input.id.as_str())
+        .collect();
+    assert_eq!(calendars, ["USNY"]);
 }
 
 /// A build reads one revision of each calendar, and a calendar a record stored as an exact
@@ -2492,18 +2589,7 @@ fn a_build_reads_one_revision_of_each_calendar() {
     );
     let pinned = |code| {
         let mut rates = Rates::new();
-        for definition in rates.references.values_mut() {
-            if let MasterDefinition::Convention(convention) = definition {
-                if let ConventionSettings::Rates(settings) = &mut convention.settings {
-                    for leg in &mut settings.legs {
-                        leg.calendar = CalendarReference::Exact {
-                            pin: pin("USNY"),
-                            code,
-                        };
-                    }
-                }
-            }
-        }
+        pin_usny_exactly(&mut rates, code);
         rates
     };
     assert_eq!(

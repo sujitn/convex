@@ -14,6 +14,8 @@ use crate::reference_master::{
 use crate::reference_repository::ReferenceRecord;
 use crate::TraitError;
 
+use super::MAX_LIVE_SNAPSHOT_INSTRUMENTS;
+
 /// How a snapshot's references are written.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum ReferenceLayout {
@@ -128,13 +130,22 @@ struct FloatingWire {
 impl CalendarsOnceWire {
     /// The bonds with their calendars in place. The calendars are listed once each, sorted
     /// by id and version, and each is one a bond names, so the records write back to the
-    /// same bytes.
+    /// same bytes. The bonds and each calendar are within their bounds before a calendar is
+    /// put in place, so no section expands past what a snapshot can hold.
     pub(super) fn into_records(self) -> Result<Vec<ResolvedBondReference>, &'static str> {
         let Self { calendars, bonds } = self;
+        if bonds.len() > MAX_LIVE_SNAPSHOT_INSTRUMENTS {
+            return Err("a snapshot holds at most 4,096 bonds");
+        }
         let keys = calendars
             .iter()
             .map(|record| match &record.definition {
-                MasterDefinition::Calendar(calendar) => Ok((&calendar.calendar_id, record.version)),
+                MasterDefinition::Calendar(calendar) => {
+                    calendar
+                        .validate()
+                        .map_err(|_| "a snapshot's calendars are within their bounds")?;
+                    Ok((&calendar.calendar_id, record.version))
+                }
                 _ => Err("a snapshot's calendars are calendars"),
             })
             .collect::<Result<Vec<_>, _>>()?;

@@ -307,6 +307,11 @@ impl Calendars {
             .unwrap_or(reference_date)
             .add_days(CALENDAR_MARGIN_DAYS);
         let start = reference_date.add_days(-CALENDAR_MARGIN_DAYS);
+        if start > end {
+            return Err(CurveInstanceError::Invalid(
+                "a capture's last date is no earlier than 800 days before its reference date",
+            ));
+        }
         self.read
             .iter()
             .map(|id| {
