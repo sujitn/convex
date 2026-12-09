@@ -75,8 +75,8 @@ fn rates_resources() -> Value {
     let leg = |rate: Value| {
         json!({
             "rate": rate, "frequency": "Annual", "day_count": "Act360",
-            "business_day_convention": "ModifiedFollowing", "calendar": pin("USNY"),
-            "calendar_code": "sifma", "payment_lag_business_days": 2,
+            "business_day_convention": "ModifiedFollowing", "calendar": "USNY",
+            "payment_lag_business_days": 2,
             "end_of_month": false, "stub": "short_first"
         })
     };
@@ -93,8 +93,8 @@ fn rates_resources() -> Value {
             "rate_index",
             json!({
                 "rate_index_id": "USD.SOFR", "index_id": "USD.SOFR", "currency": "USD",
-                "kind": "overnight", "fixing_source": "official-fixings", "calendar": pin("USNY"),
-                "calendar_code": "sifma", "publication_lag_business_days": 1,
+                "kind": "overnight", "fixing_source": "official-fixings", "calendar": "USNY",
+                "publication_lag_business_days": 1,
                 "publication_utc_seconds": 0, "effective": effective(), "provenance": provenance()
             })
         ),

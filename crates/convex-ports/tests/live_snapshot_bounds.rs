@@ -63,6 +63,7 @@ fn largest_reference(n: usize) -> ResolvedBondReference {
     terms.provenance = provenance();
     terms.issuer.entity_id = EntityId::new(id('n', 0)).unwrap();
     terms.calendar.id = ReferenceDataId::new(id('c', 0)).unwrap();
+    terms.calendar.version = Version::new(u64::MAX).unwrap();
     terms.convention.id = ReferenceDataId::new(id('v', 0)).unwrap();
     for record in [
         &mut reference.issuer,
@@ -78,7 +79,9 @@ fn largest_reference(n: usize) -> ResolvedBondReference {
             }
             MasterDefinition::Calendar(calendar) => {
                 calendar.calendar_id = ReferenceDataId::new(id('c', 0)).unwrap();
-                calendar.rule_version = ModelId::new(id('r', 0)).unwrap();
+                if let CalendarRules::Compiled { rule_version, .. } = &mut calendar.rules {
+                    *rule_version = ModelId::new(id('r', 0)).unwrap();
+                }
                 calendar.provenance = provenance();
             }
             MasterDefinition::Convention(convention) => {
@@ -88,6 +91,8 @@ fn largest_reference(n: usize) -> ResolvedBondReference {
             other => panic!("unexpected resource {other:?}"),
         }
     }
+    // Schema 6 names the calendar by pin, at its bound.
+    reference.calendar.version = Version::new(u64::MAX).unwrap();
     reference
 }
 
@@ -201,8 +206,9 @@ fn largest_note(n: usize) -> ResolvedBondReference {
         index: convex_core::ids::FloatingRateIndex::Other(text('o', 128)),
         spread: longest,
         reset_frequency: 12,
-        cap: Some(longest),
-        floor: Some(longest),
+        // A note with mechanics is uncapped.
+        cap: None,
+        floor: None,
     });
     let terms = bond.contractual_terms.as_mut().unwrap();
     let pin = |prefix| ReferencePin {
@@ -217,6 +223,7 @@ fn largest_note(n: usize) -> ResolvedBondReference {
     if let MasterDefinition::Calendar(definition) = &mut calendar.definition {
         definition.calendar_id = ReferenceDataId::new(id('w', 0)).unwrap();
     }
+    calendar.version = Version::new(u64::MAX).unwrap();
     let effective = terms.effective;
     reference.floating = Some(ResolvedFloating {
         index: MasterRecord {
@@ -226,8 +233,11 @@ fn largest_note(n: usize) -> ResolvedBondReference {
                 currency: convex_core::Currency::USD,
                 kind: RateIndexKind::Overnight,
                 fixing_source: SourceId::new(id('z', 0)).unwrap(),
-                calendar: pin('w'),
-                calendar_code: BondCalendar::Sifma,
+                // A record stored before calendars were named by id is the larger.
+                calendar: CalendarReference::Exact {
+                    pin: pin('w'),
+                    code: BondCalendar::Sifma,
+                },
                 publication_lag_business_days: 10,
                 publication_utc_seconds: 86_399,
                 conventions: most_conventions(),
@@ -272,20 +282,26 @@ fn bytes<T: serde::Serialize + ?Sized>(value: &T) -> usize {
 /// the bound its validator sets: floating rate notes, with an index and its calendar, but
 /// for the eight callables a plan values, each with 1,024 calls, every instrument with a
 /// pricing rule, 64 benchmark sets of 32 securities, and each quote with every field and
-/// an event at every bound, written twice. Some of these values no bond could hold
-/// together (a day count of 1,024 bytes, a note with a cap), so this is above the largest
-/// content validation admits: 132,875,866 bytes with the fixture's frame, 126.7 MiB. It
-/// fits the Live bound, with 1.3 MiB left for a larger frame, and would not fit a stored
-/// snapshot's.
+/// an event at every bound, written twice. Schema 6 writes each calendar once and the
+/// bonds naming them by pin; here no two notes share a calendar, so every calendar is
+/// written and every pin besides, each at its bound. That is no less than the largest
+/// content validation admits: 134,341,086 bytes with the fixture's frame, 128.1 MiB. It fits the Live bound, with 1.9 MiB left
+/// for a larger frame, and would not fit a stored snapshot's.
 #[test]
 fn the_largest_admitted_instruments_fit_the_live_identity_bound() {
     let content = fixture::content();
     let at_ms = content.as_of.datetime().timestamp_millis();
+    // One record's share of a section: its own JSON and its calendars', and a comma
+    // after each.
+    let empty = bytes(&SnapshotReferences::new(vec![]));
+    let share = |reference: ResolvedBondReference, calendars: usize| {
+        bytes(&SnapshotReferences::new(vec![reference])) - empty + 1 + calendars
+    };
     let mut note = largest_note(1);
-    let alone = bytes(&note);
     note.pricing_rule = Some(largest_rule());
-    let note = bytes(&note);
-    let callable = bytes(&largest_callable(1)) + (note - alone);
+    let mut callable = largest_callable(1);
+    callable.pricing_rule = Some(largest_rule());
+    let (note, callable) = (share(note, 2), share(callable, 1));
     let quote = bytes(&*largest_quote(1, at_ms, QuoteQuality::Indicative));
     assert!(callable > note, "{callable} {note}");
     let mut frame = content;
@@ -293,9 +309,10 @@ fn the_largest_admitted_instruments_fit_the_live_identity_bound() {
     frame.quotes.clear();
     frame.benchmark_sets = (0..MAX_SNAPSHOT_BENCHMARK_SETS).map(largest_set).collect();
     let instruments = MAX_LIVE_SNAPSHOT_INSTRUMENTS;
-    // The references are one array: a comma between records, and its brackets.
+    // The quotes are one array: a comma between entries, and its brackets.
     let total = (instruments - 8) * note
         + 8 * callable
+        + empty
         + instruments
         + 1
         + instruments * quote
@@ -433,6 +450,75 @@ fn a_live_snapshot_holds_4096_instruments_and_its_next_keeps_the_live_bounds() {
     assert!(MarketSnapshot::bounded(small(257), SnapshotBounds::Live).is_ok());
     assert!(matches!(
         MarketSnapshot::bounded(small(4097), SnapshotBounds::Live),
+        Err(TraitError::CapacityExceeded)
+    ));
+}
+
+/// The fixture's bond as a SOFR floating rate note whose index reads `calendar`, a stored
+/// holiday table, by id.
+fn note_on_table(calendar: &MasterRecord) -> ResolvedBondReference {
+    use fixture::reference_terms::{floating_note, sofr_index};
+    let mut reference = fixture::content().references[0].clone();
+    let bond = reference.record.bond.take().unwrap();
+    let bond = reference
+        .record
+        .bond
+        .insert(floating_note(bond, "usd-sofr"));
+    let MasterDefinition::Calendar(table) = &calendar.definition else {
+        panic!("not a calendar");
+    };
+    let named = CalendarReference::InForce(table.calendar_id.clone());
+    let index = sofr_index(bond, "usd-sofr", named);
+    reference.floating = Some(ResolvedFloating {
+        index: MasterRecord {
+            definition: MasterDefinition::RateIndex(Box::new(index)),
+            ..calendar.clone()
+        },
+        calendar: calendar.clone(),
+    });
+    reference
+}
+
+/// 4,096 floating rate notes whose index reads one stored table of 4,096 holidays.
+/// Schema 6 writes the table once, so a Live snapshot of them is made; schema 5 writes it
+/// with every note, past the Live bound.
+#[test]
+fn a_holiday_table_that_4096_notes_read_is_written_once() {
+    let mut content = fixture::content();
+    let MasterDefinition::Calendar(compiled) = &content.references[0].calendar.definition else {
+        panic!("not a calendar");
+    };
+    let mut table = compiled.as_ref().clone();
+    table.calendar_id = ReferenceDataId::new("usd-holidays").unwrap();
+    table.coverage_from = BusinessDate::parse("1990-01-01").unwrap();
+    table.coverage_until = BusinessDate::parse("2100-12-31").unwrap();
+    let first = convex_core::Date::parse("2000-01-03").unwrap();
+    let holidays: Vec<BusinessDate> = (0..)
+        .map(|day| first.add_days(day))
+        .filter(|day| day.is_weekday())
+        .take(MAX_CALENDAR_HOLIDAYS)
+        .map(|day| BusinessDate::try_from(day).unwrap())
+        .collect();
+    table.rules = CalendarRules::Holidays {
+        weekend_days: vec![Weekday::Saturday, Weekday::Sunday],
+        holidays,
+    };
+    table.validate().unwrap();
+    let calendar = MasterRecord {
+        definition: MasterDefinition::Calendar(Box::new(table)),
+        ..content.references[0].calendar.clone()
+    };
+    content.references = SnapshotReferences::new(vec![note_on_table(&calendar)]);
+    for n in 1..MAX_LIVE_SNAPSHOT_INSTRUMENTS {
+        fixture::add_bond(&mut content, &id('f', n), 0);
+    }
+    content.schema_version = 6;
+    let live = MarketSnapshot::bounded(content, SnapshotBounds::Live).unwrap();
+    let written: serde_json::Value = serde_json::to_value(&live.content().references).unwrap();
+    assert_eq!(written["calendars"].as_array().unwrap().len(), 2);
+    assert_eq!(written["bonds"].as_array().unwrap().len(), 4096);
+    assert!(matches!(
+        live.with_schema(5),
         Err(TraitError::CapacityExceeded)
     ));
 }

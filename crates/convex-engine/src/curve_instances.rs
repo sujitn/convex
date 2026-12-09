@@ -40,15 +40,17 @@ use convex_ports::market_data_keys::{
 use convex_ports::market_data_set::{OverrideVersion, ResolvedObservation};
 use convex_ports::market_override::OverrideTarget;
 use convex_ports::quote_event::QuoteUnit;
-use convex_ports::reference_master::{MasterDefinition, MasterKey, ReferencePin};
+use convex_ports::reference_master::{
+    ConventionSettings, LegRate, MasterDefinition, MasterKey, ReferencePin,
+};
 use convex_ports::reference_repository::{ReferenceCommand, ReferenceError, ReferenceRepository};
 use convex_ports::snapshot::{SharedCalibration, SnapshotCurveRecipe};
 use convex_ports::TraitError;
 use serde::Serialize;
 
-/// Overrides one curve reads: its record names 256 inputs, of which its definition, its group
-/// and its market data set are three.
-pub const MAX_INSTANCE_OVERRIDES: usize = 253;
+/// Overrides and calendars one curve reads together: its record names 256 inputs, of which
+/// its definition, its group and its market data set are three.
+pub const MAX_CURVE_OVERRIDES_AND_CALENDARS: usize = 253;
 
 /// Why no instance was built. Nothing partial is returned.
 #[derive(Debug, thiserror::Error)]
@@ -159,8 +161,8 @@ pub struct InstanceRequest<'a> {
     pub observations: &'a ResolvedObservations,
     /// The overrides that apply to them, by target. The caller reads those in force.
     pub overrides: &'a BTreeMap<OverrideTarget, OverrideVersion>,
-    /// Each resource a definition or observable pins, at its pinned version: rates
-    /// conventions, rate indices and calendars.
+    /// Each resource a definition or observable reads, at the version read: rates
+    /// conventions and rate indices as pinned, and one version of each calendar.
     pub references: &'a BTreeMap<(MasterKey, Version), MasterDefinition>,
     /// The curves' reference date.
     pub reference_date: Date,
@@ -189,6 +191,19 @@ impl<'a> InstanceRequest<'a> {
         self.overrides
             .get(&of_node)
             .or_else(|| self.overrides.get(&of_key))
+    }
+
+    /// The value `node` of `curve` reads: its override, else its key's observation on the
+    /// node's side. An optional node without one is left out of the build.
+    fn node_value(&self, curve: &CurveDefinition, node: &NodeDefinition) -> Option<NodeValue> {
+        match self.node_override(curve, node) {
+            Some(held) => Some(NodeValue::of_override(held, self.as_of)),
+            None => self
+                .observations
+                .values
+                .get(&node.market_data_key)
+                .and_then(|value| NodeValue::of_observation(value, node.side)),
+        }
     }
 
     /// The shift of `curve`'s zero rates.
@@ -594,15 +609,7 @@ fn resolve_nodes<'a>(
                 .ok_or(CurveInstanceError::Invalid(
                     "every key a node reads has its definition",
                 ))?;
-        let supplied = match request.node_override(definition, node) {
-            Some(held) => Some(NodeValue::of_override(held, request.as_of)),
-            None => request
-                .observations
-                .values
-                .get(&node.market_data_key)
-                .and_then(|value| NodeValue::of_observation(value, node.side)),
-        };
-        let Some(value) = supplied else {
+        let Some(value) = request.node_value(definition, node) else {
             if node.required {
                 return Err(CurveInstanceError::Missing {
                     curve: definition.curve_id.clone(),
@@ -862,6 +869,7 @@ fn input_versions(
         });
     }
     let definition = &definition.definition;
+    let calendars = calendars_read(definition, request)?;
     let applied: BTreeMap<String, Version> = definition
         .nodes
         .iter()
@@ -869,10 +877,17 @@ fn input_versions(
         .chain(request.shift(definition))
         .map(|held| (held.definition.override_key().input_id(), held.version))
         .collect();
-    if applied.len() > MAX_INSTANCE_OVERRIDES {
+    if applied.len() + calendars.len() > MAX_CURVE_OVERRIDES_AND_CALENDARS {
         return Err(CurveInstanceError::Invalid(
-            "a curve reads at most 253 overrides",
+            "a curve reads at most 253 overrides and calendars",
         ));
+    }
+    for (calendar_id, version) in calendars {
+        inputs.push(InputVersion {
+            kind: id("calendar")?,
+            id: id(calendar_id.as_str())?,
+            version,
+        });
     }
     for (override_id, version) in applied {
         inputs.push(InputVersion {
@@ -882,6 +897,53 @@ fn input_versions(
         });
     }
     Ok(inputs)
+}
+
+/// Each calendar `definition`'s dates are taken on, at the version the build reads: the
+/// calendars of the rates conventions' legs of its nodes that have a value, and of the
+/// rate indices they pay.
+fn calendars_read(
+    definition: &CurveDefinition,
+    request: InstanceRequest<'_>,
+) -> Result<BTreeMap<ReferenceDataId, Version>, CurveInstanceError> {
+    let mut named = BTreeSet::new();
+    for node in &definition.nodes {
+        if request.node_value(definition, node).is_none() {
+            continue;
+        }
+        let Some(pin) = request
+            .observables
+            .get(&node.market_data_key)
+            .and_then(|observable| observable.convention.as_ref())
+        else {
+            continue;
+        };
+        let MasterDefinition::Convention(convention) =
+            request.resource(&MasterKey::Convention(pin.id.clone()), pin)?
+        else {
+            continue;
+        };
+        let ConventionSettings::Rates(rates) = &convention.settings else {
+            continue;
+        };
+        for leg in &rates.legs {
+            named.insert(leg.calendar.calendar_id());
+            if let LegRate::Floating { rate_index } = &leg.rate {
+                named.insert(
+                    dates::rate_index(rate_index, request)?
+                        .calendar
+                        .calendar_id(),
+                );
+            }
+        }
+    }
+    named
+        .into_iter()
+        .map(|calendar_id| {
+            let (version, _) = dates::calendar_read(calendar_id, request)?;
+            Ok((calendar_id.clone(), version))
+        })
+        .collect()
 }
 
 /// An exact decimal's binary64 value: the correctly rounded parse of its own text.

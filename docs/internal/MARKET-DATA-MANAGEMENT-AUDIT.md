@@ -768,6 +768,34 @@ group's trigger. The capture is held in memory and not written to `CurveStore` (
 
 The showcase and desk demo keep their direct-node curves until the fourth PR.
 
+**Calendars as data, where they differ from the proposal.** Phase 6 is five PRs (decided
+8 December 2026). The first sends calendar changes through approval. The second stores
+holiday tables and names calendars by id.
+
+- A calendar is compiled rules or a stored table: weekend days and the holidays on working
+  days, complete over its coverage, at most 4,096. The proposal's `fallback` to compiled
+  rules past a table's last listed date is dropped: such a table is two calendars in one
+  record, and a vendor table already projects its later years.
+- A rate index and a rates leg name their calendar by id and read the version in force at
+  the cutoff, effective at `as_of` and known by `known_at`. A revision reaches every index
+  and convention from its effective start, with none of them revised. A Live runtime reads
+  it at its next selection read; a frozen set at its frozen cutoff.
+- A bond still pins its calendar's exact version and code, and refuses a stored table until
+  the third PR. An FRN's index naming the bond's own calendar reads the version the bond
+  pins, so the two cannot read different revisions.
+- A calendar is revised, never ended. A write that ends a version, or a revision covering
+  fewer dates than the version it replaces, is refused at commit; otherwise one write would
+  fail every dependent at valuation after its own check passed. A calendar named by id must
+  be in force at the start of the record naming it.
+- Indices and conventions stored with an exact pin keep it, decode and price as before; a
+  new write in that form is refused.
+- A curve's lineage records each calendar its build read. A build reads one revision of
+  each, and its overrides and calendars together are at most 253.
+- Snapshot schema 6 writes each calendar once, by id and version, and each bond names its
+  calendars by pin. A stored schema-5 snapshot still restores to its id. A Live snapshot's
+  identity bound rises to 130 MiB: 4,096 notes with two calendars each of their own write
+  128.1 MiB, and one table of 4,096 holidays that every note reads is written once.
+
 **Golden test (Phase 2).** The fixtures are every stored-recipe fixture: the six
 showcase curves (taken from `tools/core_snapshot_workflow.py`), the recipes in
 `crates/convex-engine/tests/curve_recipe_replay.rs`, and the `curve_snapshot_replay`
@@ -814,7 +842,7 @@ Phase 4 wires the set in.
 | 3. Overrides and approval | `convex-ports/src/limits.rs`: `LimitProposal` is kept, and its two-subject rule becomes the limits row of `ApprovalPolicy`. `convex-server/src/limits.rs`: handlers call the generic flow over the existing `LimitProposal` record, routes unchanged. `desk_levels.rs` and `market.rs`: a mark is a `BondLevel` override, and the in-memory `desk_marks` map goes. `quote_event.rs`: `QuoteInput` gains `source`, `quality`, `override_id`. `engine/snapshot.rs`: overrides applied at assembly. `access/policy.rs`: `Role` moves to ports, plus new actions. | `convex-ports/src/market_override.rs`: `MarketOverride`, `OverrideTarget`, `OverrideReason`. `convex-ports/src/approval.rs`: `ApprovalPolicyDefinition`, `ApprovalScope`, `ProposalDefinition`, `ProposalClosure`. `convex-ports/src/access.rs`: `Role`. `convex-server/src/approvals.rs`: generic propose, approve, withdraw. `convex-ports/src/market_data_set.rs`: the `MarketDataSetDefinition` template (`SetPurpose`, `CutoffRule`, `KeySelector`), whose DeskClose cutoff sets a mark's expiry. | `docs/MARKET-OVERRIDES.md` |
 | 4. Market data sets | `convex-ports/src/book_close.rs`: `BookCloseDefinition` gains `market_data_set: SetPin` (no second close record). `convex-server/src/book_close.rs`: pins the close set. `storage.rs`: the image store trait. | `convex-ports/src/market_data_set.rs`: `MarketDataSet`, `SetState`, `FrozenValue`. `convex-ext-redb/src/market_data_set_store.rs`: table `market_data_set_images_v1`. `convex-engine/src/market_data_sets.rs`: freeze and resolve. `convex-server/src/market_data_sets.rs`: routes. | `docs/MARKET-DATA-SETS.md` |
 | 5. Rules and live rebuild | `market_ingestion.rs`: rules and quarantine. `runtime/actor.rs`: triggers on the existing tick and deadline loop, with no new scheduler. `runtime/worker.rs`. `curve_group`: trigger and failure policy. `convex-feed-sim.rs`: streams observations instead of curves. `CurveGroupDefinition` gains `rebuild`, typed per decision 12. | `convex-ports/src/market_data_rules.rs`: `ValidationRule`, `RuleSelector`, `FallbackPolicy`, `FallbackExhaustion`, `CalibrationFailurePolicy`. | `docs/MARKET-DATA-RULES.md` |
-| 6. Calendars and admin | `CalendarDefinition`: `rules: CalendarRules::{Compiled{code, rule_version}, Holidays{weekend_days, holidays, fallback: Option<BondCalendar>}}`. `optional_valuation.rs` and `floating_valuation.rs`: `holiday_table` builds a `CalendarInput` from either. Admin: `CurvesPage` and `ReferencePage`. | Admin pages: definition editor, pillar view, diffs, overrides, quarantine, sets, approvals. | — |
+| 6. Calendars and admin | `CalendarDefinition`: `rules: CalendarRules::{Compiled{code, rule_version}, Holidays{weekend_days, holidays}}` (no `fallback`; see "Calendars as data" in §5.2). `optional_valuation.rs` and `floating_valuation.rs`: `holiday_table` builds a `CalendarInput` from either. Admin: `CurvesPage` and `ReferencePage`. | Admin pages: definition editor, pillar view, diffs, overrides, quarantine, sets, approvals. | — |
 | 7. Library | `SpreadType` (in `convex-core`), `spreads/asw/*`, the curve roles | Each item has its own design note | — |
 
 **MCP.** `convex-mcp` gains an optional `server` feature, an HTTP client to the existing
@@ -978,7 +1006,7 @@ records only.
 
 | Brief | Existing owner | Instead |
 |---|---|---|
-| `HolidayCalendar` records | `CalendarDefinition` kind; `CalendarInput { pin, holidays, weekend_days }` in the library | Extend `CalendarDefinition` with `CalendarRules`. A bond's existing calendar pin then reaches data-driven holidays unchanged. |
+| `HolidayCalendar` records | `CalendarDefinition` kind; `CalendarInput { pin, holidays, weekend_days }` in the library | Extend `CalendarDefinition` with `CalendarRules`. Rate indices and rates legs reach data-driven holidays by naming the calendar by id; a bond's existing pin reaches them once its valuation reads a stored table. |
 | `BondLevel` observations on a new wire | Bond `QuoteEvent` schema 1 keyed by instrument and source | A `BondLevel` observable is a key over the existing bond quote. It reads `MidPrice`, `MidYield` or `MidSpread` from `QuoteKey::Instrument`. Bonds get no second stream. |
 | A third `QuoteUnit` | Ports `QuoteUnit` (4 bond units); curves `QuoteUnit` (12, unreachable from ports) | Extend the ports enum with rate units. Map ports to curves in one engine function, tested for totality. |
 | `ObservableKind::Fixing` values | `FixingRepository` (`PublishedFixing`, immutable revisions, `select_fixing_at`) | A `Fixing` observable names a `FixingKey` (index, source). Values stay in the fixing repository, and a set pins fixing versions. No second fixing store. |

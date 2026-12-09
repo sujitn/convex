@@ -82,7 +82,7 @@ A `rate_index` resource declares:
 - `index_id`, the identity of its fixings and of projection curve roles;
 - currency and kind (`overnight` or `term`);
 - the `fixing_source` whose published revisions are read;
-- the index calendar pin and code;
+- `calendar`, the index calendar's id;
 - the administrator's publication rule: `publication_lag_business_days` (at most
   10) on that calendar, at `publication_utc_seconds` after midnight UTC;
 - optional `conventions`: lookback, observation shift and lockout for overnight
@@ -92,19 +92,46 @@ Each mechanic is taken from the note's `overrides`, then the index's `convention
 then the note's own fields: frequency, day count, payment lag and calendar. A value
 none of them supplies is refused when the note is valued, and the reason names the
 field. Conventions of the other index kind, and a note whose index enum names the
-other kind, are invalid. So is a note and index pair that pins two revisions of one
-calendar, because the result lineage records one revision per calendar.
+other kind, are invalid. An index naming the note's own calendar reads the version the
+note pins, so a note and its index read one revision of each calendar, as the result
+lineage records.
 `floating_mechanics` is optional and omitted when absent.
 Puts, sinking funds and inflation terms remain unsupported.
 
-Calendar dispatch is restricted to the actually implemented `weekends_only`,
-`sifma` and `target2` paths with rule version `convex-calendar-v1`. Definitions pin
-that rule version and a declared inclusive date coverage. Custom/joint calendars,
-dated holiday revisions and certification of those compiled rules remain separate
-work. Bump the rule version when their semantics change; do not replay an older pin
-through a changed implementation. A calendar change is approved: `ProposalDefinition`
-holds a calendar as well as an override or a policy, and an approval policy governs
-calendars under `ApprovalScope::ReferenceData`.
+A `calendar` resource declares an inclusive date coverage and either compiled rules or
+a stored table:
+
+```json
+{"calendar_id": "USNY", "code": "sifma", "rule_version": "convex-calendar-v1",
+ "coverage_from": "1990-01-01", "coverage_until": "2100-12-31",
+ "effective": {"from": "2026-01-01T00:00:00Z", "until": null},
+ "provenance": {"source": "desk", "evidence_reference": "calendars"}}
+{"calendar_id": "USNY-TABLE", "weekend_days": ["saturday", "sunday"],
+ "holidays": ["2026-01-01", "2026-01-19"],
+ "coverage_from": "2026-01-01", "coverage_until": "2026-12-31", ...}
+```
+
+Compiled rules dispatch to the implemented `weekends_only`, `sifma` and `target2`
+paths with rule version `convex-calendar-v1`. Bump the rule version when their
+semantics change; do not replay an older pin through a changed implementation. A
+stored table lists every holiday in its coverage: at most 6 weekend days, in week
+order, and at most 4,096 holidays, strictly increasing, inside coverage and on working
+days. Custom/joint calendars and certification of the compiled rules remain separate
+work.
+
+A calendar is revised, never ended: a new version is open-ended and covers every date
+the version it replaces covers. A rate index and a rates leg name their calendar by id
+and read the version in force at the cutoff, so a revision reaches them from its
+effective start; the calendar must be in force when the record naming it starts. A
+curve build refuses a calendar named by id whose version in force is compiled to rules
+this build does not implement; a curve record stored with an exact pin builds on the
+compiled calendar its code names. A calibration capture holds a stored table whole, and
+a compiled calendar's holidays from 400 days before the build's reference date to 400
+days after the last date the capture reaches. A record stored with an exact pin and
+code keeps it, and a new write in that form is refused. A bond pins its calendar's exact version and code, and a bond's calendar must
+be compiled. A calendar change is approved: `ProposalDefinition` holds a calendar as
+well as an override or a policy, and an approval policy governs calendars under
+`ApprovalScope::ReferenceData`.
 
 Resource IDs, versions, issuer identity, calendar code, date coverage and convention
 settings must agree. Resources must exist, be known by the information cutoff and

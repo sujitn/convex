@@ -65,8 +65,10 @@ pub fn resources(bond: &BondReferenceData) -> Vec<MasterChange> {
             expected_version: None,
             definition: MasterDefinition::Calendar(Box::new(CalendarDefinition {
                 calendar_id: terms.calendar.id.clone(),
-                code: terms.calendar_code,
-                rule_version: ModelId::new(SUPPORTED_BOND_CALENDAR_RULES).unwrap(),
+                rules: CalendarRules::Compiled {
+                    code: terms.calendar_code,
+                    rule_version: ModelId::new(SUPPORTED_BOND_CALENDAR_RULES).unwrap(),
+                },
                 coverage_from: BusinessDate::parse("1900-01-01").unwrap(),
                 coverage_until: BusinessDate::parse("2100-12-31").unwrap(),
                 effective,
@@ -85,4 +87,55 @@ pub fn resources(bond: &BondReferenceData) -> Vec<MasterChange> {
             })),
         },
     ]
+}
+
+/// `bond` as a SOFR floating rate note at 45 bp over rate index `rate_index_id`, version 1,
+/// reset semi-annually and paid two business days late.
+pub fn floating_note(mut bond: BondReferenceData, rate_index_id: &str) -> BondReferenceData {
+    bond.bond_type = convex_ports::reference_data::BondType::FloatingRate;
+    bond.coupon_rate = None;
+    bond.floating_terms = Some(
+        serde_json::from_value(serde_json::json!({
+            "index": "Sofr", "spread": "45", "reset_frequency": 2, "cap": null, "floor": null
+        }))
+        .unwrap(),
+    );
+    let terms = bond.contractual_terms.as_mut().unwrap();
+    terms.payment_lag = 2;
+    terms.floating_mechanics = Some(FloatingMechanics {
+        index: ReferencePin {
+            id: ReferenceDataId::new(rate_index_id).unwrap(),
+            version: Version::new(1).unwrap(),
+        },
+        overrides: FloatingConventions::default(),
+    });
+    bond
+}
+
+/// SOFR as rate index `rate_index_id` on `calendar`, published a business day late at
+/// 13:00 UTC, with a two-day lookback, in force with `bond`'s terms.
+pub fn sofr_index(
+    bond: &BondReferenceData,
+    rate_index_id: &str,
+    calendar: CalendarReference,
+) -> RateIndexDefinition {
+    let terms = bond.contractual_terms.as_ref().unwrap();
+    RateIndexDefinition {
+        rate_index_id: ReferenceDataId::new(rate_index_id).unwrap(),
+        index_id: IndexId::new("USD-SOFR").unwrap(),
+        currency: bond.currency,
+        kind: RateIndexKind::Overnight,
+        fixing_source: SourceId::new("fixture-administrator").unwrap(),
+        calendar,
+        publication_lag_business_days: 1,
+        publication_utc_seconds: 13 * 3600,
+        conventions: FloatingConventions {
+            lookback_business_days: Some(2),
+            observation_shift: Some(false),
+            lockout_business_days: Some(0),
+            ..FloatingConventions::default()
+        },
+        effective: terms.effective,
+        provenance: terms.provenance.clone(),
+    }
 }

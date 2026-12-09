@@ -520,7 +520,7 @@ fn schema_four_identity_is_the_sectioned_layout() {
 
 /// The sectioned schema round-trips through its wire form, which verifies it, and a
 /// changed byte is refused. Schema 4 still verifies under its own id, and schemas outside
-/// 1–5 are refused.
+/// 1–6 are refused.
 #[test]
 fn the_sectioned_schema_round_trips_and_other_schemas_are_refused() {
     let snapshot = fixture::sectioned_snapshot();
@@ -956,4 +956,127 @@ fn a_quotes_own_quoting_method_is_only_an_oas_for_a_callable() {
     assert_eq!(refusal(&[spread], None), None);
     let bytes = fixture::snapshot().canonical_bytes().unwrap();
     assert!(!String::from_utf8(bytes).unwrap().contains("quoted_by"));
+}
+
+/// Schema 6 writes each calendar its bonds read once, sorted by id and version, and each
+/// bond names its calendars by pin. Its wire form reads back to the same snapshot, and a
+/// section that lists a calendar twice, out of order or unread, or names one it does not
+/// list, is refused. A stored snapshot's references are written as its schema writes them.
+#[test]
+fn schema_six_writes_each_calendar_once() {
+    let mut content = fixture::content();
+    fixture::add_bond(&mut content, "BOND-002", 0);
+    content.schema_version = 6;
+    let snapshot = MarketSnapshot::new(content).unwrap();
+    fixture::assert_sectioned_identity(&snapshot);
+    let wire = snapshot.canonical_bytes().unwrap();
+    let value: serde_json::Value = serde_json::from_slice(&wire).unwrap();
+    let references = &value["content"]["references"];
+    assert_eq!(references["calendars"].as_array().unwrap().len(), 1);
+    let calendar = &references["calendars"][0];
+    let pin = serde_json::json!({
+        "id": calendar["definition"]["definition"]["calendar_id"],
+        "version": calendar["version"],
+    });
+    for bond in references["bonds"].as_array().unwrap() {
+        assert_eq!(bond["calendar"], pin);
+    }
+    assert_eq!(
+        serde_json::from_slice::<MarketSnapshot>(&wire).unwrap(),
+        snapshot
+    );
+    let refused_for = |change: &dyn Fn(&mut serde_json::Value), reason: &str| {
+        let mut changed = value.clone();
+        change(&mut changed["content"]["references"]);
+        let error = serde_json::from_value::<MarketSnapshot>(changed).unwrap_err();
+        assert!(error.to_string().contains(reason), "{error}");
+    };
+    refused_for(
+        &|references| {
+            let calendar = references["calendars"][0].clone();
+            references["calendars"]
+                .as_array_mut()
+                .unwrap()
+                .push(calendar);
+        },
+        "a snapshot lists each calendar once, by id and version",
+    );
+    refused_for(
+        &|references| {
+            let mut other = references["calendars"][0].clone();
+            other["definition"]["definition"]["calendar_id"] = "aaa-unread".into();
+            references["calendars"]
+                .as_array_mut()
+                .unwrap()
+                .insert(0, other);
+        },
+        "a snapshot lists only the calendars its bonds name",
+    );
+    refused_for(
+        &|references| references["bonds"][0]["calendar"]["version"] = 2.into(),
+        "a bond names a calendar the snapshot lists",
+    );
+    // Past its bounds, before any calendar is put in place: a table of one holiday too
+    // many, and one bond too many.
+    refused_for(
+        &|references| {
+            let definition = &mut references["calendars"][0]["definition"]["definition"];
+            let calendar = definition.as_object_mut().unwrap();
+            calendar.remove("code");
+            calendar.remove("rule_version");
+            calendar.insert("weekend_days".into(), serde_json::json!([]));
+            let from = convex_core::Date::parse("2001-01-01").unwrap();
+            let too_many = convex_ports::reference_master::MAX_CALENDAR_HOLIDAYS as i64 + 1;
+            let holidays: Vec<String> = (0..too_many)
+                .map(|day| from.add_days(day).to_string())
+                .collect();
+            calendar.insert("holidays".into(), serde_json::json!(holidays));
+        },
+        "a snapshot's calendars are within their bounds",
+    );
+    refused_for(
+        &|references| {
+            let bond = references["bonds"][0].clone();
+            *references["bonds"].as_array_mut().unwrap() =
+                vec![bond; MAX_LIVE_SNAPSHOT_INSTRUMENTS + 1];
+        },
+        "a snapshot holds at most 4,096 bonds",
+    );
+    // Schema 5's array under schema 6, and schema 6's object under schema 5.
+    let five = snapshot.with_schema(5).unwrap();
+    let five_wire: serde_json::Value =
+        serde_json::from_slice(&five.canonical_bytes().unwrap()).unwrap();
+    assert!(five_wire["content"]["references"].is_array());
+    let mut swapped = value.clone();
+    swapped["content"]["references"] = five_wire["content"]["references"].clone();
+    assert!(serde_json::from_value::<MarketSnapshot>(swapped).is_err());
+    let mut swapped = five_wire.clone();
+    swapped["content"]["references"] = value["content"]["references"].clone();
+    assert!(serde_json::from_value::<MarketSnapshot>(swapped).is_err());
+}
+
+/// Restore retries an earlier schema on the snapshot it built, so one shared section is
+/// hashed in both layouts, in either order, each to the id its schema gives alone.
+#[test]
+fn one_section_is_identified_under_schemas_five_and_six_in_either_order() {
+    let under = |schema: u32| {
+        let mut content = fixture::content();
+        content.schema_version = schema;
+        MarketSnapshot::new(content).unwrap()
+    };
+    let (five, six) = (under(5), under(6));
+    assert_ne!(five.id(), six.id());
+    let six_then_five = under(6).with_schema(5).unwrap();
+    assert_eq!(six_then_five.id(), five.id());
+    let five_then_six = under(5).with_schema(6).unwrap();
+    assert_eq!(five_then_six.id(), six.id());
+    // The retry shares the section it retried.
+    let built = under(6);
+    let retried = built.with_schema(5).unwrap();
+    assert!(retried
+        .content()
+        .references
+        .ptr_eq(&built.content().references));
+    assert_eq!(retried.id(), five.id());
+    assert_eq!(built.with_schema(6).unwrap().id(), six.id());
 }

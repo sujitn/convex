@@ -1,0 +1,379 @@
+diff --git a/crates/convex-server/tests/store_from_main_generator.rs b/crates/convex-server/tests/store_from_main_generator.rs
+new file mode 100644
+index 00000000..f5251800
+--- /dev/null
++++ b/crates/convex-server/tests/store_from_main_generator.rs
+@@ -0,0 +1,373 @@
++//! Writes the store `fixtures/store-from-main/` holds, which later builds must open, restore
++//! and price as this build did. Run once, at the commit the fixture's README names:
++//!
++//!     CONVEX_STORE_FROM_MAIN=<directory> cargo test -p convex-server \
++//!         --test store_from_main_generator -- --ignored --nocapture
++#[path = "support/approval_routes.rs"]
++mod approval_routes;
++#[allow(dead_code)]
++#[path = "support/access_fixture.rs"]
++mod access;
++#[path = "../../convex-engine/tests/support/configuration_setup.rs"]
++mod configuration;
++#[path = "../../convex-engine/tests/support/products.rs"]
++mod products;
++#[path = "../../convex-engine/tests/support/curve_replay.rs"]
++mod recipes;
++
++/// The configuration fixture, with the access fixture's issuer the approval routes read.
++mod fixture {
++    pub use crate::access::{claims, now, IssuerFixture};
++    pub use crate::configuration::runtime::fixture::*;
++}
++
++use axum::http::StatusCode;
++use configuration::runtime::{archive, make_engine, setup, Setup};
++use convex_core::contracts::*;
++use convex_engine::curve_instances::{InstanceStamp, ObservationOrigin, ResolvedObservations};
++use convex_engine::market_data_sets::GroupInForce;
++use convex_engine::{PricingEngineBuilder, RuntimeInput};
++use convex_ports::fixing::FixingRepository;
++use convex_ports::market_data_keys::MarketDataKey;
++use convex_ports::market_data_set::ResolvedObservation;
++use convex_ports::reference_master::{MasterChange, ReferenceLookup};
++use convex_ports::reference_repository::{ReferenceChange, ReferenceCommand};
++use convex_server::access::*;
++use serde_json::{json, Value};
++use std::collections::BTreeMap;
++use std::path::PathBuf;
++use std::sync::Arc;
++
++fn master(kind: &str, definition: Value) -> MasterChange {
++    serde_json::from_value(json!({
++        "expected_version": null,
++        "definition": {"kind": kind, "definition": definition},
++    }))
++    .unwrap()
++}
++
++fn effective() -> Value {
++    json!({"from": "2000-01-01T00:00:00Z", "until": null})
++}
++
++fn provenance() -> Value {
++    json!({"source": "fixture", "evidence_reference": "store-from-main"})
++}
++
++/// A deposit convention and an OIS convention on the bond's calendar, two deposits, a
++/// calibrated deposit curve and a native money-market curve, each in its own group.
++fn rates_resources() -> Vec<MasterChange> {
++    let calendar = json!({"id": "fixture-calendar", "version": 1});
++    let leg = |rate: Value, frequency: &str| {
++        json!({
++            "rate": rate, "frequency": frequency, "day_count": "Act360",
++            "business_day_convention": "ModifiedFollowing", "calendar": calendar,
++            "calendar_code": "sifma", "payment_lag_business_days": 0, "end_of_month": false,
++            "stub": "short_first",
++        })
++    };
++    let mut changes = vec![
++        master(
++            "convention",
++            json!({
++                "convention_id": "USD-DEPOSIT",
++                "settings": {"rates": {"spot_lag_business_days": 0,
++                    "legs": [leg(json!({"kind": "fixed"}), "Zero")]}},
++                "effective": effective(), "provenance": provenance(),
++            }),
++        ),
++        master(
++            "convention",
++            json!({
++                "convention_id": "USD-SOFR-OIS",
++                "settings": {"rates": {"spot_lag_business_days": 2, "legs": [
++                    leg(json!({"kind": "fixed"}), "Annual"),
++                    leg(json!({"kind": "floating",
++                        "rate_index": {"id": "usd-sofr", "version": 1}}), "Annual"),
++                ]}},
++                "effective": effective(), "provenance": provenance(),
++            }),
++        ),
++    ];
++    for years in [1, 2] {
++        changes.push(master(
++            "observable",
++            json!({
++                "market_data_key": format!("deposit:usd-sofr:{years}Y"),
++                "kind": {"kind": "deposit", "rate_index_id": "usd-sofr"},
++                "schedule": {"kind": "spot", "tenor": {"Years": years}},
++                "convention": {"id": "USD-DEPOSIT", "version": 1},
++                "unit": "decimal_rate", "sides": "mid",
++                "effective": effective(), "provenance": provenance(),
++            }),
++        ));
++    }
++    let node = |label: &str, years: u32| {
++        json!({
++            "label": label, "market_data_key": format!("deposit:usd-sofr:{years}Y"),
++            "side": "mid", "date_rule": {"kind": "end_date"},
++            "tolerance": "0.000000000001", "required": true,
++        })
++    };
++    changes.push(master(
++        "curve_definition",
++        json!({
++            "curve_id": "USD-DEPOSITS", "currency": "USD", "form": {"kind": "calibrated"},
++            "construction": {
++                "role": {"kind": "Discount", "collateral_currency": "USD"},
++                "time_basis": "Act360",
++                "representation": {"ZeroRates": {"compounding": "Continuous"}},
++                "interpolation": "Linear", "extrapolation": "Flat", "calibration": "Piecewise",
++                "fit": {"family": "rates",
++                    "bootstrap": {"lower_zero": -0.08, "upper_zero": 0.15, "max_iterations": 100},
++                    "overlap_policy": "Reject",
++                    "history": {"unpublished": "Forecast", "final_only": true,
++                        "on_payment": "Include"},
++                    "controls": {"jacobian_step": 1e-6, "minimum_singular_ratio": 1e-10,
++                        "svd_iterations": 1000}},
++            },
++            "nodes": [node("deposit.1", 1), node("deposit.2", 2)],
++            "depends_on": [],
++            "effective": effective(), "provenance": provenance(),
++        }),
++    ));
++    changes.push(master(
++        "curve_definition",
++        json!({
++            "curve_id": "USD-MONEY-MARKET", "currency": "USD", "form": {"kind": "money_market"},
++            "construction": {
++                "role": {"kind": "Discount", "collateral_currency": "USD"},
++                "time_basis": "Act360", "representation": "DiscountFactors",
++                "interpolation": "LogLinear", "extrapolation": "None", "calibration": "Piecewise",
++            },
++            "nodes": [node("deposit.1", 1), node("deposit.2", 2)],
++            "depends_on": [],
++            "effective": effective(), "provenance": provenance(),
++        }),
++    ));
++    for (group, curve) in [
++        ("USD-DEPOSITS", "USD-DEPOSITS"),
++        ("USD-MONEY-MARKET", "USD-MONEY-MARKET"),
++    ] {
++        changes.push(master(
++            "curve_group",
++            json!({"group_id": group, "curves": [curve],
++                "effective": effective(), "provenance": provenance()}),
++        ));
++    }
++    changes
++}
++
++/// The two deposits' values the curves are built from.
++fn deposit_values() -> ResolvedObservations {
++    let values = [(1, "0.02", 21), (2, "0.03", 22)]
++        .into_iter()
++        .map(|(years, value, revision)| {
++            (
++                MarketDataKey::new(format!("deposit:usd-sofr:{years}Y")).unwrap(),
++                ResolvedObservation {
++                    source: SourceId::new("rates-feed").unwrap(),
++                    unit: convex_ports::quote_event::QuoteUnit::DecimalRate,
++                    bid: None,
++                    ask: None,
++                    mid: Some(ExactDecimal::parse(value).unwrap()),
++                    quality: DataQuality::Valid,
++                    source_time: fixture::time("2026-10-02T15:00:00Z"),
++                    revision: Version::new(revision).unwrap(),
++                },
++            )
++        })
++        .collect();
++    ResolvedObservations {
++        origin: ObservationOrigin::Supplied,
++        values,
++    }
++}
++
++/// Each group built at the fixture's instant.
++async fn build_curves(setup: &Setup) -> Value {
++    let lookup = ReferenceLookup {
++        as_of: fixture::time("2026-10-02T15:00:00Z"),
++        known_at: fixture::time("2026-10-02T15:00:00Z"),
++    };
++    let stamp = InstanceStamp {
++        label: "store-from-main.v1".into(),
++        version: Version::new(7).unwrap(),
++        recorded_at: lookup.known_at,
++        source: SourceId::new("convex-curve-instances").unwrap(),
++        model_id: ModelId::new("curve-definitions-v1").unwrap(),
++        max_age_ms: 86_400_000,
++    };
++    let mut built = serde_json::Map::new();
++    for group_id in ["USD-DEPOSITS", "USD-MONEY-MARKET"] {
++        let id = ReferenceDataId::new(group_id).unwrap();
++        let group = GroupInForce::read(setup.storage.bonds.as_ref(), &id, lookup)
++            .await
++            .unwrap()
++            .unwrap();
++        let references = group.references(setup.storage.bonds.as_ref()).await.unwrap();
++        let instances = group
++            .build(
++                &references,
++                &deposit_values(),
++                &BTreeMap::new(),
++                convex_core::Date::parse("2026-10-02").unwrap(),
++                lookup.as_of,
++                &stamp,
++            )
++            .unwrap();
++        built.insert(group_id.into(), serde_json::to_value(&instances).unwrap());
++    }
++    Value::Object(built)
++}
++
++/// The note's terms, conventions and index, its fixings, configuration version 2 naming the
++/// projection curve, and the plan over the note: `frns.rs`'s stored SOFR note.
++async fn note(mut setup: Setup) -> Setup {
++    let bond = products::frn(fixture::bond());
++    setup
++        .storage
++        .bonds
++        .commit(
++            &ReferenceCommand {
++                idempotency_key: RequestId::new("frn-terms").unwrap(),
++                changes: vec![ReferenceChange::Update {
++                    bond: Box::new(bond.clone()),
++                    expected_version: fixture::version(1),
++                }],
++                master_changes: vec![products::convention(&bond), products::index(&bond)],
++            },
++            fixture::time("2025-06-01T00:00:00Z"),
++        )
++        .await
++        .unwrap();
++    setup.fixings.publish(&products::published()).await.unwrap();
++    let mut config = fixture::config();
++    config.version = 2;
++    config.analytics_curves.frn_reference_curve =
++        Some(convex_core::ids::CurveId::new("USD-SOFR-PROJECTION"));
++    setup.storage.configs.save(&config).await.unwrap();
++    setup
++        .storage
++        .bonds
++        .commit(
++            &ReferenceCommand {
++                idempotency_key: RequestId::new("rates-resources").unwrap(),
++                changes: vec![],
++                master_changes: rates_resources(),
++            },
++            fixture::time("2025-06-02T00:00:00Z"),
++        )
++        .await
++        .unwrap();
++    let plan = &mut setup.plan;
++    plan.assembly.instruments[0].version = fixture::version(2);
++    plan.assembly.configuration.version = fixture::version(2);
++    plan.assembly.curves.clear();
++    plan.assembly.curve_recipes = vec![
++        recipes::record(recipes::recipe()),
++        recipes::record(products::projection(recipes::recipe())),
++    ];
++    plan.assembly
++        .required_curves
++        .push(CurveId::new("USD-SOFR-PROJECTION").unwrap());
++    plan.measures = convex_engine::snapshot::RUNTIME_MEASURES
++        .iter()
++        .chain(["discount_margin_mid"].iter())
++        .map(|m| MeasureId::new(*m).unwrap())
++        .collect();
++    setup
++}
++
++/// Run the captured runtime over the plan once; what it published.
++async fn run(setup: &Setup) -> Value {
++    let engine = make_engine(
++        setup,
++        archive(setup),
++        setup.plan.clone(),
++        setup.store.clone(),
++        RuntimeInput::Captured,
++    );
++    engine.start().await.unwrap();
++    let published = engine.runtime_results();
++    engine.shutdown().await.unwrap();
++    serde_json::to_value(published).unwrap()
++}
++
++/// A revision of the bond's calendar, extending its coverage, proposed by one reference
++/// writer and approved by another under required access.
++async fn approve_calendar_revision(setup: &Setup) -> Value {
++    let issuer = fixture::IssuerFixture::start().await;
++    let writer = vec![Role::Reader, Role::ReferenceWriter];
++    let subjects = vec![
++        ("writer-a", IdentityKind::Human, writer.clone()),
++        ("writer-b", IdentityKind::Human, writer),
++    ];
++    let resources = BTreeMap::from([
++        (ResourceKind::Instrument, vec!["*".into()]),
++        (ResourceKind::Source, vec!["*".into()]),
++    ]);
++    let mut document = access::policy();
++    document.grants =
++        approval_routes::grants(&issuer, subjects, &[DataScope::Reference], &resources);
++    let access = AccessControl::new(issuer.verifier.clone(), document).unwrap();
++    let engine = PricingEngineBuilder::new()
++        .with_storage(setup.storage.clone())
++        .build()
++        .unwrap();
++    let router = convex_server::routes::create_router_with_access(Arc::new(engine), false, access);
++    let record = setup
++        .storage
++        .bonds
++        .get_master_version(
++            &convex_ports::reference_master::MasterKey::Calendar(
++                ReferenceDataId::new("fixture-calendar").unwrap(),
++            ),
++            fixture::version(1),
++        )
++        .await
++        .unwrap()
++        .unwrap();
++    let mut revision = serde_json::to_value(&record.definition).unwrap()["definition"].clone();
++    revision["coverage_until"] = json!("2101-12-31");
++    let put = ("PUT", "/api/v1/reference/calendars");
++    let (status, proposal) =
++        approval_routes::call(&router, "writer-a", put, "propose", Some(1), revision).await;
++    assert_eq!(status, StatusCode::ACCEPTED, "{proposal}");
++    let approve = ("POST", "/api/v1/reference/calendars/approve");
++    let key = json!({"calendar_id": "fixture-calendar"});
++    let (status, approved) =
++        approval_routes::call(&router, "writer-b", approve, "approve", Some(1), key).await;
++    assert!(status.is_success(), "{status} {approved}");
++    json!({"proposal": proposal, "approved": approved})
++}
++
++#[tokio::test]
++#[ignore = "writes the store-from-main fixture; run at the commit its README names"]
++async fn write_store_from_main() {
++    let out = PathBuf::from(std::env::var("CONVEX_STORE_FROM_MAIN").unwrap());
++    std::fs::create_dir_all(&out).unwrap();
++    let setup = note(setup().await).await;
++    let published = run(&setup).await;
++    let restarted = run(&setup).await;
++    let curves = build_curves(&setup).await;
++    let calendar = approve_calendar_revision(&setup).await;
++    let expected = json!({
++        "published": published,
++        "restarted": restarted,
++        "curves": curves,
++        "calendar": calendar,
++    });
++    std::fs::write(
++        out.join("plan.json"),
++        serde_json::to_string_pretty(&setup.plan).unwrap() + "\n",
++    )
++    .unwrap();
++    std::fs::write(
++        out.join("expected.json"),
++        serde_json::to_string_pretty(&expected).unwrap() + "\n",
++    )
++    .unwrap();
++    let directory = setup.release();
++    std::fs::copy(directory.path().join("inputs.redb"), out.join("store.redb")).unwrap();
++}

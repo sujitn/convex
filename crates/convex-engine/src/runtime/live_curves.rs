@@ -41,7 +41,7 @@ use tokio::sync::mpsc;
 use super::{or_never, RuntimeError, IO_BUDGET};
 use crate::curve_instances::{CurveInstances, ObservationOrigin, ResolvedObservations};
 use crate::market_data_sets::{
-    defined_curves_stamp, overrides_in_force, ChainSelection, PinnedReferences, SetCurves,
+    defined_curves_stamp, overrides_in_force, ChainSelection, GroupReferences, SetCurves,
 };
 use crate::ReferenceCommitNotice;
 
@@ -56,7 +56,7 @@ const RETRY: TimeDelta = TimeDelta::seconds(1);
 struct Selection {
     chains: ChainSelection,
     /// What each group's observables pin, by group.
-    references: BTreeMap<ReferenceDataId, PinnedReferences>,
+    references: BTreeMap<ReferenceDataId, GroupReferences>,
     /// The set's overrides of the observables and curves its groups in force read, by target.
     overrides: BTreeMap<OverrideTarget, OverrideVersion>,
 }
@@ -83,7 +83,7 @@ impl Selection {
         let chains = ChainSelection::read(reference, &set, at).await?;
         let mut references = BTreeMap::new();
         for (group_id, group) in &chains.groups {
-            references.insert(group_id.clone(), group.references(reference).await?);
+            references.insert(group_id.clone(), group.references(reference, lookup).await?);
         }
         let overrides = overrides_in_force(reference, set_id, at)
             .await?
@@ -397,7 +397,9 @@ impl LiveCurves {
     }
 
     /// Whether the groups may be built from a record under `key`. A group not in force may
-    /// come into force with any curve or observable.
+    /// come into force with any curve or observable; a calendar a group's records name is
+    /// read by id, so its revision is read at once, even of one no version of which was in
+    /// force when the group was read.
     fn builds_from(&self, key: &MasterKey) -> bool {
         if let MasterKey::MarketDataSet(set_id) = key {
             return *set_id == self.set_id;
@@ -418,6 +420,10 @@ impl LiveCurves {
             MasterKey::CurveDefinition(curve_id) => is_group_out || chains.builds(curve_id),
             MasterKey::Observable(key) => is_group_out || chains.reads(key),
             MasterKey::MarketDataRule(selector) => chains.is_aged_by(selector),
+            MasterKey::Calendar(calendar_id) => selection
+                .references
+                .values()
+                .any(|references| names_calendar(references, calendar_id)),
             _ => false,
         }
     }
@@ -956,6 +962,15 @@ fn next_time_of_day(time: UtcTimestamp, utc_seconds: u32) -> Option<UtcTimestamp
         today.checked_add_days(Days::new(1))?
     };
     UtcTimestamp::from_datetime(next).ok()
+}
+
+/// Whether a record among a group's `references` names calendar `calendar_id`, whether or
+/// not a version of it was in force when they were read.
+fn names_calendar(references: &GroupReferences, calendar_id: &ReferenceDataId) -> bool {
+    references
+        .values()
+        .flat_map(MasterDefinition::calendar_references)
+        .any(|named| named.calendar_id() == calendar_id)
 }
 
 // The library's calibration replay fixture, whose two-deposit graph a test fits.
@@ -1673,5 +1688,26 @@ mod tests {
             time("2026-12-07T10:01:00.500Z"),
         );
         assert_eq!(live.groups[&usd()].due, Some(time("2026-12-07T10:02:00Z")));
+    }
+
+    /// A group reads again on a commit to a calendar a record it reads names, though no
+    /// version of the calendar was in force when it was read.
+    #[test]
+    fn a_group_reads_again_for_a_calendar_its_records_name() {
+        use crate::floating_valuation::tests::{index, sofr};
+        let index = index(sofr());
+        let named = index.calendar.calendar_id().clone();
+        let references: GroupReferences = BTreeMap::from([(
+            (
+                MasterKey::RateIndex(index.rate_index_id.clone()),
+                Version::FIRST,
+            ),
+            MasterDefinition::RateIndex(Box::new(index)),
+        )]);
+        assert!(names_calendar(&references, &named));
+        assert!(!names_calendar(
+            &references,
+            &ReferenceDataId::new("TARGET").unwrap()
+        ));
     }
 }

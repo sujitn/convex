@@ -108,6 +108,9 @@ identifier!(MeasureId, "Stable name of a requested or returned measure.");
 pub struct Version(u64);
 
 impl Version {
+    /// A record's first version, which establishes its identity.
+    pub const FIRST: Self = Self(1);
+
     /// Reject an unspecified version (zero).
     pub fn new(value: u64) -> Result<Self, ContractError> {
         if value == 0 {

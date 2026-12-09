@@ -3,19 +3,28 @@
 //! version it read; a group that cannot be built leaves the others' bonds priced; a commit
 //! of a curve's definition builds its group again; and once no group is in force, the bond
 //! is valued again without its curve. A calibrated group is fitted off the runtime's loop,
-//! and a bond prices on its capture.
+//! and a bond prices on its capture; a holiday table approved for its calendar reaches the
+//! curve, and so does the table's revision.
+#[allow(dead_code)] // This suite grants through it, and calls a running server.
+#[path = "support/approval_routes.rs"]
+mod approval_routes;
+#[allow(dead_code)] // This suite uses the issuer and policy subset.
+#[path = "support/access_fixture.rs"]
+mod fixture;
 #[path = "support/live_server.rs"]
 mod live_server;
 #[path = "../../convex-engine/tests/support/runtime_setup.rs"]
 mod support;
 
+use convex_server::access::identity::{AccessMode, AccessSettings, TlsBoundary};
+use convex_server::access::*;
 use live_server::{
     built_curve_live_setup, calibrated_curve_live_setup, master_change as change, Running,
     OVERRIDE_SET,
 };
-use reqwest::StatusCode;
+use reqwest::{Method, StatusCode};
 use serde_json::{json, Value};
-use support::fixture;
+use std::collections::BTreeMap;
 
 const BOND: &str = "BOND-001";
 const SOURCE: &str = "rates-feed";
@@ -126,7 +135,7 @@ async fn a_posted_observation_moves_the_bond_on_a_new_curve_version() {
     let (_dir, config) = built_curve_live_setup().await;
     let server = Running::start(config).await;
     server.commit("live-curves", resources()).await;
-    let prices = live_server::images(&[fixture::quote_requirement().key], 1, "99.25");
+    let prices = live_server::images(&[support::fixture::quote_requirement().key], 1, "99.25");
     assert_eq!(
         server.post_quotes(prices).await.status(),
         StatusCode::ACCEPTED
@@ -174,7 +183,7 @@ async fn a_posted_observation_moves_the_bond_on_a_new_curve_version() {
             .to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
     });
     server.put("/api/v1/market/overrides", &shift).await;
-    let prices = live_server::images(&[fixture::quote_requirement().key], 2, "99.5");
+    let prices = live_server::images(&[support::fixture::quote_requirement().key], 2, "99.5");
     assert_eq!(
         server.post_quotes(prices).await.status(),
         StatusCode::ACCEPTED
@@ -217,31 +226,39 @@ async fn a_posted_observation_moves_the_bond_on_a_new_curve_version() {
 /// observable and binding to [`SOURCE`]; the bond's curve fitted to them as group `USD`,
 /// with the zero-basis SOFR projection fitted with it; and the set reading the group.
 fn calibrated_resources() -> Vec<Value> {
+    let usny = change(
+        None,
+        "calendar",
+        json!({
+            "calendar_id": "USNY", "code": "sifma", "rule_version": "convex-calendar-v1",
+            "coverage_from": "1900-01-01", "coverage_until": "2100-12-31",
+        }),
+    );
+    let mut changes = vec![usny];
+    changes.extend(sofr_resources());
+    changes
+}
+
+/// SOFR, its OIS convention and the OIS of [`OIS`], each reading the calendar USNY by id,
+/// and the group of [`calibrated_group`] in the set.
+fn sofr_resources() -> Vec<Value> {
     let pin = |id: &str| json!({"id": id, "version": 1});
     let leg = |rate: Value| {
         json!({
             "rate": rate, "frequency": "Annual", "day_count": "Act360",
-            "business_day_convention": "ModifiedFollowing", "calendar": pin("USNY"),
-            "calendar_code": "sifma", "payment_lag_business_days": 0,
+            "business_day_convention": "ModifiedFollowing", "calendar": "USNY",
+            "payment_lag_business_days": 0,
             "end_of_month": false, "stub": "short_first",
         })
     };
     let mut changes = vec![
         change(
             None,
-            "calendar",
-            json!({
-                "calendar_id": "USNY", "code": "sifma", "rule_version": "convex-calendar-v1",
-                "coverage_from": "1900-01-01", "coverage_until": "2100-12-31",
-            }),
-        ),
-        change(
-            None,
             "rate_index",
             json!({
                 "rate_index_id": "USD.SOFR", "index_id": "USD.SOFR", "currency": "USD",
-                "kind": "overnight", "fixing_source": "official-fixings", "calendar": pin("USNY"),
-                "calendar_code": "sifma", "publication_lag_business_days": 1,
+                "kind": "overnight", "fixing_source": "official-fixings", "calendar": "USNY",
+                "publication_lag_business_days": 1,
                 "publication_utc_seconds": 0,
             }),
         ),
@@ -371,7 +388,7 @@ async fn a_calibrated_group_is_fitted_off_the_loop_and_a_bond_prices_on_its_capt
     server
         .commit("calibrated-curves", calibrated_resources())
         .await;
-    let prices = live_server::images(&[fixture::quote_requirement().key], 1, "99.25");
+    let prices = live_server::images(&[support::fixture::quote_requirement().key], 1, "99.25");
     assert_eq!(
         server.post_quotes(prices).await.status(),
         StatusCode::ACCEPTED
@@ -431,4 +448,194 @@ async fn a_calibrated_group_is_fitted_off_the_loop_and_a_bond_prices_on_its_capt
         })
         .await;
     server.stop().await;
+}
+
+/// A client sending `subject`'s token, which is its name.
+fn client_of(subject: &str) -> reqwest::Client {
+    let mut headers = reqwest::header::HeaderMap::new();
+    let token = format!("Bearer {subject}").parse().unwrap();
+    headers.insert(reqwest::header::AUTHORIZATION, token);
+    reqwest::Client::builder()
+        .no_proxy()
+        .default_headers(headers)
+        .build()
+        .unwrap()
+}
+
+/// USNY as a stored table of `holidays`, covering 1950 to 2100, in force from 2025.
+fn usny_table(holidays: &[chrono::NaiveDate]) -> Value {
+    json!({
+        "calendar_id": "USNY", "weekend_days": ["saturday", "sunday"], "holidays": holidays,
+        "coverage_from": "1950-01-01", "coverage_until": "2100-12-31",
+        "effective": {"from": "2025-01-01T00:00:00Z", "until": null},
+        "provenance": {"source": "fixture", "evidence_reference": "live-server"},
+    })
+}
+
+/// `count` weekdays from `from` on.
+fn weekdays(from: chrono::NaiveDate, count: usize) -> Vec<chrono::NaiveDate> {
+    use chrono::Datelike;
+    from.iter_days()
+        .filter(|day| day.weekday().num_days_from_monday() < 5)
+        .take(count)
+        .collect()
+}
+
+#[tokio::test]
+async fn an_approved_holiday_table_reaches_a_live_curve_and_so_does_its_revision() {
+    let issuer = fixture::IssuerFixture::start().await;
+    let mut document = fixture::policy();
+    let roles = vec![Role::Reader, Role::ReferenceWriter];
+    let subjects = vec![
+        ("writer-a", IdentityKind::Human, roles.clone()),
+        ("writer-b", IdentityKind::Human, roles),
+    ];
+    let data = [DataScope::Reference, DataScope::Market, DataScope::Results];
+    let every = [
+        ResourceKind::Instrument,
+        ResourceKind::Curve,
+        ResourceKind::Source,
+        ResourceKind::Observable,
+    ]
+    .map(|kind| (kind, vec!["*".to_owned()]));
+    document.grants = approval_routes::grants(&issuer, subjects, &data, &BTreeMap::from(every));
+    let policy_file = issuer.directory.path().join("policy.json");
+    std::fs::write(&policy_file, serde_json::to_vec(&document).unwrap()).unwrap();
+    let (_dir, mut config) = calibrated_curve_live_setup().await;
+    config.access = AccessSettings {
+        mode: AccessMode::Required,
+        policy_file: Some(policy_file.to_str().unwrap().into()),
+        introspection: Some(issuer.settings.clone()),
+        cors_origins: vec![],
+        tls_boundary: TlsBoundary::LocalOnly,
+    };
+    let mut server = Running::start(config).await;
+    // A calendar change is proposed by one writer and approved by another.
+    let decide = |subject: &str, (method, path): (Method, &str), key: &str, version, body| {
+        let mut request = client_of(subject)
+            .request(method, format!("{}{path}", server.base))
+            .header("idempotency-key", key)
+            .json(body);
+        if let Some(version) = version {
+            request = request.header("if-match", format!("\"{version}\""));
+        }
+        async move {
+            let response = request.send().await.unwrap();
+            let status = response.status();
+            (status, response.json::<Value>().await.unwrap())
+        }
+    };
+    let put = (Method::PUT, "/api/v1/reference/calendars");
+    let approve = || (Method::POST, "/api/v1/reference/calendars/approve");
+    let usny = json!({"calendar_id": "USNY"});
+
+    // The table at its bound: no holiday near today, so the curve's dates are weekdays.
+    let first = weekdays(chrono::NaiveDate::from_ymd_opt(1950, 1, 2).unwrap(), 4096);
+    let table = usny_table(&first);
+    let (status, body) = decide("writer-a", put.clone(), "table", None, &table).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    let (status, body) = decide("writer-b", approve(), "table-approved", Some(1), &usny).await;
+    assert_eq!(
+        (status, &body["version"]),
+        (StatusCode::CREATED, &json!(1)),
+        "{body}"
+    );
+
+    server.client = client_of("writer-a");
+    server.commit("sofr-curves", sofr_resources()).await;
+    let prices = live_server::images(&[support::fixture::quote_requirement().key], 1, "99.25");
+    assert_eq!(
+        server.post_quotes(prices).await.status(),
+        StatusCode::ACCEPTED
+    );
+    server.observe(SOURCE, 1, 0, &ois_at("0.034")).await;
+    let (first_spread, first_version) = priced_after(&server, None).await;
+
+    // Its revision closes the next five weekdays, so the OIS start later, and drops as many
+    // of its earliest holidays: the curve is fitted again on it, with nothing else changed.
+    let today = chrono::Utc::now().date_naive();
+    let closed = weekdays(today.succ_opt().unwrap(), 5);
+    let revised: Vec<_> = first[5..].iter().chain(&closed).copied().collect();
+    let revision = usny_table(&revised);
+    let (status, body) = decide("writer-a", put, "revision", Some(1), &revision).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    let (status, body) = decide("writer-b", approve(), "revision-approved", Some(3), &usny).await;
+    assert_eq!(
+        (status, &body["version"]),
+        (StatusCode::OK, &json!(2)),
+        "{body}"
+    );
+    let (second_spread, second_version) = priced_after(&server, Some(first_version)).await;
+    assert!(second_version > first_version);
+    assert_ne!(second_spread, first_spread);
+    server.stop().await;
+}
+
+/// A group's curves read a calendar named by id at their lookup: the version in force at its
+/// instant and known by its cutoff, so a set frozen before a revision keeps the version it
+/// read.
+#[tokio::test]
+async fn a_group_reads_its_calendar_at_the_lookup() {
+    use convex_core::contracts::{ReferenceDataId, RequestId, Version};
+    use convex_engine::market_data_sets::GroupInForce;
+    use convex_engine::ports::reference_master::{MasterKey, ReferenceLookup};
+    use convex_engine::ports::reference_repository::ReferenceCommand;
+    let setup = support::setup().await;
+    let repository = setup.storage.bonds.as_ref();
+    let commit = |key: &str, changes: Vec<Value>, at: &str| {
+        let command = ReferenceCommand {
+            idempotency_key: RequestId::new(key).unwrap(),
+            changes: vec![],
+            master_changes: changes
+                .into_iter()
+                .map(|change| serde_json::from_value(change).unwrap())
+                .collect(),
+        };
+        let at = support::fixture::time(at);
+        async move {
+            repository.commit(&command, at).await.unwrap();
+        }
+    };
+    // The group, without the set that reads it.
+    let group = calibrated_resources()
+        .into_iter()
+        .filter(|change| change["definition"]["kind"] != "market_data_set")
+        .collect();
+    commit("usd-group", group, "2025-06-01T00:00:00Z").await;
+    let mut revision = calibrated_resources().remove(0);
+    let usny = &mut revision["definition"]["definition"];
+    usny["coverage_from"] = json!("1850-01-01");
+    usny["effective"]["from"] = json!("2026-01-01T00:00:00Z");
+    revision["expected_version"] = json!(1);
+    commit("usny-revised", vec![revision], "2025-09-01T00:00:00Z").await;
+
+    let read = |as_of: &str, known_at: &str| {
+        let lookup = ReferenceLookup {
+            as_of: support::fixture::time(as_of),
+            known_at: support::fixture::time(known_at),
+        };
+        async move {
+            let id = ReferenceDataId::new("USD").unwrap();
+            let group = GroupInForce::read(repository, &id, lookup)
+                .await
+                .unwrap()
+                .unwrap();
+            let references = group.references(repository, lookup).await.unwrap();
+            let usny = MasterKey::Calendar(ReferenceDataId::new("USNY").unwrap());
+            let read: Vec<Version> = references
+                .keys()
+                .filter(|(key, _)| *key == usny)
+                .map(|(_, version)| *version)
+                .collect();
+            read
+        }
+    };
+    let version = |v| vec![Version::new(v).unwrap()];
+    // Before the revision starts, and once it has.
+    let winter = "2025-12-01T00:00:00Z";
+    assert_eq!(read(winter, winter).await, version(1));
+    let summer = "2026-06-01T00:00:00Z";
+    assert_eq!(read(summer, summer).await, version(2));
+    // A cutoff before the revision was recorded, as a set frozen then reads.
+    assert_eq!(read(summer, "2025-08-01T00:00:00Z").await, version(1));
 }

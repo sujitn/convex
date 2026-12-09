@@ -60,10 +60,11 @@ capture.
 | Direct recipes | 2 | `convex.snapshot.v2\0` |
 | Product-calibration capture | 3 | `convex.snapshot.v3\0` |
 | Any of these | 4 | `convex.snapshot.v4\0`, by section ([identity](../crates/convex-engine/SNAPSHOTS.md#identity-quality-and-bounds)) |
-| Any of these, as assembly writes every new snapshot | 5 | `convex.snapshot.v5\0`, by section, the capture among them |
+| Any of these | 5 | `convex.snapshot.v5\0`, by section, the capture among them |
+| Any of these, as assembly writes every new snapshot | 6 | `convex.snapshot.v6\0`, as schema 5, each calendar written once |
 
 Leaving out `calibration` keeps both older canonical identities. Schema 3
-requires a capture, schemas 1 and 2 reject one, and schemas 4 and 5 hold one or none.
+requires a capture, schemas 1 and 2 reject one, and schemas 4 to 6 hold one or none.
 
 Migration creates a new content-addressed snapshot with the full graph.
 Historical snapshots are never overwritten, relabelled or completed from

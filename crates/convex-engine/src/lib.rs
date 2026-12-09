@@ -53,6 +53,7 @@ mod products;
 pub mod book_close;
 pub mod builder;
 pub mod calc_graph;
+mod calendars;
 pub mod calibration_replay;
 pub mod core_workflow;
 pub mod curve_builder;

@@ -8,13 +8,17 @@ use std::str::FromStr;
 
 use convex_core::calendars::BusinessDayConvention;
 use convex_core::contracts::{
-    BusinessDate, CurveId, EntityId, ExactDecimal, IndexId, InstrumentId, ModelId, ReferenceDataId,
+    BusinessDate, CurveId, EntityId, ExactDecimal, IndexId, InstrumentId, ReferenceDataId,
     SchemaVersion, SourceId, UtcTimestamp, Version,
 };
 use convex_core::daycounts::DayCountConvention;
 use serde::{Deserialize, Serialize};
 
 use crate::approval::{ApprovalPolicyDefinition, ApprovalPolicyKey, ProposalDefinition};
+use crate::calendar::CalendarField;
+pub use crate::calendar::{
+    CalendarDefinition, CalendarReference, CalendarRules, Weekday, MAX_CALENDAR_HOLIDAYS,
+};
 use crate::curve_definition::{CurveDefinition, CurveGroupDefinition};
 use crate::market_data_keys::{MarketDataKey, ObservableDefinition, ObservationKey, SourceBinding};
 use crate::market_data_rules::{MarketDataRule, RuleSelector};
@@ -335,7 +339,7 @@ pub struct FloatingMechanics {
 /// Versioned rate index: provider-neutral identity, the fixing source to read, the
 /// administrator's publication rule and the conventions its bonds usually follow.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(try_from = "RateIndexWire", into = "RateIndexWire")]
 pub struct RateIndexDefinition {
     /// Internal resource identity.
     pub rate_index_id: ReferenceDataId,
@@ -347,21 +351,78 @@ pub struct RateIndexDefinition {
     pub kind: RateIndexKind,
     /// Fixing source whose published revisions are read.
     pub fixing_source: SourceId,
-    /// Exact calendar resource of the index's business days.
-    pub calendar: ReferencePin,
-    /// Explicit calendar dispatch, verified against the pinned resource.
-    pub calendar_code: BondCalendar,
+    /// The calendar of the index's business days.
+    pub calendar: CalendarReference,
     /// Index business days from an observation date to its publication, at most 10.
     pub publication_lag_business_days: u32,
     /// UTC time of day of each publication, in seconds after midnight.
     pub publication_utc_seconds: u32,
     /// Conventions this index's bonds follow unless their own terms say otherwise.
-    #[serde(default)]
     pub conventions: FloatingConventions,
     /// Economic validity.
     pub effective: EffectiveInterval,
     /// Source evidence.
     pub provenance: ReferenceProvenance,
+}
+
+/// A rate index as written: its calendar by id, or an exact version beside its code.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RateIndexWire {
+    rate_index_id: ReferenceDataId,
+    index_id: IndexId,
+    currency: convex_core::Currency,
+    kind: RateIndexKind,
+    fixing_source: SourceId,
+    calendar: CalendarField,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    calendar_code: Option<BondCalendar>,
+    publication_lag_business_days: u32,
+    publication_utc_seconds: u32,
+    #[serde(default)]
+    conventions: FloatingConventions,
+    effective: EffectiveInterval,
+    provenance: ReferenceProvenance,
+}
+
+impl TryFrom<RateIndexWire> for RateIndexDefinition {
+    type Error = &'static str;
+
+    fn try_from(wire: RateIndexWire) -> Result<Self, Self::Error> {
+        Ok(Self {
+            rate_index_id: wire.rate_index_id,
+            index_id: wire.index_id,
+            currency: wire.currency,
+            kind: wire.kind,
+            fixing_source: wire.fixing_source,
+            calendar: CalendarReference::from_fields(wire.calendar, wire.calendar_code)?,
+            publication_lag_business_days: wire.publication_lag_business_days,
+            publication_utc_seconds: wire.publication_utc_seconds,
+            conventions: wire.conventions,
+            effective: wire.effective,
+            provenance: wire.provenance,
+        })
+    }
+}
+
+impl From<RateIndexDefinition> for RateIndexWire {
+    fn from(index: RateIndexDefinition) -> Self {
+        let (calendar, calendar_code) = index.calendar.into_fields();
+        Self {
+            rate_index_id: index.rate_index_id,
+            index_id: index.index_id,
+            currency: index.currency,
+            kind: index.kind,
+            fixing_source: index.fixing_source,
+            calendar,
+            calendar_code,
+            publication_lag_business_days: index.publication_lag_business_days,
+            publication_utc_seconds: index.publication_utc_seconds,
+            conventions: index.conventions,
+            effective: index.effective,
+            provenance: index.provenance,
+        }
+    }
 }
 
 /// Versioned legal/issuer/reference entity attributes.
@@ -376,27 +437,6 @@ pub struct EntityDefinition {
     pub parent: Option<EntityPin>,
     /// Explicit jurisdiction/country label, not a currency fallback.
     pub country: String,
-    /// Economic validity.
-    pub effective: EffectiveInterval,
-    /// Source evidence.
-    pub provenance: ReferenceProvenance,
-}
-
-/// Versioned calendar dispatch and applicable date coverage.
-/// Rule version is retained in replay provenance; build compatibility is a release concern.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct CalendarDefinition {
-    /// Internal calendar identity.
-    pub calendar_id: ReferenceDataId,
-    /// Actual supported pure-library implementation.
-    pub code: BondCalendar,
-    /// Explicit implementation/rule version.
-    pub rule_version: ModelId,
-    /// First supported date, inclusive.
-    pub coverage_from: BusinessDate,
-    /// Last supported date, inclusive.
-    pub coverage_until: BusinessDate,
     /// Economic validity.
     pub effective: EffectiveInterval,
     /// Source evidence.
@@ -513,7 +553,7 @@ pub enum LegRate {
 
 /// One leg's schedule, accrual and payment rules.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(try_from = "LegWire", into = "LegWire")]
 pub struct LegConvention {
     /// What the leg pays.
     pub rate: LegRate,
@@ -523,16 +563,64 @@ pub struct LegConvention {
     pub day_count: DayCountConvention,
     /// Accrual and payment date adjustment.
     pub business_day_convention: BusinessDayConvention,
-    /// Exact calendar resource version.
-    pub calendar: ReferencePin,
-    /// Explicit calendar dispatch, verified against the pinned resource.
-    pub calendar_code: BondCalendar,
+    /// The calendar its dates are adjusted on.
+    pub calendar: CalendarReference,
     /// Business days from accrual end to payment, at most 10.
     pub payment_lag_business_days: u32,
     /// End-of-month roll policy.
     pub end_of_month: bool,
     /// Irregular-period policy.
     pub stub: BondStub,
+}
+
+/// A leg as written: its calendar by id, or an exact version beside its code.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LegWire {
+    rate: LegRate,
+    frequency: convex_core::types::Frequency,
+    day_count: DayCountConvention,
+    business_day_convention: BusinessDayConvention,
+    calendar: CalendarField,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    calendar_code: Option<BondCalendar>,
+    payment_lag_business_days: u32,
+    end_of_month: bool,
+    stub: BondStub,
+}
+
+impl TryFrom<LegWire> for LegConvention {
+    type Error = &'static str;
+
+    fn try_from(wire: LegWire) -> Result<Self, Self::Error> {
+        Ok(Self {
+            rate: wire.rate,
+            frequency: wire.frequency,
+            day_count: wire.day_count,
+            business_day_convention: wire.business_day_convention,
+            calendar: CalendarReference::from_fields(wire.calendar, wire.calendar_code)?,
+            payment_lag_business_days: wire.payment_lag_business_days,
+            end_of_month: wire.end_of_month,
+            stub: wire.stub,
+        })
+    }
+}
+
+impl From<LegConvention> for LegWire {
+    fn from(leg: LegConvention) -> Self {
+        let (calendar, calendar_code) = leg.calendar.into_fields();
+        Self {
+            rate: leg.rate,
+            frequency: leg.frequency,
+            day_count: leg.day_count,
+            business_day_convention: leg.business_day_convention,
+            calendar,
+            calendar_code,
+            payment_lag_business_days: leg.payment_lag_business_days,
+            end_of_month: leg.end_of_month,
+            stub: leg.stub,
+        }
+    }
 }
 
 /// External identity namespace. Provider identifiers retain an explicit namespace.
@@ -1241,9 +1329,7 @@ impl MasterDefinition {
                 &v.provenance
             }
             Self::Calendar(v) => {
-                if v.coverage_from >= v.coverage_until {
-                    return Err(ReferenceError::InvalidInput("invalid calendar coverage"));
-                }
+                v.validate()?;
                 &v.provenance
             }
             Self::Convention(v) => {
@@ -1948,30 +2034,28 @@ pub fn validate_floating_resources(
             "pinned floating resources conflict with terms",
         ));
     };
+    // An index naming its calendar by id reads the version in force; one naming an exact
+    // version reads that version, which must be the calendar it declared.
     if index.rate_index_id != mechanics.index.id
         || floating.index.version != mechanics.index.version
-        || calendar.calendar_id != index.calendar.id
-        || floating.calendar.version != index.calendar.version
-        || calendar.code != index.calendar_code
+        || !index
+            .calendar
+            .is_read_as(floating.calendar.version, calendar)
         || index.currency != bond.currency
     {
         return Err(ReferenceError::InvalidInput(
             "pinned floating resources conflict with terms",
         ));
     }
-    // Lineage records one revision per calendar, so both pins must name the same one.
-    if index.calendar.id == contract.calendar.id
-        && index.calendar.version != contract.calendar.version
+    // Lineage records one revision per calendar, so the bond and its index read one.
+    if calendar.calendar_id == contract.calendar.id
+        && floating.calendar.version != contract.calendar.version
     {
         return Err(ReferenceError::InvalidInput(
-            "the bond and its rate index pin different revisions of one calendar",
+            "the bond and its rate index read different revisions of one calendar",
         ));
     }
-    if calendar.rule_version.as_str() != SUPPORTED_BOND_CALENDAR_RULES {
-        return Err(ReferenceError::Unsupported(
-            "calendar rule version is not implemented by this build",
-        ));
-    }
+    calendar.ensure_rules_implemented()?;
     use convex_core::ids::FloatingRateIndex as I;
     let kind = match terms.index {
         I::Sofr | I::Estr | I::Sonia => Some(RateIndexKind::Overnight),
@@ -2032,13 +2116,47 @@ pub fn validate_service_resources(
         resource_in_scope(record, lookup)?;
     }
     if let MasterDefinition::Calendar(definition) = &calendar.definition {
-        if definition.rule_version.as_str() != SUPPORTED_BOND_CALENDAR_RULES {
-            return Err(ReferenceError::Unsupported(
-                "calendar rule version is not implemented by this build",
-            ));
-        }
+        definition.ensure_rules_implemented()?;
     }
     validate_resource_pins(bond, issuer, calendar, convention)
+}
+
+/// Refuse what only a new write may not do; a record stored before still reads as written.
+/// - A calendar version is open-ended, and a revision covers every date the version it
+///   replaces (`previous`) covers.
+/// - A record names each calendar by id.
+fn admit_new_write(
+    definition: &MasterDefinition,
+    previous: Option<&MasterRecord>,
+) -> Result<(), ReferenceError> {
+    match definition {
+        MasterDefinition::Calendar(calendar) => {
+            if calendar.effective.until.is_some() {
+                return Err(ReferenceError::InvalidInput(
+                    "a calendar version is open-ended: a calendar is revised, never ended",
+                ));
+            }
+            if let Some(MasterDefinition::Calendar(held)) = previous.map(|r| &r.definition) {
+                if !calendar.covers(held.coverage_from, held.coverage_until) {
+                    return Err(ReferenceError::InvalidInput(
+                        "a calendar revision covers every date the version it replaces covers",
+                    ));
+                }
+            }
+        }
+        definition => {
+            if !definition
+                .calendar_references()
+                .iter()
+                .all(|reference| reference.is_named_by_id())
+            {
+                return Err(ReferenceError::InvalidInput(
+                    "a calendar is named by id, with no calendar_code",
+                ));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Plan bounded compare-and-set master changes; adapters commit the resulting receipt atomically.
@@ -2061,6 +2179,12 @@ pub fn plan_master_changes(
             ));
         }
         let previous = current(&key)?;
+        admit_new_write(&change.definition, previous.as_ref())?;
+        if let MasterDefinition::Proposal(proposal) = &change.definition {
+            if proposal.is_open() {
+                admit_new_write(&proposal.change, current(&proposal.target())?.as_ref())?;
+            }
+        }
         if let MasterDefinition::IssuerScope(scope) = &change.definition {
             scope.validate(Some(recorded_at))?;
             if let Some(MasterRecord {
@@ -2306,6 +2430,7 @@ pub fn validate_reference_links(
         }
     }
     crate::market_data_keys::validate_market_data_links(commit, &mut resource, &mut bond_current)?;
+    crate::calendar::validate_calendar_links(commit, &mut master_current, &mut resource)?;
     crate::curve_definition::validate_curve_links(commit, &mut master_current)?;
     crate::market_override::validate_override_links(
         commit,
@@ -2356,8 +2481,7 @@ pub(crate) fn ensure_master_exists(
     {
         return Ok(());
     }
-    let first = Version::new(1).map_err(|_| ReferenceError::InvalidInput("invalid version"))?;
-    resource(key, first).map(|_| ())
+    resource(key, Version::FIRST).map(|_| ())
 }
 
 /// Refuse a pin that does not resolve to a rate index, with `reason`.
@@ -2384,6 +2508,11 @@ fn validate_resource_pins(
         .contractual_terms
         .as_ref()
         .ok_or(ReferenceError::InvalidInput("missing contractual terms"))?;
+    if matches!(&calendar.definition, MasterDefinition::Calendar(cal) if cal.is_stored_table()) {
+        return Err(ReferenceError::Unsupported(
+            "a bond's calendar is a compiled calendar",
+        ));
+    }
     match (
         &issuer.definition,
         &calendar.definition,
@@ -2397,7 +2526,7 @@ fn validate_resource_pins(
             && issuer.version == terms.issuer.version
             && cal.calendar_id == terms.calendar.id
             && calendar.version == terms.calendar.version
-            && cal.code == terms.calendar_code
+            && cal.compiled_code() == Some(terms.calendar_code)
             && cal.coverage_from <= terms.dated_date
             && bond
                 .schedule_end()

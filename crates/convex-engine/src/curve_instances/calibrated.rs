@@ -45,12 +45,14 @@ use convex_ports::calibration::{CalibrationCurvePin, SnapshotCalibration};
 use convex_ports::curve_definition::{CurveForm, NodeDateRule, NodeDefinition};
 use convex_ports::market_data_keys::{ObservableDefinition, ObservableKind};
 use convex_ports::reference_master::{
-    BondCalendar, BondStub, LegConvention, LegRate, RateIndexDefinition, RateIndexKind,
-    RatesConvention, ReferencePin,
+    BondStub, CalendarReference, LegConvention, LegRate, RateIndexDefinition, RateIndexKind,
+    RatesConvention,
 };
 use convex_ports::reference_repository::ReferenceError;
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
+
+use crate::calendars::ResolvedCalendar;
 
 use super::construction::{invalid, DefinitionRole};
 use super::{
@@ -244,31 +246,37 @@ struct PublicationRule {
     seconds: u32,
 }
 
-/// Every calendar a capture reads, by pin, with the code that implements it, and the
-/// publication rule of every rate index its floating legs observe.
+/// Every calendar a capture reads, and the publication rule of every rate index its
+/// floating legs observe.
 #[derive(Default)]
 struct Calendars {
-    codes: BTreeMap<(ReferenceDataId, Version), BondCalendar>,
+    read: BTreeSet<ReferenceDataId>,
     indices: BTreeMap<IndexId, PublicationRule>,
     last: Option<Date>,
 }
 
 impl Calendars {
-    fn note(&mut self, pin: &ReferencePin, code: BondCalendar) -> Result<(), CurveInstanceError> {
-        match self.codes.insert((pin.id.clone(), pin.version), code) {
-            Some(held) if held != code => Err(CurveInstanceError::Invalid(
-                "one calendar pin carries one code",
-            )),
-            _ => Ok(()),
-        }
+    /// Record the calendar `reference` names, and return it, ready to take dates on.
+    fn note(
+        &mut self,
+        reference: &CalendarReference,
+        request: InstanceRequest<'_>,
+    ) -> Result<ResolvedCalendar, CurveInstanceError> {
+        let calendar = dates::resolved_calendar(reference, request)?;
+        self.read.insert(calendar.pin().id.clone());
+        Ok(calendar)
     }
 
     /// Record a rate index whose fixings a leg observes: its calendar and its
-    /// publication rule.
-    fn observe(&mut self, index: &RateIndexDefinition) -> Result<(), CurveInstanceError> {
-        self.note(&index.calendar, index.calendar_code)?;
+    /// publication rule. Return the index calendar's pin.
+    fn observe(
+        &mut self,
+        index: &RateIndexDefinition,
+        request: InstanceRequest<'_>,
+    ) -> Result<convex::rates::ReferencePin, CurveInstanceError> {
+        let calendar = self.note(&index.calendar, request)?.pin().clone();
         let rule = PublicationRule {
-            calendar: rates_pin(&index.calendar),
+            calendar: calendar.clone(),
             lag: index.publication_lag_business_days as i32,
             seconds: index.publication_utc_seconds,
         };
@@ -281,7 +289,7 @@ impl Calendars {
                 "one index publishes by one rule in a capture",
             ));
         }
-        Ok(())
+        Ok(calendar)
     }
 
     fn reach(&mut self, date: Date) {
@@ -299,32 +307,25 @@ impl Calendars {
             .unwrap_or(reference_date)
             .add_days(CALENDAR_MARGIN_DAYS);
         let start = reference_date.add_days(-CALENDAR_MARGIN_DAYS);
-        self.codes
+        if start > end {
+            return Err(CurveInstanceError::Invalid(
+                "a capture's last date is no earlier than 800 days before its reference date",
+            ));
+        }
+        self.read
             .iter()
-            .map(|((id, version), code)| {
-                let pin = ReferencePin {
-                    id: id.clone(),
-                    version: *version,
-                };
-                let calendar = dates::pinned_calendar(&pin, *code, request)?;
+            .map(|id| {
+                let calendar = dates::calendar_by_id(id, request)?;
                 if calendar.validate_date(start).is_err() || calendar.validate_date(end).is_err() {
                     return Err(CurveInstanceError::Invalid(
                         "a capture's calendars cover its dates and 400 days either side",
                     ));
                 }
-                crate::optional_valuation::holiday_table(&calendar, rates_pin(&pin), start, end)
-                    .map_err(|_| {
-                        CurveInstanceError::Invalid("a calendar's weekends are Saturday and Sunday")
-                    })
+                calendar
+                    .holiday_table(start, end)
+                    .map_err(CurveInstanceError::Invalid)
             })
             .collect()
-    }
-}
-
-fn rates_pin(pin: &ReferencePin) -> convex::rates::ReferencePin {
-    convex::rates::ReferencePin {
-        id: pin.id.clone(),
-        version: pin.version,
     }
 }
 
@@ -749,9 +750,9 @@ fn rate_recipe(
         let (helper_terms, pillar) = match &observable.kind {
             ObservableKind::Deposit { .. } | ObservableKind::Fra { .. } => {
                 let instrument = dates::money_market_terms(observable, curve.member, request)?;
-                calendars.note(&instrument.leg.calendar, instrument.leg.calendar_code)?;
+                let calendar = calendars.note(&instrument.leg.calendar, request)?.pin().clone();
                 if let Some(index) = instrument.index {
-                    calendars.observe(index)?;
+                    calendars.observe(index, request)?;
                 }
                 let end = instrument.terms.period().1;
                 calendars.reach(end);
@@ -759,7 +760,7 @@ fn rate_recipe(
                     RateCalibrationTerms::MoneyMarket(DatedRateHelper {
                         terms: instrument.terms,
                         curve: own.clone(),
-                        calendar: rates_pin(&instrument.leg.calendar),
+                        calendar,
                     }),
                     pillar_of(node.node, end),
                 )
@@ -958,7 +959,7 @@ fn last_payment(
     request: InstanceRequest<'_>,
 ) -> Result<Date, CurveInstanceError> {
     let paid = |leg: &LegConvention| {
-        let calendar = dates::pinned_calendar(&leg.calendar, leg.calendar_code, request)?;
+        let calendar = dates::resolved_calendar(&leg.calendar, request)?;
         date_rules(leg)
             .payment_date(instrument.end, &calendar)
             .map_err(|error| CurveInstanceError::Swap(error.into()))
@@ -992,9 +993,8 @@ fn leg_terms(
     calendars: &mut Calendars,
     request: InstanceRequest<'_>,
 ) -> Result<LegTerms, CurveInstanceError> {
-    calendars.note(&leg.calendar, leg.calendar_code)?;
-    let pin = rates_pin(&leg.calendar);
-    let calendar = dates::pinned_calendar(&leg.calendar, leg.calendar_code, request)?;
+    let calendar = calendars.note(&leg.calendar, request)?;
+    let pin = calendar.pin().clone();
     let adjusted = |date| {
         calendar
             .adjust(date, leg.business_day_convention)
@@ -1043,14 +1043,13 @@ fn floating_terms(
         ));
     };
     let index = dates::rate_index(rate_index, request)?;
-    calendars.observe(index)?;
+    let index_calendar = calendars.observe(index, request)?;
     let terms = leg_terms(leg, instrument, swaps, calendars, request)?;
     let profiles = FloatingProfiles {
         spreads: profile(&terms, spread),
         gearings: profile(&terms, Decimal::ONE),
     };
     let projection_curve = project(index)?;
-    let index_calendar = rates_pin(&index.calendar);
     Ok(match index.kind {
         RateIndexKind::Overnight => FloatingLegTerms::Overnight(OvernightLegTerms {
             leg: terms,
@@ -1139,29 +1138,29 @@ fn cash_recipe(
         let convention = dates::convention(node.observable, request)?;
         let leg = dates::first_leg(convention)?;
         let instrument = dates::instrument_dates(node.observable, convention, request)?;
-        calendars.note(&leg.calendar, leg.calendar_code)?;
+        let calendar = calendars.note(&leg.calendar, request)?.pin().clone();
         calendars.reach(instrument.end);
         let pillar = pillar_of(node.node, instrument.end);
         node.pillar = Some(CurvePoint::Date(pillar));
-        loans.push((leg, instrument, pillar));
+        loans.push((leg, calendar, instrument, pillar));
     }
     let kept = kept_after_clashes(&nodes);
     let mut helpers = Vec::new();
     let mut helper_calendars = Vec::new();
     let mut pillars = Vec::new();
-    for (node, (leg, instrument, pillar)) in
+    for (node, (leg, calendar, instrument, pillar)) in
         retain_kept(nodes.into_iter().zip(loans).collect(), &kept)
     {
         pillars.push(pillar);
         helper_calendars.push(CashHelperCalendars::Repo {
-            pin: rates_pin(&leg.calendar),
+            pin: calendar.clone(),
         });
         helpers.push(CashCalibrationHelper::Repo {
             input: RepoLoanHelper {
                 id: node.node.label.as_str().to_owned(),
                 quote_version: node.revision,
                 collateral_id: collateral_id.clone(),
-                calendar: rates_pin(&leg.calendar),
+                calendar,
                 start_date: instrument.start,
                 end_date: instrument.end,
                 day_count: leg.day_count,

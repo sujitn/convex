@@ -112,21 +112,21 @@ a rates instrument's, under `rates`:
 {"convention_id": "USD-SOFR-OIS",
  "settings": {"rates": {"spot_lag_business_days": 2, "legs": [
    {"rate": {"kind": "fixed"}, "frequency": "Annual", "day_count": "Act360",
-    "business_day_convention": "ModifiedFollowing", "calendar": {"id": "USNY", "version": 1},
-    "calendar_code": "sifma", "payment_lag_business_days": 2, "end_of_month": false,
-    "stub": "short_first"},
+    "business_day_convention": "ModifiedFollowing", "calendar": "USNY",
+    "payment_lag_business_days": 2, "end_of_month": false, "stub": "short_first"},
    {"rate": {"kind": "floating", "rate_index": {"id": "USD.SOFR", "version": 1}},
     "frequency": "Annual", "day_count": "Act360", "business_day_convention": "ModifiedFollowing",
-    "calendar": {"id": "USNY", "version": 1}, "calendar_code": "sifma",
-    "payment_lag_business_days": 2, "end_of_month": false, "stub": "short_first"}]}},
+    "calendar": "USNY", "payment_lag_business_days": 2, "end_of_month": false,
+    "stub": "short_first"}]}},
  "effective": {"from": "2026-01-01T00:00:00Z", "until": null},
  "provenance": {"source": "desk", "evidence_reference": "conventions"}}
 ```
 
 A rates convention has one or two legs, a spot lag of at most 5 business days and a
-payment lag of at most 10. Each leg pins its calendar, whose code must match, and a
-floating leg pins its rate index, whose own conventions (lookback, shift, lockout, fixing
-offset) apply. Dates come from these rules and the observable's schedule; none is
+payment lag of at most 10. Each leg names its calendar by id, and reads the version in
+force at the cutoff; the calendar must be in force when the convention starts. A floating
+leg pins its rate index, whose own conventions (lookback, shift, lockout, fixing offset)
+apply. Dates come from these rules and the observable's schedule; none is
 inferred from a currency or an index name.
 
 ## Source bindings

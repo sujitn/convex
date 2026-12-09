@@ -178,7 +178,7 @@ pub fn content() -> SnapshotContent {
 pub fn snapshot() -> MarketSnapshot {
     MarketSnapshot::new(content()).unwrap()
 }
-/// The fixture under schema 4, the sectioned identity assembly writes.
+/// The fixture under the sectioned identity assembly writes.
 pub fn sectioned_snapshot() -> MarketSnapshot {
     let mut content = content();
     content.schema_version = SNAPSHOT_SCHEMA;
@@ -206,7 +206,7 @@ pub fn assert_plain_identity(snapshot: &MarketSnapshot) {
 pub fn assert_sectioned_identity(snapshot: &MarketSnapshot) {
     let content = snapshot.content();
     let schema = content.schema_version;
-    assert!(schema == 4 || schema == 5, "schema {schema}");
+    assert!((4..=6).contains(&schema), "schema {schema}");
     let digest = |domain: &[u8], bytes: &[u8]| -> Vec<u8> {
         let hex = content_digest(domain, bytes);
         (0..hex.len())
@@ -214,8 +214,15 @@ pub fn assert_sectioned_identity(snapshot: &MarketSnapshot) {
             .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap())
             .collect()
     };
+    // Schema 6 writes each calendar once; its section is an object, not an array.
     let references = serde_json::to_vec(&content.references).unwrap();
-    let mut hashed = digest(b"convex.snapshot.v4.references\0", &references);
+    assert_eq!(references[0] == b'{', schema == 6);
+    let references_domain: &[u8] = if schema == 6 {
+        b"convex.snapshot.v6.references\0"
+    } else {
+        b"convex.snapshot.v4.references\0"
+    };
+    let mut hashed = digest(references_domain, &references);
     hashed.extend((content.quotes.len() as u64).to_be_bytes());
     for quote in &content.quotes {
         let quote = serde_json::to_vec(quote).unwrap();
@@ -224,7 +231,7 @@ pub fn assert_sectioned_identity(snapshot: &MarketSnapshot) {
     let mut frame = String::from_utf8(serde_json::to_vec(content).unwrap()).unwrap();
     let quotes = serde_json::to_vec(&content.quotes).unwrap();
     let mut sections = vec![("references", references), ("quotes", quotes)];
-    if schema == 5 {
+    if schema >= 5 {
         match &content.calibration {
             Some(calibration) => {
                 let capture = serde_json::to_vec(calibration).unwrap();
@@ -241,10 +248,10 @@ pub fn assert_sectioned_identity(snapshot: &MarketSnapshot) {
         frame = frame.replacen(&member, "", 1);
     }
     hashed.extend(frame.as_bytes());
-    let domain: &[u8] = if schema == 5 {
-        b"convex.snapshot.v5\0"
-    } else {
-        b"convex.snapshot.v4\0"
+    let domain: &[u8] = match schema {
+        4 => b"convex.snapshot.v4\0",
+        5 => b"convex.snapshot.v5\0",
+        _ => b"convex.snapshot.v6\0",
     };
     assert_eq!(
         snapshot.id().as_str(),

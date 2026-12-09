@@ -568,7 +568,7 @@ def references(universe: Universe, recorded: str, curve_masters: list, cutoff_ut
                                    'effective': EFFECTIVE, 'provenance': PROVENANCE})
     rate_index = master('rate_index', {
         'rate_index_id': 'usd-sofr', 'index_id': INDEX_ID, 'currency': 'USD', 'kind': 'overnight',
-        'fixing_source': FIXING_SOURCE, 'calendar': CALENDAR, 'calendar_code': 'sifma',
+        'fixing_source': FIXING_SOURCE, 'calendar': CALENDAR['id'],
         'publication_lag_business_days': FIXING_LAG_DAYS, 'publication_utc_seconds': FIXING_HOUR_UTC * 3600,
         'conventions': {'lookback_business_days': 2, 'observation_shift': False, 'lockout_business_days': 0},
         'effective': EFFECTIVE, 'provenance': PROVENANCE})

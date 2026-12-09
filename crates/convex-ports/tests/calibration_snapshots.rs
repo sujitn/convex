@@ -37,11 +37,11 @@ fn calibration_identity_is_the_hash_of_the_plain_content_bytes() {
     fixture::assert_plain_identity(&MarketSnapshot::new(content(record())).unwrap());
 }
 
-/// Schemas 4 and 5 hold a calibration under the sectioned identity, schema 5 hashing it
+/// Schemas 4–6 hold a calibration under the sectioned identity, schemas 5 and 6 hashing it
 /// by its digest, and the wire form of each verifies.
 #[test]
-fn schemas_four_and_five_hold_a_calibration() {
-    for schema in [4, SNAPSHOT_SCHEMA] {
+fn the_sectioned_schemas_hold_a_calibration() {
+    for schema in [4, 5, SNAPSHOT_SCHEMA] {
         let mut c = content(record());
         c.schema_version = schema;
         let snapshot = MarketSnapshot::new(c).unwrap();

@@ -489,11 +489,9 @@ fn deposit_convention() -> MasterDefinition {
                 frequency: convex_core::types::Frequency::Zero,
                 day_count: convex_core::daycounts::DayCountConvention::Act360,
                 business_day_convention: convex_core::calendars::BusinessDayConvention::Following,
-                calendar: ReferencePin {
-                    id: ReferenceDataId::new("actual-calendar").unwrap(),
-                    version: Version::new(17).unwrap(),
-                },
-                calendar_code: BondCalendar::WeekendsOnly,
+                calendar: CalendarReference::InForce(
+                    ReferenceDataId::new("actual-calendar").unwrap(),
+                ),
                 payment_lag_business_days: 0,
                 end_of_month: false,
                 stub: BondStub::None,
@@ -606,13 +604,21 @@ fn a_calibrated_curve_builds_the_inputs_its_capture_replays() {
         capture.inputs,
         calibration_support::native::runtime_inputs()
     );
+    // Its lineage names the calendar its dates were taken on, at the version read.
     assert_eq!(
         capture.input_versions,
-        [InputVersion {
-            kind: SourceId::new("curve_definition").unwrap(),
-            id: SourceId::new("USD-FIXTURE").unwrap(),
-            version: Version::new(3).unwrap(),
-        }]
+        [
+            InputVersion {
+                kind: SourceId::new("calendar").unwrap(),
+                id: SourceId::new("actual-calendar").unwrap(),
+                version: Version::new(17).unwrap(),
+            },
+            InputVersion {
+                kind: SourceId::new("curve_definition").unwrap(),
+                id: SourceId::new("USD-FIXTURE").unwrap(),
+                version: Version::new(3).unwrap(),
+            }
+        ]
     );
     let at = capture.source_time;
     convex_engine::calibration_replay::replay_calibration(&capture, at, at).unwrap();
@@ -661,8 +667,10 @@ fn effective() -> EffectiveInterval {
 fn calendar(id: &str, code: BondCalendar) -> MasterDefinition {
     MasterDefinition::Calendar(Box::new(CalendarDefinition {
         calendar_id: ReferenceDataId::new(id).unwrap(),
-        code,
-        rule_version: ModelId::new(SUPPORTED_BOND_CALENDAR_RULES).unwrap(),
+        rules: CalendarRules::Compiled {
+            code,
+            rule_version: ModelId::new(SUPPORTED_BOND_CALENDAR_RULES).unwrap(),
+        },
         coverage_from: BusinessDate::parse("1900-01-01").unwrap(),
         coverage_until: BusinessDate::parse("2100-12-31").unwrap(),
         effective: effective(),
@@ -680,8 +688,7 @@ fn leg(
         frequency,
         day_count,
         business_day_convention: convex_core::calendars::BusinessDayConvention::ModifiedFollowing,
-        calendar: pin("USNY"),
-        calendar_code: BondCalendar::Sifma,
+        calendar: CalendarReference::InForce(ReferenceDataId::new("USNY").unwrap()),
         payment_lag_business_days: 0,
         end_of_month: false,
         stub: BondStub::ShortFirst,
@@ -739,8 +746,7 @@ impl Rates {
                     currency: convex_core::Currency::USD,
                     kind,
                     fixing_source: SourceId::new("official-fixings").unwrap(),
-                    calendar: pin("USNY"),
-                    calendar_code: BondCalendar::Sifma,
+                    calendar: CalendarReference::InForce(ReferenceDataId::new("USNY").unwrap()),
                     publication_lag_business_days: 1,
                     publication_utc_seconds: 0,
                     conventions,
@@ -955,6 +961,17 @@ impl Rates {
             panic!("{id} is a bond convention");
         };
         change(settings);
+    }
+
+    /// Calendar `id`, version 1, to change.
+    fn calendar_mut(&mut self, id: &str) -> &mut CalendarDefinition {
+        let key = MasterKey::Calendar(ReferenceDataId::new(id).unwrap());
+        let Some(MasterDefinition::Calendar(calendar)) =
+            self.references.get_mut(&(key, Version::FIRST))
+        else {
+            panic!("no calendar {id}");
+        };
+        calendar
     }
 }
 
@@ -1840,7 +1857,7 @@ fn a_capture_is_as_late_and_as_poor_as_the_native_curves_it_embeds() {
         .iter()
         .map(|i| i.id.as_str())
         .collect();
-    assert_eq!(inputs, ["D.OIS", "P.3M", "P.SOFR"]);
+    assert_eq!(inputs, ["USNY", "D.OIS", "P.3M", "P.SOFR"]);
 }
 
 /// A swap's pillar is its last payment, after the leg's adjustment and lag, and the fit's
@@ -2092,7 +2109,7 @@ fn a_build_refuses_dates_its_pinned_calendar_does_not_cover() {
     let Some(MasterDefinition::RateIndex(index)) = index else {
         panic!("no rate index");
     };
-    index.calendar = pin("FIXING");
+    index.calendar = CalendarReference::InForce(ReferenceDataId::new("FIXING").unwrap());
     cover(&mut rates, "FIXING", "2027-06-30", "2100-12-31");
     assert_eq!(
         invalid(build_group(&rates, vec![money_market_curve()])),
@@ -2102,11 +2119,7 @@ fn a_build_refuses_dates_its_pinned_calendar_does_not_cover() {
 
 /// Give a supplied calendar other coverage.
 fn cover(rates: &mut Rates, id: &str, from: &str, until: &str) {
-    let key = MasterKey::Calendar(ReferenceDataId::new(id).unwrap());
-    let held = rates.references.get_mut(&(key, Version::new(1).unwrap()));
-    let Some(MasterDefinition::Calendar(held)) = held else {
-        panic!("no calendar {id}");
-    };
+    let held = rates.calendar_mut(id);
     held.coverage_from = BusinessDate::parse(from).unwrap();
     held.coverage_until = BusinessDate::parse(until).unwrap();
 }
@@ -2346,7 +2359,7 @@ fn a_curve_reads_as_many_overrides_as_its_record_names() {
     let mut recipe = support::recipe();
     recipe["interpolation"] = "Linear".into();
     recipe["extrapolation"] = "None".into();
-    let nodes: Vec<Value> = (0..=MAX_INSTANCE_OVERRIDES as u32)
+    let nodes: Vec<Value> = (0..=MAX_CURVE_OVERRIDES_AND_CALENDARS as u32)
         .map(|n| {
             let quote = json!({"unit": "DecimalRate", "value": 0.03});
             json!({"pillar": {"Tenor": f64::from(n) / 8.0}, "quote": quote})
@@ -2401,10 +2414,236 @@ fn a_curve_reads_as_many_overrides_as_its_record_names() {
             stamp: &stamp,
         })
     };
-    let built = build(MAX_INSTANCE_OVERRIDES).unwrap();
+    let built = build(MAX_CURVE_OVERRIDES_AND_CALENDARS).unwrap();
     assert_eq!(built.recipes[0].input_versions.len(), 256);
     assert_eq!(
-        invalid(build(MAX_INSTANCE_OVERRIDES + 1)),
-        "a curve reads at most 253 overrides"
+        invalid(build(MAX_CURVE_OVERRIDES_AND_CALENDARS + 1)),
+        "a curve reads at most 253 overrides and calendars"
     );
+}
+
+/// Replace USNY with a stored table listing compiled SIFMA's closures on working days from
+/// 2000 to 2100, the dates it covers.
+fn store_sifma_as_a_table(rates: &mut Rates) {
+    let held = rates.calendar_mut("USNY");
+    let sifma = convex_bonds::types::CalendarId::sifma()
+        .try_to_calendar()
+        .unwrap();
+    let (from, until) = (
+        Date::parse("2000-01-01").unwrap(),
+        Date::parse("2100-12-31").unwrap(),
+    );
+    let mut holidays = Vec::new();
+    let mut day = from;
+    while day <= until {
+        if day.is_weekday() && !sifma.is_business_day(day) {
+            holidays.push(BusinessDate::try_from(day).unwrap());
+        }
+        day = day.add_days(1);
+    }
+    held.rules = CalendarRules::Holidays {
+        weekend_days: vec![Weekday::Saturday, Weekday::Sunday],
+        holidays,
+    };
+    held.validate().unwrap();
+}
+
+/// A stored table of compiled SIFMA's holidays builds what compiled SIFMA builds: the same
+/// dates, recipes and capture, but for the capture's holiday tables. The stored table is
+/// passed whole, and over the window compiled SIFMA is read on, it lists the same holidays.
+#[test]
+fn a_stored_sifma_table_builds_what_compiled_sifma_builds() {
+    for (curves, spot_lag) in [(usd_group(), 2), (vec![money_market_curve()], 0)] {
+        let rates = || {
+            let mut rates = Rates::new();
+            cover(&mut rates, "USNY", "2000-01-01", "2100-12-31");
+            for id in ["USD-3M-DEPOSIT", "USD-3M-FRA"] {
+                rates.change(id, |convention| {
+                    convention.spot_lag_business_days = spot_lag
+                });
+            }
+            rates
+        };
+        let compiled = rates();
+        let mut stored = rates();
+        store_sifma_as_a_table(&mut stored);
+        let (compiled, mut stored) = (
+            build_group(&compiled, curves.clone()).unwrap(),
+            build_group(&stored, curves).unwrap(),
+        );
+        // A money-market curve is native, and has no capture.
+        if let (Some(table_capture), Some(window_capture)) =
+            (&mut stored.calibration, &compiled.calibration)
+        {
+            let windows = window_capture.inputs["calendars"].as_array().unwrap();
+            let tables = table_capture.make_mut().inputs["calendars"]
+                .as_array_mut()
+                .unwrap();
+            for (table, window) in tables.iter_mut().zip(windows) {
+                let held = table["holidays"].as_array().unwrap();
+                let read = window["holidays"].as_array().unwrap();
+                assert!(held.len() > read.len());
+                assert!(held.windows(read.len()).any(|days| days == read.as_slice()));
+                table["holidays"] = window["holidays"].clone();
+            }
+        }
+        assert_eq!(stored, compiled);
+    }
+}
+
+/// Every calendar of the USD group, the legs' and the indices', named by an exact pin to
+/// USNY version 1 with `code`, as a record stored before calendars were named by id.
+fn pin_usny_exactly(rates: &mut Rates, code: BondCalendar) {
+    let exact = CalendarReference::Exact {
+        pin: pin("USNY"),
+        code,
+    };
+    for definition in rates.references.values_mut() {
+        match definition {
+            MasterDefinition::Convention(convention) => {
+                if let ConventionSettings::Rates(settings) = &mut convention.settings {
+                    for leg in &mut settings.legs {
+                        leg.calendar = exact.clone();
+                    }
+                }
+            }
+            MasterDefinition::RateIndex(index) => index.calendar = exact.clone(),
+            _ => {}
+        }
+    }
+}
+
+/// A calendar named by id is refused when its revision is compiled to rules this build does
+/// not implement, so no build takes a revision's dates on another rule set. A record
+/// stored as an exact pin to that version builds as it did, on its declared calendar.
+#[test]
+fn a_calendar_named_by_id_is_compiled_to_the_rules_this_build_implements() {
+    let other_rules = || {
+        let mut rates = Rates::new();
+        rates.calendar_mut("USNY").rules = CalendarRules::Compiled {
+            code: BondCalendar::Sifma,
+            rule_version: ModelId::new("convex-calendar-v2").unwrap(),
+        };
+        rates
+    };
+    assert_eq!(
+        unsupported(build_group(&other_rules(), usd_group())),
+        "calendar rule version"
+    );
+    let mut pinned = other_rules();
+    pin_usny_exactly(&mut pinned, BondCalendar::Sifma);
+    assert_eq!(
+        build_group(&pinned, usd_group()).unwrap(),
+        build_group(&Rates::new(), usd_group()).unwrap()
+    );
+}
+
+/// An optional node without a value is left out of the lineage too: the calendars its
+/// convention names are not read, so one the build is not supplied does not refuse it.
+#[test]
+fn an_optional_node_without_a_value_reads_no_calendar() {
+    let mut rates = Rates::new();
+    rates.change("USD-3M-FRA", |convention| {
+        for leg in &mut convention.legs {
+            leg.calendar = CalendarReference::InForce(ReferenceDataId::new("UNHELD").unwrap());
+        }
+    });
+    let mut group = usd_group();
+    assert_eq!(
+        invalid(build_group(&rates, group.clone())),
+        "every calendar a build reads is supplied"
+    );
+    let fra = MarketDataKey::new("fra:USD.TERM3M:3M3M").unwrap();
+    let node = group
+        .iter_mut()
+        .flat_map(|curve| &mut curve.nodes)
+        .find(|node| node.market_data_key == fra)
+        .unwrap();
+    node.required = false;
+    rates.values.remove(&fra);
+    let capture = build_group(&rates, group).unwrap().calibration.unwrap();
+    let calendars: Vec<&str> = capture
+        .input_versions
+        .iter()
+        .filter(|input| input.kind.as_str() == "calendar")
+        .map(|input| input.id.as_str())
+        .collect();
+    assert_eq!(calendars, ["USNY"]);
+}
+
+/// A build reads one revision of each calendar, and a calendar a record stored as an exact
+/// pin is that version, the compiled calendar it declared.
+#[test]
+fn a_build_reads_one_revision_of_each_calendar() {
+    let mut two = Rates::new();
+    two.references.insert(
+        (
+            MasterKey::Calendar(ReferenceDataId::new("USNY").unwrap()),
+            Version::new(2).unwrap(),
+        ),
+        calendar("USNY", BondCalendar::Sifma),
+    );
+    assert_eq!(
+        invalid(build_group(&two, usd_group())),
+        "a build reads one revision of each calendar"
+    );
+    let pinned = |code| {
+        let mut rates = Rates::new();
+        pin_usny_exactly(&mut rates, code);
+        rates
+    };
+    assert_eq!(
+        build_group(&pinned(BondCalendar::Sifma), usd_group()).unwrap(),
+        build_group(&Rates::new(), usd_group()).unwrap()
+    );
+    assert_eq!(
+        invalid(build_group(&pinned(BondCalendar::Target2), usd_group())),
+        "a pinned calendar carries its declared code"
+    );
+}
+
+/// Each helper of a calibrated build and the pillar it reprices at.
+fn pillars(built: &CurveInstances) -> Vec<(String, String)> {
+    let capture = serde_json::to_value(&built.calibration).unwrap();
+    capture["expected"]["repricing"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|repriced| {
+            let text = |field: &str| repriced[field].as_str().unwrap().to_owned();
+            (text("helper_id"), text("pillar"))
+        })
+        .collect()
+}
+
+/// One holiday added to the table moves exactly the pillars that fell on it, each to the
+/// next business day.
+#[test]
+fn a_holiday_added_to_a_table_moves_the_pillars_on_it() {
+    let mut rates = Rates::new();
+    cover(&mut rates, "USNY", "2000-01-01", "2100-12-31");
+    store_sifma_as_a_table(&mut rates);
+    let before = pillars(&build_group(&rates, usd_group()).unwrap());
+    let closed = Date::parse(&before[0].1).unwrap();
+    let CalendarRules::Holidays { holidays, .. } = &mut rates.calendar_mut("USNY").rules else {
+        panic!("not a table");
+    };
+    let holiday = BusinessDate::try_from(closed).unwrap();
+    let at = holidays.partition_point(|held| *held < holiday);
+    holidays.insert(at, holiday);
+    let after = pillars(&build_group(&rates, usd_group()).unwrap());
+    let next = closed.add_days(1).to_string();
+    let moved: Vec<_> = before
+        .iter()
+        .map(|(helper, pillar)| {
+            let pillar = if *pillar == closed.to_string() {
+                &next
+            } else {
+                pillar
+            };
+            (helper.clone(), pillar.clone())
+        })
+        .collect();
+    assert!(moved != before);
+    assert_eq!(after, moved);
 }

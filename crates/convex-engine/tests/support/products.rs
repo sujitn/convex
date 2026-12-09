@@ -13,9 +13,9 @@ use convex_ports::{
     quote_event::{FieldUpdate, QuoteEvent, QuoteEventKind, QuoteField},
     reference_data::{BondReferenceData, BondType, CallScheduleEntry, FloatingRateTerms},
     reference_master::{
-        CallStyle, CallTerms, ConventionDefinition, FloatingConventions, FloatingMechanics,
-        MasterChange, MasterDefinition, PerpetualTerms, RateIndexDefinition, RateIndexKind,
-        ReferencePin,
+        CalendarReference, CallStyle, CallTerms, ConventionDefinition, FloatingConventions,
+        FloatingMechanics, MasterChange, MasterDefinition, PerpetualTerms, RateIndexDefinition,
+        RateIndexKind, ReferencePin,
     },
     snapshot::QuoteRequirement,
 };
@@ -242,8 +242,7 @@ pub fn index(bond: &BondReferenceData) -> MasterChange {
             currency: bond.currency,
             kind: RateIndexKind::Overnight,
             fixing_source: SourceId::new("fixture-administrator").unwrap(),
-            calendar: terms.calendar.clone(),
-            calendar_code: terms.calendar_code,
+            calendar: CalendarReference::InForce(terms.calendar.id.clone()),
             publication_lag_business_days: 1,
             publication_utc_seconds: 13 * 3600,
             conventions: FloatingConventions {
