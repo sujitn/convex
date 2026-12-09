@@ -347,7 +347,13 @@ impl FloatingNote {
             .ok_or_else(|| invalid("wrong calendar resource".into()))?;
         let own = &mechanics.overrides;
         let declared = &index.conventions;
-        let mut native = native_terms(bond, terms, floating.spread, index.calendar_code)?;
+        let index_code = index_calendar.compiled_code().ok_or_else(|| {
+            unsupported(format!(
+                "index calendar {} is a stored holiday table; a bond reads compiled calendars only",
+                index_calendar.calendar_id
+            ))
+        })?;
+        let mut native = native_terms(bond, terms, floating.spread, index_code)?;
         native.coupon = match index.kind {
             RateIndexKind::Overnight => {
                 let convention = OvernightConvention {
@@ -1146,8 +1152,9 @@ pub(crate) mod tests {
             currency: convex_core::Currency::USD,
             kind: RateIndexKind::Overnight,
             fixing_source: SourceId::new("fixture-administrator").unwrap(),
-            calendar: terms.calendar.clone(),
-            calendar_code: terms.calendar_code,
+            calendar: crate::ports::reference_master::CalendarReference::InForce(
+                terms.calendar.id.clone(),
+            ),
             publication_lag_business_days: 1,
             publication_utc_seconds: 13 * 3600,
             conventions,

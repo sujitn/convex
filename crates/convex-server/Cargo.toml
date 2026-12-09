@@ -69,6 +69,8 @@ convex-ports = { workspace = true }
 tokio = { version = "1", features = ["full", "test-util"] }
 async-trait = "0.1"
 tempfile = "3"
+# Reads a stored store's rows as written, in `store_from_main`.
+redb = { workspace = true }
 reqwest = { version = "0.13", features = ["json"] }
 http-body-util = "0.1"
 tower = { version = "0.5", features = ["util"] }

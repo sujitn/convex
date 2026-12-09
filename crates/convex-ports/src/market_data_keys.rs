@@ -952,7 +952,7 @@ fn invalid(reason: &'static str) -> ReferenceError {
 /// - an observable's rate indices, listed contract, entity and bond exist;
 /// - its rates convention is a rates convention of the kind's leg count, whose floating
 ///   legs pay one of the kind's rate indices;
-/// - a rates convention's calendars carry their declared codes, and its indices exist;
+/// - a rates convention's indices exist;
 /// - a binding's observable exists.
 pub(crate) fn validate_market_data_links(
     commit: &crate::reference_repository::ReferenceCommit,
@@ -1048,14 +1048,6 @@ pub(crate) fn validate_market_data_links(
                     continue;
                 };
                 for leg in &rates.legs {
-                    let calendar = resource(
-                        &MasterKey::Calendar(leg.calendar.id.clone()),
-                        leg.calendar.version,
-                    )?;
-                    if !matches!(calendar.definition, MasterDefinition::Calendar(ref c) if c.code == leg.calendar_code)
-                    {
-                        return Err(invalid("a leg's calendar carries its declared code"));
-                    }
                     if let LegRate::Floating { rate_index } = &leg.rate {
                         ensure_rate_index(
                             rate_index,

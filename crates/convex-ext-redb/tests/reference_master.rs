@@ -293,3 +293,15 @@ async fn market_data_rules_select_observed_keys() {
     let (_dir, repo) = repository();
     conformance::market_data_rules_select_observed_keys(repo).await;
 }
+
+#[tokio::test]
+async fn calendars_are_revised_open_ended_and_named_by_id() {
+    let (_dir, repo) = repository();
+    conformance::calendars_are_revised_open_ended_and_named_by_id(repo).await;
+}
+
+#[tokio::test]
+async fn a_floating_note_reads_its_index_calendar_at_the_cutoff() {
+    let (_dir, repo) = repository();
+    conformance::a_floating_note_reads_its_index_calendar_at_the_cutoff(repo).await;
+}

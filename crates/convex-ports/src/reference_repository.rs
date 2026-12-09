@@ -364,7 +364,7 @@ pub trait ReferenceRepository: Send + Sync {
     ) -> Result<ResolvedBondReference, ReferenceError> {
         let bond = record.bond.as_ref().ok_or(ReferenceError::NotFound)?;
         let (issuer, calendar, convention) = self.resources_for_valuation(bond, lookup).await?;
-        let floating = self.floating_resources_for_valuation(bond).await?;
+        let floating = self.floating_resources_for_valuation(bond, lookup).await?;
         Ok(ResolvedBondReference {
             record,
             issuer,
@@ -411,19 +411,24 @@ pub trait ReferenceRepository: Send + Sync {
         Ok((issuer, calendar, convention))
     }
 
-    /// Resolve a floating rate note's exact pinned rate index and index calendar; None for
-    /// every other bond. The caller checks them with the rest of the resolved reference.
+    /// Resolve a floating rate note's exact pinned rate index and the index calendar it
+    /// reads at `lookup`; None for every other bond. The caller checks them with the rest of
+    /// the resolved reference.
     async fn floating_resources_for_valuation(
         &self,
         bond: &BondReferenceData,
+        lookup: ReferenceLookup,
     ) -> Result<Option<ResolvedFloating>, ReferenceError> {
         if !crate::reference_master::is_valued_floating(bond) {
             return Ok(None);
         }
-        let pin = bond
+        let terms = bond
             .contractual_terms
             .as_ref()
-            .and_then(|t| t.floating_mechanics.as_ref())
+            .ok_or(ReferenceError::InvalidInput("missing terms"))?;
+        let pin = terms
+            .floating_mechanics
+            .as_ref()
             .map(|m| m.index.clone())
             .ok_or(ReferenceError::InvalidInput("missing floating mechanics"))?;
         let index = self
@@ -433,15 +438,23 @@ pub trait ReferenceRepository: Send + Sync {
         let MasterDefinition::RateIndex(definition) = &index.definition else {
             return Err(ReferenceError::InvalidInput("wrong rate index resource"));
         };
-        let calendar = self
-            .get_master_version(
-                &MasterKey::Calendar(definition.calendar.id.clone()),
-                definition.calendar.version,
-            )
-            .await?
-            .ok_or(ReferenceError::InvalidInput(
-                "missing pinned index calendar",
-            ))?;
+        let calendar = match &definition.calendar {
+            CalendarReference::Exact { pin, .. } => {
+                self.get_master_version(&MasterKey::Calendar(pin.id.clone()), pin.version)
+                    .await?
+            }
+            // A note reads one revision of each calendar, so where its index names the bond's
+            // calendar, the index reads the version the bond pins.
+            CalendarReference::InForce(id) if *id == terms.calendar.id => {
+                self.get_master_version(&MasterKey::Calendar(id.clone()), terms.calendar.version)
+                    .await?
+            }
+            CalendarReference::InForce(id) => {
+                self.get_master_at(&MasterKey::Calendar(id.clone()), lookup)
+                    .await?
+            }
+        }
+        .ok_or(ReferenceError::InvalidInput("missing index calendar"))?;
         Ok(Some(ResolvedFloating { index, calendar }))
     }
 

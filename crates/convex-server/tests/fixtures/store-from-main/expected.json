@@ -1,0 +1,1398 @@
+{
+  "calendar": {
+    "approved": {
+      "definition": {
+        "definition": {
+          "calendar_id": "fixture-calendar",
+          "code": "sifma",
+          "coverage_from": "1900-01-01",
+          "coverage_until": "2101-12-31",
+          "effective": {
+            "from": "2000-01-01T00:00:00Z",
+            "until": null
+          },
+          "provenance": {
+            "evidence_reference": "fixture/reference-terms-v1",
+            "source": "fictional-fixture"
+          },
+          "rule_version": "convex-calendar-v1"
+        },
+        "kind": "calendar"
+      },
+      "recorded_at": "2026-12-09T09:56:19.708769Z",
+      "schema_version": "2.0",
+      "version": 2
+    },
+    "proposal": {
+      "definition": {
+        "definition": {
+          "base_version": 1,
+          "change": {
+            "definition": {
+              "calendar_id": "fixture-calendar",
+              "code": "sifma",
+              "coverage_from": "1900-01-01",
+              "coverage_until": "2101-12-31",
+              "effective": {
+                "from": "2000-01-01T00:00:00Z",
+                "until": null
+              },
+              "provenance": {
+                "evidence_reference": "fixture/reference-terms-v1",
+                "source": "fictional-fixture"
+              },
+              "rule_version": "convex-calendar-v1"
+            },
+            "kind": "calendar"
+          },
+          "effective": {
+            "from": "2026-12-09T09:56:19.703704Z",
+            "until": null
+          },
+          "proposed_by": "access:b891448ce089686c215397f222b0cc8d5d2960b1f73482c504a663ca1805cfe7",
+          "provenance": {
+            "evidence_reference": "approvals-api:propose",
+            "source": "approvals-api"
+          }
+        },
+        "kind": "proposal"
+      },
+      "recorded_at": "2026-12-09T09:56:19.703704Z",
+      "schema_version": "2.0",
+      "version": 1
+    }
+  },
+  "curves": {
+    "USD-DEPOSITS": {
+      "calibration": {
+        "curves": [
+          {
+            "curve_id": "USD-DEPOSITS",
+            "definition_version": "store-from-main.v1",
+            "version": 7
+          }
+        ],
+        "expected": {
+          "build_order": [
+            {
+              "id": "USD-DEPOSITS",
+              "version": "store-from-main.v1"
+            }
+          ],
+          "calibrations": [
+            {
+              "curve": {
+                "diagnostics": {
+                  "curve": {
+                    "id": "USD-DEPOSITS",
+                    "version": "store-from-main.v1"
+                  },
+                  "dependencies": [],
+                  "iterations": 24,
+                  "method": "product_piecewise_brent",
+                  "pillars": [
+                    0.0,
+                    1.0194444444444444,
+                    2.0305555555555554
+                  ],
+                  "quotes": [
+                    {
+                      "helper_id": "deposit.1",
+                      "input": {
+                        "unit": "DecimalRate",
+                        "value": 0.02
+                      },
+                      "model": {
+                        "unit": "DecimalRate",
+                        "value": 0.019999999999802957
+                      },
+                      "pillar": "2027-10-04",
+                      "residual": -1.9704377018925356e-13,
+                      "tolerance": 1e-12
+                    },
+                    {
+                      "helper_id": "deposit.2",
+                      "input": {
+                        "unit": "DecimalRate",
+                        "value": 0.03
+                      },
+                      "model": {
+                        "unit": "DecimalRate",
+                        "value": 0.02999999999998963
+                      },
+                      "pillar": "2028-10-02",
+                      "residual": -1.0370176939389353e-14,
+                      "tolerance": 1e-12
+                    }
+                  ]
+                },
+                "domain": {
+                  "extrapolation": "Flat",
+                  "maximum_tenor": 2.0305555555555554,
+                  "minimum_tenor": 0.0,
+                  "query_ceiling": 150.0,
+                  "time_basis": "Act360"
+                },
+                "interpolation_grid": {
+                  "tenors": [
+                    0.0,
+                    1.0194444444444444,
+                    2.0305555555555554
+                  ],
+                  "values": [
+                    0.01979884079022648,
+                    0.01979884079022648,
+                    0.02912174164833893
+                  ]
+                },
+                "recipe": {
+                  "calibration": "Piecewise",
+                  "currency": "USD",
+                  "dependencies": [],
+                  "extrapolation": "Flat",
+                  "interpolation": "Linear",
+                  "key": {
+                    "id": "USD-DEPOSITS",
+                    "version": "store-from-main.v1"
+                  },
+                  "reference_date": "2026-10-02",
+                  "representation": {
+                    "ZeroRates": {
+                      "compounding": "Continuous"
+                    }
+                  },
+                  "role": {
+                    "collateral_currency": "USD",
+                    "kind": "Discount"
+                  },
+                  "source": {
+                    "Helpers": [
+                      "deposit.1",
+                      "deposit.2"
+                    ]
+                  },
+                  "time_basis": "Act360"
+                }
+              },
+              "kind": "rate",
+              "recipe": {
+                "bootstrap": {
+                  "lower_zero": -0.08,
+                  "max_iterations": 100,
+                  "upper_zero": 0.15
+                },
+                "curve": {
+                  "calibration": "Piecewise",
+                  "currency": "USD",
+                  "dependencies": [],
+                  "extrapolation": "Flat",
+                  "interpolation": "Linear",
+                  "key": {
+                    "id": "USD-DEPOSITS",
+                    "version": "store-from-main.v1"
+                  },
+                  "reference_date": "2026-10-02",
+                  "representation": {
+                    "ZeroRates": {
+                      "compounding": "Continuous"
+                    }
+                  },
+                  "role": {
+                    "collateral_currency": "USD",
+                    "kind": "Discount"
+                  },
+                  "source": {
+                    "Helpers": [
+                      "deposit.1",
+                      "deposit.2"
+                    ]
+                  },
+                  "time_basis": "Act360"
+                },
+                "helpers": [
+                  {
+                    "id": "deposit.1",
+                    "pillar": "2027-10-04",
+                    "quote": {
+                      "unit": "DecimalRate",
+                      "value": 0.02
+                    },
+                    "terms": {
+                      "calendar": {
+                        "id": "fixture-calendar",
+                        "version": 1
+                      },
+                      "curve": {
+                        "id": "USD-DEPOSITS",
+                        "version": "store-from-main.v1"
+                      },
+                      "kind": "money_market",
+                      "terms": {
+                        "day_count": "Act360",
+                        "kind": "Deposit",
+                        "maturity_date": "2027-10-04",
+                        "start_date": "2026-10-02"
+                      }
+                    },
+                    "tolerance": 1e-12
+                  },
+                  {
+                    "id": "deposit.2",
+                    "pillar": "2028-10-02",
+                    "quote": {
+                      "unit": "DecimalRate",
+                      "value": 0.03
+                    },
+                    "terms": {
+                      "calendar": {
+                        "id": "fixture-calendar",
+                        "version": 1
+                      },
+                      "curve": {
+                        "id": "USD-DEPOSITS",
+                        "version": "store-from-main.v1"
+                      },
+                      "kind": "money_market",
+                      "terms": {
+                        "day_count": "Act360",
+                        "kind": "Deposit",
+                        "maturity_date": "2028-10-02",
+                        "start_date": "2026-10-02"
+                      }
+                    },
+                    "tolerance": 1e-12
+                  }
+                ],
+                "overlap_policy": "Reject",
+                "overnight_projection": null,
+                "pillars": [
+                  "2027-10-04",
+                  "2028-10-02"
+                ]
+              },
+              "repriced_helpers": [
+                {
+                  "kind": "money_market",
+                  "valuation": {
+                    "model": {
+                      "unit": "DecimalRate",
+                      "value": 0.019999999999802957
+                    },
+                    "origin": null,
+                    "query": {
+                      "compounding": "Simple",
+                      "curve": {
+                        "id": "USD-DEPOSITS",
+                        "version": "store-from-main.v1"
+                      },
+                      "day_count": "Act360",
+                      "extrapolated": false,
+                      "time_basis": "Act360",
+                      "unit": "DecimalRate",
+                      "value": 0.019999999999802953
+                    },
+                    "terms": {
+                      "calendar": {
+                        "id": "fixture-calendar",
+                        "version": 1
+                      },
+                      "curve": {
+                        "id": "USD-DEPOSITS",
+                        "version": "store-from-main.v1"
+                      },
+                      "terms": {
+                        "day_count": "Act360",
+                        "kind": "Deposit",
+                        "maturity_date": "2027-10-04",
+                        "start_date": "2026-10-02"
+                      }
+                    }
+                  }
+                },
+                {
+                  "kind": "money_market",
+                  "valuation": {
+                    "model": {
+                      "unit": "DecimalRate",
+                      "value": 0.02999999999998963
+                    },
+                    "origin": null,
+                    "query": {
+                      "compounding": "Simple",
+                      "curve": {
+                        "id": "USD-DEPOSITS",
+                        "version": "store-from-main.v1"
+                      },
+                      "day_count": "Act360",
+                      "extrapolated": false,
+                      "time_basis": "Act360",
+                      "unit": "DecimalRate",
+                      "value": 0.029999999999989625
+                    },
+                    "terms": {
+                      "calendar": {
+                        "id": "fixture-calendar",
+                        "version": 1
+                      },
+                      "curve": {
+                        "id": "USD-DEPOSITS",
+                        "version": "store-from-main.v1"
+                      },
+                      "terms": {
+                        "day_count": "Act360",
+                        "kind": "Deposit",
+                        "maturity_date": "2028-10-02",
+                        "start_date": "2026-10-02"
+                      }
+                    }
+                  }
+                }
+              ],
+              "solver": {
+                "evaluations": 30,
+                "kind": "piecewise",
+                "roots": [
+                  {
+                    "iterations": 11,
+                    "residual": -1.9704377018925356e-13,
+                    "root": 0.01979884079022648
+                  },
+                  {
+                    "iterations": 13,
+                    "residual": -1.0370176939389353e-14,
+                    "root": 0.02912174164833893
+                  }
+                ]
+              }
+            }
+          ],
+          "price_evaluations": 30,
+          "publications": [],
+          "repricing": [
+            {
+              "helper_id": "deposit.1",
+              "input": {
+                "unit": "DecimalRate",
+                "value": 0.02
+              },
+              "model": {
+                "unit": "DecimalRate",
+                "value": 0.019999999999802957
+              },
+              "pillar": "2027-10-04",
+              "residual": -1.9704377018925356e-13,
+              "tolerance": 1e-12
+            },
+            {
+              "helper_id": "deposit.2",
+              "input": {
+                "unit": "DecimalRate",
+                "value": 0.03
+              },
+              "model": {
+                "unit": "DecimalRate",
+                "value": 0.02999999999998963
+              },
+              "pillar": "2028-10-02",
+              "residual": -1.0370176939389353e-14,
+              "tolerance": 1e-12
+            }
+          ],
+          "result": {
+            "curves": [
+              {
+                "diagnostics": {
+                  "curve": {
+                    "id": "USD-DEPOSITS",
+                    "version": "store-from-main.v1"
+                  },
+                  "dependencies": [],
+                  "iterations": 24,
+                  "method": "product_piecewise_brent",
+                  "pillars": [
+                    0.0,
+                    1.0194444444444444,
+                    2.0305555555555554
+                  ],
+                  "quotes": [
+                    {
+                      "helper_id": "deposit.1",
+                      "input": {
+                        "unit": "DecimalRate",
+                        "value": 0.02
+                      },
+                      "model": {
+                        "unit": "DecimalRate",
+                        "value": 0.019999999999802957
+                      },
+                      "pillar": "2027-10-04",
+                      "residual": -1.9704377018925356e-13,
+                      "tolerance": 1e-12
+                    },
+                    {
+                      "helper_id": "deposit.2",
+                      "input": {
+                        "unit": "DecimalRate",
+                        "value": 0.03
+                      },
+                      "model": {
+                        "unit": "DecimalRate",
+                        "value": 0.02999999999998963
+                      },
+                      "pillar": "2028-10-02",
+                      "residual": -1.0370176939389353e-14,
+                      "tolerance": 1e-12
+                    }
+                  ]
+                },
+                "domain": {
+                  "extrapolation": "Flat",
+                  "maximum_tenor": 2.0305555555555554,
+                  "minimum_tenor": 0.0,
+                  "query_ceiling": 150.0,
+                  "time_basis": "Act360"
+                },
+                "interpolation_grid": {
+                  "tenors": [
+                    0.0,
+                    1.0194444444444444,
+                    2.0305555555555554
+                  ],
+                  "values": [
+                    0.01979884079022648,
+                    0.01979884079022648,
+                    0.02912174164833893
+                  ]
+                },
+                "recipe": {
+                  "calibration": "Piecewise",
+                  "currency": "USD",
+                  "dependencies": [],
+                  "extrapolation": "Flat",
+                  "interpolation": "Linear",
+                  "key": {
+                    "id": "USD-DEPOSITS",
+                    "version": "store-from-main.v1"
+                  },
+                  "reference_date": "2026-10-02",
+                  "representation": {
+                    "ZeroRates": {
+                      "compounding": "Continuous"
+                    }
+                  },
+                  "role": {
+                    "collateral_currency": "USD",
+                    "kind": "Discount"
+                  },
+                  "source": {
+                    "Helpers": [
+                      "deposit.1",
+                      "deposit.2"
+                    ]
+                  },
+                  "time_basis": "Act360"
+                }
+              }
+            ]
+          }
+        },
+        "graph_id": "USD-DEPOSITS",
+        "input_versions": [
+          {
+            "id": "USD-DEPOSITS",
+            "kind": "curve_definition",
+            "version": 1
+          },
+          {
+            "id": "USD-DEPOSITS",
+            "kind": "curve_group",
+            "version": 1
+          }
+        ],
+        "inputs": {
+          "calendars": [
+            {
+              "holidays": [
+                "2025-09-01",
+                "2025-10-13",
+                "2025-11-11",
+                "2025-11-27",
+                "2025-12-25",
+                "2026-01-01",
+                "2026-01-19",
+                "2026-02-16",
+                "2026-04-03",
+                "2026-05-25",
+                "2026-06-19",
+                "2026-07-03",
+                "2026-09-07",
+                "2026-10-12",
+                "2026-11-11",
+                "2026-11-26",
+                "2026-12-25",
+                "2027-01-01",
+                "2027-01-18",
+                "2027-02-15",
+                "2027-03-26",
+                "2027-05-31",
+                "2027-06-18",
+                "2027-07-05",
+                "2027-09-06",
+                "2027-10-11",
+                "2027-11-11",
+                "2027-11-25",
+                "2027-12-24",
+                "2027-12-31",
+                "2028-01-17",
+                "2028-02-21",
+                "2028-04-14",
+                "2028-05-29",
+                "2028-06-19",
+                "2028-07-04",
+                "2028-09-04",
+                "2028-10-09",
+                "2028-11-10",
+                "2028-11-23",
+                "2028-12-25",
+                "2029-01-01",
+                "2029-01-15",
+                "2029-02-19",
+                "2029-03-30",
+                "2029-05-28",
+                "2029-06-19",
+                "2029-07-04",
+                "2029-09-03",
+                "2029-10-08"
+              ],
+              "pin": {
+                "id": "fixture-calendar",
+                "version": 1
+              },
+              "weekend_days": [
+                5,
+                6
+              ]
+            }
+          ],
+          "calibration": {
+            "cash": [],
+            "controls": {
+              "jacobian_step": 1e-6,
+              "minimum_singular_ratio": 1e-10,
+              "svd_iterations": 1000
+            },
+            "credit": [],
+            "rate_context": {
+              "as_of": "2026-10-02T15:00:00Z",
+              "cashflows": {
+                "fixings": {
+                  "final_only": true,
+                  "known_at": "2026-10-02T15:00:00Z",
+                  "unpublished": "Forecast",
+                  "valuation_date": "2026-10-02"
+                },
+                "on_payment": "Include"
+              }
+            },
+            "rates": [
+              {
+                "futures_calendar_stamps": [
+                  null,
+                  null
+                ],
+                "quote_versions": [
+                  21,
+                  22
+                ],
+                "recipe": {
+                  "bootstrap": {
+                    "lower_zero": -0.08,
+                    "max_iterations": 100,
+                    "upper_zero": 0.15
+                  },
+                  "curve": {
+                    "calibration": "Piecewise",
+                    "currency": "USD",
+                    "dependencies": [],
+                    "extrapolation": "Flat",
+                    "interpolation": "Linear",
+                    "key": {
+                      "id": "USD-DEPOSITS",
+                      "version": "store-from-main.v1"
+                    },
+                    "reference_date": "2026-10-02",
+                    "representation": {
+                      "ZeroRates": {
+                        "compounding": "Continuous"
+                      }
+                    },
+                    "role": {
+                      "collateral_currency": "USD",
+                      "kind": "Discount"
+                    },
+                    "source": {
+                      "Helpers": [
+                        "deposit.1",
+                        "deposit.2"
+                      ]
+                    },
+                    "time_basis": "Act360"
+                  },
+                  "helpers": [
+                    {
+                      "id": "deposit.1",
+                      "pillar": "2027-10-04",
+                      "quote": {
+                        "unit": "DecimalRate",
+                        "value": 0.02
+                      },
+                      "terms": {
+                        "calendar": {
+                          "id": "fixture-calendar",
+                          "version": 1
+                        },
+                        "curve": {
+                          "id": "USD-DEPOSITS",
+                          "version": "store-from-main.v1"
+                        },
+                        "kind": "money_market",
+                        "terms": {
+                          "day_count": "Act360",
+                          "kind": "Deposit",
+                          "maturity_date": "2027-10-04",
+                          "start_date": "2026-10-02"
+                        }
+                      },
+                      "tolerance": 1e-12
+                    },
+                    {
+                      "id": "deposit.2",
+                      "pillar": "2028-10-02",
+                      "quote": {
+                        "unit": "DecimalRate",
+                        "value": 0.03
+                      },
+                      "terms": {
+                        "calendar": {
+                          "id": "fixture-calendar",
+                          "version": 1
+                        },
+                        "curve": {
+                          "id": "USD-DEPOSITS",
+                          "version": "store-from-main.v1"
+                        },
+                        "kind": "money_market",
+                        "terms": {
+                          "day_count": "Act360",
+                          "kind": "Deposit",
+                          "maturity_date": "2028-10-02",
+                          "start_date": "2026-10-02"
+                        }
+                      },
+                      "tolerance": 1e-12
+                    }
+                  ],
+                  "overlap_policy": "Reject",
+                  "overnight_projection": null,
+                  "pillars": [
+                    "2027-10-04",
+                    "2028-10-02"
+                  ]
+                }
+              }
+            ]
+          },
+          "curves": [],
+          "fixings": [],
+          "helper_calendars": [],
+          "publications": []
+        },
+        "max_age_ms": 86400000,
+        "model_id": "curve-definitions-v1",
+        "quality": "Valid",
+        "recorded_at": "2026-10-02T15:00:00Z",
+        "schema_version": 1,
+        "source": "convex-curve-instances",
+        "source_time": "2026-10-02T15:00:00Z",
+        "version": 7
+      },
+      "recipes": []
+    },
+    "USD-MONEY-MARKET": {
+      "calibration": null,
+      "recipes": [
+        {
+          "curve_id": "USD-MONEY-MARKET",
+          "input_versions": [
+            {
+              "id": "USD-MONEY-MARKET",
+              "kind": "curve_definition",
+              "version": 1
+            },
+            {
+              "id": "USD-MONEY-MARKET",
+              "kind": "curve_group",
+              "version": 1
+            }
+          ],
+          "max_age_ms": 86400000,
+          "model_id": "curve-definitions-v1",
+          "quality": "Valid",
+          "recipe": {
+            "calibration": "Piecewise",
+            "currency": "USD",
+            "dependencies": [],
+            "extrapolation": "None",
+            "interpolation": "LogLinear",
+            "key": {
+              "id": "USD-MONEY-MARKET",
+              "version": "store-from-main.v1"
+            },
+            "reference_date": "2026-10-02",
+            "representation": "DiscountFactors",
+            "role": {
+              "collateral_currency": "USD",
+              "kind": "Discount"
+            },
+            "source": {
+              "MoneyMarket": [
+                {
+                  "id": "deposit.1",
+                  "quote": {
+                    "unit": "DecimalRate",
+                    "value": 0.02
+                  },
+                  "terms": {
+                    "day_count": "Act360",
+                    "kind": "Deposit",
+                    "maturity_date": "2027-10-04",
+                    "start_date": "2026-10-02"
+                  },
+                  "tolerance": 1e-12
+                },
+                {
+                  "id": "deposit.2",
+                  "quote": {
+                    "unit": "DecimalRate",
+                    "value": 0.03
+                  },
+                  "terms": {
+                    "day_count": "Act360",
+                    "kind": "Deposit",
+                    "maturity_date": "2028-10-02",
+                    "start_date": "2026-10-02"
+                  },
+                  "tolerance": 1e-12
+                }
+              ]
+            },
+            "time_basis": "Act360"
+          },
+          "recorded_at": "2026-10-02T15:00:00Z",
+          "schema_version": 1,
+          "source": "convex-curve-instances",
+          "source_time": "2026-10-02T15:00:00Z",
+          "version": 7
+        }
+      ]
+    }
+  },
+  "published": [
+    {
+      "context_key": "763de121c27ba9acf786e43aa13d5371b1510b2471b750135a7cfde8413b3d5b",
+      "generation": 1,
+      "last_good": {
+        "configuration_version": 2,
+        "errors": [],
+        "provenance": {
+          "build_id": "runtime-fixture-build",
+          "calculated_at": "2026-12-09T09:56:19.671234Z",
+          "configuration_version": 2,
+          "input_versions": [
+            {
+              "id": "fixture-calendar",
+              "kind": "calendar",
+              "version": 1
+            },
+            {
+              "id": "CONFIG-RESTORE",
+              "kind": "configuration",
+              "version": 2
+            },
+            {
+              "id": "fixture-convention-act360",
+              "kind": "convention",
+              "version": 1
+            },
+            {
+              "id": "USD-FIXTURE",
+              "kind": "curve",
+              "version": 7
+            },
+            {
+              "id": "USD-SOFR-PROJECTION",
+              "kind": "curve",
+              "version": 7
+            },
+            {
+              "id": "ISSUER-001",
+              "kind": "entity",
+              "version": 1
+            },
+            {
+              "id": "BOND-001",
+              "kind": "instrument",
+              "version": 2
+            },
+            {
+              "id": "usd-sofr",
+              "kind": "rate_index",
+              "version": 1
+            }
+          ],
+          "known_at": "2026-10-02T15:00:00Z",
+          "model_version": "convex-floating-dm-v1",
+          "snapshot_id": "sha256:1e65cd35971803bc2b0b78f7462d9c9aaafc3eb83bb17c3d0e51b586c824217c",
+          "subject": {
+            "instrument_id": "BOND-001",
+            "kind": "instrument_version",
+            "version": 2
+          },
+          "valuation_time": "2026-10-02T15:00:00Z"
+        },
+        "quality": "Valid",
+        "request_id": "valuation-763de121c27ba9acf786e43aa13d5371b1510b2471b750135a7cfde8413b3d5b-1",
+        "results": {
+          "accrued_interest": {
+            "method": "convex-floating-dm-v1",
+            "quality": "Valid",
+            "source_observation_id": null,
+            "value": {
+              "unit": "price_per_100",
+              "value": 1.0999534586660888
+            }
+          },
+          "clean_price_mid": {
+            "method": "convex-floating-dm-v1",
+            "quality": "Valid",
+            "source_observation_id": null,
+            "value": {
+              "unit": "price_per_100",
+              "value": "99.25"
+            }
+          },
+          "cs01_mid": {
+            "method": "convex-floating-dm-v1",
+            "quality": "Valid",
+            "source_observation_id": null,
+            "value": {
+              "unit": "price_per_100",
+              "value": 0.03105274894275567
+            }
+          },
+          "dirty_price_mid": {
+            "method": "convex-floating-dm-v1",
+            "quality": "Valid",
+            "source_observation_id": null,
+            "value": {
+              "unit": "price_per_100",
+              "value": 100.34995345866608
+            }
+          },
+          "discount_margin_mid": {
+            "method": "convex-floating-dm-v1",
+            "quality": "Valid",
+            "source_observation_id": null,
+            "value": {
+              "unit": "bp",
+              "value": 68.31194914632908
+            }
+          },
+          "dv01_mid": {
+            "method": "convex-floating-dm-v1",
+            "quality": "Valid",
+            "source_observation_id": null,
+            "value": {
+              "unit": "price_per_100",
+              "value": -9.46764877340911e-6
+            }
+          },
+          "effective_duration_mid": {
+            "method": "convex-floating-dm-v1",
+            "quality": "Valid",
+            "source_observation_id": null,
+            "value": {
+              "unit": "years",
+              "value": -0.0009434631952578645
+            }
+          },
+          "spread_duration_mid": {
+            "method": "convex-floating-dm-v1",
+            "quality": "Valid",
+            "source_observation_id": null,
+            "value": {
+              "unit": "years",
+              "value": 3.094445774261991
+            }
+          }
+        },
+        "schema_version": "2.0",
+        "snapshot_id": "sha256:1e65cd35971803bc2b0b78f7462d9c9aaafc3eb83bb17c3d0e51b586c824217c",
+        "status": "Complete"
+      },
+      "quote_input": {
+        "field": "mid_price",
+        "observation": {
+          "receive_time_ms": 1790953200000,
+          "sequence": 1,
+          "source_time_ms": 1790953200000,
+          "value": {
+            "unit": "price_per100",
+            "value": "99.25"
+          }
+        }
+      },
+      "result": {
+        "configuration_version": 2,
+        "errors": [],
+        "provenance": {
+          "build_id": "runtime-fixture-build",
+          "calculated_at": "2026-12-09T09:56:19.671234Z",
+          "configuration_version": 2,
+          "input_versions": [
+            {
+              "id": "fixture-calendar",
+              "kind": "calendar",
+              "version": 1
+            },
+            {
+              "id": "CONFIG-RESTORE",
+              "kind": "configuration",
+              "version": 2
+            },
+            {
+              "id": "fixture-convention-act360",
+              "kind": "convention",
+              "version": 1
+            },
+            {
+              "id": "USD-FIXTURE",
+              "kind": "curve",
+              "version": 7
+            },
+            {
+              "id": "USD-SOFR-PROJECTION",
+              "kind": "curve",
+              "version": 7
+            },
+            {
+              "id": "ISSUER-001",
+              "kind": "entity",
+              "version": 1
+            },
+            {
+              "id": "BOND-001",
+              "kind": "instrument",
+              "version": 2
+            },
+            {
+              "id": "usd-sofr",
+              "kind": "rate_index",
+              "version": 1
+            }
+          ],
+          "known_at": "2026-10-02T15:00:00Z",
+          "model_version": "convex-floating-dm-v1",
+          "snapshot_id": "sha256:1e65cd35971803bc2b0b78f7462d9c9aaafc3eb83bb17c3d0e51b586c824217c",
+          "subject": {
+            "instrument_id": "BOND-001",
+            "kind": "instrument_version",
+            "version": 2
+          },
+          "valuation_time": "2026-10-02T15:00:00Z"
+        },
+        "quality": "Valid",
+        "request_id": "valuation-763de121c27ba9acf786e43aa13d5371b1510b2471b750135a7cfde8413b3d5b-1",
+        "results": {
+          "accrued_interest": {
+            "method": "convex-floating-dm-v1",
+            "quality": "Valid",
+            "source_observation_id": null,
+            "value": {
+              "unit": "price_per_100",
+              "value": 1.0999534586660888
+            }
+          },
+          "clean_price_mid": {
+            "method": "convex-floating-dm-v1",
+            "quality": "Valid",
+            "source_observation_id": null,
+            "value": {
+              "unit": "price_per_100",
+              "value": "99.25"
+            }
+          },
+          "cs01_mid": {
+            "method": "convex-floating-dm-v1",
+            "quality": "Valid",
+            "source_observation_id": null,
+            "value": {
+              "unit": "price_per_100",
+              "value": 0.03105274894275567
+            }
+          },
+          "dirty_price_mid": {
+            "method": "convex-floating-dm-v1",
+            "quality": "Valid",
+            "source_observation_id": null,
+            "value": {
+              "unit": "price_per_100",
+              "value": 100.34995345866608
+            }
+          },
+          "discount_margin_mid": {
+            "method": "convex-floating-dm-v1",
+            "quality": "Valid",
+            "source_observation_id": null,
+            "value": {
+              "unit": "bp",
+              "value": 68.31194914632908
+            }
+          },
+          "dv01_mid": {
+            "method": "convex-floating-dm-v1",
+            "quality": "Valid",
+            "source_observation_id": null,
+            "value": {
+              "unit": "price_per_100",
+              "value": -9.46764877340911e-6
+            }
+          },
+          "effective_duration_mid": {
+            "method": "convex-floating-dm-v1",
+            "quality": "Valid",
+            "source_observation_id": null,
+            "value": {
+              "unit": "years",
+              "value": -0.0009434631952578645
+            }
+          },
+          "spread_duration_mid": {
+            "method": "convex-floating-dm-v1",
+            "quality": "Valid",
+            "source_observation_id": null,
+            "value": {
+              "unit": "years",
+              "value": 3.094445774261991
+            }
+          }
+        },
+        "schema_version": "2.0",
+        "snapshot_id": "sha256:1e65cd35971803bc2b0b78f7462d9c9aaafc3eb83bb17c3d0e51b586c824217c",
+        "status": "Complete"
+      },
+      "retained_quality": "Valid",
+      "revision": 1,
+      "runtime_id": "runtime-test"
+    }
+  ],
+  "restarted": [
+    {
+      "context_key": "763de121c27ba9acf786e43aa13d5371b1510b2471b750135a7cfde8413b3d5b",
+      "generation": 1,
+      "last_good": {
+        "configuration_version": 2,
+        "errors": [],
+        "provenance": {
+          "build_id": "runtime-fixture-build",
+          "calculated_at": "2026-12-09T09:56:19.671234Z",
+          "configuration_version": 2,
+          "input_versions": [
+            {
+              "id": "fixture-calendar",
+              "kind": "calendar",
+              "version": 1
+            },
+            {
+              "id": "CONFIG-RESTORE",
+              "kind": "configuration",
+              "version": 2
+            },
+            {
+              "id": "fixture-convention-act360",
+              "kind": "convention",
+              "version": 1
+            },
+            {
+              "id": "USD-FIXTURE",
+              "kind": "curve",
+              "version": 7
+            },
+            {
+              "id": "USD-SOFR-PROJECTION",
+              "kind": "curve",
+              "version": 7
+            },
+            {
+              "id": "ISSUER-001",
+              "kind": "entity",
+              "version": 1
+            },
+            {
+              "id": "BOND-001",
+              "kind": "instrument",
+              "version": 2
+            },
+            {
+              "id": "usd-sofr",
+              "kind": "rate_index",
+              "version": 1
+            }
+          ],
+          "known_at": "2026-10-02T15:00:00Z",
+          "model_version": "convex-floating-dm-v1",
+          "snapshot_id": "sha256:1e65cd35971803bc2b0b78f7462d9c9aaafc3eb83bb17c3d0e51b586c824217c",
+          "subject": {
+            "instrument_id": "BOND-001",
+            "kind": "instrument_version",
+            "version": 2
+          },
+          "valuation_time": "2026-10-02T15:00:00Z"
+        },
+        "quality": "Valid",
+        "request_id": "valuation-763de121c27ba9acf786e43aa13d5371b1510b2471b750135a7cfde8413b3d5b-1",
+        "results": {
+          "accrued_interest": {
+            "method": "convex-floating-dm-v1",
+            "quality": "Valid",
+            "source_observation_id": null,
+            "value": {
+              "unit": "price_per_100",
+              "value": 1.0999534586660888
+            }
+          },
+          "clean_price_mid": {
+            "method": "convex-floating-dm-v1",
+            "quality": "Valid",
+            "source_observation_id": null,
+            "value": {
+              "unit": "price_per_100",
+              "value": "99.25"
+            }
+          },
+          "cs01_mid": {
+            "method": "convex-floating-dm-v1",
+            "quality": "Valid",
+            "source_observation_id": null,
+            "value": {
+              "unit": "price_per_100",
+              "value": 0.03105274894275567
+            }
+          },
+          "dirty_price_mid": {
+            "method": "convex-floating-dm-v1",
+            "quality": "Valid",
+            "source_observation_id": null,
+            "value": {
+              "unit": "price_per_100",
+              "value": 100.34995345866608
+            }
+          },
+          "discount_margin_mid": {
+            "method": "convex-floating-dm-v1",
+            "quality": "Valid",
+            "source_observation_id": null,
+            "value": {
+              "unit": "bp",
+              "value": 68.31194914632908
+            }
+          },
+          "dv01_mid": {
+            "method": "convex-floating-dm-v1",
+            "quality": "Valid",
+            "source_observation_id": null,
+            "value": {
+              "unit": "price_per_100",
+              "value": -9.46764877340911e-6
+            }
+          },
+          "effective_duration_mid": {
+            "method": "convex-floating-dm-v1",
+            "quality": "Valid",
+            "source_observation_id": null,
+            "value": {
+              "unit": "years",
+              "value": -0.0009434631952578645
+            }
+          },
+          "spread_duration_mid": {
+            "method": "convex-floating-dm-v1",
+            "quality": "Valid",
+            "source_observation_id": null,
+            "value": {
+              "unit": "years",
+              "value": 3.094445774261991
+            }
+          }
+        },
+        "schema_version": "2.0",
+        "snapshot_id": "sha256:1e65cd35971803bc2b0b78f7462d9c9aaafc3eb83bb17c3d0e51b586c824217c",
+        "status": "Complete"
+      },
+      "quote_input": {
+        "field": "mid_price",
+        "observation": {
+          "receive_time_ms": 1790953200000,
+          "sequence": 1,
+          "source_time_ms": 1790953200000,
+          "value": {
+            "unit": "price_per100",
+            "value": "99.25"
+          }
+        }
+      },
+      "result": {
+        "configuration_version": 2,
+        "errors": [],
+        "provenance": {
+          "build_id": "runtime-fixture-build",
+          "calculated_at": "2026-12-09T09:56:19.671234Z",
+          "configuration_version": 2,
+          "input_versions": [
+            {
+              "id": "fixture-calendar",
+              "kind": "calendar",
+              "version": 1
+            },
+            {
+              "id": "CONFIG-RESTORE",
+              "kind": "configuration",
+              "version": 2
+            },
+            {
+              "id": "fixture-convention-act360",
+              "kind": "convention",
+              "version": 1
+            },
+            {
+              "id": "USD-FIXTURE",
+              "kind": "curve",
+              "version": 7
+            },
+            {
+              "id": "USD-SOFR-PROJECTION",
+              "kind": "curve",
+              "version": 7
+            },
+            {
+              "id": "ISSUER-001",
+              "kind": "entity",
+              "version": 1
+            },
+            {
+              "id": "BOND-001",
+              "kind": "instrument",
+              "version": 2
+            },
+            {
+              "id": "usd-sofr",
+              "kind": "rate_index",
+              "version": 1
+            }
+          ],
+          "known_at": "2026-10-02T15:00:00Z",
+          "model_version": "convex-floating-dm-v1",
+          "snapshot_id": "sha256:1e65cd35971803bc2b0b78f7462d9c9aaafc3eb83bb17c3d0e51b586c824217c",
+          "subject": {
+            "instrument_id": "BOND-001",
+            "kind": "instrument_version",
+            "version": 2
+          },
+          "valuation_time": "2026-10-02T15:00:00Z"
+        },
+        "quality": "Valid",
+        "request_id": "valuation-763de121c27ba9acf786e43aa13d5371b1510b2471b750135a7cfde8413b3d5b-1",
+        "results": {
+          "accrued_interest": {
+            "method": "convex-floating-dm-v1",
+            "quality": "Valid",
+            "source_observation_id": null,
+            "value": {
+              "unit": "price_per_100",
+              "value": 1.0999534586660888
+            }
+          },
+          "clean_price_mid": {
+            "method": "convex-floating-dm-v1",
+            "quality": "Valid",
+            "source_observation_id": null,
+            "value": {
+              "unit": "price_per_100",
+              "value": "99.25"
+            }
+          },
+          "cs01_mid": {
+            "method": "convex-floating-dm-v1",
+            "quality": "Valid",
+            "source_observation_id": null,
+            "value": {
+              "unit": "price_per_100",
+              "value": 0.03105274894275567
+            }
+          },
+          "dirty_price_mid": {
+            "method": "convex-floating-dm-v1",
+            "quality": "Valid",
+            "source_observation_id": null,
+            "value": {
+              "unit": "price_per_100",
+              "value": 100.34995345866608
+            }
+          },
+          "discount_margin_mid": {
+            "method": "convex-floating-dm-v1",
+            "quality": "Valid",
+            "source_observation_id": null,
+            "value": {
+              "unit": "bp",
+              "value": 68.31194914632908
+            }
+          },
+          "dv01_mid": {
+            "method": "convex-floating-dm-v1",
+            "quality": "Valid",
+            "source_observation_id": null,
+            "value": {
+              "unit": "price_per_100",
+              "value": -9.46764877340911e-6
+            }
+          },
+          "effective_duration_mid": {
+            "method": "convex-floating-dm-v1",
+            "quality": "Valid",
+            "source_observation_id": null,
+            "value": {
+              "unit": "years",
+              "value": -0.0009434631952578645
+            }
+          },
+          "spread_duration_mid": {
+            "method": "convex-floating-dm-v1",
+            "quality": "Valid",
+            "source_observation_id": null,
+            "value": {
+              "unit": "years",
+              "value": 3.094445774261991
+            }
+          }
+        },
+        "schema_version": "2.0",
+        "snapshot_id": "sha256:1e65cd35971803bc2b0b78f7462d9c9aaafc3eb83bb17c3d0e51b586c824217c",
+        "status": "Complete"
+      },
+      "retained_quality": "Valid",
+      "revision": 1,
+      "runtime_id": "runtime-test"
+    }
+  ]
+}

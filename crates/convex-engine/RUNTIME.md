@@ -254,7 +254,7 @@ delivery continuity was lost, carries none.
 | Results and output batch | one record per instrument each; a stored checkpoint holds 256 (Captured and Replay store every result, Live none) |
 | Results stream | 8,192 records (two per instrument) |
 | Valuation cache | one snapshot's contexts, one per plan instrument |
-| Live snapshot | 4,096 instruments, identity JSON 128 MiB; never stored (`SNAPSHOTS.md`) |
+| Live snapshot | 4,096 instruments, identity JSON 130 MiB; never stored (`SNAPSHOTS.md`) |
 | Results page | 256 records unless asked, at most 1,024 |
 | Local checkpoint namespaces | 64 |
 | Local result archive | 256 MiB, 100,000 delivery keys, 512 KiB per record |

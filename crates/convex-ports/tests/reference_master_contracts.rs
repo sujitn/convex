@@ -1,3 +1,6 @@
+#[path = "support/reference_terms.rs"]
+mod reference_terms;
+
 use convex_core::contracts::*;
 use convex_ports::reference_data::BondReferenceData;
 use convex_ports::reference_master::*;
@@ -191,49 +194,16 @@ fn call_terms_are_optional_bytes_and_belong_only_to_a_dated_priced_callable() {
 }
 
 fn frn() -> BondReferenceData {
-    let mut bond: BondReferenceData =
-        serde_json::from_str(include_str!("fixtures/reference_bond.json")).unwrap();
-    bond.bond_type = convex_ports::reference_data::BondType::FloatingRate;
-    bond.coupon_rate = None;
-    bond.floating_terms = Some(convex_ports::reference_data::FloatingRateTerms {
-        index: convex_core::ids::FloatingRateIndex::Sofr,
-        spread: rust_decimal::Decimal::from(45),
-        reset_frequency: 2,
-        cap: None,
-        floor: None,
-    });
-    let terms = bond.contractual_terms.as_mut().unwrap();
-    terms.payment_lag = 2;
-    terms.floating_mechanics = Some(FloatingMechanics {
-        index: ReferencePin {
-            id: ReferenceDataId::new("usd-sofr").unwrap(),
-            version: Version::new(1).unwrap(),
-        },
-        overrides: FloatingConventions::default(),
-    });
-    bond
+    let bond = serde_json::from_str(include_str!("fixtures/reference_bond.json")).unwrap();
+    reference_terms::floating_note(bond, "usd-sofr")
 }
 fn rate_index(bond: &BondReferenceData) -> RateIndexDefinition {
-    let terms = bond.contractual_terms.as_ref().unwrap();
-    RateIndexDefinition {
-        rate_index_id: ReferenceDataId::new("usd-sofr").unwrap(),
-        index_id: IndexId::new("USD-SOFR").unwrap(),
-        currency: bond.currency,
-        kind: RateIndexKind::Overnight,
-        fixing_source: SourceId::new("fixture-administrator").unwrap(),
-        calendar: terms.calendar.clone(),
-        calendar_code: terms.calendar_code,
-        publication_lag_business_days: 1,
-        publication_utc_seconds: 13 * 3600,
-        conventions: FloatingConventions {
-            lookback_business_days: Some(2),
-            observation_shift: Some(false),
-            lockout_business_days: Some(0),
-            ..FloatingConventions::default()
-        },
-        effective: terms.effective,
-        provenance: terms.provenance.clone(),
-    }
+    let calendar = &bond.contractual_terms.as_ref().unwrap().calendar;
+    reference_terms::sofr_index(
+        bond,
+        "usd-sofr",
+        CalendarReference::InForce(calendar.id.clone()),
+    )
 }
 
 #[test]
@@ -346,8 +316,10 @@ fn floating_resources_must_be_the_pinned_index_of_the_same_kind_and_currency() {
         let terms = note.contractual_terms.as_ref().unwrap();
         record(MasterDefinition::Calendar(Box::new(CalendarDefinition {
             calendar_id: terms.calendar.id.clone(),
-            code: terms.calendar_code,
-            rule_version: ModelId::new(SUPPORTED_BOND_CALENDAR_RULES).unwrap(),
+            rules: CalendarRules::Compiled {
+                code: terms.calendar_code,
+                rule_version: ModelId::new(SUPPORTED_BOND_CALENDAR_RULES).unwrap(),
+            },
             coverage_from: BusinessDate::parse("1900-01-01").unwrap(),
             coverage_until: BusinessDate::parse("2100-12-31").unwrap(),
             effective: terms.effective,
@@ -363,19 +335,30 @@ fn floating_resources_must_be_the_pinned_index_of_the_same_kind_and_currency() {
         known_at: UtcTimestamp::parse("2026-10-02T15:00:00Z").unwrap(),
     };
     validate_floating_resources(&note, &resolved(rate_index(&note)), lookup).unwrap();
-    // The bond and its index cannot pin two revisions of one calendar.
-    let mut later = resolved(RateIndexDefinition {
-        calendar: ReferencePin {
-            version: Version::new(2).unwrap(),
-            ..rate_index(&note).calendar
-        },
-        ..rate_index(&note)
-    });
+    // The bond and its index cannot read two revisions of one calendar.
+    let mut later = resolved(rate_index(&note));
     later.calendar.version = Version::new(2).unwrap();
     assert!(matches!(
         validate_floating_resources(&note, &later, lookup),
         Err(ReferenceError::InvalidInput(
-            "the bond and its rate index pin different revisions of one calendar"
+            "the bond and its rate index read different revisions of one calendar"
+        ))
+    ));
+    // A stored index naming an exact version reads that version, which is the calendar it
+    // declared.
+    let terms = note.contractual_terms.as_ref().unwrap();
+    let exact = |code| RateIndexDefinition {
+        calendar: CalendarReference::Exact {
+            pin: terms.calendar.clone(),
+            code,
+        },
+        ..rate_index(&note)
+    };
+    validate_floating_resources(&note, &resolved(exact(terms.calendar_code)), lookup).unwrap();
+    assert!(matches!(
+        validate_floating_resources(&note, &resolved(exact(BondCalendar::Target2)), lookup),
+        Err(ReferenceError::InvalidInput(
+            "pinned floating resources conflict with terms"
         ))
     ));
     // A EURIBOR note cannot use an overnight index resource.

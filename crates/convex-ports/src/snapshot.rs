@@ -31,6 +31,9 @@ use crate::reference_master::{
 use crate::storage::BondPricingConfig;
 use crate::TraitError;
 
+mod reference_layout;
+use reference_layout::{CalendarsOnce, CalendarsOnceWire, ReferenceLayout};
+
 /// Maximum serialized snapshot; adapters must reject growth beyond this bound. Every
 /// snapshot but a Live runtime's is identified within it too.
 pub const MAX_SNAPSHOT_BYTES: usize = 16 * 1024 * 1024;
@@ -41,11 +44,11 @@ pub const MAX_SNAPSHOT_INSTRUMENTS: usize = 256;
 pub const MAX_LIVE_SNAPSHOT_INSTRUMENTS: usize = 4096;
 /// The JSON a Live snapshot's identity hashes. 4,096 instruments with every text at the
 /// bound its validator sets, each with a pricing rule, and 64 benchmark sets at theirs,
-/// write 126.7 MiB with a small frame, which leaves 1.3 MiB for the rest of the frame; a
-/// frame at its own bounds is not counted. Past
-/// it, every tick fails with `CapacityExceeded`. Live snapshots are never stored, and
-/// the JSON streams into the hash.
-pub const MAX_LIVE_IDENTITY_BYTES: usize = 128 * 1024 * 1024;
+/// write 128.1 MiB with a small frame under schema 6, each note with two calendars of its
+/// own, which leaves 1.9 MiB for the rest of the frame; a frame at its own bounds is not
+/// counted. Past it, every tick fails with `CapacityExceeded`. Live snapshots are never
+/// stored, and the JSON streams into the hash.
+pub const MAX_LIVE_IDENTITY_BYTES: usize = 130 * 1024 * 1024;
 /// Maximum explicitly required fixings in one information set.
 pub const MAX_SNAPSHOT_FIXINGS: usize = 1024;
 /// Maximum supplied curves in one information set.
@@ -53,9 +56,9 @@ pub const MAX_SNAPSHOT_CURVES: usize = 64;
 /// Maximum total curve pillars, not a separate allowance for each curve.
 pub const MAX_SNAPSHOT_PILLARS: usize = 4096;
 /// The schema assembly writes: the sectioned identity, whatever the curves, with the
-/// calibration capture hashed by its digest. Schemas 1–4 still verify, so stored
-/// snapshots keep their ids.
-pub const SNAPSHOT_SCHEMA: u32 = 5;
+/// calibration capture hashed by its digest and each calendar the references read written
+/// once. Schemas 1–5 still verify, so stored snapshots keep their ids.
+pub const SNAPSHOT_SCHEMA: u32 = 6;
 
 /// What a snapshot may hold.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -93,6 +96,10 @@ const SCHEMA_FOUR_QUOTE: &[u8] = b"convex.snapshot.v4.quote\0";
 /// Schema 5's domains: the id's, and the calibration capture's digest.
 const SCHEMA_FIVE: &[u8] = b"convex.snapshot.v5\0";
 const SCHEMA_FIVE_CALIBRATION: &[u8] = b"convex.snapshot.v5.calibration\0";
+/// Schema 6's domains: the id's, and the reference section's, which writes each calendar
+/// once. It hashes the same quote and calibration digests as schema 5.
+const SCHEMA_SIX: &[u8] = b"convex.snapshot.v6\0";
+const SCHEMA_SIX_REFERENCES: &[u8] = b"convex.snapshot.v6.references\0";
 
 /// Stable content identity; domain separation prevents reuse as another record's hash.
 pub fn content_digest(domain: &[u8], bytes: &[u8]) -> String {
@@ -602,7 +609,8 @@ pub struct SnapshotFixing {
 pub struct SnapshotContent {
     /// 1 for original zero records, 2 for direct recipes, 3 for product calibration,
     /// each hashed whole. 4 for any of them, hashed by section; 5 hashes the calibration
-    /// capture by its digest too ([`SNAPSHOT_SCHEMA`]).
+    /// capture by its digest too; 6 writes each calendar the references read once
+    /// ([`SNAPSHOT_SCHEMA`]).
     pub schema_version: u32,
     /// Economic market/valuation instant.
     pub as_of: UtcTimestamp,
@@ -646,20 +654,30 @@ pub struct SnapshotContent {
 /// The resolved references of a snapshot: one shared, immutable section. A Live
 /// selection pins its references once per activation, and every tick's snapshot shares
 /// the section instead of copying it. The checks that read the records alone run once
-/// per section, and its canonical JSON (schemas 1–3) or its digest (schemas 4 and 5) is
-/// computed once; the checks that read a cutoff run for every snapshot.
+/// per section, and its canonical JSON (schemas 1–3) or its digest in each layout
+/// (schemas 4–6) is computed once; the checks that read a cutoff run for every snapshot.
 /// [`SnapshotReferences::make_mut`] is the only way to change the records, and it drops
-/// all three. It serializes as the plain array of records, so stored snapshots keep
-/// their shape.
+/// them all. Schemas 1–5 write the plain array of records, so stored snapshots keep their
+/// shape; schema 6 writes each calendar once and the bonds naming them by pin. In memory
+/// the records have one shape whatever the schema.
+///
+/// The layout follows the schema of the snapshot holding the section: a new section is laid
+/// out for the current schema, one read back as it was written, and a made snapshot's for
+/// its own schema.
 #[derive(Clone)]
-pub struct SnapshotReferences(Arc<ReferenceSection>);
+pub struct SnapshotReferences {
+    section: Arc<ReferenceSection>,
+    layout: ReferenceLayout,
+}
 
 struct ReferenceSection {
     records: Vec<ResolvedBondReference>,
     /// Canonical JSON of `records`, written by the first schema 1–3 identity that needs it.
     json: OnceLock<Box<RawValue>>,
-    /// Schema 4's digest of `records`, computed by the first schema-4 identity.
+    /// Schema 4's and 5's digest of `records`, computed by the first identity that needs it.
     digest: OnceLock<SectionDigest>,
+    /// Schema 6's digest, of the records with each calendar written once.
+    calendars_once_digest: OnceLock<SectionDigest>,
     /// Set once `records` pass the checks that read no cutoff.
     checked: OnceLock<()>,
     /// What the cutoff checks of checked `records` compare, computed once.
@@ -732,7 +750,7 @@ impl ReferenceBounds {
     }
 }
 
-/// SHA-256 of a section's canonical JSON under its schema-4 domain, and the length of
+/// SHA-256 of a section's canonical JSON under its domain, and the length of
 /// that JSON, which counts against the snapshot's [`MAX_SNAPSHOT_BYTES`].
 struct SectionDigest {
     digest: sha2::digest::Output<Sha256>,
@@ -764,6 +782,7 @@ impl ReferenceSection {
             records,
             json: OnceLock::new(),
             digest: OnceLock::new(),
+            calendars_once_digest: OnceLock::new(),
             checked: OnceLock::new(),
             bounds: OnceLock::new(),
             floating: OnceLock::new(),
@@ -782,15 +801,19 @@ impl SnapshotReferences {
     /// One section of `records`, sorted by instrument id as every snapshot holds them.
     pub fn new(mut records: Vec<ResolvedBondReference>) -> Self {
         records.sort_by(by_instrument);
-        Self(Arc::new(ReferenceSection::new(records)))
+        Self {
+            section: Arc::new(ReferenceSection::new(records)),
+            layout: reference_layout(SNAPSHOT_SCHEMA),
+        }
     }
     /// The records to change, copied first when another holder shares them. The checks,
     /// their bounds, canonical JSON and digest are dropped; the next snapshot sorts,
     /// checks and hashes again.
     pub fn make_mut(&mut self) -> &mut Vec<ResolvedBondReference> {
-        let section = Arc::make_mut(&mut self.0);
+        let section = Arc::make_mut(&mut self.section);
         section.json.take();
         section.digest.take();
+        section.calendars_once_digest.take();
         section.checked.take();
         section.bounds.take();
         section.floating.take();
@@ -800,7 +823,7 @@ impl SnapshotReferences {
     /// section is already sorted, so a Live tick never copies it.
     fn sort(&mut self) {
         if !self
-            .0
+            .section
             .records
             .is_sorted_by(|a, b| by_instrument(a, b).is_le())
         {
@@ -810,8 +833,8 @@ impl SnapshotReferences {
     /// The records that carry a floating index, in order. Their positions are found once
     /// per section, so a Live tick does not walk every record for them.
     pub fn floating(&self) -> impl Iterator<Item = &ResolvedBondReference> {
-        let records = &self.0.records;
-        self.0
+        let records = &self.section.records;
+        self.section
             .floating
             .get_or_init(|| {
                 records
@@ -827,11 +850,11 @@ impl SnapshotReferences {
     /// Whether both hold one section, so their records are the same without comparing
     /// them. Every snapshot of a Live activation shares its pinned section.
     pub fn ptr_eq(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.0, &other.0)
+        Arc::ptr_eq(&self.section, &other.section)
     }
     /// One instrument's reference; the records are sorted and distinct once checked.
     fn find(&self, instrument_id: &str) -> Option<&ResolvedBondReference> {
-        let records = &self.0.records;
+        let records = &self.section.records;
         records
             .binary_search_by(|r| r.record.instrument_id.as_str().cmp(instrument_id))
             .ok()
@@ -843,11 +866,11 @@ impl SnapshotReferences {
     fn validate(&self, lookup: ReferenceLookup) -> Result<(), TraitError> {
         use crate::reference_repository::validate_reference_id;
         let invalid = |_| TraitError::InvalidInput("invalid resolved snapshot reference");
-        if self.0.checked.get().is_some() {
+        if self.section.checked.get().is_some() {
             let bounds = self
-                .0
+                .section
                 .bounds
-                .get_or_init(|| ReferenceBounds::of(&self.0.records));
+                .get_or_init(|| ReferenceBounds::of(&self.section.records));
             return match bounds {
                 Some(bounds) if bounds.hold_at(lookup) => Ok(()),
                 _ => Err(TraitError::InvalidInput(
@@ -856,19 +879,28 @@ impl SnapshotReferences {
             };
         }
         let mut resources = std::collections::BTreeMap::new();
-        for (i, reference) in self.0.records.iter().enumerate() {
+        for (i, reference) in self.section.records.iter().enumerate() {
             validate_reference_id(&reference.record.instrument_id)
                 .map_err(|_| TraitError::InvalidInput("invalid snapshot instrument"))?;
-            if i > 0 && self.0.records[i - 1].record.instrument_id == reference.record.instrument_id
+            if i > 0
+                && self.section.records[i - 1].record.instrument_id
+                    == reference.record.instrument_id
             {
                 return Err(TraitError::InvalidInput("duplicate snapshot reference"));
             }
             validate_resolved_bond(reference, lookup).map_err(invalid)?;
+            let floating = reference
+                .floating
+                .iter()
+                .flat_map(|floating| [&floating.index, &floating.calendar]);
             for record in [
                 &reference.issuer,
                 &reference.calendar,
                 &reference.convention,
-            ] {
+            ]
+            .into_iter()
+            .chain(floating)
+            {
                 let key = (record.definition.key(), record.version);
                 if resources
                     .insert(key, record)
@@ -880,23 +912,49 @@ impl SnapshotReferences {
                 }
             }
         }
-        let _ = self.0.checked.set(());
+        let _ = self.section.checked.set(());
         Ok(())
     }
     /// The records' canonical JSON, written once per section.
     fn json(&self) -> Result<&RawValue, TraitError> {
-        if let Some(json) = self.0.json.get() {
+        if let Some(json) = self.section.json.get() {
             return Ok(json);
         }
-        let json = serde_json::value::to_raw_value(&self.0.records)
+        let json = serde_json::value::to_raw_value(&self.section.records)
             .map_err(|_| TraitError::InvalidInput("snapshot serialization failed"))?;
-        Ok(self.0.json.get_or_init(|| json))
+        Ok(self.section.json.get_or_init(|| json))
     }
-    /// The records' schema-4 digest, computed once per section. The JSON streams into the
-    /// hash and is not kept.
-    fn digest(&self) -> Result<&SectionDigest, TraitError> {
-        SectionDigest::cached(&self.0.digest, SCHEMA_FOUR_REFERENCES, &self.0.records)
+    /// The records' digest as `layout` writes them, computed once per section and layout.
+    /// The JSON streams into the hash and is not kept.
+    fn digest(&self, layout: ReferenceLayout) -> Result<&SectionDigest, TraitError> {
+        match layout {
+            ReferenceLayout::Embedded => SectionDigest::cached(
+                &self.section.digest,
+                SCHEMA_FOUR_REFERENCES,
+                &self.section.records,
+            ),
+            ReferenceLayout::CalendarsOnce => {
+                if let Some(digest) = self.section.calendars_once_digest.get() {
+                    return Ok(digest);
+                }
+                SectionDigest::cached(
+                    &self.section.calendars_once_digest,
+                    SCHEMA_SIX_REFERENCES,
+                    &CalendarsOnce::of(&self.section.records)?,
+                )
+            }
+        }
     }
+    /// Write the records as `schema_version` writes them.
+    fn lay_out_for(&mut self, schema_version: u32) {
+        self.layout = reference_layout(schema_version);
+    }
+}
+
+/// How `schema_version` writes its references; a schema this build does not know is
+/// refused before anything is written.
+fn reference_layout(schema_version: u32) -> ReferenceLayout {
+    IdentityLayout::of(schema_version).map_or(ReferenceLayout::Embedded, IdentityLayout::references)
 }
 
 fn by_instrument(a: &ResolvedBondReference, b: &ResolvedBondReference) -> std::cmp::Ordering {
@@ -909,7 +967,7 @@ fn by_instrument(a: &ResolvedBondReference, b: &ResolvedBondReference) -> std::c
 impl std::ops::Deref for SnapshotReferences {
     type Target = [ResolvedBondReference];
     fn deref(&self) -> &Self::Target {
-        &self.0.records
+        &self.section.records
     }
 }
 
@@ -917,33 +975,65 @@ impl<'a> IntoIterator for &'a SnapshotReferences {
     type Item = &'a ResolvedBondReference;
     type IntoIter = std::slice::Iter<'a, ResolvedBondReference>;
     fn into_iter(self) -> Self::IntoIter {
-        self.0.records.iter()
+        self.section.records.iter()
     }
 }
 
 impl PartialEq for SnapshotReferences {
     /// Equal records; the cached checks and JSON are not compared.
     fn eq(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.0, &other.0) || self.0.records == other.0.records
+        Arc::ptr_eq(&self.section, &other.section) || self.section.records == other.section.records
     }
 }
 
 impl std::fmt::Debug for SnapshotReferences {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        self.0.records.fmt(f)
+        self.section.records.fmt(f)
     }
 }
 
 impl Serialize for SnapshotReferences {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        self.0.records.serialize(serializer)
+        match self.layout {
+            ReferenceLayout::Embedded => self.section.records.serialize(serializer),
+            ReferenceLayout::CalendarsOnce => CalendarsOnce::of(&self.section.records)
+                .map_err(serde::ser::Error::custom)?
+                .serialize(serializer),
+        }
     }
 }
 
 impl<'de> Deserialize<'de> for SnapshotReferences {
-    /// Records keep their wire order, so verification still refuses unsorted ones.
+    /// Records keep their wire order, so verification still refuses unsorted ones. An
+    /// array is schemas 1–5's form, an object schema 6's; a stored snapshot's form must be
+    /// its schema's.
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        Vec::deserialize(deserializer).map(|records| Self(Arc::new(ReferenceSection::new(records))))
+        use serde::de::value::{MapAccessDeserializer, SeqAccessDeserializer};
+        use serde::de::{Error, MapAccess, SeqAccess, Visitor};
+        struct Shape;
+        impl<'de> Visitor<'de> for Shape {
+            type Value = SnapshotReferences;
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("a list of references, or calendars and bonds")
+            }
+            fn visit_seq<A: SeqAccess<'de>>(self, seq: A) -> Result<Self::Value, A::Error> {
+                let records = Vec::deserialize(SeqAccessDeserializer::new(seq))?;
+                Ok(SnapshotReferences {
+                    section: Arc::new(ReferenceSection::new(records)),
+                    layout: ReferenceLayout::Embedded,
+                })
+            }
+            fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<Self::Value, A::Error> {
+                let records = CalendarsOnceWire::deserialize(MapAccessDeserializer::new(map))?
+                    .into_records()
+                    .map_err(A::Error::custom)?;
+                Ok(SnapshotReferences {
+                    section: Arc::new(ReferenceSection::new(records)),
+                    layout: ReferenceLayout::CalendarsOnce,
+                })
+            }
+        }
+        deserializer.deserialize_any(Shape)
     }
 }
 
@@ -1103,7 +1193,7 @@ struct Snapshot {
     /// The whole snapshot's quality, derived from `content` when first read. A
     /// deserialized snapshot holds its wire's, which `verify` compares.
     quality: OnceLock<SnapshotQuality>,
-    /// Schema 4's and 5's quote digests in snapshot order, set by `new` and `next`; a
+    /// The sectioned schemas' quote digests in snapshot order, set by `new` and `next`; a
     /// deserialized snapshot has none, and its next is identified from every entry.
     digests: OnceLock<Arc<QuoteDigests>>,
     /// What it was made within; its next is made within the same.
@@ -1156,10 +1246,11 @@ impl MarketSnapshot {
     }
     fn made(
         snapshot_id: SnapshotId,
-        content: SnapshotContent,
+        mut content: SnapshotContent,
         digests: Option<QuoteDigests>,
         bounds: SnapshotBounds,
     ) -> Self {
+        content.references.lay_out_for(content.schema_version);
         Self(Snapshot {
             snapshot_id,
             content,
@@ -1200,7 +1291,7 @@ impl MarketSnapshot {
             Err(_) => Self::bounded(content, bounds),
         }
     }
-    /// `content`'s identity, as `new` derives it. Under schemas 4 and 5 its quote digests are
+    /// `content`'s identity, as `new` derives it. Under schemas 4 to 6 its quote digests are
     /// this snapshot's with the `rebuilt` positions' replaced, so the 32 bytes of each
     /// shared entry are copied, not read from the entry. The bytes hashed are
     /// the same, so the identity is.
@@ -1578,11 +1669,13 @@ impl MarketSnapshot {
 enum IdentityLayout {
     /// Schemas 1–3: the whole canonical content, under the schema's domain.
     Whole(&'static [u8]),
-    /// Schemas 4 and 5: by section ([`sectioned_identity`]), under `domain`. Schema 5
-    /// hashes the capture by its digest too, where schema 4's frame holds it.
+    /// Schemas 4–6: by section ([`sectioned_identity`]), under `domain`. Schemas 5 and 6
+    /// hash the capture by its digest too, where schema 4's frame holds it, and schema 6
+    /// writes each calendar once in its reference section.
     Sectioned {
         domain: &'static [u8],
         is_capture_hashed: bool,
+        references: ReferenceLayout,
     },
 }
 
@@ -1596,13 +1689,28 @@ impl IdentityLayout {
             4 => Self::Sectioned {
                 domain: SCHEMA_FOUR,
                 is_capture_hashed: false,
+                references: ReferenceLayout::Embedded,
             },
             5 => Self::Sectioned {
                 domain: SCHEMA_FIVE,
                 is_capture_hashed: true,
+                references: ReferenceLayout::Embedded,
+            },
+            6 => Self::Sectioned {
+                domain: SCHEMA_SIX,
+                is_capture_hashed: true,
+                references: ReferenceLayout::CalendarsOnce,
             },
             _ => return None,
         })
+    }
+
+    /// How the schema writes its references.
+    fn references(self) -> ReferenceLayout {
+        match self {
+            Self::Whole(_) => ReferenceLayout::Embedded,
+            Self::Sectioned { references, .. } => references,
+        }
     }
 
     fn is_sectioned(self) -> bool {
@@ -1628,7 +1736,7 @@ fn is_capture_hashed(content: &SnapshotContent) -> bool {
 /// Schemas 1–3: SHA-256 under the schema's domain over the canonical JSON of normalized
 /// content, the bytes `serde_json::to_vec` writes for it. They stream into the hash,
 /// bounded as they go, and the references are written from their section's cached JSON.
-/// Schemas 4 and 5 hash by section ([`sectioned_identity`]), and return their quote
+/// Schemas 4 to 6 hash by section ([`sectioned_identity`]), and return their quote
 /// digests for the snapshot to keep.
 fn identity_and_digests(
     content: &SnapshotContent,
@@ -1670,6 +1778,11 @@ fn identity_and_digests(
 ///    once per section ([`SharedCalibration::digest`]);
 /// 5. the frame's canonical JSON, without `calibration` too.
 ///
+/// Schema 6: SHA-256 under `convex.snapshot.v6\0` over schema 5's parts, the reference
+/// section's digest taken under `convex.snapshot.v6.references\0` over its schema-6 JSON:
+/// each calendar the records read, once, sorted by id and version, then the records with
+/// their calendars named by pin.
+///
 /// Every part before the frame has a fixed or stated length, and the frame runs to the
 /// end, so one byte string names one content. The JSON hashed for the sections stays
 /// within the bounds' [`SnapshotBounds::identity_bytes`] together, as schemas 1–3's
@@ -1679,7 +1792,8 @@ fn sectioned_identity(
     content: &SnapshotContent,
     bounds: SnapshotBounds,
 ) -> Result<(SnapshotId, QuoteDigests), TraitError> {
-    let mut written = content.references.digest()?.len;
+    let layout = reference_layout(content.schema_version);
+    let mut written = content.references.digest(layout)?.len;
     if let Some(calibration) = hashed_calibration(content) {
         written = written.saturating_add(calibration.section_digest()?.len);
     }
@@ -1687,7 +1801,8 @@ fn sectioned_identity(
     Ok((hash_sections(content, &digests, bounds)?, digests))
 }
 
-/// The capture schema 5 hashes by its digest; none under schema 4, whose frame holds it.
+/// The capture schemas 5 and 6 hash by its digest; none under schema 4, whose frame holds
+/// it.
 fn hashed_calibration(content: &SnapshotContent) -> Option<&SharedCalibration> {
     content
         .calibration
@@ -1704,11 +1819,12 @@ fn hash_sections(
     let Some(IdentityLayout::Sectioned {
         domain,
         is_capture_hashed,
+        references,
     }) = IdentityLayout::of(content.schema_version)
     else {
         return Err(TraitError::InvalidInput("unsupported snapshot schema"));
     };
-    let references = content.references.digest()?;
+    let references = content.references.digest(references)?;
     if digests.bytes.len() != content.quotes.len().saturating_mul(DIGEST_BYTES) {
         return Err(TraitError::InvalidInput(
             "quote digests do not match the quotes",
@@ -1874,8 +1990,9 @@ impl std::io::Write for BoundedDigest {
 
 /// [`SnapshotContent`] as identity writes it. Schemas 1–3 write every field, the
 /// references from their cached JSON; schema 4's frame leaves out the references and the
-/// quotes, and schema 5's the calibration capture too. The fields, their order and their skip rules mirror `SnapshotContent`; tests
-/// compare both identities with SHA-256 over `serde_json::to_vec` of the content.
+/// quotes, and the frame of schemas 5 and 6 the calibration capture too. The fields, their
+/// order and their skip rules mirror `SnapshotContent`; tests compare both identities with
+/// SHA-256 over `serde_json::to_vec` of the content.
 #[derive(Serialize)]
 struct CanonicalContent<'a> {
     schema_version: u32,
@@ -1903,8 +2020,8 @@ struct CanonicalContent<'a> {
 }
 
 impl<'a> CanonicalContent<'a> {
-    /// The whole content, or schema 4's or 5's frame when `sections` is false. Schema 5's
-    /// frame leaves out the calibration capture too.
+    /// The whole content, or a sectioned schema's frame when `sections` is false. The frame
+    /// of schemas 5 and 6 leaves out the calibration capture too.
     fn new(content: &'a SnapshotContent, sections: bool) -> Result<Self, TraitError> {
         Ok(Self {
             schema_version: content.schema_version,
@@ -1938,6 +2055,12 @@ impl TryFrom<SnapshotWire> for MarketSnapshot {
     type Error = TraitError;
     /// The wire's quality is kept, so `verify` compares it with the derived one.
     fn try_from(value: SnapshotWire) -> Result<Self, Self::Error> {
+        let content = &value.content;
+        if content.references.layout != reference_layout(content.schema_version) {
+            return Err(TraitError::InvalidInput(
+                "snapshot references are written as their schema writes them",
+            ));
+        }
         let result = Self(Snapshot {
             snapshot_id: value.snapshot_id,
             content: value.content,

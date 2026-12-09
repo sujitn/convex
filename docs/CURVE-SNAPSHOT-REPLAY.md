@@ -88,10 +88,11 @@ revisions fail instead of being dropped.
 | `curves` only, with no complete recipes | 1 | `convex.snapshot.v1\0` |
 | One or more `curve_recipes`, optionally alongside separate zero records | 2 | `convex.snapshot.v2\0` |
 | Either | 4 | `convex.snapshot.v4\0`, by section ([identity](../crates/convex-engine/SNAPSHOTS.md#identity-quality-and-bounds)) |
-| Either, as assembly writes every new snapshot | 5 | `convex.snapshot.v5\0`, by section |
+| Either | 5 | `convex.snapshot.v5\0`, by section |
+| Either, as assembly writes every new snapshot | 6 | `convex.snapshot.v6\0`, by section, each calendar written once |
 
 An empty `curve_recipes` is omitted, so schema-1 canonical bytes and hashes are
-unchanged. Assembly writes schema 5 whatever the curves; schemas 1, 2 and 4 still
+unchanged. Assembly writes schema 6 whatever the curves; schemas 1, 2, 4 and 5 still
 verify. Direct content construction must declare a version whose rules the content
 meets; inconsistent or unknown versions fail. The configuration and runtime request
 formats accept the omitted optional field. New records change the content digest

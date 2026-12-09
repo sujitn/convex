@@ -41,7 +41,7 @@ use tokio::sync::mpsc;
 use super::{or_never, RuntimeError, IO_BUDGET};
 use crate::curve_instances::{CurveInstances, ObservationOrigin, ResolvedObservations};
 use crate::market_data_sets::{
-    defined_curves_stamp, overrides_in_force, ChainSelection, PinnedReferences, SetCurves,
+    defined_curves_stamp, overrides_in_force, ChainSelection, GroupReferences, SetCurves,
 };
 use crate::ReferenceCommitNotice;
 
@@ -56,7 +56,7 @@ const RETRY: TimeDelta = TimeDelta::seconds(1);
 struct Selection {
     chains: ChainSelection,
     /// What each group's observables pin, by group.
-    references: BTreeMap<ReferenceDataId, PinnedReferences>,
+    references: BTreeMap<ReferenceDataId, GroupReferences>,
     /// The set's overrides of the observables and curves its groups in force read, by target.
     overrides: BTreeMap<OverrideTarget, OverrideVersion>,
 }
@@ -83,7 +83,7 @@ impl Selection {
         let chains = ChainSelection::read(reference, &set, at).await?;
         let mut references = BTreeMap::new();
         for (group_id, group) in &chains.groups {
-            references.insert(group_id.clone(), group.references(reference).await?);
+            references.insert(group_id.clone(), group.references(reference, lookup).await?);
         }
         let overrides = overrides_in_force(reference, set_id, at)
             .await?
@@ -397,7 +397,8 @@ impl LiveCurves {
     }
 
     /// Whether the groups may be built from a record under `key`. A group not in force may
-    /// come into force with any curve or observable.
+    /// come into force with any curve or observable; a calendar a group reads is read by id,
+    /// so its revision is read at once.
     fn builds_from(&self, key: &MasterKey) -> bool {
         if let MasterKey::MarketDataSet(set_id) = key {
             return *set_id == self.set_id;
@@ -418,6 +419,10 @@ impl LiveCurves {
             MasterKey::CurveDefinition(curve_id) => is_group_out || chains.builds(curve_id),
             MasterKey::Observable(key) => is_group_out || chains.reads(key),
             MasterKey::MarketDataRule(selector) => chains.is_aged_by(selector),
+            MasterKey::Calendar(_) => selection
+                .references
+                .values()
+                .any(|references| references.keys().any(|(read, _)| read == key)),
             _ => false,
         }
     }

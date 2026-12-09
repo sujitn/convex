@@ -29,6 +29,7 @@
 pub mod access;
 pub mod approval;
 pub mod book_close;
+pub mod calendar;
 pub mod calibration;
 pub mod config;
 pub mod configuration;

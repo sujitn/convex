@@ -1,0 +1,256 @@
+{
+  "schema_version": 1,
+  "runtime_id": "runtime-test",
+  "mode": "captured",
+  "assembly": {
+    "as_of": "2026-10-02T15:00:00Z",
+    "known_at": "2026-10-02T15:00:00Z",
+    "generation": 1,
+    "configuration": {
+      "id": "CONFIG-RESTORE",
+      "version": 2
+    },
+    "instruments": [
+      {
+        "instrument_id": "BOND-001",
+        "version": 2
+      }
+    ],
+    "quotes": [
+      {
+        "key": {
+          "instrument_id": "BOND-001",
+          "source": "feed-a"
+        },
+        "fields": [
+          "mid_price"
+        ],
+        "max_age_ms": 10000
+      }
+    ],
+    "fixings": [],
+    "required_curves": [
+      "USD-FIXTURE",
+      "USD-SOFR-PROJECTION"
+    ],
+    "curves": [],
+    "curve_recipes": [
+      {
+        "schema_version": 1,
+        "curve_id": "USD-FIXTURE",
+        "version": 7,
+        "source_time": "2026-10-02T15:00:00Z",
+        "recorded_at": "2026-10-02T15:00:00Z",
+        "source": "fictional-recipe-source",
+        "model_id": "fictional-native-recipe-v1",
+        "input_versions": [
+          {
+            "kind": "fixture-definition",
+            "id": "original-terms",
+            "version": 17
+          }
+        ],
+        "quality": "Valid",
+        "max_age_ms": 10000,
+        "recipe": {
+          "calibration": "Direct",
+          "currency": "USD",
+          "dependencies": [],
+          "extrapolation": "FlatForward",
+          "interpolation": "FlatForward",
+          "key": {
+            "id": "USD-FIXTURE",
+            "version": "supplied.recipe.v7"
+          },
+          "reference_date": "2026-10-02",
+          "representation": {
+            "ZeroRates": {
+              "compounding": "Continuous"
+            }
+          },
+          "role": {
+            "collateral_currency": "USD",
+            "kind": "Discount"
+          },
+          "source": {
+            "FlatForward": {
+              "nodes": [
+                {
+                  "pillar": {
+                    "Date": "2026-10-02"
+                  },
+                  "quote": {
+                    "unit": "PercentRate",
+                    "value": 2.3
+                  }
+                },
+                {
+                  "pillar": {
+                    "Date": "2027-10-02"
+                  },
+                  "quote": {
+                    "unit": "DecimalRate",
+                    "value": 0.023
+                  }
+                },
+                {
+                  "pillar": {
+                    "Date": "2028-10-02"
+                  },
+                  "quote": {
+                    "unit": "PercentRate",
+                    "value": 2.8
+                  }
+                }
+              ]
+            }
+          },
+          "time_basis": "Act360"
+        }
+      },
+      {
+        "schema_version": 1,
+        "curve_id": "USD-SOFR-PROJECTION",
+        "version": 7,
+        "source_time": "2026-10-02T15:00:00Z",
+        "recorded_at": "2026-10-02T15:00:00Z",
+        "source": "fictional-recipe-source",
+        "model_id": "fictional-native-recipe-v1",
+        "input_versions": [
+          {
+            "kind": "fixture-definition",
+            "id": "original-terms",
+            "version": 17
+          }
+        ],
+        "quality": "Valid",
+        "max_age_ms": 10000,
+        "recipe": {
+          "calibration": "Direct",
+          "currency": "USD",
+          "dependencies": [],
+          "extrapolation": "FlatForward",
+          "interpolation": "FlatForward",
+          "key": {
+            "id": "USD-SOFR-PROJECTION",
+            "version": "supplied.recipe.v7"
+          },
+          "reference_date": "2026-10-02",
+          "representation": {
+            "ZeroRates": {
+              "compounding": "Continuous"
+            }
+          },
+          "role": {
+            "index_id": "USD-SOFR",
+            "kind": "Projection"
+          },
+          "source": {
+            "FlatForward": {
+              "nodes": [
+                {
+                  "pillar": {
+                    "Date": "2026-10-02"
+                  },
+                  "quote": {
+                    "unit": "PercentRate",
+                    "value": 2.3
+                  }
+                },
+                {
+                  "pillar": {
+                    "Date": "2027-10-02"
+                  },
+                  "quote": {
+                    "unit": "DecimalRate",
+                    "value": 0.023
+                  }
+                },
+                {
+                  "pillar": {
+                    "Date": "2028-10-02"
+                  },
+                  "quote": {
+                    "unit": "PercentRate",
+                    "value": 2.8
+                  }
+                }
+              ]
+            }
+          },
+          "time_basis": "Act360"
+        }
+      }
+    ],
+    "max_source_skew_ms": 1000
+  },
+  "seed_events": [
+    {
+      "schema_version": 1,
+      "key": {
+        "instrument_id": "BOND-001",
+        "source": "feed-a"
+      },
+      "session": "session-1",
+      "sequence": 1,
+      "source_time_ms": 1790953200000,
+      "receive_time_ms": 1790953200000,
+      "quality": "live",
+      "entitled": true,
+      "entitlement_tags": [
+        "fictional-research"
+      ],
+      "evidence_reference": "fixture/quote",
+      "event": {
+        "kind": "image",
+        "fields": [
+          {
+            "field": "mid_price",
+            "update": {
+              "action": "set",
+              "value": {
+                "value": "99.25",
+                "unit": "price_per100"
+              }
+            }
+          }
+        ]
+      }
+    }
+  ],
+  "settlement_date": "2026-10-06",
+  "build_id": "runtime-fixture-build",
+  "measures": [
+    "clean_price_mid",
+    "dirty_price_mid",
+    "accrued_interest",
+    "ytm_mid",
+    "modified_duration_mid",
+    "convexity_mid",
+    "dv01_mid",
+    "z_spread_mid",
+    "i_spread_mid",
+    "asw_mid",
+    "macaulay_duration_mid",
+    "effective_duration_mid",
+    "effective_convexity_mid",
+    "spread_duration_mid",
+    "pv01_mid",
+    "cs01_mid",
+    "krd_3m_mid",
+    "krd_6m_mid",
+    "krd_1y_mid",
+    "krd_2y_mid",
+    "krd_3y_mid",
+    "krd_5y_mid",
+    "krd_7y_mid",
+    "krd_10y_mid",
+    "krd_20y_mid",
+    "krd_30y_mid",
+    "discount_margin_mid"
+  ],
+  "numerical_settings": {
+    "policy_id": "convex-bond-router-v1",
+    "bump_bps": 10.0
+  }
+}

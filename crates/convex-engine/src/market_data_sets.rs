@@ -32,8 +32,8 @@ use convex_ports::market_data_set::{
 use convex_ports::market_override::{MarketOverrideKey, OverrideTarget};
 use convex_ports::quote_event::{DataState, QuoteSnapshot};
 use convex_ports::reference_master::{
-    select_master_at, ConventionSettings, LegRate, MasterDefinition, MasterKey, MasterKind,
-    MasterRecord, ReferenceLookup, ReferencePin,
+    select_master_at, CalendarReference, ConventionSettings, LegRate, MasterDefinition, MasterKey,
+    MasterKind, MasterRecord, ReferenceLookup,
 };
 use convex_ports::reference_repository::{
     ReferenceCommand, ReferenceError, ReferenceRepository, MAX_REFERENCE_PAGE,
@@ -68,9 +68,10 @@ pub(crate) fn defined_curves_stamp(
     })
 }
 
-/// Each resource a group's observables pin, at its pinned version: rates conventions, rate
-/// indices and calendars.
-pub type PinnedReferences = BTreeMap<(MasterKey, Version), MasterDefinition>;
+/// Each resource a group's observables read: rates conventions and rate indices at their
+/// pinned versions, and each calendar at the version read, the one in force where it is
+/// named by id.
+pub type GroupReferences = BTreeMap<(MasterKey, Version), MasterDefinition>;
 
 /// One curve group in force at one lookup, with its curves and what they read.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -89,7 +90,7 @@ impl GroupInForce {
         group: CurveGroupDefinition,
         definitions: Vec<convex_ports::curve_definition::CurveDefinition>,
     ) -> Self {
-        let version = Version::new(1).unwrap();
+        let version = Version::FIRST;
         Self {
             group,
             version,
@@ -190,7 +191,7 @@ impl GroupInForce {
     /// `overrides` applied. A calibrated group is fitted here, so this can be blocking work.
     pub fn build(
         &self,
-        references: &PinnedReferences,
+        references: &GroupReferences,
         observations: &ResolvedObservations,
         overrides: &BTreeMap<OverrideTarget, OverrideVersion>,
         reference_date: Date,
@@ -210,12 +211,17 @@ impl GroupInForce {
         })
     }
 
-    /// Every convention its observables pin, with the rate indices and calendars each pins.
+    /// Every convention its observables pin, with the rate indices each pins and the
+    /// calendars each names: an exact version as pinned, an id at the version in force at
+    /// `lookup`, the group's own. A calendar named by id and in force at no version is not
+    /// read, so the build that needs it refuses.
     pub async fn references(
         &self,
         reference: &dyn ReferenceRepository,
-    ) -> Result<PinnedReferences, ReferenceError> {
+        lookup: ReferenceLookup,
+    ) -> Result<GroupReferences, ReferenceError> {
         let mut read = BTreeMap::new();
+        let mut in_force = BTreeSet::new();
         let mut pinned: Vec<(MasterKey, Version)> = self
             .observables
             .values()
@@ -229,23 +235,33 @@ impl GroupInForce {
             let record = reference.get_master_version(&key, version).await?.ok_or(
                 ReferenceError::InvalidInput("missing pinned reference resource"),
             )?;
-            let calendar = |pin: &ReferencePin| (MasterKey::Calendar(pin.id.clone()), pin.version);
-            match &record.definition {
-                MasterDefinition::Convention(convention) => {
-                    if let ConventionSettings::Rates(rates) = &convention.settings {
-                        for leg in &rates.legs {
-                            pinned.push(calendar(&leg.calendar));
-                            if let LegRate::Floating { rate_index } = &leg.rate {
-                                let key = MasterKey::RateIndex(rate_index.id.clone());
-                                pinned.push((key, rate_index.version));
-                            }
+            if let MasterDefinition::Convention(convention) = &record.definition {
+                if let ConventionSettings::Rates(rates) = &convention.settings {
+                    for leg in &rates.legs {
+                        if let LegRate::Floating { rate_index } = &leg.rate {
+                            let key = MasterKey::RateIndex(rate_index.id.clone());
+                            pinned.push((key, rate_index.version));
                         }
                     }
                 }
-                MasterDefinition::RateIndex(index) => pinned.push(calendar(&index.calendar)),
-                _ => {}
+            }
+            for calendar in record.definition.calendar_references() {
+                match calendar {
+                    CalendarReference::InForce(id) => {
+                        in_force.insert(id.clone());
+                    }
+                    CalendarReference::Exact { pin, .. } => {
+                        pinned.push((MasterKey::Calendar(pin.id.clone()), pin.version));
+                    }
+                }
             }
             read.insert((key, version), record.definition);
+        }
+        for calendar_id in in_force {
+            let key = MasterKey::Calendar(calendar_id);
+            if let Some(record) = reference.get_master_at(&key, lookup).await? {
+                read.insert((key, record.version), record.definition);
+            }
         }
         Ok(read)
     }
@@ -623,7 +639,7 @@ pub enum SetCurvesError {
 #[derive(Debug)]
 pub struct SetCurves {
     group: GroupInForce,
-    references: PinnedReferences,
+    references: GroupReferences,
     observations: ResolvedObservations,
     overrides: BTreeMap<OverrideTarget, OverrideVersion>,
     as_of: UtcTimestamp,
@@ -647,7 +663,7 @@ impl SetCurves {
         let group = GroupInForce::read(reference, group_id, lookup)
             .await?
             .ok_or(SetCurvesError::NotInForce)?;
-        let references = group.references(reference).await?;
+        let references = group.references(reference, lookup).await?;
         let overrides = image
             .overrides
             .into_iter()
@@ -677,7 +693,7 @@ impl SetCurves {
     /// `group` to build from `observations`, read at `as_of`, with `overrides` applied.
     pub(crate) fn new(
         group: GroupInForce,
-        references: PinnedReferences,
+        references: GroupReferences,
         observations: ResolvedObservations,
         overrides: BTreeMap<OverrideTarget, OverrideVersion>,
         as_of: UtcTimestamp,

@@ -148,3 +148,19 @@ async fn market_data_rules_select_observed_keys() {
     ))
     .await;
 }
+
+#[tokio::test]
+async fn calendars_are_revised_open_ended_and_named_by_id() {
+    conformance::calendars_are_revised_open_ended_and_named_by_id(Arc::new(
+        MemoryReferenceRepository::default(),
+    ))
+    .await;
+}
+
+#[tokio::test]
+async fn a_floating_note_reads_its_index_calendar_at_the_cutoff() {
+    conformance::a_floating_note_reads_its_index_calendar_at_the_cutoff(Arc::new(
+        MemoryReferenceRepository::default(),
+    ))
+    .await;
+}
