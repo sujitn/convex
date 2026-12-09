@@ -72,13 +72,8 @@ pub(crate) async fn get_proposals(
         Ok(proposals) => proposals,
         Err(error) => return reference_error(error),
     };
-    let changes = proposals
-        .iter()
-        .filter_map(|record| match &record.definition {
-            MasterDefinition::Proposal(proposal) => Some(proposal.change.as_ref()),
-            _ => None,
-        });
-    if let Err(refusal) = authorize_calendar_sources(&state, &ctx, Action::ReferenceRead, changes) {
+    let listed = proposals.iter().map(|record| &record.definition);
+    if let Err(refusal) = authorize_calendar_sources(&state, &ctx, Action::ReferenceRead, listed) {
         return refusal;
     }
     Json(ProposalList { proposals }).into_response()

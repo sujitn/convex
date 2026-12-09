@@ -33,6 +33,8 @@ struct Server {
     _issuer: IssuerFixture,
     setup: support::Setup,
     router: Router,
+    access: Arc<AccessControl>,
+    policy: PolicyDocument,
 }
 
 fn writer_roles() -> Vec<Role> {
@@ -79,21 +81,41 @@ async fn server() -> Server {
         let scoped = approval_routes::grants(&issuer, subjects, &data, &resources(source));
         document.grants.extend(scoped);
     }
-    let access = AccessControl::new(issuer.verifier.clone(), document).unwrap();
+    let access = AccessControl::new(issuer.verifier.clone(), document.clone()).unwrap();
     let setup = support::setup().await;
     let engine = PricingEngineBuilder::new()
         .with_storage(setup.storage.clone())
         .build()
         .unwrap();
-    let router = convex_server::routes::create_router_with_access(Arc::new(engine), false, access);
+    let router =
+        convex_server::routes::create_router_with_access(Arc::new(engine), false, access.clone());
     Server {
         _issuer: issuer,
         setup,
         router,
+        access,
+        policy: document,
     }
 }
 
 impl Server {
+    /// Grant `subject` the `public` source in place of the sources it held.
+    fn revoke_sources(&self, subject: &str) {
+        let mut revised = self.policy.clone();
+        revised.version += 1;
+        let grant = revised
+            .grants
+            .iter_mut()
+            .find(|grant| grant.subject == subject)
+            .unwrap();
+        grant
+            .resources
+            .insert(ResourceKind::Source, vec!["public".into()]);
+        self.access
+            .replace_policy(self.policy.version, revised)
+            .unwrap();
+    }
+
     /// One request by `subject`, named `key` and replacing `version` when there is one.
     async fn call(
         &self,
@@ -284,7 +306,7 @@ async fn a_calendar_change_waits_for_a_second_reference_writer() {
 }
 
 #[tokio::test]
-async fn a_grant_for_the_calendars_source_alone_is_enough_to_propose_read_and_decide() {
+async fn a_grant_for_the_calendars_source_is_needed_and_enough_to_propose_read_and_decide() {
     let server = server().await;
     let put = ("PUT", CALENDARS);
     let (status, body) = server
@@ -312,6 +334,23 @@ async fn a_grant_for_the_calendars_source_alone_is_enough_to_propose_read_and_de
         .call("writer-fixture", approve, "approved", Some(3), key("USNY"))
         .await;
     assert_eq!(status, StatusCode::CREATED, "{body}");
+
+    // A retry of either decision answers with the calendar, so it needs the source still.
+    server.revoke_sources("writer-fixture");
+    let (status, body) = server
+        .call(
+            "writer-fixture",
+            withdraw,
+            "withdrawn",
+            Some(1),
+            key("USNY"),
+        )
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    let (status, body) = server
+        .call("writer-fixture", approve, "approved", Some(3), key("USNY"))
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
 }
 
 #[tokio::test]

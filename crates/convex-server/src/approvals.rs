@@ -220,19 +220,23 @@ pub(crate) async fn admit_reference_write<'a>(
     }
 }
 
-/// Refuse a caller without `action` on the source each calendar among `changes` names, the
-/// source of its holidays. A proposal's own provenance names the server, so the access
-/// layer does not scan these replies; a decision's body names only the calendar, and a
-/// listing names none.
+/// Refuse a caller without `action` on the source each calendar among `definitions`, or
+/// proposed by one of them, names: the source of its holidays. A proposal's own provenance
+/// names the server, so the access layer does not scan these replies; a decision's body
+/// names only the calendar, and a listing names none.
 pub(crate) fn authorize_calendar_sources<'a>(
     state: &AppState,
     ctx: &Option<Extension<AccessContext>>,
     action: Action,
-    changes: impl IntoIterator<Item = &'a MasterDefinition>,
+    definitions: impl IntoIterator<Item = &'a MasterDefinition>,
 ) -> Result<(), Response> {
-    let sources: BTreeSet<&str> = changes
+    let sources: BTreeSet<&str> = definitions
         .into_iter()
-        .filter_map(|change| match change {
+        .map(|definition| match definition {
+            MasterDefinition::Proposal(proposal) => proposal.change.as_ref(),
+            definition => definition,
+        })
+        .filter_map(|definition| match definition {
             MasterDefinition::Calendar(calendar) => Some(calendar.provenance.source.as_str()),
             _ => None,
         })
@@ -534,6 +538,9 @@ async fn decide<K: Into<MasterKey>>(
         .await
         .map_err(reference_error)?;
     if let Some(prior) = prior {
+        // A retry answers with what was decided, so its caller still needs the sources.
+        let decided = prior.master_records.iter().map(|record| &record.definition);
+        authorize_calendar_sources(state, ctx, Action::ReferenceWrite, decided)?;
         return decided_before(&prior, &proposal_key, expected, &subject, decision);
     }
     let record = current(repo, proposal_key)
