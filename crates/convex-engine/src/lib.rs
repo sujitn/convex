@@ -96,8 +96,9 @@ pub use portfolio_analytics::{
 };
 pub use pricing_router::{BatchPricingResult, PricingRouter};
 pub use runtime::{
-    AcceptedUpdate, RuntimeError, RuntimeHealth, RuntimeInput, RuntimeMode, RuntimePhase,
-    RuntimePlan, RuntimeResultsPage, RuntimeServices, MAX_RUNTIME_INSTRUMENTS,
+    AcceptedUpdate, RuntimeClock, RuntimeError, RuntimeHealth, RuntimeInput, RuntimeMode,
+    RuntimePhase, RuntimePlan, RuntimeResultsPage, RuntimeServices, WallClock,
+    MAX_RUNTIME_INSTRUMENTS,
 };
 
 use std::sync::Arc;
@@ -329,7 +330,12 @@ impl PricingEngine {
             etf_pricer,
             portfolio_analyzer,
             storage,
-            runtime: runtime::RuntimeController::new(None, false, concurrency),
+            runtime: runtime::RuntimeController::new(
+                None,
+                false,
+                concurrency,
+                Arc::new(runtime::WallClock),
+            ),
             configurations: None,
             request: None,
             commits: tokio::sync::broadcast::channel(COMMIT_NOTICES).0,

@@ -353,8 +353,10 @@ cargo run --locked -p convex-server
 ```
 
 A new Live checkpoint starts at the current time, after the plan cutoff and the
-activation that selected it. Live cutoffs never move backwards: if the wall clock
-steps back, ticks are valued at the last cutoff until the clock catches up. Pinned
+activation that selected it. The runtime reads the wall clock unless the engine is
+built with another (`PricingEngineBuilder::with_runtime_clock`). Live cutoffs never
+move backwards: if the clock steps back, ticks are valued at the last cutoff until it
+catches up. Pinned
 curve recipes age from their recording time: once a recipe passes its `max_age_ms`
 (at most one day), valuations report the curve as stale until a configuration with
 fresh recipes is compiled and activated.

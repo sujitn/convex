@@ -1432,7 +1432,8 @@ async fn the_instrument_bounds_follow_the_mode() {
         Arc::new(JsonFixingRepository::empty()),
         s.snapshots.clone(),
     );
-    let request = wide(s.plan.clone(), 257).assembly;
+    let mut request = wide(s.plan.clone(), 257).assembly;
+    request.settlement_date = Some(s.plan.settlement_date);
     assert!(matches!(
         assembler.resolve(&request, &s.plan.seed_events).await,
         Err(TraitError::CapacityExceeded)

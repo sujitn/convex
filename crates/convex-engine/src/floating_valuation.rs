@@ -278,18 +278,25 @@ impl NoteFixings {
             .carry(&self.requirements, self.as_of, known_at, projection_start)
     }
 
-    /// The fixings a valuation reads among `fixings`, with `carry` its carry over them
-    /// ([`Self::carry`]): the index's on each date observed by the valuation date, and the
-    /// one it carries while that stands in for a date. Another note's fixings on the same
-    /// index are not read.
+    /// The fixings a valuation on a snapshot at `known_at` holding `fixings` reads, with
+    /// `carry` its carry over them ([`Self::carry`]): the index's on each date observed by
+    /// the valuation date that is due by `known_at` or held before it is, and the one it
+    /// carries while that stands in for a date. Another note's fixings on the same index
+    /// are not read. A snapshot assembled for the valuation holds every one, so one it does
+    /// not hold is missing.
     pub(crate) fn read_fixings(
         &self,
+        known_at: UtcTimestamp,
         carry: Option<&FixingCarry>,
         fixings: &[SnapshotFixing],
     ) -> Vec<FixingKey> {
+        let is_held = |key: &FixingKey| fixings.iter().any(|f| &f.key == key);
         self.requirements
             .iter()
-            .filter_map(|r| self.note.fixing_key(r.observation_date).ok())
+            .filter_map(|r| {
+                let key = self.note.fixing_key(r.observation_date).ok()?;
+                (r.expected_publication <= known_at || is_held(&key)).then_some(key)
+            })
             .chain(
                 carry
                     .and_then(|carry| carry.carried_fixing(fixings))
@@ -1731,13 +1738,31 @@ pub(crate) mod tests {
         );
     }
 
+    /// The missing and the unentitled fixings among those a valuation of `id` settling on
+    /// `settlement` reads on `snapshot`.
+    fn fixing_issues(
+        snapshot: &convex_ports::snapshot::MarketSnapshot,
+        id: &str,
+        settlement: Date,
+    ) -> (usize, usize) {
+        use convex_ports::snapshot::SnapshotIssueKind;
+        let note = crate::snapshot::note_fixings(snapshot, id, settlement);
+        let keys = crate::snapshot::fixing_reads(snapshot, note.as_ref()).keys;
+        let quality = snapshot.quality_of(&snapshot.inputs(id, &[], &keys));
+        let count = |kind| quality.issues.iter().filter(|i| i.reason == kind).count();
+        (
+            count(SnapshotIssueKind::MissingFixing),
+            count(SnapshotIssueKind::Unauthorized),
+        )
+    }
+
     /// Notes on one index read only the fixings they observe. A second note, looking back
     /// five business days, observes dates the first does not: their fixings missing, or
     /// one on another index, fail the snapshot and the second note but not the first. The
     /// first's own fixing missing fails it, and one it holds before it falls due is read.
     #[test]
     fn a_note_reads_only_the_fixings_it_observes() {
-        use convex_ports::snapshot::{MarketSnapshot, SnapshotIssueKind, SnapshotReferences};
+        use convex_ports::snapshot::{MarketSnapshot, SnapshotReferences};
         let known_at = UtcTimestamp::parse(KNOWN_AT).unwrap();
         let first = reference(frn(), index(sofr()));
         let mut bond = frn();
@@ -1777,14 +1802,7 @@ pub(crate) mod tests {
             .collect();
         let issues = |content: &convex_ports::snapshot::SnapshotContent, id: &str| {
             let snapshot = MarketSnapshot::new(content.clone()).unwrap();
-            let note = crate::snapshot::note_fixings(&snapshot, id, date(SETTLEMENT));
-            let keys = crate::snapshot::fixing_reads(&snapshot, note.as_ref()).keys;
-            let quality = snapshot.quality_of(&snapshot.inputs(id, &[], &keys));
-            let count = |kind| quality.issues.iter().filter(|i| i.reason == kind).count();
-            (
-                count(SnapshotIssueKind::MissingFixing),
-                count(SnapshotIssueKind::Unauthorized),
-            )
+            fixing_issues(&snapshot, id, date(SETTLEMENT))
         };
         let snapshot = MarketSnapshot::new(content.clone()).unwrap();
         assert!(!snapshot.quality().complete);
@@ -1807,15 +1825,76 @@ pub(crate) mod tests {
         let note = FloatingNote::new(&reference(frn(), index(sofr()))).unwrap();
         // The coupon from 15 July is paid on Monday 19 October.
         let as_of = date("2026-10-20");
+        let known_at = UtcTimestamp::parse("2026-10-20T15:00:00Z").unwrap();
         let reads_july = |settlement| {
             NoteFixings::new(note.clone(), as_of, settlement)
                 .unwrap()
-                .read_fixings(None, &[])
+                .read_fixings(known_at, None, &[])
                 .iter()
                 .any(|key| key.observation_date.date() == date("2026-07-13"))
         };
         assert!(reads_july(date("2026-10-16")));
         assert!(!reads_july(as_of));
+    }
+
+    /// A snapshot holds the fixings of the coupons owed at the settlement it was assembled
+    /// for. Valued for a holder settling before a payment, a snapshot assembled for one
+    /// settling after it does not hold the paid coupon's fixings, which the valuation
+    /// reads: they are missing.
+    #[test]
+    fn a_snapshot_assembled_for_another_settlement_misses_the_fixings_it_does_not_hold() {
+        use convex_ports::snapshot::{MarketSnapshot, SnapshotReferences};
+        let note = FloatingNote::new(&reference(frn(), index(sofr()))).unwrap();
+        // The coupon from 15 July is paid on Monday 19 October.
+        let (as_of, before) = (date("2026-10-20"), date("2026-10-16"));
+        let known_at = UtcTimestamp::parse("2026-10-20T15:00:00Z").unwrap();
+        let due = |settlement| {
+            NoteFixings::new(note.clone(), as_of, settlement)
+                .unwrap()
+                .due_fixings(known_at)
+                .unwrap()
+        };
+        let held = due(as_of);
+        let unheld = due(before)
+            .into_iter()
+            .filter(|key| !held.contains(key))
+            .count();
+        assert!(unheld > 0);
+        let mut content = super::snapshot_fixture::content();
+        content.schema_version = convex_ports::snapshot::SNAPSHOT_SCHEMA;
+        content.references = SnapshotReferences::new(vec![reference(frn(), index(sofr()))]);
+        (content.as_of, content.known_at) = (known_at, known_at);
+        content.fixings = held
+            .iter()
+            .map(|key| fixing_of(&note, key.observation_date.date(), "0.043", known_at))
+            .collect();
+        let snapshot = MarketSnapshot::new(content).unwrap();
+        assert_eq!(fixing_issues(&snapshot, "BOND-001", as_of), (0, 0));
+        assert_eq!(fixing_issues(&snapshot, "BOND-001", before), (unheld, 0));
+    }
+
+    /// Assembly builds a set's floating notes once for each valuation date and settlement,
+    /// and again for another: a later date observes its own date, and an earlier settlement
+    /// the coupon paid since.
+    #[test]
+    fn floating_notes_are_built_again_for_another_date_or_settlement() {
+        use convex_ports::snapshot::SnapshotReferences;
+        let references = SnapshotReferences::new(vec![reference(frn(), index(sofr()))]);
+        let late = UtcTimestamp::parse("2026-10-30T00:00:00Z").unwrap();
+        let mut notes = crate::snapshot::FloatingNotes::default();
+        let mut observes = |as_of, settlement, observed| {
+            notes.of(&references, date(as_of), date(settlement))[0]
+                .due_fixings(late)
+                .unwrap()
+                .iter()
+                .any(|key| key.observation_date.date() == date(observed))
+        };
+        // The coupon from 15 July is paid on Monday 19 October.
+        assert!(!observes("2026-10-19", "2026-10-21", "2026-10-20"));
+        assert!(observes("2026-10-20", "2026-10-21", "2026-10-20"));
+        assert!(!observes("2026-10-20", "2026-10-21", "2026-07-13"));
+        assert!(observes("2026-10-20", "2026-10-16", "2026-07-13"));
+        assert!(!observes("2026-10-19", "2026-10-21", "2026-10-20"));
     }
 
     /// A holder settling on 20 October, after the coupon paid on the 19th, valued on
@@ -2015,8 +2094,9 @@ pub(crate) mod tests {
             // Its valuation reads the carried fixing only while it stands in.
             let note_fixings = NoteFixings::new(note.clone(), friday, cutoff.0).unwrap();
             let carry = note_fixings.carry(known_at, Some(friday)).unwrap();
-            let reads =
-                |fixings: &[SnapshotFixing]| note_fixings.read_fixings(carry.as_ref(), fixings);
+            let reads = |fixings: &[SnapshotFixing]| {
+                note_fixings.read_fixings(known_at, carry.as_ref(), fixings)
+            };
             let carried_key = &pinned.last().unwrap().key;
             assert!(reads(&pinned).contains(carried_key));
             assert!(!reads(&held).contains(carried_key));

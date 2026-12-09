@@ -456,13 +456,13 @@ fn bench_assemble(c: &mut Criterion) {
                 event
             })
             .collect();
-        let snapshot = rt
-            .block_on(assembler.resolve(&plan.assembly, &events))
-            .unwrap();
+        let mut request = plan.assembly.clone();
+        request.settlement_date = Some(plan.settlement_date);
+        let snapshot = rt.block_on(assembler.resolve(&request, &events)).unwrap();
         assert_eq!(snapshot.content().references.len(), width);
         group.bench_function(BenchmarkId::from_parameter(width), |b| {
             b.iter(|| {
-                rt.block_on(assembler.resolve(black_box(&plan.assembly), &events))
+                rt.block_on(assembler.resolve(black_box(&request), &events))
                     .unwrap()
             })
         });

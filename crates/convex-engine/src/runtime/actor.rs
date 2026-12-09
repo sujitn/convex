@@ -43,6 +43,8 @@ struct Selection {
 }
 pub(super) struct Actor {
     services: RuntimeServices,
+    /// The time the runtime reads ([`super::RuntimeClock`]).
+    clock: Arc<dyn super::RuntimeClock>,
     assembler: SnapshotAssembler,
     graph: Arc<CalculationGraph>,
     valuator: Arc<crate::snapshot::SnapshotValuator>,
@@ -79,8 +81,23 @@ pub(super) struct Actor {
     curve_signals: CurveSignals,
 }
 impl Actor {
+    /// The runtime clock's time.
+    fn now(&self) -> Result<UtcTimestamp, RuntimeError> {
+        super::time_of(self.clock.as_ref())
+    }
+    /// The monotonic instant at which the runtime clock reads `time`; now, for a time
+    /// passed.
+    fn instant_at(&self, time: UtcTimestamp) -> tokio::time::Instant {
+        let delta = time
+            .datetime()
+            .signed_duration_since(self.clock.now())
+            .to_std()
+            .unwrap_or(Duration::ZERO);
+        tokio::time::Instant::now() + delta
+    }
     pub(super) async fn restore(
         services: RuntimeServices,
+        clock: Arc<dyn super::RuntimeClock>,
         engine: &crate::PricingEngine,
         health: Arc<parking_lot::RwLock<RuntimeHealth>>,
         results: Arc<parking_lot::RwLock<Arc<[Arc<PublishedValuation>]>>>,
@@ -175,9 +192,8 @@ impl Actor {
         if absent && services.plan.mode == RuntimeMode::Live {
             // Live values at the current time: a new runtime starts there, after the plan
             // cutoff, and never before the activation that selected the plan even if the
-            // wall clock has stepped back since.
-            let now = UtcTimestamp::from_datetime(chrono::Utc::now())
-                .map_err(|_| RuntimeError::Source)?;
+            // clock has stepped back since.
+            let now = super::time_of(clock.as_ref())?;
             let start = selected
                 .as_ref()
                 .map_or(now, |s| now.max(s.activation.command.activated_at));
@@ -303,6 +319,7 @@ impl Actor {
                 services.plan.assembly.instruments.len(),
             )?),
             services,
+            clock,
             assembler,
             graph: engine.calc_graph.clone(),
             concurrency: engine.config.max_concurrent_calcs,
@@ -388,6 +405,8 @@ impl Actor {
         actor.refresh_health();
         Ok(actor)
     }
+    /// The snapshot request at the checkpoint's cutoffs, for the plan's settlement: a
+    /// selection's capture names its runtime's, which the plan's must equal.
     fn request(&self) -> Result<SnapshotAssembly, RuntimeError> {
         if let Some(selected) = &self.selected {
             return selected
@@ -402,6 +421,7 @@ impl Actor {
         request.generation = self.checkpoint.generation;
         request.as_of = self.checkpoint.as_of;
         request.known_at = self.checkpoint.known_at;
+        request.settlement_date = Some(self.services.plan.settlement_date);
         Ok(request)
     }
     async fn save(&mut self, mut next: RuntimeCheckpoint) -> Result<(), RuntimeError> {
@@ -769,6 +789,7 @@ impl Actor {
             selected,
             self.concurrency,
             self.demo(),
+            self.clock.as_ref(),
         )
         .await;
         crate::telemetry::observe(crate::telemetry::CALCULATE_SECONDS, started);
@@ -841,18 +862,18 @@ impl Actor {
         let data = self
             .result_view()
             .expiry
-            .map(|expiry| instant_at(expiry) + Duration::from_nanos(1));
+            .map(|expiry| self.instant_at(expiry) + Duration::from_nanos(1));
         let overrides = snapshot
             .content()
             .configuration_capture
             .as_ref()
             .and_then(|capture| capture.applied_overrides.iter().map(|o| o.expires_at).min())
-            .map(instant_at);
+            .map(|expiry| self.instant_at(expiry));
         let levels = self
             .live_state
             .as_ref()
             .and_then(|live| live.quotes.next_override_expiry())
-            .map(instant_at);
+            .map(|expiry| self.instant_at(expiry));
         self.data_deadline = data.into_iter().chain(overrides).chain(levels).min();
     }
     /// Put the overrides in force for `bonds` in place of their quotes, and value them.
@@ -861,7 +882,7 @@ impl Actor {
         overrides: &LevelOverrideReader,
         bonds: Vec<InstrumentId>,
     ) -> Result<(), RuntimeError> {
-        let now = wall_clock()?;
+        let now = self.now()?;
         let read = tokio::time::timeout(IO_BUDGET, overrides.read(bonds, now))
             .await
             .map_err(|_| RuntimeError::Deadline)?
@@ -882,10 +903,10 @@ impl Actor {
         first: Option<CurveSignal>,
         signals: &mut CurveSignals,
     ) -> Result<(), RuntimeError> {
+        let now = self.now()?;
         let Some(curves) = self.live_curves.as_mut() else {
             return Ok(());
         };
-        let now = wall_clock()?;
         let queued = std::iter::from_fn(|| signals.queued()).take(CURVE_SIGNALS_PER_TURN);
         for signal in first.into_iter().chain(queued) {
             curves.note(signal, now);
@@ -902,16 +923,17 @@ impl Actor {
     /// Build the Live curves due now, and value again where the curves a tick reads changed:
     /// at the instant their values were read, or now where only the selection changed.
     async fn build_curves(&mut self) -> Result<(), RuntimeError> {
+        let now = self.now()?;
         let Some(curves) = self.live_curves.as_mut() else {
             return Ok(());
         };
-        match curves.build_due(wall_clock()?).await? {
+        match curves.build_due(now).await? {
             Some(revalue_at) => self.revalue(revalue_at).await,
             None => Ok(()),
         }
     }
     async fn expire_data(&mut self) -> Result<(), RuntimeError> {
-        self.revalue(wall_clock()?).await
+        self.revalue(self.now()?).await
     }
     /// Value again at `now`, with no new quote.
     async fn revalue(&mut self, now: UtcTimestamp) -> Result<(), RuntimeError> {
@@ -932,6 +954,7 @@ impl Actor {
     async fn lose_delivery(&mut self) -> Result<(), RuntimeError> {
         // Every record is replaced, so the next tick values every pin.
         self.baseline = None;
+        let now = self.now()?;
         let mut next = self.checkpoint.clone();
         next.delivery_lost = true;
         let mut records = Vec::with_capacity(next.results.len());
@@ -940,7 +963,11 @@ impl Actor {
                 .result_revision
                 .checked_add(1)
                 .ok_or(RuntimeError::CapacityExceeded)?;
-            records.push(Arc::new(worker::lost_record(prior, next.result_revision)?));
+            records.push(Arc::new(worker::lost_record(
+                prior,
+                next.result_revision,
+                now,
+            )?));
         }
         let records: Arc<[Arc<PublishedValuation>]> = records.into();
         next.results = records.clone();
@@ -1041,8 +1068,7 @@ impl Actor {
             self.checkpoint.known_at.max(stamp(event.receive_time_ms)?),
         );
         if self.services.plan.mode == RuntimeMode::Live {
-            let now = UtcTimestamp::from_datetime(chrono::Utc::now())
-                .map_err(|_| RuntimeError::Source)?;
+            let now = self.now()?;
             (as_of, known_at) = (as_of.max(now), known_at.max(now));
         }
         Ok((as_of, known_at))
@@ -1136,7 +1162,7 @@ impl Actor {
                 .data_deadline
                 .unwrap_or_else(|| tokio::time::Instant::now() + Duration::from_secs(86400));
             let curves_due = match &self.live_curves {
-                Some(curves) => Some(curves.next_due(wall_clock()?)),
+                Some(curves) => Some(self.instant_at(curves.next_due(self.now()?))),
                 None => None,
             };
             tokio::select! {
@@ -1150,7 +1176,7 @@ impl Actor {
                     }
                 }
                 // A due build runs before the next command or quote values on the old curves.
-                _ = or_never(curves_due.map(until_wall_clock)) => { self.build_curves().await?; }
+                _ = or_never(curves_due.map(tokio::time::sleep_until)) => { self.build_curves().await?; }
                 command = rx.recv() => match command {
                     Some(command) => {
                         self.catch_up_curves(&mut curve_signals).await?;
@@ -1356,25 +1382,6 @@ impl Actor {
                 .map(|a| a.revision),
         })
     }
-}
-/// The monotonic instant at which the wall clock reads `time`; now, for a time passed.
-fn instant_at(time: UtcTimestamp) -> tokio::time::Instant {
-    let delta = time
-        .datetime()
-        .signed_duration_since(chrono::Utc::now())
-        .to_std()
-        .unwrap_or(Duration::ZERO);
-    tokio::time::Instant::now() + delta
-}
-/// Wait until the wall clock reads `time`: not at all, for a time passed.
-async fn until_wall_clock(time: UtcTimestamp) {
-    let at = instant_at(time);
-    if at > tokio::time::Instant::now() {
-        tokio::time::sleep_until(at).await;
-    }
-}
-fn wall_clock() -> Result<UtcTimestamp, RuntimeError> {
-    UtcTimestamp::from_datetime(chrono::Utc::now()).map_err(|_| RuntimeError::Source)
 }
 /// Read the curves of a plan that pins none at `request`'s cutoffs: those the Live curves
 /// build or fit, and the others from `store`.

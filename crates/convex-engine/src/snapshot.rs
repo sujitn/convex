@@ -428,6 +428,7 @@ impl SnapshotAssembler {
             instruments: request.instruments.clone(),
             configuration,
             references,
+            notes: FloatingNotes::default(),
             epoch: None,
             last: None,
         })
@@ -466,6 +467,7 @@ impl SnapshotAssembler {
                 pinned.configuration.clone(),
                 pinned.references.clone(),
                 quotes.live_quotes(&request.quotes, epoch, capture_ms(request)),
+                &mut pinned.notes,
             )
             .await?;
         let snapshot = Arc::new(match &pinned.last {
@@ -484,42 +486,50 @@ impl SnapshotAssembler {
         bounds: SnapshotBounds,
     ) -> Result<MarketSnapshot, TraitError> {
         MarketSnapshot::bounded(
-            self.content(request, configuration, references, quotes)
-                .await?,
+            self.content(
+                request,
+                configuration,
+                references,
+                quotes,
+                &mut FloatingNotes::default(),
+            )
+            .await?,
             bounds,
         )
     }
     /// A snapshot's content: the request's frame, the given inputs and quote entries, and
-    /// the fixings its references require, read at its cutoff.
+    /// the fixings its references require, read at its cutoff. `notes` holds the floating
+    /// rate notes of `resolved`'s references.
     async fn content(
         &self,
         request: &SnapshotAssembly,
         configuration: convex_ports::storage::BondPricingConfig,
         resolved: ResolvedReferences,
         quotes: Vec<SharedQuote>,
+        notes: &mut FloatingNotes,
     ) -> Result<SnapshotContent, TraitError> {
         let ResolvedReferences {
             references,
             benchmark_sets,
         } = resolved;
         let RequiredFixings { keys, carries } =
-            required_fixings(request, &configuration, &references)?;
-        let mut fixings = Vec::with_capacity(keys.len());
-        for key in keys {
-            let fixing = self.fixings.get_at(&key, request.known_at).await?;
-            fixings.push(SnapshotFixing { key, fixing });
-        }
+            required_fixings(request, &configuration, &references, notes)?;
+        let mut fixings = self.read_fixings(keys, request.known_at).await?;
         // A carried fixing is read only for a date the snapshot holds no final fixing of.
-        for carry in carries {
-            if let Some(key) = carry.carried_to_pin(&fixings).cloned() {
-                // The bound on the keys read leaves out the carried ones.
-                if fixings.len() >= convex_ports::snapshot::MAX_SNAPSHOT_FIXINGS {
-                    return Err(TraitError::CapacityExceeded);
-                }
-                let fixing = self.fixings.get_at(&key, request.known_at).await?;
-                fixings.push(SnapshotFixing { key, fixing });
-            }
+        // Each is its index's latest published by the cutoff, so none stands in for
+        // another carry's date.
+        let carried: BTreeSet<FixingKey> = carries
+            .iter()
+            .filter_map(|carry| carry.carried_to_pin(&fixings).cloned())
+            .collect();
+        // The bound on the keys read leaves out the carried ones.
+        if fixings.len() + carried.len() > convex_ports::snapshot::MAX_SNAPSHOT_FIXINGS {
+            return Err(TraitError::CapacityExceeded);
         }
+        let carried = self
+            .read_fixings(carried.into_iter().collect(), request.known_at)
+            .await?;
+        fixings.extend(carried);
         Ok(SnapshotContent {
             // The sectioned identity, whatever the curves.
             schema_version: SNAPSHOT_SCHEMA,
@@ -538,6 +548,25 @@ impl SnapshotAssembler {
             max_source_skew_ms: request.max_source_skew_ms,
             benchmark_sets,
         })
+    }
+
+    /// `keys`' fixings known at `known_at`, read together.
+    async fn read_fixings(
+        &self,
+        keys: Vec<FixingKey>,
+        known_at: UtcTimestamp,
+    ) -> Result<Vec<SnapshotFixing>, TraitError> {
+        let read = self.fixings.get_many_at(&keys, known_at).await?;
+        if read.len() != keys.len() {
+            return Err(TraitError::Conflict(
+                "the fixing store answered another number of keys",
+            ));
+        }
+        Ok(keys
+            .into_iter()
+            .zip(read)
+            .map(|(key, fixing)| SnapshotFixing { key, fixing })
+            .collect())
     }
 }
 
@@ -900,6 +929,9 @@ pub(crate) struct PinnedInputs {
     instruments: Vec<InstrumentPin>,
     configuration: convex_ports::storage::BondPricingConfig,
     references: ResolvedReferences,
+    /// The floating rate notes of `references`, by the date and settlement of the last
+    /// snapshot these inputs resolved: each tick on that date reads the same ones.
+    notes: FloatingNotes,
     /// The Live selection epoch these inputs last served.
     epoch: Option<u64>,
     /// The last Live snapshot these inputs resolved; the next is derived from it.
@@ -1012,6 +1044,7 @@ fn validate_frame(
     {
         return Err(TraitError::CapacityExceeded);
     }
+    settlement_date(request)?;
     crate::calibration_replay::rebuild_captured_curves(
         &request.curve_recipes,
         request.calibration.as_ref(),
@@ -1828,22 +1861,64 @@ struct RequiredFixings {
     carries: Vec<FixingCarry>,
 }
 
-/// The fixings `request` reads for its floating rate notes. A note the adapter cannot build
-/// adds none; its valuation reports why.
+/// The settlement `request` is valued for, which every request names.
+fn settlement_date(request: &SnapshotAssembly) -> Result<convex_core::Date, TraitError> {
+    request
+        .settlement_date
+        .map(|settlement| settlement.date())
+        .ok_or(TraitError::InvalidInput(
+            "a snapshot request names the settlement it is valued for",
+        ))
+}
+
+/// The floating rate notes of one set of references by one valuation date, for a holder
+/// settling on one date: what assembly pins their fixings by. A Live selection's ticks on
+/// one date read the same ones, so they are built once for each date.
+#[derive(Default)]
+pub(crate) struct FloatingNotes {
+    /// The valuation date and settlement the notes are of.
+    built_for: Option<(convex_core::Date, convex_core::Date)>,
+    /// The floating references' notes, in reference order, leaving out any whose terms
+    /// cannot be built.
+    notes: Vec<NoteFixings>,
+}
+
+impl FloatingNotes {
+    /// `references`' floating notes by `as_of` for a holder settling on `settlement`, built
+    /// again only for another date or settlement. The references are always the same set.
+    pub(crate) fn of(
+        &mut self,
+        references: &SnapshotReferences,
+        as_of: convex_core::Date,
+        settlement: convex_core::Date,
+    ) -> &[NoteFixings] {
+        if self.built_for != Some((as_of, settlement)) {
+            self.notes = references
+                .floating()
+                .filter_map(|reference| note_at(reference, as_of, settlement))
+                .collect();
+            self.built_for = Some((as_of, settlement));
+        }
+        &self.notes
+    }
+}
+
+/// The fixings `request` reads for its floating rate notes, among `notes`, those of
+/// `references`. A note the adapter cannot build adds none; its valuation reports why.
 fn required_fixings(
     request: &SnapshotAssembly,
     configuration: &convex_ports::storage::BondPricingConfig,
     references: &SnapshotReferences,
+    notes: &mut FloatingNotes,
 ) -> Result<RequiredFixings, TraitError> {
     let projection_start = projection_start(configuration, &request.curve_recipes);
-    // Assembly knows no settlement: it pins the observations of coupons owed at its date.
+    // The observations of the coupons owed at the request's settlement, as the valuation
+    // reads them.
     let as_of = as_of_date(request.as_of);
+    let settlement = settlement_date(request)?;
     let mut keys = request.fixings.iter().cloned().collect::<BTreeSet<_>>();
     let mut carries = Vec::new();
-    for reference in references.floating() {
-        let Some(note) = note_at(reference, as_of, as_of) else {
-            continue;
-        };
+    for note in notes.of(references, as_of, settlement) {
         if let Ok(due) = note.due_fixings(request.known_at) {
             keys.extend(due);
         }
@@ -1924,7 +1999,7 @@ pub(crate) fn fixing_reads(snapshot: &MarketSnapshot, note: Option<&NoteFixings>
     let fixings = &snapshot.content().fixings;
     let carry = note_carry(snapshot, note);
     FixingReads {
-        keys: note.read_fixings(carry.as_ref(), fixings),
+        keys: note.read_fixings(snapshot.content().known_at, carry.as_ref(), fixings),
         carry_ends_at: carry.and_then(|carry| carry.ends_at(fixings)),
     }
 }

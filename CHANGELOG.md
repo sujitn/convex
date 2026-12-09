@@ -471,6 +471,21 @@ the changes that matter when you upgrade.
   carried falls due, since the fixing carried moves to it then, held early or not. The
   desk demo builds its SOFR curve Live too. See
   [Live curves](docs/CURVE-DEFINITIONS.md#live-curves).
+- **A snapshot pins a floating rate note's fixings for its valuation's settlement:** the
+  coupons a holder settling then is owed, observed by the snapshot's date. A runtime
+  settling before a coupon is paid, valued after it, now holds that coupon's fixings,
+  where it failed with missing market data; a missing one makes it `Invalid`. A
+  checkpoint committed by an earlier build, for a runtime holding a note whose
+  settlement and snapshot date fall in different coupons, rebuilds to another snapshot,
+  so its recovery reports a conflict.
+- **Assembly reads a snapshot's fixings in one store read, and those it carries in a
+  second**, where it read each on its own. For a Live selection it builds each floating
+  rate note's observations once for each date and settlement, where it built them at
+  every tick.
+- **A floating rate note valued on a snapshot assembled for another settlement is
+  `Invalid`:** a fixing it reads that the snapshot does not hold is missing, as one the
+  snapshot holds missing is. It reads a fixing awaiting publication only when the
+  snapshot holds it.
 - **A floating rate note's quality judges only the fixings it reads:** its index's on the
   dates observed by the valuation date for the coupons owed at its settlement, and the
   one it carries. A fixing that only another note on the same index observes, missing,
@@ -963,6 +978,10 @@ the changes that matter when you upgrade.
 
 ### convex-engine
 
+- **`PricingEngineBuilder::with_runtime_clock`** sets the `RuntimeClock` a runtime reads
+  in place of the wall clock (`WallClock`): a Live runtime's cutoffs, deadlines and the
+  times it stamps results calculated at follow it. Request-time valuations still read the
+  wall clock.
 - **Breaking:** `capture_calibration` returns a `SharedCalibration` holding its fit, and
   `replay_calibration` takes one and returns the shared `FittedCalibration`, whose
   `replay()` is the curves. A capture's section fits it once and holds the fit.
@@ -1265,6 +1284,16 @@ the changes that matter when you upgrade.
 
 ### convex-ports
 
+- **Breaking:** `SnapshotAssembly` names the `settlement_date` its snapshot is valued
+  for: a floating rate note's fixings are pinned for the coupons owed then. Assembly
+  refuses a request that names none; a configuration document's or runtime plan's
+  assembly, which requests are made from, names none.
+- **`FixingRepository::get_many_at`** resolves several keys as `get_at` resolves each. A
+  store that can read them together does, as redb does in one transaction; by default each
+  is read on its own.
+- **Breaking:** `MarketSnapshot::inputs` judges a named fixing the snapshot does not hold
+  as missing, where it left it unjudged; `InputSet::unheld_fixings` lists them, and
+  `same_inputs` compares them.
 - **Breaking:** `MarketSnapshot::inputs` and `same_inputs` take the fixings a valuation
   reads, as they take its curves. An instrument's input set no longer holds every fixing
   on a floating note's index and fixing source.

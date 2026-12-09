@@ -1015,6 +1015,9 @@ pub struct InputSet<'a> {
     /// empty for a bond whose rule names no set.
     benchmark_quotes: Vec<&'a [SharedQuote]>,
     fixings: Vec<&'a SnapshotFixing>,
+    /// The fixings read that the snapshot does not hold, each once in key order: each is
+    /// missing.
+    unheld_fixings: Vec<FixingKey>,
     curves: Vec<&'a CurveId>,
 }
 /// The method a set's own quotes are quoted by: one bond's rule's, or each quote's
@@ -1033,6 +1036,7 @@ impl<'a> InputSet<'a> {
             own_level: OwnLevel::ByRule,
             benchmark_quotes: Vec::new(),
             fixings: content.fixings.iter().collect(),
+            unheld_fixings: Vec::new(),
             curves: content.required_curves.iter().collect(),
         }
     }
@@ -1042,9 +1046,13 @@ impl<'a> InputSet<'a> {
             .iter()
             .chain(self.benchmark_quotes.iter().copied().flatten())
     }
-    /// Required fixings read.
+    /// Required fixings read that the snapshot holds.
     pub fn fixings(&self) -> &[&'a SnapshotFixing] {
         &self.fixings
+    }
+    /// Fixings read that the snapshot does not hold: each is missing.
+    pub fn unheld_fixings(&self) -> &[FixingKey] {
+        &self.unheld_fixings
     }
     /// Required curves read.
     pub fn curves(&self) -> &[&'a CurveId] {
@@ -1294,8 +1302,9 @@ impl MarketSnapshot {
     /// What one instrument's valuation reads: its selected quotes, the quotes of
     /// the benchmark securities its pricing rule's set names, the fixings named in
     /// `fixings` and the required curves named in `curves`, the ones its valuation reads.
-    /// A named fixing the snapshot does not hold, or curve it does not require, is not
-    /// judged.
+    /// A named fixing the snapshot does not hold is missing: the valuation reads it, so the
+    /// snapshot was assembled for another. A named curve the snapshot does not require is
+    /// not judged.
     pub fn inputs(
         &self,
         instrument_id: &str,
@@ -1304,6 +1313,7 @@ impl MarketSnapshot {
     ) -> InputSet<'_> {
         let content = &self.0.content;
         let rule = self.pricing_rule(instrument_id);
+        let (fixings, unheld_fixings) = self.fixings_of(fixings);
         InputSet {
             own_quotes: self.quotes_for(instrument_id),
             own_level: OwnLevel::Rule(rule.map(|rule| &rule.method)),
@@ -1315,7 +1325,8 @@ impl MarketSnapshot {
                     .map(|security| self.quotes_for(security.instrument_id.as_str()))
                     .collect()
             }),
-            fixings: self.fixings_of(fixings),
+            fixings,
+            unheld_fixings,
             curves: content
                 .required_curves
                 .iter()
@@ -1323,21 +1334,19 @@ impl MarketSnapshot {
                 .collect(),
         }
     }
-    /// The fixings among `keys` this snapshot holds, in snapshot order and each once.
-    /// Every snapshot holds its fixings sorted by key without duplicates.
-    fn fixings_of(&self, keys: &[FixingKey]) -> Vec<&SnapshotFixing> {
+    /// The fixings among `keys` this snapshot holds, and the keys it does not, each in key
+    /// order and once. Every snapshot holds its fixings sorted by key without duplicates.
+    fn fixings_of(&self, keys: &[FixingKey]) -> (Vec<&SnapshotFixing>, Vec<FixingKey>) {
         let held = &self.0.content.fixings;
-        let mut fixings: Vec<&SnapshotFixing> = keys
-            .iter()
-            .filter_map(|key| {
-                held.binary_search_by(|f| f.key.cmp(key))
-                    .ok()
-                    .map(|position| &held[position])
-            })
-            .collect();
-        fixings.sort_by(|a, b| a.key.cmp(&b.key));
-        fixings.dedup_by(|a, b| a.key == b.key);
-        fixings
+        let mut fixings = Vec::new();
+        let mut unheld = Vec::new();
+        for key in keys.iter().collect::<BTreeSet<_>>() {
+            match held.binary_search_by(|f| f.key.cmp(key)) {
+                Ok(position) => fixings.push(&held[position]),
+                Err(_) => unheld.push(key.clone()),
+            }
+        }
+        (fixings, unheld)
     }
     /// The benchmark set `id` names, when this snapshot holds it.
     pub fn benchmark_set(&self, id: &ReferenceDataId) -> Option<&ResolvedBenchmarkSet> {
@@ -1393,6 +1402,7 @@ impl MarketSnapshot {
             && now.own_quotes == then.own_quotes
             && now.benchmark_quotes == then.benchmark_quotes
             && now.fixings == then.fixings
+            && now.unheld_fixings == then.unheld_fixings
             && now.curves == then.curves
             && now
                 .curves
@@ -1497,6 +1507,7 @@ impl MarketSnapshot {
                     own_level: OwnLevel::Rule(None),
                     benchmark_quotes: Vec::new(),
                     fixings: Vec::new(),
+                    unheld_fixings: Vec::new(),
                     curves: vec![id],
                 })
                 .quality
@@ -2547,13 +2558,20 @@ fn derive_quality(
             add("selected_sources".into(), K::SourceSkew);
         }
     }
-    for selected in &inputs.fixings {
-        let id = format!(
+    let fixing_id = |key: &FixingKey| {
+        format!(
             "fixing:{}:{}:{}",
-            selected.key.index_id,
-            selected.key.observation_date.date(),
-            selected.key.source
-        );
+            key.index_id,
+            key.observation_date.date(),
+            key.source
+        )
+    };
+    for key in &inputs.unheld_fixings {
+        complete = false;
+        add(fixing_id(key), K::MissingFixing);
+    }
+    for selected in &inputs.fixings {
+        let id = fixing_id(&selected.key);
         match &selected.fixing {
             None => {
                 complete = false;
