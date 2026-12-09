@@ -7,7 +7,7 @@ use convex_ports::market_data_keys::MarketDataKey;
 use convex_ports::market_data_set::*;
 use convex_ports::market_override::*;
 use convex_ports::quote_event::QuoteField;
-use convex_ports::reference_master::{MasterDefinition, MasterKind};
+use convex_ports::reference_master::{CalendarDefinition, MasterDefinition, MasterKind};
 use convex_ports::reference_repository::ReferenceError;
 use convex_ports::TraitError;
 use serde_json::{json, Value};
@@ -116,8 +116,8 @@ fn a_sets_id_is_bounded_and_its_cutoff_is_a_time_of_day() {
     );
 }
 
-/// The defaults: the desk's marks apply at once, a control set takes two controllers, and
-/// any other set two traders. A book's limits take any second risk manager.
+/// The defaults: the desk's marks apply at once, a control set takes two controllers, any
+/// other set two traders, and reference data a second reference writer who is a person.
 #[test]
 fn each_scope_has_a_default_rule() {
     let marks = ApprovalRule::default_for(ApprovalScope::DeskMarks);
@@ -132,6 +132,15 @@ fn each_scope_has_a_default_rule() {
         assert_eq!((rule.proposer_role, rule.approver_role), (role, role));
         assert!(!rule.commits_at_once(IdentityKind::Human), "{purpose:?}");
     }
+    let reference_data = ApprovalRule::default_for(ApprovalScope::ReferenceData);
+    let writer = Role::ReferenceWriter;
+    assert_eq!(
+        (reference_data.proposer_role, reference_data.approver_role),
+        (writer, writer)
+    );
+    assert_eq!(reference_data.approver_identity, ApproverIdentity::Human);
+    assert_eq!(reference_data.max_open_seconds, None);
+    assert!(!reference_data.commits_at_once(IdentityKind::Human));
 }
 
 #[test]
@@ -185,10 +194,40 @@ fn a_policy_governs_overrides_and_leaves_control_sets_to_controllers() {
         refused(policy(overrides, control, Role::Trader).validate()),
         "a control set's changes are proposed and approved by controllers"
     );
+    let ungoverned =
+        "an approval policy governs market overrides, desk close or control sets, or calendars";
     assert_eq!(
         refused(policy(MasterKind::Book, ApprovalScope::DeskMarks, Role::Trader).validate()),
-        "an approval policy governs market overrides, or desk close or control sets"
+        ungoverned
     );
+    // Reference writers propose and approve calendars, under the reference data scope alone.
+    let reference_data = ApprovalScope::ReferenceData;
+    let calendars = MasterKind::Calendar;
+    let mut one_step = policy(calendars, reference_data, Role::ReferenceWriter);
+    one_step.validate().unwrap();
+    one_step.rule.needs_second_subject = false;
+    one_step.validate().unwrap();
+    assert_eq!(
+        refused(policy(calendars, reference_data, Role::Trader).validate()),
+        "reference data is proposed and approved by reference writers"
+    );
+    let mut mixed = policy(calendars, reference_data, Role::ReferenceWriter);
+    mixed.rule.approver_role = Role::Operator;
+    assert_eq!(
+        refused(mixed.validate()),
+        "reference data is proposed and approved by reference writers"
+    );
+    for (kind, scope) in [
+        (calendars, ApprovalScope::DeskMarks),
+        (MasterKind::MarketOverride, reference_data),
+        (MasterKind::Convention, reference_data),
+    ] {
+        assert_eq!(
+            refused(policy(kind, scope, Role::ReferenceWriter).validate()),
+            ungoverned,
+            "{kind:?} {scope:?}"
+        );
+    }
     // A set frozen each day is signed off under a policy of its own purpose, whenever.
     let frozen = MasterKind::DatedMarketDataSet;
     let mut sign_off = policy(frozen, control, Role::Controller);
@@ -260,11 +299,25 @@ fn a_proposal_ends_exactly_when_it_is_closed() {
     let mut invalid = proposal.clone();
     *invalid.change = MasterDefinition::MarketOverride(Box::new(unexplained));
     assert!(invalid.validate().is_err());
+    // A calendar is proposed whole, and checked as it would be on its own.
+    let mut calendar: CalendarDefinition = serde_json::from_value(json!({
+        "calendar_id": "USNY", "code": "sifma", "rule_version": "convex-calendar-v1",
+        "coverage_from": "2000-01-01", "coverage_until": "2100-12-31",
+        "effective": {"from": FROM, "until": null},
+        "provenance": {"source": "fixture", "evidence_reference": "calendar-proposal"},
+    }))
+    .unwrap();
+    let mut proposed = proposal.clone();
+    *proposed.change = MasterDefinition::Calendar(Box::new(calendar.clone()));
+    proposed.validate().unwrap();
+    calendar.coverage_until = calendar.coverage_from;
+    *proposed.change = MasterDefinition::Calendar(Box::new(calendar));
+    assert_eq!(refused(proposed.validate()), "invalid calendar coverage");
     // A proposal changes only what approval policies govern, never another proposal.
     *proposal.change = MasterDefinition::Proposal(Box::new(proposal.clone()));
     assert_eq!(
         refused(proposal.validate()),
-        "a proposal changes a market override or an approval policy"
+        "a proposal changes a market override, an approval policy or a calendar"
     );
 }
 

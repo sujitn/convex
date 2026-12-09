@@ -124,6 +124,7 @@ With no policy in force, each kind of change takes its default:
 | An override of a `control` set | controller | controller | Yes |
 | A frozen `desk_close` set's [sign-off](MARKET-DATA-SETS.md) | trader | trader | Yes |
 | A frozen `control` set's sign-off | controller | controller | Yes |
+| A [calendar](#calendars) | reference writer | reference writer | Yes |
 | An approval policy | operator | operator | Yes |
 
 Except for desk marks, the approver must be a person. A service may propose.
@@ -139,12 +140,40 @@ for a second trader, who has an hour:
           "max_open_seconds": 3600}}
 ```
 
-`scope` is `desk_marks` or `{"purpose": "live"}`, with any set purpose. Traders propose desk
-marks, controllers propose and approve a control set's changes, and either role may do the
-rest. Where `needs_second_subject` is false, both roles are the same. An approval is judged
-by the rule in force when it is made.
+`scope` is `desk_marks` or `{"purpose": "live"}`, with any set purpose, for overrides, and
+`reference_data` for calendars. Traders propose desk marks, controllers propose and approve a
+control set's changes, either role may do the rest of the overrides, and reference writers
+propose and approve calendars. Where `needs_second_subject` is false, both roles are the same.
+An approval is judged by the rule in force when it is made.
 
 A book's limits keep their own routes and records, under the same kind of rule.
+
+## Calendars
+
+A calendar change moves every date that pins the calendar, so it is approved like an
+override:
+
+- **Propose:** `PUT /api/v1/reference/calendars` with the calendar's whole definition, as the
+  reference master stores it. `If-Match` names the version it replaces, absent for a new
+  calendar, and `Idempotency-Key` is required. It answers `202` with the open proposal, or
+  `200` or `201` with the calendar where the rule commits it at once.
+- **Approve or withdraw:** `POST /api/v1/reference/calendars/approve` or `.../withdraw` with
+  `{"calendar_id": "USNY"}`, `If-Match` naming the proposal's version. The caller needs a
+  grant for the source the proposed calendar names, as its proposer did.
+- **Read:** `GET /api/v1/reference/calendars/proposals` lists the open proposals.
+  `GET /api/v1/reference/masters/calendar` lists the calendars.
+
+What commits is the definition as proposed: its effective dates and provenance, the source of
+its holidays, are not rewritten at approval. The proposal's history keeps who proposed it and
+who approved it.
+
+`POST /api/v1/reference/transactions` and `/api/v1/reference/import` take a calendar only
+where its rule commits it at once for the caller: under local development, or under a policy
+that needs no second subject. Elsewhere they refuse the whole command with
+`APPROVAL_ROUTE_REQUIRED`. Such a command holds the approval lock from that check until it
+commits, so a policy approved meanwhile waits for it. A retry of a command already committed
+under its key answers as it first did, even after the policy has changed. The offline `convex-core-inputs` importer loads a store before the
+server serves it, under the operator's authority, and is outside approval.
 
 ## Refusals
 
@@ -153,7 +182,7 @@ A book's limits keep their own routes and records, under the same kind of rule.
 | `SELF_APPROVAL` | 403 | The approver proposed the change |
 | `APPROVER_NOT_HUMAN` | 403 | The policy needs a person |
 | `APPROVAL_ROLE` | 403 | The policy names another role |
-| `APPROVAL_ROUTE_REQUIRED` | 403 | A generic reference write named an override, a frozen set, a policy or a proposal |
+| `APPROVAL_ROUTE_REQUIRED` | 403 | A generic reference write named an override, a frozen set, a policy or a proposal, or a calendar its rule does not commit at once |
 | `VERSION_CONFLICT` | 409 | `If-Match` is not the current version |
 | `PROPOSAL_CLOSED` | 409 | Already approved or withdrawn |
 | `PROPOSAL_EXPIRED` | 409 | Open longer than its policy allows |

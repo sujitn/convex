@@ -6,19 +6,18 @@ use axum::extract::rejection::{JsonRejection, QueryRejection};
 use axum::extract::{Path, Query, State};
 use axum::http::{header::ETAG, HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
-use axum::Json;
+use axum::{Extension, Json};
 use convex_core::contracts::{RequestId, UtcTimestamp, Version};
 use convex_core::ids::InstrumentId;
 use convex_core::Currency;
 use convex_engine::ports::reference_data::{BondReferenceData, BondType, IssuerType};
-use convex_engine::ports::reference_master::{
-    ExternalIdentifier, MasterChange, MasterKind, ReferenceLookup,
-};
+use convex_engine::ports::reference_master::{ExternalIdentifier, MasterKind, ReferenceLookup};
 use convex_engine::ports::reference_repository::*;
 use convex_engine::ports::storage::{BondFilter, Pagination};
 use convex_ext_file::{parse_reference_import, preflight_reference_import, ReferenceImportError};
 use serde::Deserialize;
 
+use crate::access::AccessContext;
 use crate::handlers::AppState;
 
 pub(crate) fn reference_error(error: ReferenceError) -> Response {
@@ -92,18 +91,28 @@ impl OwnRoute {
     }
 }
 
-/// The refusal of a generic reference write naming a resource that only its own routes
-/// write.
-fn own_route_required(changes: &[MasterChange]) -> Option<Response> {
-    changes
+/// Admit a generic reference write: no master change that only its own routes write, and
+/// a calendar only where its approval rule commits it at once for the caller. The approval
+/// lock it returns for a calendar is held until the command commits.
+async fn admit<'a>(
+    state: &'a AppState,
+    ctx: &Option<Extension<AccessContext>>,
+    command: &ReferenceCommand,
+) -> Result<Option<crate::approvals::ApprovalLock<'a>>, Response> {
+    if let Some(own_route) = command
+        .master_changes
         .iter()
         .filter_map(|change| OwnRoute::of(change.definition.kind()))
         .min()
-        .map(OwnRoute::refusal)
+    {
+        return Err(own_route.refusal());
+    }
+    crate::approvals::admit_reference_write(state, ctx, command).await
 }
 
 pub(crate) async fn commit_reference_transaction(
     State(state): State<Arc<AppState>>,
+    ctx: Option<Extension<AccessContext>>,
     headers: HeaderMap,
     payload: Result<Json<ReferenceCommand>, JsonRejection>,
 ) -> Response {
@@ -124,9 +133,10 @@ pub(crate) async fn commit_reference_transaction(
             "header/body idempotency keys differ",
         ));
     }
-    if let Some(refusal) = own_route_required(&command.master_changes) {
-        return refusal;
-    }
+    let _approval_writes = match admit(&state, &ctx, &command).await {
+        Ok(writes) => writes,
+        Err(refusal) => return refusal,
+    };
     let time = match now() {
         Ok(time) => time,
         Err(error) => return reference_error(error),
@@ -142,6 +152,7 @@ pub(crate) async fn commit_reference_transaction(
 /// importer's row and field diagnostics, never source values.
 pub(crate) async fn import_reference(
     State(state): State<Arc<AppState>>,
+    ctx: Option<Extension<AccessContext>>,
     body: axum::body::Bytes,
 ) -> Response {
     let refused = |error: ReferenceImportError| {
@@ -152,9 +163,10 @@ pub(crate) async fn import_reference(
         Ok(document) => document,
         Err(error) => return refused(error),
     };
-    if let Some(refusal) = own_route_required(&document.command.master_changes) {
-        return refusal;
-    }
+    let _approval_writes = match admit(&state, &ctx, &document.command).await {
+        Ok(writes) => writes,
+        Err(refusal) => return refusal,
+    };
     let repository = state.engine.reference_repository();
     if let Err(error) = preflight_reference_import(repository.as_ref(), &document).await {
         return refused(error);
