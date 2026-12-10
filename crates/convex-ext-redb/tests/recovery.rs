@@ -9,6 +9,7 @@ use convex_ports::reference_data::BondReferenceData;
 use convex_ports::reference_repository::{ReferenceChange, ReferenceCommand, ReferenceError};
 use convex_ports::storage::*;
 use serde::Deserialize;
+#[cfg(unix)]
 use sha2::Digest;
 use std::path::Path;
 use std::process::Command;
