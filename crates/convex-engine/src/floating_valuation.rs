@@ -1835,7 +1835,6 @@ pub(crate) mod tests {
         let mut other_index = held[0].key.clone();
         other_index.index_id = IndexId::new("EUR-ESTR").unwrap();
         let mut content = super::snapshot_fixture::content();
-        content.schema_version = convex_ports::snapshot::SNAPSHOT_SCHEMA;
         content.references = SnapshotReferences::new(vec![first, second]);
         (content.as_of, content.known_at) = (known_at, known_at);
         content.fixings = held
@@ -1914,7 +1913,6 @@ pub(crate) mod tests {
             .count();
         assert!(unheld > 0);
         let mut content = super::snapshot_fixture::content();
-        content.schema_version = convex_ports::snapshot::SNAPSHOT_SCHEMA;
         content.references = SnapshotReferences::new(vec![reference(frn(), index(sofr()))]);
         (content.as_of, content.known_at) = (known_at, known_at);
         content.fixings = held
@@ -1995,7 +1993,6 @@ pub(crate) mod tests {
             index.effective.until = Some(time("2026-10-02T15:01:00Z"));
         }
         let mut content = super::snapshot_fixture::content();
-        content.schema_version = convex_ports::snapshot::SNAPSHOT_SCHEMA;
         content.references = convex_ports::snapshot::SnapshotReferences::new(vec![reference]);
         (content.as_of, content.known_at) =
             (time("2026-10-02T15:00:02Z"), time("2026-10-02T15:00:02Z"));

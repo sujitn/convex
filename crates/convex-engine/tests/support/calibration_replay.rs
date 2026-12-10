@@ -62,7 +62,6 @@ pub fn runtime_capture() -> SharedCalibration {
     sealed(native::runtime_inputs(), timestamp("2026-10-02T15:00:00Z"))
 }
 pub fn content(mut content: SnapshotContent, capture: SharedCalibration) -> SnapshotContent {
-    content.schema_version = 3;
     // This standalone graph consumes no R0 bond reference or market mark.
     content.references.make_mut().clear();
     content.quotes.clear();

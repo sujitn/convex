@@ -5,7 +5,7 @@ mod replay;
 use configuration::runtime::*;
 use convex_core::contracts::*;
 use convex_engine::{snapshot::SnapshotAssembler, RuntimeInput};
-use convex_ports::snapshot::{SnapshotRepository, SNAPSHOT_SCHEMA};
+use convex_ports::snapshot::SnapshotRepository;
 use std::sync::Arc;
 
 #[tokio::test]
@@ -31,10 +31,6 @@ async fn full_original_product_graph_is_used_by_actual_runtime_and_restart() {
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(
-        snapshot.content().schema_version,
-        convex_ports::snapshot::SNAPSHOT_SCHEMA
-    );
     assert!(snapshot.content().curve_recipes.is_empty() && snapshot.content().curves.is_empty());
     assert_eq!(
         snapshot.content().calibration.as_ref().unwrap().inputs,
@@ -112,19 +108,6 @@ async fn real_configuration_stage_activation_and_snapshot_selection_retain_compl
         .await
         .unwrap();
     service.verify_snapshot_selection(&snapshot).await.unwrap();
-    // A checkpoint written under schema 4, or under schema 3 before it, restores with its id.
-    assert_eq!(snapshot.content().schema_version, SNAPSHOT_SCHEMA);
-    for schema in [4, 3] {
-        let earlier = snapshot.with_schema(schema).unwrap();
-        assert_ne!(earlier.id(), snapshot.id());
-        let restored = assembler
-            .restore(&request, &setup.plan.seed_events, earlier.id())
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(restored.id(), earlier.id());
-        assert_eq!(restored.content().schema_version, schema);
-    }
     let mut invalid = staged.document.clone();
     invalid
         .assembly

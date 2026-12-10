@@ -922,7 +922,6 @@ async fn a_snapshot_requires_the_curves_its_configured_curves_are_built_from() {
     };
     let held = |assembly: &SnapshotAssembly| {
         let mut content = fixture::content();
-        content.schema_version = 2;
         content.curves.clear();
         content.as_of = assembly.as_of;
         content.known_at = assembly.known_at;

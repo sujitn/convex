@@ -52,62 +52,46 @@ one nanosecond beyond it is stale. Reading a cache never renews its age.
 
 ## Identity, quality and bounds
 
-Snapshot identity is `sha256:<64 lowercase hexadecimal digits>`. Schemas 1–3 hash
-the whole canonical content: schema 1 (zero records) under `convex.snapshot.v1\0`,
-schema 2 (complete recipes) under `convex.snapshot.v2\0` and schema 3 (a product
-calibration) under `convex.snapshot.v3\0`. Original schema-1 bytes remain exact.
-
-Schema 4 is the first sectioned schema, written for every snapshot whatever its curves
-(P13b-ii, D79). Validation applies the same curve rules as schemas 1–3, read from the
-content. Its identity is sectioned: SHA-256 under `convex.snapshot.v4\0` over, in order,
-1. the reference section's digest: SHA-256 under `convex.snapshot.v4.references\0`
-   over the records' canonical JSON;
+Snapshot identity is `sha256:<64 lowercase hexadecimal digits>`. Every snapshot is
+schema 6 (`SNAPSHOT_SCHEMA`), whatever its curves, and content under any other schema is
+refused. Its identity is sectioned: SHA-256 under `convex.snapshot.v6\0` over, in order,
+1. the reference section's digest: SHA-256 under `convex.snapshot.v6.references\0`
+   over the section's canonical JSON;
 2. the number of quotes, 8 bytes big-endian;
 3. each quote's digest, in snapshot order: SHA-256 under `convex.snapshot.v4.quote\0`
    over the quote's canonical JSON;
-4. the canonical JSON of the frame: every other content field, in its order and under
+4. one byte, 1 with a calibration capture and 0 without, then with one the capture's
+   digest: SHA-256 under `convex.snapshot.v5.calibration\0` over its canonical JSON;
+5. the canonical JSON of the frame: every other content field, in its order and under
    its skip rules.
 
-Each digest is its raw 32 bytes. The frame runs to the end, so one byte string names
-one content. The JSON hashed for the three sections stays within the snapshot's bound
-together: 16 MiB, or 130 MiB for a Live runtime's snapshot, which is never stored. A
-sectioned snapshot's stored JSON has the same shape as the others'; only
-`schema_version` and the id differ.
+The quote and calibration domains keep the schema numbers they were first written
+under. Each digest is its raw 32 bytes. The frame runs to the end, so one byte string
+names one content. The JSON hashed for the sections stays within the snapshot's bound
+together: 16 MiB, or 130 MiB for a Live runtime's snapshot, which is never stored.
 
-Schema 5 also hashes a calibration capture by section. Its
-identity is SHA-256 under `convex.snapshot.v5\0` over the same reference and quote
-digests, then one byte, 1 with a capture and 0 without, then with one the capture's
-digest: SHA-256 under `convex.snapshot.v5.calibration\0` over its canonical JSON. Then
-the frame, which leaves out `calibration`. The capture is a shared, immutable section like
-the references: a Live runtime's capture can hold megabytes of inputs, and every tick that
-prices on it shares it, so its digest and its fit are computed once.
+The references are an object: `calendars`, every calendar record a bond reads, once each,
+sorted by id and version, then `bonds`, each bond's resolved reference in its order with
+its calendar, and a floating note's index calendar, named by pin (`{"id", "version"}`). A
+snapshot lists only the calendars its bonds name, and a section of bonds with their
+calendars in full is refused. A table of 4,096 holidays that 4,096 notes read is written
+once. The calibration capture is a shared, immutable section like the references: a Live
+runtime's capture can hold megabytes of inputs, and every tick that prices on it shares
+it, so its digest and its fit are computed once.
 
-Assembly now writes schema 6, which writes each calendar once. Its references are an
-object: `calendars`, every calendar record a bond reads, once each, sorted by id and
-version, then `bonds`, each bond's resolved reference in its order with its calendar, and
-a floating note's index calendar, named by pin (`{"id", "version"}`). A snapshot lists only
-the calendars its bonds name. Its identity is schema 5's under `convex.snapshot.v6\0`,
-with the reference section's digest under `convex.snapshot.v6.references\0` over that
-object's canonical JSON. A table of 4,096 holidays that 4,096 notes read is written once.
-
-Schemas 1–5 still verify, so stored snapshots keep their ids. A Replay or Captured
-restart rebuilds its committed checkpoint's snapshot from the trace and publishes it: an
-exact retry when it is stored, stored again when it is not. A checkpoint written by an
-earlier build names the schema that build chose: 5, or before it 4, or before that 3
-with a calibration, 2 with recipes and 1 otherwise. When the schema-6 rebuild has
-another id, the rebuild under one of those schemas must have the checkpoint's id exactly,
-so the checkpoint restores with its id. The next snapshot is schema 6.
+A Replay or Captured restart rebuilds its committed checkpoint's snapshot from the trace
+and publishes it: an exact retry when it is stored, stored again when it is not. A
+rebuild with another id restores nothing, and the restart refuses the checkpoint.
 
 The references are one shared, immutable section (D68). Every snapshot of a Live
-selection shares the section it pinned. Its sectioned digest, or its canonical JSON for
-schemas 1–3, is computed once, and its checks that read no cutoff run once. Each
-snapshot still checks it at its own cutoff.
+selection shares the section it pinned. Its digest is computed once, and its checks that
+read no cutoff run once. Each snapshot still checks it at its own cutoff.
 
 Each quote is a shared, immutable entry in the same way (P13b-ii). A Live process keeps
 one entry for each selected key, and every tick's snapshot shares it until that key
 ingests an event, its requirement changes or its state at the tick's cutoff changes
 (a day's staleness, a clock regression, or the transport gap of a full key set). So a
-tick copies a pointer for each unchanged quote. The entry's sectioned digest and its
+tick copies a pointer for each unchanged quote. The entry's digest and its
 checks that read no cutoff are computed once; each snapshot still checks its times
 against its own cutoffs and derives its quality. Replay and Captured build their
 entries from the trace for each snapshot.
@@ -135,10 +119,9 @@ observations, helpers or segments**. A Live runtime's snapshots, which are never
 stored, hold up to 4,096 instruments and selected quote keys, and their identity hashes
 up to 130 MiB (`SnapshotBounds::Live`, D101, D109): 4,096 instruments with every text at
 its validator's bound, each with a pricing rule, and 64 benchmark sets of 32 securities
-write 128.1 MiB with a small frame under schema 6, each note with two calendars of its
-own. A frame at its own bounds (64 curves, 256 overrides,
-1,024 fixings) is not counted; past the bound, every tick fails with
-`CapacityExceeded`. A snapshot holds each benchmark set its references' rules name once,
+write 128.1 MiB with a small frame, each note with two calendars of its own. A frame
+at its own bounds (64 curves, 256 overrides, 1,024 fixings) is not counted; past the
+bound, every tick fails with `CapacityExceeded`. A snapshot holds each benchmark set its references' rules name once,
 at most 64, and each reference a compact pin of its rule (version, recording time,
 method and set id). Each quote has at most 12
 fields. Quote and curve age budgets are explicit, between 1 ms and one day;
@@ -533,6 +516,6 @@ remain unresolved production work.
 
 Complete original product graph capture, fitted-output/solver/helper diagnostic
 comparison and original quote-risk replay are documented in
-[the schema-3 replay contract](../../docs/CALIBRATION-SNAPSHOT-REPLAY.md). Pure native calculations remain provider/storage/MQ/clock neutral.
-Existing schema 1/2 identities and numerical controls are unchanged. Library,
+[the calibration replay contract](../../docs/CALIBRATION-SNAPSHOT-REPLAY.md). Pure native calculations remain provider/storage/MQ/clock neutral.
+Numerical controls are unchanged. Library,
 market, model, host, production and latency certification are all still open.

@@ -153,6 +153,6 @@ inside its declared horizon. It keeps the exact source and analytic
 left forward, rather than resampling its parameters into a node grid.
 
 The engine stores and rebuilds complete recipes through
-[schema-2 snapshot replay](CURVE-SNAPSHOT-REPLAY.md), including source, model,
+[recipe snapshot replay](CURVE-SNAPSHOT-REPLAY.md), including source, model,
 date, unit, role, time basis, method, tail and exact dependency versions.
 Full product-calibration snapshots and quote-risk graphs are handled separately.

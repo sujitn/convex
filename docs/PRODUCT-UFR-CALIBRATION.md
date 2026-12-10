@@ -91,13 +91,12 @@ accepted. A uniform 1bp bump is not guaranteed to work, and global convergence i
 not claimed.
 
 Strict shared JSON, schema and C, MCP and the native-compiled WASM all use the
-same code. [Schema3 capture and replay](CALIBRATION-SNAPSHOT-REPLAY.md) keeps the
+same code. [Calibration capture and replay](CALIBRATION-SNAPSHOT-REPLAY.md) keeps the
 input, the solved tail, the full products and the diagnostics. Reopening a file,
 quote risk and a runtime or recovery rebuild all compare the full output.
-Schema1/2 and non-UFR schema3 identities are unchanged. Runtime assembly must
-request every captured curve by name, including the base. Replay installs the
-validated graph in dependency order, and curve names do not decide which
-dependencies are available.
+Runtime assembly must request every captured curve by name, including the base.
+Replay installs the validated graph in dependency order, and curve names do not
+decide which dependencies are available.
 
 This fits the exponential tail described above. EIOPA's
 [technical documentation §§9.1,9.4,9.5,9.15](https://www.eiopa.europa.eu/system/files/2023-12/EIOPA-BoS-23-433-RFR%20Technical%20Documentation.pdf)

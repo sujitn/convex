@@ -1366,7 +1366,6 @@ mod tests {
         sofr_index.publication_utc_seconds = 16 * 3_600;
         let note = reference(frn(), sofr_index);
         let mut content = fixture::content();
-        content.schema_version = convex_ports::snapshot::SNAPSHOT_SCHEMA;
         content.references = SnapshotReferences::new(vec![note]);
         // No quote and a discount curve fresh for a day, so the note's quality holds
         // through the afternoon.

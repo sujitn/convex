@@ -40,11 +40,11 @@ def validate(binary, native_binary):
     validator = Draft202012Validator(schema, format_checker=formats())
     document = json.loads(emit(binary, '--emit-configuration'))
     validator.validate(document)
-    original = json.loads(emit(binary, '--schema-one'))['content']
-    legacy = copy.deepcopy(document)
-    legacy['assembly'].pop('curve_recipes')
-    legacy['assembly']['curves'] = original['curves']
-    validator.validate(legacy)
+    zero_curve_content = json.loads(emit(binary, '--zero-curve-snapshot'))['content']
+    zero_curve_document = copy.deepcopy(document)
+    zero_curve_document['assembly'].pop('curve_recipes')
+    zero_curve_document['assembly']['curves'] = zero_curve_content['curves']
+    validator.validate(zero_curve_document)
     mutations = []
     for field in schema['$defs']['curve_recipe']['required']:
         changed = copy.deepcopy(document)

@@ -28,13 +28,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         println!("{}", serde_json::to_string(&document)?);
         return Ok(());
     }
-    if args == ["--schema-one"] {
+    if args == ["--zero-curve-snapshot"] {
         let snapshot = MarketSnapshot::new(fixture::content())?;
         println!("{}", String::from_utf8(snapshot.canonical_bytes()?)?);
         return Ok(());
     }
     let [mode, directory] = args.as_slice() else {
-        return Err("usage: curve_snapshot_replay --schema-one | --emit-schema | --emit-configuration | demo SNAPSHOT_DIRECTORY".into());
+        return Err("usage: curve_snapshot_replay --zero-curve-snapshot | --emit-schema | --emit-configuration | demo SNAPSHOT_DIRECTORY".into());
     };
     if mode != "demo" {
         return Err("expected demo".into());

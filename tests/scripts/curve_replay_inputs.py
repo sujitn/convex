@@ -1,4 +1,4 @@
-"""Preserve original curve request cases and the before-edit schema-1 capture."""
+"""Preserve original curve request cases and the pinned zero-curve snapshot."""
 import argparse
 import json
 from pathlib import Path
@@ -26,9 +26,9 @@ def check():
     actual = (ROOT / 'tests/fixtures/library/curve-replay.json').read_text()
     if actual != generated:
         raise ValueError('Original input pack or exact replay corpus drift')
-    capture = json.loads((ROOT / 'tests/fixtures/library/curve-replay-schema-one.json').read_bytes())
-    if capture['snapshot_id'] != 'sha256:40500d5b19269da9076664099bc97e8ae16ca4c5274fa5db592cb1fd8dc72f3d':
-        raise ValueError('Original before-edit schema-1 capture changed')
+    capture = json.loads((ROOT / 'tests/fixtures/library/curve-replay-snapshot-zero-curve.json').read_bytes())
+    if capture['snapshot_id'] != 'sha256:93f8df1516417b8a6864c4c9b43a8e1501a0beafcdbd874d3e27d3341e79908c':
+        raise ValueError('Pinned zero-curve snapshot changed')
     rows = expected()['cases']
     counts = [len(rows), sum(r['expected_error'] is None for r in rows)]
     if counts != [2563, 2208]:

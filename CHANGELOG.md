@@ -989,7 +989,8 @@ the changes that matter when you upgrade.
   `BuiltCurve::from_calibration` take the shared capture too.
 - **A snapshot may price on a capture fitted earlier on its UTC date.** A product or risk
   operation still replays one only at its own instant.
-- **A restart restores a schema-4 checkpoint** with its id; new snapshots are schema 5.
+- **Breaking:** a restart rebuilds a committed checkpoint's snapshot to its id or refuses
+  the checkpoint; `SnapshotAssembler::restore` no longer retries earlier schemas.
 - **`snapshot_required_curves`** adds each curve the assembly's capture pins, as it adds
   each recipe's; a snapshot still requires every curve it holds.
 - **`telemetry::LIVE_CAPTURE_AGE_SECONDS`**, `CurvePath::LiveFit` and `telemetry::record`.
@@ -1297,8 +1298,10 @@ the changes that matter when you upgrade.
 - **Breaking:** `MarketSnapshot::inputs` and `same_inputs` take the fixings a valuation
   reads, as they take its curves. An instrument's input set no longer holds every fixing
   on a floating note's index and fixing source.
-- **Breaking:** snapshot schema 5 hashes a calibration capture as its own section, by
-  digest, and assembly writes it; schemas 1–4 still verify. `SnapshotContent::calibration`
+- **Breaking:** snapshot schema 6 is the only schema: content or a stored snapshot under
+  schemas 1–5 is refused, and `MarketSnapshot::with_schema` is removed. A snapshot hashes
+  a calibration capture as its own section, by digest, and writes each calendar its
+  references read once. `SnapshotContent::calibration`
   and `SnapshotAssembly::calibration` are a `SharedCalibration`, a shared capture that
   computes its digest and checks once and holds what was built from it. See
   [identity](crates/convex-engine/SNAPSHOTS.md#identity-quality-and-bounds).

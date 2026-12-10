@@ -244,11 +244,11 @@ run a comparison against ORE and do not reproduce every ORE model.
 
 - Product graph capture, comparison of fitted output, solver and helper
   diagnostics, and quote-risk replay are in
-  [the schema-3 replay contract](CALIBRATION-SNAPSHOT-REPLAY.md). The
+  [the calibration replay contract](CALIBRATION-SNAPSHOT-REPLAY.md). The
   calculations here stay independent of providers, storage, message queues and
-  clocks. Schema 1 and 2 identities and numerical controls are unchanged.
+  clocks. Numerical controls are unchanged.
 - Exponential UFR and speed fitting over exact analytic bases, required
-  one-sided joined forwards, quote risk and schema 3 replay are described in
+  one-sided joined forwards, quote risk and calibration replay are described in
   [the UFR product contract](PRODUCT-UFR-CALIBRATION.md). Complete `Helpers`
   recipes and mixed-unit parameters and diagnostics are kept. No sampled
   objective, regulatory procedure or unsupported base is substituted.

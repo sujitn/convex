@@ -172,8 +172,8 @@ values and pricing assertions are unchanged. The engine `CurveBuilder` cache
 has been removed, and `BuiltCurve::from_snapshot`
 rejects a `ZeroExtrapolation::FlatForward` record. Such a snapshot must not be
 silently rewritten as flat zero: supply the complete checked flat-forward recipe
-to the shared library. Full direct recipes use [schema-2 replay](../CURVE-SNAPSHOT-REPLAY.md); full original
-product/risk graphs use [schema-3 replay](../CALIBRATION-SNAPSHOT-REPLAY.md). The fictional constant-zero snapshot fixture selects `FlatZero`;
+to the shared library. Full direct recipes use [recipe replay](../CURVE-SNAPSHOT-REPLAY.md); full original
+product/risk graphs use [calibration replay](../CALIBRATION-SNAPSHOT-REPLAY.md). The fictional constant-zero snapshot fixture selects `FlatZero`;
 previous captured snapshot bytes and historical evidence are preserved.
 
 The older infallible `DiscreteCurve` UFR tail no longer substitutes a zero
@@ -197,10 +197,10 @@ The original native MonotoneConvex owner now uses complete nonnegative Hagan–W
 ## Complete curve recipe snapshot replay
 
 `SnapshotAssembly.curve_recipes` now carries full versioned native CurveRecipe
-payloads and explicit provenance into snapshots (schema 2, or the sectioned schema assembly writes, 4 since P13b-ii and 5 now). All original date,
+payloads and explicit provenance into snapshots (schema 6, the one schema assembly writes). All original date,
 unit, role, time basis, model/LLP, helper/settings, method/tail and exact dependency
-versions survive capture and reconstruction. Schema-1 omitted fields and content
-identities remain unchanged; its unsupported FlatForward policy is rejected.
+versions survive capture and reconstruction. A zero record's unsupported FlatForward
+policy is rejected.
 Migration needs a genuinely supplied complete recipe and new identity, without
 sampling or relabelling old economics. Read [the replay contract](../CURVE-SNAPSHOT-REPLAY.md).
 
@@ -212,7 +212,7 @@ fractional pillars and full recipe curves. Use immutable snapshots for those
 inputs; no partial grid or integer-day truncation survives that route. Existing
 exact whole-day zero inputs keep their declared path. Full product-helper
 calibration and original quote-risk graphs use
-[schema-3 replay](../CALIBRATION-SNAPSHOT-REPLAY.md). Remaining raw-value/convenience
+[calibration replay](../CALIBRATION-SNAPSHOT-REPLAY.md). Remaining raw-value/convenience
 qualification retains its original owners.
 
 `POST /api/v1/curves` no longer accepts a points list. It stores a complete
@@ -225,11 +225,11 @@ server.
 
 Complete original product graph capture, fitted-output/solver/helper diagnostic
 comparison and original quote-risk replay are documented in
-[the schema-3 replay contract](../CALIBRATION-SNAPSHOT-REPLAY.md). Pure native calculations remain provider/storage/MQ/clock neutral.
-Existing schema1/2 identities and original numerical controls remain; CVX-063
+[the calibration replay contract](../CALIBRATION-SNAPSHOT-REPLAY.md). Pure native calculations remain provider/storage/MQ/clock neutral.
+Original numerical controls remain; CVX-063
 and all mandatory library/market/model/host/production/latency certificates stay open.
 
-Full-product exponential UFR/speed fitting over exact immutable analytic bases, required one-sided joined forwards, original quote-risk and schema3 replay use [the explicit UFR product contract](../PRODUCT-UFR-CALIBRATION.md). Complete Helpers recipes and actual mixed-unit parameters/diagnostics are retained. No sampled objective, regulatory procedure or unsupported base is substituted.
+Full-product exponential UFR/speed fitting over exact immutable analytic bases, required one-sided joined forwards, original quote-risk and calibration replay use [the explicit UFR product contract](../PRODUCT-UFR-CALIBRATION.md). Complete Helpers recipes and actual mixed-unit parameters/diagnostics are retained. No sampled objective, regulatory procedure or unsupported base is substituted.
 
 ## Complete-factor proposals versus indicative advisor
 

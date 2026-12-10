@@ -606,16 +606,16 @@ failures flow through the same generic clients. No derivative default, sampled
 grid, regulatory Smith–Wilson or product-fit substitute is accepted.
 
 The complete [nonnegative MonotoneConvex contract](CURVE-MONOTONE-CONVEX.md) exposes original positive dated/model-time nodes, exact native units, checked nonnegative means and all local regimes with a common analytic primitive. `MonotoneConvexForward` requires a side; native origin and declared terminal tails retain actual provenance. Strict schema rejects lost fields and undisclosed model policies. Full product calibration and quote-risk graphs have
-[schema-3 capture and replay](CALIBRATION-SNAPSHOT-REPLAY.md). Complete recipes survive [schema-2 engine snapshot replay](CURVE-SNAPSHOT-REPLAY.md).
+[calibration capture and replay](CALIBRATION-SNAPSHOT-REPLAY.md). Complete recipes survive [engine recipe snapshot replay](CURVE-SNAPSHOT-REPLAY.md).
 
 
 Product graph capture, comparison of fitted outputs and solver and helper
 diagnostics, and quote-risk replay are documented in
-[the schema-3 replay contract](CALIBRATION-SNAPSHOT-REPLAY.md). The calculations
+[the calibration replay contract](CALIBRATION-SNAPSHOT-REPLAY.md). The calculations
 stay independent of providers, storage, message queues and clocks. Existing
-schema 1 and 2 identities and numerical controls are unchanged.
+numerical controls are unchanged.
 
-Full-product exponential UFR/speed fitting over exact immutable analytic bases, required one-sided joined forwards, original quote-risk and schema3 replay use [the explicit UFR product contract](PRODUCT-UFR-CALIBRATION.md). Complete Helpers recipes and actual mixed-unit parameters/diagnostics are retained. No sampled objective, regulatory procedure or unsupported base is substituted.
+Full-product exponential UFR/speed fitting over exact immutable analytic bases, required one-sided joined forwards, original quote-risk and calibration replay use [the explicit UFR product contract](PRODUCT-UFR-CALIBRATION.md). Complete Helpers recipes and actual mixed-unit parameters/diagnostics are retained. No sampled objective, regulatory procedure or unsupported base is substituted.
 
 Full G-spread-to-price against actual securities is available through the
 `government_spread_price` shared operation. It retains complete dated target

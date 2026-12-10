@@ -281,11 +281,11 @@ synthetic bond model is not an independently certified market implementation.
 The [snapshot replay contract](CALIBRATION-SNAPSHOT-REPLAY.md) describes how to
 capture a complete product graph, compare fitted outputs, solver and helper
 diagnostics, and replay quote risk. The calculations stay independent of
-providers, storage, message queues and clocks. Existing schema 1 and 2
-identities and numerical controls are unchanged.
+providers, storage, message queues and clocks. Existing numerical controls are
+unchanged.
 
 Exponential UFR/speed fitting over exact immutable analytic bases, with the
-required one-sided joined forwards, quote risk and schema 3 replay, is covered by
+required one-sided joined forwards, quote risk and calibration replay, is covered by
 [the UFR product contract](PRODUCT-UFR-CALIBRATION.md). Helpers recipes and
 mixed-unit parameters and diagnostics are kept. No sampled objective, regulatory
 procedure or unsupported base is substituted.

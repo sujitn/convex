@@ -37,7 +37,7 @@ compounding, numerical settings, methods and tail policies are kept as given.
 Unsupported combinations fail with the same typed build errors as a direct build;
 no sampled model or fitted-node substitute is installed. Calibrations from full
 products, and quote-risk graphs, use the separate
-[schema-3 capture and replay contract](CALIBRATION-SNAPSHOT-REPLAY.md). Keeping
+[calibration capture and replay contract](CALIBRATION-SNAPSHOT-REPLAY.md). Keeping
 helper IDs and settings does not recreate missing instruments, calendars or
 published history.
 
@@ -83,20 +83,12 @@ the key. Both revisions and all payload content affect the snapshot identity, an
 results keep the numeric record and definition lineage. Conflicting definition
 revisions fail instead of being dropped.
 
-| Snapshot content | Required schema | Hash domain |
-|---|---|---|
-| `curves` only, with no complete recipes | 1 | `convex.snapshot.v1\0` |
-| One or more `curve_recipes`, optionally alongside separate zero records | 2 | `convex.snapshot.v2\0` |
-| Either | 4 | `convex.snapshot.v4\0`, by section ([identity](../crates/convex-engine/SNAPSHOTS.md#identity-quality-and-bounds)) |
-| Either | 5 | `convex.snapshot.v5\0`, by section |
-| Either, as assembly writes every new snapshot | 6 | `convex.snapshot.v6\0`, by section, each calendar written once |
-
-An empty `curve_recipes` is omitted, so schema-1 canonical bytes and hashes are
-unchanged. Assembly writes schema 6 whatever the curves; schemas 1, 2, 4 and 5 still
-verify. Direct content construction must declare a version whose rules the content
-meets; inconsistent or unknown versions fail. The configuration and runtime request
-formats accept the omitted optional field. New records change the content digest
-and go through normal configuration staging and activation. No old identity is
+A snapshot holds `curves`, `curve_recipes` or both under schema 6, identified by
+section under `convex.snapshot.v6\0`
+([identity](../crates/convex-engine/SNAPSHOTS.md#identity-quality-and-bounds)). Content
+under any other schema fails. An empty `curve_recipes` is omitted. The configuration and
+runtime request formats accept the omitted optional field. New records change the content
+digest and go through normal configuration staging and activation. No stored snapshot is
 overwritten or relabelled.
 
 All records and dependencies must appear in `required_curves`. IDs cannot collide
@@ -186,8 +178,9 @@ The replay pack copies 2,563 requests unchanged: 2,208 successes and 355
 failures in the curve code, input handling or queries. After a roundtrip it
 compares the recipes, diagnostics and query values. The financial controls are
 separate from this transport comparison. Tests of file reopen, configuration,
-runtime restart and the server envelope add to the schema-1 capture taken before
-the change.
+runtime restart and the server envelope add to the pinned zero-curve and recipe
+snapshots (`tests/fixtures/library/curve-replay-snapshot-*.json`), which keep their
+bytes and ids.
 
 Not yet covered: snapshots of full products and quote risk, the remaining library
 operations, and testing on Windows, Excel and in a browser. This work is partial
