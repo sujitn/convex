@@ -6,6 +6,7 @@ mod live_curves;
 mod summary;
 mod worker;
 use crate::{
+    calendars::ResolvedCalendars,
     context::NumericalSettings,
     snapshot::{SnapshotAssembler, SnapshotAssembly},
     CalculationGraph, EngineError,
@@ -163,16 +164,23 @@ impl RuntimePlan {
         instrument: &InstrumentId,
     ) -> Result<crate::context::ValuationContext, RuntimeError> {
         self.validate()?;
-        worker::context(self, snapshot, worker::plan_pin(self, instrument)?)
+        worker::context(
+            self,
+            snapshot,
+            worker::plan_pin(self, instrument)?,
+            &ResolvedCalendars::default(),
+        )
     }
     /// [`RuntimePlan::context`] of one of this plan's pins, for a plan its caller has
-    /// validated: neither the plan nor its pins are walked again.
+    /// validated: neither the plan nor its pins are walked again. Calendars are resolved
+    /// through `calendars`.
     pub(crate) fn validated_context(
         &self,
         snapshot: &MarketSnapshot,
         pin: &convex_ports::configuration::InstrumentPin,
+        calendars: &ResolvedCalendars,
     ) -> Result<crate::context::ValuationContext, RuntimeError> {
-        worker::context(self, snapshot, pin)
+        worker::context(self, snapshot, pin, calendars)
     }
     fn digest(&self) -> Result<String, RuntimeError> {
         self.validate()?;
@@ -529,7 +537,12 @@ impl RuntimeController {
                                 &valuator,
                                 worker::Input::Supplied(&snapshot),
                                 &context,
-                                crate::snapshot::valued_note(&snapshot, context.spec()).as_ref(),
+                                crate::snapshot::valued_note(
+                                    &snapshot,
+                                    context.spec(),
+                                    valuator.calendars(),
+                                )
+                                .as_ref(),
                                 request,
                                 calculated,
                                 false,

@@ -139,8 +139,11 @@ instrument is compared. Either way the same instruments are valued.
 A Live runtime resolves its pricing configuration and pinned references, with
 their issuer, calendar, convention and rate-index records, once per accepted
 activation, at the first snapshot that needs them, and reuses them at every tick.
-All are exact pinned versions, so none changes while that selection holds, and each
-snapshot still checks them at its own cutoff. Every tick's snapshot shares one copy of
+The issuer, convention and rate index are exact pinned versions, so none changes while
+that selection holds, and each snapshot still checks them at its own cutoff. A calendar
+is named by id and read in force at the cutoff, so the runtime resolves the references
+again on the first tick that knows a commit of a calendar they read, and at the instant
+a later version already known takes effect, with no quote needed to value again then. Every tick's snapshot shares one copy of
 the references, written as JSON once and checked once apart from the cutoff (D68).
 Quotes, fixings and stored curve revisions are read at every snapshot's cutoff. A Live quote does not read the active
 configuration: the runtime keeps the selection it accepted until the engine's

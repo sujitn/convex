@@ -17,7 +17,7 @@ use serde::{Deserialize, Serialize};
 use crate::{SwapContract, SwapError};
 
 /// Exact immutable reference resource, independent of a provider.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct ReferencePin {

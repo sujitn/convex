@@ -285,7 +285,7 @@ pub async fn ambiguity_and_missing_terms_fail_closed(repository: Arc<dyn Referen
         ("missing-terms", 0),
         ("unknown-day-count", 1),
         ("missing-coupon", 2),
-        ("bad-pin", 3),
+        ("unknown-calendar", 3),
         ("wrong-issuer", 4),
         ("bad-dates", 5),
     ] {
@@ -294,7 +294,10 @@ pub async fn ambiguity_and_missing_terms_fail_closed(repository: Arc<dyn Referen
             0 => invalid.contractual_terms = None,
             1 => invalid.day_count = "UNKNOWN".into(),
             2 => invalid.coupon_rate = None,
-            3 => invalid.contractual_terms.as_mut().unwrap().calendar.version = version(9),
+            3 => {
+                invalid.contractual_terms.as_mut().unwrap().calendar_id =
+                    ReferenceDataId::new("no-such-calendar").unwrap()
+            }
             4 => invalid.issuer_id = "DIFFERENT".into(),
             _ => {
                 invalid.contractual_terms.as_mut().unwrap().dated_date =
@@ -594,16 +597,17 @@ pub async fn entity_resources_and_corrections_are_pinned(repository: Arc<dyn Ref
         .unwrap()
         .is_none());
 
-    let MasterDefinition::Calendar(mut unsupported) = calendar.definition.clone() else {
+    let MasterDefinition::Calendar(unsupported) = &calendar.definition else {
         panic!();
     };
+    let mut unsupported = (**unsupported).clone();
     unsupported.calendar_id = ReferenceDataId::new("future-calendar").unwrap();
     unsupported.rules = CalendarRules::Compiled {
         code: BondCalendar::Sifma,
         rule_version: ModelId::new("unimplemented-calendar-v9").unwrap(),
     };
     let mut future_bond = bond("UNSUPPORTED-CALENDAR");
-    future_bond.contractual_terms.as_mut().unwrap().calendar.id = unsupported.calendar_id.clone();
+    future_bond.contractual_terms.as_mut().unwrap().calendar_id = unsupported.calendar_id.clone();
     repository
         .commit(
             &command(
@@ -613,7 +617,7 @@ pub async fn entity_resources_and_corrections_are_pinned(repository: Arc<dyn Ref
                 }],
                 vec![MasterChange {
                     expected_version: None,
-                    definition: MasterDefinition::Calendar(unsupported),
+                    definition: MasterDefinition::Calendar(std::sync::Arc::new(unsupported)),
                 }],
             ),
             new.known_at,
@@ -627,7 +631,7 @@ pub async fn entity_resources_and_corrections_are_pinned(repository: Arc<dyn Ref
         Err(ReferenceError::Unsupported(_))
     ));
     if let MasterDefinition::Calendar(cal) = &mut calendar.definition {
-        cal.rules = CalendarRules::Compiled {
+        std::sync::Arc::make_mut(cal).rules = CalendarRules::Compiled {
             code: BondCalendar::Target2,
             rule_version: ModelId::new(SUPPORTED_BOND_CALENDAR_RULES).unwrap(),
         };
@@ -646,37 +650,15 @@ pub async fn entity_resources_and_corrections_are_pinned(repository: Arc<dyn Ref
         )
         .await
         .unwrap();
-    assert_eq!(
-        repository
-            .for_valuation(&convex_core::ids::InstrumentId::new("ENTITY-BOND"), new)
-            .await
-            .unwrap()
-            .unwrap()
-            .calendar,
-        original.master_records[1]
-    );
-    let mut incompatible = bond("BAD-CALENDAR");
-    incompatible
-        .contractual_terms
-        .as_mut()
+    // The bond reads the calendar version in force at the cutoff: the correction.
+    let read = repository
+        .for_valuation(&convex_core::ids::InstrumentId::new("ENTITY-BOND"), new)
+        .await
         .unwrap()
-        .calendar
-        .version = version(2);
-    assert!(matches!(
-        repository
-            .commit(
-                &command(
-                    "incompatible-calendar",
-                    vec![ReferenceChange::Create {
-                        bond: Box::new(incompatible)
-                    }],
-                    vec![]
-                ),
-                new.known_at
-            )
-            .await,
-        Err(ReferenceError::InvalidInput(_))
-    ));
+        .unwrap()
+        .calendar;
+    assert_eq!(read.version, version(2));
+    assert_ne!(read, original.master_records[1]);
 }
 
 pub async fn master_compare_and_set_race(repository: Arc<dyn ReferenceRepository>) {
@@ -1682,7 +1664,7 @@ fn rates_resources(effective: EffectiveInterval) -> Vec<MasterChange> {
         frequency: Frequency::Annual,
         day_count: DayCountConvention::Act360,
         business_day_convention: BusinessDayConvention::ModifiedFollowing,
-        calendar: CalendarReference::InForce(ReferenceDataId::new("USNY").unwrap()),
+        calendar_id: ReferenceDataId::new("USNY").unwrap(),
         payment_lag_business_days: 2,
         end_of_month: false,
         stub: BondStub::ShortFirst,
@@ -1692,24 +1674,26 @@ fn rates_resources(effective: EffectiveInterval) -> Vec<MasterChange> {
         definition,
     };
     vec![
-        create(MasterDefinition::Calendar(Box::new(CalendarDefinition {
-            calendar_id: ReferenceDataId::new("USNY").unwrap(),
-            rules: CalendarRules::Compiled {
-                code: BondCalendar::Sifma,
-                rule_version: ModelId::new(SUPPORTED_BOND_CALENDAR_RULES).unwrap(),
+        create(MasterDefinition::Calendar(std::sync::Arc::new(
+            CalendarDefinition {
+                calendar_id: ReferenceDataId::new("USNY").unwrap(),
+                rules: CalendarRules::Compiled {
+                    code: BondCalendar::Sifma,
+                    rule_version: ModelId::new(SUPPORTED_BOND_CALENDAR_RULES).unwrap(),
+                },
+                coverage_from: BusinessDate::parse("1900-01-01").unwrap(),
+                coverage_until: BusinessDate::parse("2100-12-31").unwrap(),
+                effective,
+                provenance: provenance(),
             },
-            coverage_from: BusinessDate::parse("1900-01-01").unwrap(),
-            coverage_until: BusinessDate::parse("2100-12-31").unwrap(),
-            effective,
-            provenance: provenance(),
-        }))),
+        ))),
         create(MasterDefinition::RateIndex(Box::new(RateIndexDefinition {
             rate_index_id: ReferenceDataId::new("USD.SOFR").unwrap(),
             index_id: IndexId::new("USD.SOFR").unwrap(),
             currency: convex_core::Currency::USD,
             kind: RateIndexKind::Overnight,
             fixing_source: SourceId::new("official-fixings").unwrap(),
-            calendar: CalendarReference::InForce(ReferenceDataId::new("USNY").unwrap()),
+            calendar_id: ReferenceDataId::new("USNY").unwrap(),
             publication_lag_business_days: 1,
             publication_utc_seconds: 0,
             conventions: FloatingConventions::default(),
@@ -2847,7 +2831,7 @@ pub async fn calendars_are_revised_open_ended_and_named_by_id(
     };
     let with_calendar = |definition: CalendarDefinition, expected: Option<u64>| MasterChange {
         expected_version: expected.map(version),
-        definition: MasterDefinition::Calendar(Box::new(definition)),
+        definition: MasterDefinition::Calendar(std::sync::Arc::new(definition)),
     };
     // A calendar version that ends.
     let mut ending = calendar(&all[0]);
@@ -2864,32 +2848,6 @@ pub async fn calendars_are_revised_open_ended_and_named_by_id(
         ReferenceError::InvalidInput(
             "a calendar version is open-ended: a calendar is revised, never ended"
         )
-    );
-    // An index, or a leg, naming an exact calendar version.
-    let exact = CalendarReference::Exact {
-        pin: ReferencePin {
-            id: ReferenceDataId::new("USNY").unwrap(),
-            version: version(1),
-        },
-        code: BondCalendar::Sifma,
-    };
-    let mut pinned_index = all[..2].to_vec();
-    if let MasterDefinition::RateIndex(index) = &mut pinned_index[1].definition {
-        index.calendar = exact.clone();
-    }
-    assert_eq!(
-        refusal(&repository, "index-pins", vec![], pinned_index, at).await,
-        ReferenceError::InvalidInput("a calendar is named by id, with no calendar_code")
-    );
-    let mut pinned_leg = all[..3].to_vec();
-    if let MasterDefinition::Convention(convention) = &mut pinned_leg[2].definition {
-        if let ConventionSettings::Rates(rates) = &mut convention.settings {
-            rates.legs[0].calendar = exact;
-        }
-    }
-    assert_eq!(
-        refusal(&repository, "leg-pins", vec![], pinned_leg, at).await,
-        ReferenceError::InvalidInput("a calendar is named by id, with no calendar_code")
     );
     // An index that starts before its calendar does.
     let mut late = all[..2].to_vec();
@@ -2929,7 +2887,7 @@ pub async fn calendars_are_revised_open_ended_and_named_by_id(
         definition: MasterDefinition::Proposal(Box::new(
             convex_ports::approval::ProposalDefinition {
                 base_version: Some(version(1)),
-                change: Box::new(MasterDefinition::Calendar(Box::new(narrower))),
+                change: Box::new(MasterDefinition::Calendar(std::sync::Arc::new(narrower))),
                 proposed_by: "writer-a".into(),
                 closed: None,
                 effective,
@@ -2954,30 +2912,46 @@ pub async fn calendars_are_revised_open_ended_and_named_by_id(
         )
         .await
         .unwrap();
-    // A bond pinning a stored holiday table.
+    // A bond naming a stored holiday table reads it.
     let mut table_bond = bond("TABLE-BOND");
     let mut resources = reference_terms::resources(&table_bond);
     let terms = table_bond.contractual_terms.as_mut().unwrap();
-    terms.calendar.id = ReferenceDataId::new("holiday-table").unwrap();
+    terms.calendar_id = ReferenceDataId::new("holiday-table").unwrap();
     let mut table = calendar(&resources[1]);
-    table.calendar_id = terms.calendar.id.clone();
+    table.calendar_id = terms.calendar_id.clone();
     table.rules = CalendarRules::Holidays {
         weekend_days: vec![Weekday::Saturday, Weekday::Sunday],
         holidays: vec![],
     };
-    resources[1] = with_calendar(table, None);
-    assert_eq!(
-        refusal(
-            &repository,
-            "bond-table",
-            vec![ReferenceChange::Create {
-                bond: Box::new(table_bond),
-            }],
-            resources,
-            time("2025-01-01T00:00:00Z"),
+    resources[1] = with_calendar(table.clone(), None);
+    let recorded_at = time("2025-01-01T00:00:00Z");
+    repository
+        .commit(
+            &command(
+                "bond-table",
+                vec![ReferenceChange::Create {
+                    bond: Box::new(table_bond.clone()),
+                }],
+                resources,
+            ),
+            recorded_at,
         )
-        .await,
-        ReferenceError::Unsupported("a bond's calendar is a compiled calendar")
+        .await
+        .unwrap();
+    let read = repository
+        .for_valuation(
+            &table_bond.instrument_id,
+            ReferenceLookup {
+                as_of: recorded_at,
+                known_at: recorded_at,
+            },
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        read.calendar.definition,
+        MasterDefinition::Calendar(std::sync::Arc::new(table))
     );
 }
 
@@ -2993,21 +2967,20 @@ fn frn(id: &str, rate_index_id: &str) -> BondReferenceData {
     reference_terms::floating_note(bond(id), rate_index_id)
 }
 
-/// A SOFR index on `calendar_id`, named by id, from `bond`'s effective start.
+/// A SOFR index on `calendar_id` from `bond`'s effective start.
 fn sofr_on(bond: &BondReferenceData, rate_index_id: &str, calendar_id: &str) -> MasterChange {
-    let calendar = CalendarReference::InForce(ReferenceDataId::new(calendar_id).unwrap());
     MasterChange {
         expected_version: None,
         definition: MasterDefinition::RateIndex(Box::new(reference_terms::sofr_index(
             bond,
             rate_index_id,
-            calendar,
+            ReferenceDataId::new(calendar_id).unwrap(),
         ))),
     }
 }
 
-/// A floating rate note's index reads its calendar at the cutoff, except that an index on
-/// the bond's own calendar reads the version the bond pins.
+/// A floating rate note's index reads its calendar at the cutoff, as the bond reads its
+/// own: an index on the bond's calendar reads the version the bond reads.
 pub async fn a_floating_note_reads_its_index_calendar_at_the_cutoff(
     repository: Arc<dyn ReferenceRepository>,
 ) {
@@ -3017,8 +2990,7 @@ pub async fn a_floating_note_reads_its_index_calendar_at_the_cutoff(
         .contractual_terms
         .as_ref()
         .unwrap()
-        .calendar
-        .id
+        .calendar_id
         .clone();
     let mut masters = reference_terms::resources(&on_own);
     let MasterDefinition::Calendar(own) = masters[1].definition.clone() else {
@@ -3028,7 +3000,7 @@ pub async fn a_floating_note_reads_its_index_calendar_at_the_cutoff(
     fixing.calendar_id = ReferenceDataId::new("fixing-calendar").unwrap();
     masters.push(MasterChange {
         expected_version: None,
-        definition: MasterDefinition::Calendar(Box::new(fixing.clone())),
+        definition: MasterDefinition::Calendar(std::sync::Arc::new(fixing.clone())),
     });
     masters.push(sofr_on(&on_own, "usd-sofr", own_id.as_str()));
     masters.push(sofr_on(&on_other, "usd-sofr-fixing", "fixing-calendar"));
@@ -3055,7 +3027,7 @@ pub async fn a_floating_note_reads_its_index_calendar_at_the_cutoff(
         calendar.effective.from = from;
         MasterChange {
             expected_version: Some(version(expected)),
-            definition: MasterDefinition::Calendar(Box::new(calendar)),
+            definition: MasterDefinition::Calendar(std::sync::Arc::new(calendar)),
         }
     };
     let revise = |key: &'static str, recorded_at: &'static str, changes: Vec<MasterChange>| {
@@ -3075,11 +3047,15 @@ pub async fn a_floating_note_reads_its_index_calendar_at_the_cutoff(
         let at = lookup(as_of, known_at);
         async move {
             let floating = repository.for_valuation(&id, at).await.unwrap().unwrap();
-            floating.floating.unwrap().calendar.version
+            let index = floating.floating.unwrap().calendar;
+            if index.definition.key() == floating.calendar.definition.key() {
+                assert_eq!(index, floating.calendar, "one calendar, one version");
+            }
+            index.version
         }
     };
     let now = "2026-10-02T15:00:00Z";
-    assert_eq!(read(&on_own, now, now).await, version(1));
+    assert_eq!(read(&on_own, now, now).await, version(2));
     assert_eq!(read(&on_other, now, now).await, version(2));
     // A version recorded after the cutoff is not read.
     let earlier = "2025-03-01T00:00:00Z";

@@ -50,11 +50,7 @@
               "entity_id": "UST-entity",
               "version": 1
             },
-            "calendar": {
-              "id": "CME-calendar-reference",
-              "version": 1
-            },
-            "calendar_code": "sifma",
+            "calendar": "CME-calendar-reference",
             "convention": {
               "id": "UST-reference-convention",
               "version": 1
@@ -122,11 +118,7 @@
               "entity_id": "UST-entity",
               "version": 1
             },
-            "calendar": {
-              "id": "CME-calendar-reference",
-              "version": 1
-            },
-            "calendar_code": "sifma",
+            "calendar": "CME-calendar-reference",
             "convention": {
               "id": "UST-reference-convention",
               "version": 1
@@ -194,11 +186,7 @@
               "entity_id": "UST-entity",
               "version": 1
             },
-            "calendar": {
-              "id": "CME-calendar-reference",
-              "version": 1
-            },
-            "calendar_code": "sifma",
+            "calendar": "CME-calendar-reference",
             "convention": {
               "id": "UST-reference-convention",
               "version": 1
@@ -266,11 +254,7 @@
               "entity_id": "UST-entity",
               "version": 1
             },
-            "calendar": {
-              "id": "CME-calendar-reference",
-              "version": 1
-            },
-            "calendar_code": "sifma",
+            "calendar": "CME-calendar-reference",
             "convention": {
               "id": "UST-reference-convention",
               "version": 1
@@ -338,11 +322,7 @@
               "entity_id": "UST-entity",
               "version": 1
             },
-            "calendar": {
-              "id": "CME-calendar-reference",
-              "version": 1
-            },
-            "calendar_code": "sifma",
+            "calendar": "CME-calendar-reference",
             "convention": {
               "id": "UST-reference-convention",
               "version": 1
@@ -410,11 +390,7 @@
               "entity_id": "UST-entity",
               "version": 1
             },
-            "calendar": {
-              "id": "CME-calendar-reference",
-              "version": 1
-            },
-            "calendar_code": "sifma",
+            "calendar": "CME-calendar-reference",
             "convention": {
               "id": "UST-reference-convention",
               "version": 1
@@ -482,11 +458,7 @@
               "entity_id": "UST-entity",
               "version": 1
             },
-            "calendar": {
-              "id": "CME-calendar-reference",
-              "version": 1
-            },
-            "calendar_code": "sifma",
+            "calendar": "CME-calendar-reference",
             "convention": {
               "id": "UST-reference-convention",
               "version": 1
@@ -554,11 +526,7 @@
               "entity_id": "UST-entity",
               "version": 1
             },
-            "calendar": {
-              "id": "CME-calendar-reference",
-              "version": 1
-            },
-            "calendar_code": "sifma",
+            "calendar": "CME-calendar-reference",
             "convention": {
               "id": "UST-reference-convention",
               "version": 1
@@ -626,11 +594,7 @@
               "entity_id": "UST-entity",
               "version": 1
             },
-            "calendar": {
-              "id": "CME-calendar-reference",
-              "version": 1
-            },
-            "calendar_code": "sifma",
+            "calendar": "CME-calendar-reference",
             "convention": {
               "id": "UST-reference-convention",
               "version": 1
@@ -698,11 +662,7 @@
               "entity_id": "UST-entity",
               "version": 1
             },
-            "calendar": {
-              "id": "CME-calendar-reference",
-              "version": 1
-            },
-            "calendar_code": "sifma",
+            "calendar": "CME-calendar-reference",
             "convention": {
               "id": "UST-reference-convention",
               "version": 1

@@ -9,7 +9,7 @@ use rust_decimal::Decimal;
 
 use convex_core::types::{Currency, Date, Frequency};
 
-use crate::contracts::{AverageLife, BondContract, BondContractError, BondTerms};
+use crate::contracts::{AverageLife, BondCalendars, BondContract, BondContractError, BondTerms};
 use crate::error::{BondError, BondResult};
 use crate::instruments::FixedRateBond;
 use crate::traits::{AmortizingBond, Bond, BondCashFlow, FixedCouponBond};
@@ -226,14 +226,38 @@ impl SinkingFundBond {
         base: FixedRateBond,
         sinking_schedule: SinkingFundSchedule,
     ) -> Result<Self, BondContractError> {
-        let contract = Box::new(sinking_terms(&base, &sinking_schedule)?.build()?);
-        Ok(Self {
+        let contract = sinking_terms(&base, &sinking_schedule)?.build()?;
+        Ok(Self::of_contract(base, sinking_schedule, contract))
+    }
+
+    /// [`SinkingFundBond::new`], its contract built on `calendars`, which the caller
+    /// resolved for the calendars the base bond names: no name is looked up.
+    ///
+    /// # Errors
+    ///
+    /// As [`SinkingFundBond::new`].
+    pub fn with_calendars(
+        base: FixedRateBond,
+        sinking_schedule: SinkingFundSchedule,
+        calendars: &BondCalendars<'_>,
+    ) -> Result<Self, BondContractError> {
+        let contract = sinking_terms(&base, &sinking_schedule)?.build_with_calendars(calendars)?;
+        Ok(Self::of_contract(base, sinking_schedule, contract))
+    }
+
+    fn of_contract(
+        base: FixedRateBond,
+        sinking_schedule: SinkingFundSchedule,
+        contract: BondContract,
+    ) -> Self {
+        let contract = Box::new(contract);
+        Self {
             original_face: base.face_value(),
             amortization: sinking_schedule.to_amortization_schedule(),
             base,
             sinking_schedule,
             contract,
-        })
+        }
     }
 
     /// Returns a reference to the underlying bond.

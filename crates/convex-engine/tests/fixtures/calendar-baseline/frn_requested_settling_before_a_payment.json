@@ -1,0 +1,12 @@
+{
+  "accrued_interest": "1.2330120577451917",
+  "clean_price_mid": "99.25",
+  "cs01_mid": "0.03079590701459267",
+  "dirty_price_mid": "100.48301205774519",
+  "discount_margin_mid": "69.59189699765268",
+  "dv01_mid": "0.00015242380725055682",
+  "effective_duration_mid": "0.015169112084634017",
+  "quality": "Valid",
+  "spread_duration_mid": "3.064787408730841",
+  "status": "Complete"
+}

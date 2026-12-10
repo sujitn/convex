@@ -8,8 +8,9 @@ use redb::{
 
 use crate::config_store::{decode_config, encode_config, CONFIGS, CONFIG_HISTORY};
 
-/// Current Convex application schema, independent of the redb file format.
-pub const APPLICATION_SCHEMA_VERSION: u64 = 1;
+/// Current Convex application schema, independent of the redb file format. A store of an
+/// earlier schema is refused, never read: it is seeded again.
+pub const APPLICATION_SCHEMA_VERSION: u64 = 2;
 pub(crate) const SCHEMA: TableDefinition<&str, u64> = TableDefinition::new("convex_schema");
 pub(crate) const MAX_RECORDS: u64 = 100_000;
 pub(crate) const MAX_HISTORY: u64 = 1_000_000;
@@ -86,7 +87,8 @@ pub(crate) fn schema_version(db: &Database) -> Result<u64, TraitError> {
 /// Write the application schema marker into a new database, or verify the current one.
 ///
 /// A database without the marker must hold no configurations and no unversioned bonds:
-/// stored data without the marker is refused, never adopted. A newer schema is refused.
+/// stored data without the marker is refused, never adopted. A newer or an earlier schema
+/// is refused.
 pub fn migrate_database(db: &Database) -> Result<(), TraitError> {
     let read = db.begin_read().map_err(database_error)?;
     if table_len(&read, UNVERSIONED_BONDS)? > 0 {
@@ -96,6 +98,11 @@ pub fn migrate_database(db: &Database) -> Result<(), TraitError> {
     let existing_version = schema_version(db)?;
     if existing_version > APPLICATION_SCHEMA_VERSION {
         return Err(TraitError::Unsupported("newer application schema"));
+    }
+    if existing_version != 0 && existing_version < APPLICATION_SCHEMA_VERSION {
+        return Err(TraitError::Unsupported(
+            "earlier application schema: seed the store again",
+        ));
     }
     if existing_version == APPLICATION_SCHEMA_VERSION {
         // Reopen/inspection verifies the current schema without allocating a write transaction.

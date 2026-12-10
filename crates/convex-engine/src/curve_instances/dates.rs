@@ -10,8 +10,8 @@ use convex_core::{ConvexError, Currency, Date};
 use convex_curves::contracts::{FraSettlement, MoneyMarketHelper, MoneyMarketTerms};
 use convex_ports::market_data_keys::{ObservableDefinition, ObservableKind, ObservableSchedule};
 use convex_ports::reference_master::{
-    CalendarDefinition, CalendarReference, ConventionSettings, LegConvention, LegRate,
-    MasterDefinition, MasterKey, RateIndexDefinition, RatesConvention, ReferencePin,
+    CalendarDefinition, ConventionSettings, LegConvention, LegRate, MasterDefinition, MasterKey,
+    RateIndexDefinition, RatesConvention, ReferencePin,
 };
 
 use crate::calendars::ResolvedCalendar;
@@ -64,8 +64,8 @@ pub(super) fn rate_index<'a>(
     }
 }
 
-/// The one version of calendar `calendar_id` the build reads. A build reads one revision of
-/// each calendar, so a calendar named by id reads it, and an exact pin must name it.
+/// The one version of calendar `calendar_id` the build reads: the one in force at its
+/// cutoff. A build reads one revision of each calendar.
 pub(super) fn calendar_read<'a>(
     calendar_id: &ReferenceDataId,
     request: InstanceRequest<'a>,
@@ -91,49 +91,21 @@ pub(super) fn calendar_read<'a>(
     }
 }
 
-/// Calendar `calendar_id`, at the version the build reads, ready to take dates on.
-pub(super) fn calendar_by_id(
+/// Calendar `calendar_id`, at the version the build reads, ready to take dates on. Its
+/// compiled rules must be the ones this build implements: a revision to other rules is
+/// never taken on this build's.
+pub(super) fn resolved_calendar(
     calendar_id: &ReferenceDataId,
     request: InstanceRequest<'_>,
 ) -> Result<ResolvedCalendar, CurveInstanceError> {
     let (version, definition) = calendar_read(calendar_id, request)?;
-    ready(calendar_id, version, definition)
-}
-
-/// The calendar `reference` names, ready to take dates on. A calendar stored as an exact
-/// pin is the compiled calendar it declared. A calendar named by id is the version in
-/// force, whose compiled rules must be the ones this build implements: a revision to other
-/// rules is never taken on this build's.
-pub(super) fn resolved_calendar(
-    reference: &CalendarReference,
-    request: InstanceRequest<'_>,
-) -> Result<ResolvedCalendar, CurveInstanceError> {
-    let (version, definition) = calendar_read(reference.calendar_id(), request)?;
-    if !reference.is_read_as(version, definition) {
-        return Err(CurveInstanceError::Invalid(
-            "a pinned calendar carries its declared code",
-        ));
-    }
-    if reference.is_named_by_id() && definition.ensure_rules_implemented().is_err() {
-        return Err(CurveInstanceError::Unsupported {
+    ResolvedCalendar::new(version, definition).map_err(|reason| match reason {
+        crate::calendars::RULES_NOT_IMPLEMENTED => CurveInstanceError::Unsupported {
             kind: "calendar rule version",
-            reason: "a calendar named by id is compiled to the rules this build implements",
-        });
-    }
-    ready(reference.calendar_id(), version, definition)
-}
-
-/// `version` of calendar `calendar_id`, ready to take dates on.
-fn ready(
-    calendar_id: &ReferenceDataId,
-    version: Version,
-    definition: &CalendarDefinition,
-) -> Result<ResolvedCalendar, CurveInstanceError> {
-    let pin = convex::rates::ReferencePin {
-        id: calendar_id.clone(),
-        version,
-    };
-    ResolvedCalendar::new(pin, definition).map_err(CurveInstanceError::Invalid)
+            reason,
+        },
+        reason => CurveInstanceError::Invalid(reason),
+    })
 }
 
 /// A rates convention's first leg, whose calendar its spot lag counts on.
@@ -185,7 +157,7 @@ pub(super) fn instrument_dates(
     request: InstanceRequest<'_>,
 ) -> Result<InstrumentDates, CurveInstanceError> {
     let leg = first_leg(convention)?;
-    let calendar = resolved_calendar(&leg.calendar, request)?;
+    let calendar = resolved_calendar(&leg.calendar_id, request)?;
     let spot = || {
         add_business_days(
             request.reference_date,
@@ -288,7 +260,7 @@ pub(super) fn money_market_terms<'a>(
             let offset = index.conventions.fixing_offset_business_days.ok_or(
                 CurveInstanceError::Invalid("an FRA's index declares its fixing offset"),
             )?;
-            let index_calendar = resolved_calendar(&index.calendar, request)?;
+            let index_calendar = resolved_calendar(&index.calendar_id, request)?;
             let settlement =
                 member
                     .construction

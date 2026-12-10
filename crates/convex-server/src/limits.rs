@@ -40,6 +40,8 @@ use convex_core::contracts::{
     ExactDecimal, InstrumentId, RequestId, SnapshotId, SourceId, UtcTimestamp, ValuationSubject,
     Version,
 };
+use convex_engine::book_close::{recorded_calendar_versions, RecordedCalendars};
+use convex_engine::calendars::ResolvedCalendar;
 use convex_engine::limits::{evaluate_limits, LimitBook, LimitPosition, LimitTerms};
 use convex_engine::ports::approval::ApprovalRule;
 use convex_engine::ports::book_close::CurveVersion;
@@ -1855,9 +1857,32 @@ fn applied(
 /// Complete accepted runtime results by instrument and priced version.
 pub(crate) type Accepted = BTreeMap<String, BTreeMap<u64, Arc<PublishedValuation>>>;
 
-/// Priced bond terms by instrument and version. A version is immutable, so a kept entry
-/// never goes stale.
-pub(crate) type PricedTerms = HashMap<(InstrumentId, Version), Arc<BondReferenceData>>;
+/// Priced bond terms by instrument and version, and the calendar versions their results
+/// record by id and version. A version is immutable, so a kept entry never goes stale.
+#[derive(Default)]
+pub(crate) struct PricedTerms {
+    bonds: HashMap<(InstrumentId, Version), Arc<BondReferenceData>>,
+    calendars: HashMap<convex::rates::ReferencePin, Arc<ResolvedCalendar>>,
+}
+
+impl PricedTerms {
+    /// None kept.
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+
+    /// How many priced versions are kept.
+    pub(crate) fn len(&self) -> usize {
+        self.bonds.len()
+    }
+
+    /// Keep only the priced versions `is_kept` keeps; the calendars are read again.
+    pub(crate) fn retain(&mut self, is_kept: impl Fn(&InstrumentId, Version) -> bool) {
+        self.bonds
+            .retain(|(instrument, version), _| is_kept(instrument, *version));
+        self.calendars.clear();
+    }
+}
 
 /// The accepted result a position reads, by analytics by book's rule: the version it
 /// pins, or else the latest.
@@ -1884,9 +1909,10 @@ pub(crate) fn priced_version(valuation: &PublishedValuation) -> Option<(Instrume
     }
 }
 
-/// Read into `terms` the priced terms of each position's result that `terms` lacks. A
-/// version that cannot be read is left out, with a warning logged, so its position counts
-/// as missing, and a later call reads it again.
+/// Read into `terms` the priced terms of each position's result that `terms` lacks, and
+/// each calendar version the result records. A version that cannot be read is left out,
+/// with a warning logged, so its position counts as missing, and a later call reads it
+/// again.
 pub(crate) async fn read_priced_terms(
     repo: &dyn ReferenceRepository,
     book: &BookDefinition,
@@ -1894,17 +1920,39 @@ pub(crate) async fn read_priced_terms(
     terms: &mut PricedTerms,
 ) {
     for position in &book.positions {
-        let Some(key) = position_result(accepted, position).and_then(priced_version) else {
+        let Some(valuation) = position_result(accepted, position) else {
             continue;
         };
-        if terms.contains_key(&key) {
+        for key in recorded_calendar_versions(valuation.result.provenance()) {
+            if terms.calendars.contains_key(&key) {
+                continue;
+            }
+            let read = repo
+                .get_master_version(&MasterKey::Calendar(key.id.clone()), key.version)
+                .await
+                .map_err(|error| error.to_string())
+                .and_then(|record| record.ok_or_else(|| "it is not stored".to_owned()))
+                .and_then(|record| ResolvedCalendar::of(&record).map_err(str::to_owned));
+            match read {
+                Ok(calendar) => {
+                    terms.calendars.insert(key, Arc::new(calendar));
+                }
+                Err(error) => {
+                    tracing::warn!(instrument = %position.instrument_id, calendar = %key.id, %error, "limit status: a priced calendar is unreadable");
+                }
+            }
+        }
+        let Some(key) = priced_version(valuation) else {
+            continue;
+        };
+        if terms.bonds.contains_key(&key) {
             continue;
         }
         let id = convex_core::ids::InstrumentId::new(key.0.as_str());
         match repo.get_version(&id, key.1).await {
             Ok(Some(record)) => {
                 if let Some(bond) = record.bond {
-                    terms.insert(key, Arc::new(bond));
+                    terms.bonds.insert(key, Arc::new(bond));
                 }
             }
             Ok(None) => {}
@@ -1916,11 +1964,12 @@ pub(crate) async fn read_priced_terms(
 }
 
 /// One position's accepted result read as an analyzer quote, with the priced terms and
-/// version it read.
+/// version it read, and the calendar versions it records.
 pub(crate) struct PositionRead<'t> {
     pub(crate) quote: BondQuoteOutput,
     pub(crate) bond: &'t BondReferenceData,
     pub(crate) instrument_version: Version,
+    pub(crate) calendars: RecordedCalendars,
 }
 
 /// Each position's read, in book order, and the snapshots whose results were read.
@@ -1947,14 +1996,18 @@ pub(crate) fn read_positions<'t>(
             let valuation = position_result(accepted, position)?;
             let settlement = settlement?;
             let priced = priced_version(valuation)?;
-            let bond = terms.get(&priced)?;
+            let bond = terms.bonds.get(&priced)?;
+            let provenance = valuation.result.provenance();
+            let calendars =
+                RecordedCalendars::of(provenance, |pin| terms.calendars.get(pin).cloned())?;
             match convex_engine::runtime_bond_quote(valuation, settlement.date(), bond.currency) {
                 Ok(quote) => {
-                    snapshot_ids.insert(valuation.result.provenance().snapshot_id.clone());
+                    snapshot_ids.insert(provenance.snapshot_id.clone());
                     Some(PositionRead {
                         quote,
                         bond: bond.as_ref(),
                         instrument_version: priced.1,
+                        calendars,
                     })
                 }
                 Err(error) => {

@@ -220,8 +220,12 @@ async fn inline_pricing_refuses_missing_terms_resources_and_unsupported_models()
     let valid = create_test_bond("ADMITTED", dec!(0.05), 2030);
     let mut missing = create_test_bond("MISSING-TERMS", dec!(0.05), 2030);
     missing.contractual_terms = None;
-    let mut bad_pin = create_test_bond("MISSING-CALENDAR", dec!(0.05), 2030);
-    bad_pin.contractual_terms.as_mut().unwrap().calendar.version = Version::new(99).unwrap();
+    let mut unknown_calendar = create_test_bond("MISSING-CALENDAR", dec!(0.05), 2030);
+    unknown_calendar
+        .contractual_terms
+        .as_mut()
+        .unwrap()
+        .calendar_id = convex_core::contracts::ReferenceDataId::new("no-such-calendar").unwrap();
     let mut optional = create_test_bond("UNSUPPORTED", dec!(0.05), 2030);
     optional.is_putable = true;
     let mut hidden_optional = create_test_bond("UNDECLARED-OPTION", dec!(0.05), 2030);
@@ -232,7 +236,7 @@ async fn inline_pricing_refuses_missing_terms_resources_and_unsupported_models()
             call_price: dec!(100),
             is_make_whole: false,
         });
-    for bond in [&missing, &bad_pin, &optional, &hidden_optional] {
+    for bond in [&missing, &unknown_calendar, &optional, &hidden_optional] {
         let (status, _, body) = reference_request(
             app.clone(),
             "POST",
@@ -245,7 +249,7 @@ async fn inline_pricing_refuses_missing_terms_resources_and_unsupported_models()
         assert_eq!(body["code"], "INVALID_REFERENCE");
     }
     for parallel in [false, true] {
-        let (status, _, body) = reference_request(app.clone(), "POST", "/api/v1/batch/price", Some(json!({"bonds":[{"bond":missing},{"bond":valid,"market_price":"100"},{"bond":bad_pin}],"settlement_date":"2026-10-02","parallel":parallel})), &[]).await;
+        let (status, _, body) = reference_request(app.clone(), "POST", "/api/v1/batch/price", Some(json!({"bonds":[{"bond":missing},{"bond":valid,"market_price":"100"},{"bond":unknown_calendar}],"settlement_date":"2026-10-02","parallel":parallel})), &[]).await;
         assert_eq!(status, StatusCode::OK, "{body}");
         assert_eq!(body["stats"]["succeeded"], 1);
         assert_eq!(body["stats"]["failed"], 2);

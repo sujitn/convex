@@ -22,6 +22,7 @@ fn bench_level_stage(c: &mut Criterion) {
     let settlement = Date::parse(SETTLEMENT).unwrap();
     let discount = curve(settlement);
     let corporate = corporate("CORP", "2030-01-15", "0.05375");
+    let calendar = level_rules::calendars::fixture_sifma();
     let notes = [
         (
             government_note("UST-2Y", "2028-01-15", "0.035", "91282CAA9"),
@@ -48,6 +49,7 @@ fn bench_level_stage(c: &mut Criterion) {
             b.iter(|| {
                 price_under_rule(
                     black_box(&corporate),
+                    &calendar,
                     Some(&in_force),
                     QuotedInput::Level(level),
                     settlement,
@@ -62,6 +64,7 @@ fn bench_level_stage(c: &mut Criterion) {
             b.iter(|| {
                 price_under_rule(
                     black_box(&corporate),
+                    &calendar,
                     Some(&in_force),
                     QuotedInput::Level(level),
                     settlement,
@@ -75,6 +78,7 @@ fn bench_level_stage(c: &mut Criterion) {
             b.iter(|| {
                 let mut pricing = price_under_rule(
                     black_box(&corporate),
+                    &calendar,
                     Some(&in_force),
                     QuotedInput::Level(level),
                     settlement,
@@ -85,6 +89,7 @@ fn bench_level_stage(c: &mut Criterion) {
                 router
                     .price(&PricingInput::with_mid_price(
                         corporate.clone(),
+                        calendar.clone(),
                         settlement,
                         Some(pricing.clean_price_mid),
                         Some(discount.clone()),
@@ -101,6 +106,7 @@ fn bench_level_stage(c: &mut Criterion) {
             router
                 .price(&PricingInput::with_mid_price(
                     black_box(corporate.clone()),
+                    calendar.clone(),
                     settlement,
                     Some(dec!(99.5)),
                     Some(discount.clone()),

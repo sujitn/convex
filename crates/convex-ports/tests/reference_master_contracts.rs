@@ -33,7 +33,6 @@ fn mandatory_terms_and_resource_envelopes_reject_unknown_fields() {
         "",
         "/contractual_terms",
         "/contractual_terms/settings",
-        "/contractual_terms/calendar",
         "/contractual_terms/issuer",
         "/contractual_terms/provenance",
     ] {
@@ -50,11 +49,16 @@ fn mandatory_terms_and_resource_envelopes_reject_unknown_fields() {
         value["contractual_terms"]["redemption_value"] = malformed;
         assert!(serde_json::from_value::<BondReferenceData>(value).is_err());
     }
-    for field in ["calendar", "convention"] {
+    for field in ["issuer", "convention"] {
         let mut value = fixture.clone();
         value["contractual_terms"][field]["version"] = 0.into();
         assert!(serde_json::from_value::<BondReferenceData>(value).is_err());
     }
+    // A calendar is named by id alone.
+    let mut value = fixture.clone();
+    value["contractual_terms"]["calendar"] =
+        serde_json::json!({"id": "fixture-calendar", "version": 1});
+    assert!(serde_json::from_value::<BondReferenceData>(value).is_err());
 }
 
 #[test]
@@ -198,12 +202,8 @@ fn frn() -> BondReferenceData {
     reference_terms::floating_note(bond, "usd-sofr")
 }
 fn rate_index(bond: &BondReferenceData) -> RateIndexDefinition {
-    let calendar = &bond.contractual_terms.as_ref().unwrap().calendar;
-    reference_terms::sofr_index(
-        bond,
-        "usd-sofr",
-        CalendarReference::InForce(calendar.id.clone()),
-    )
+    let calendar_id = &bond.contractual_terms.as_ref().unwrap().calendar_id;
+    reference_terms::sofr_index(bond, "usd-sofr", calendar_id.clone())
 }
 
 #[test]
@@ -314,17 +314,19 @@ fn floating_resources_must_be_the_pinned_index_of_the_same_kind_and_currency() {
     };
     let calendar = || {
         let terms = note.contractual_terms.as_ref().unwrap();
-        record(MasterDefinition::Calendar(Box::new(CalendarDefinition {
-            calendar_id: terms.calendar.id.clone(),
-            rules: CalendarRules::Compiled {
-                code: terms.calendar_code,
-                rule_version: ModelId::new(SUPPORTED_BOND_CALENDAR_RULES).unwrap(),
+        record(MasterDefinition::Calendar(std::sync::Arc::new(
+            CalendarDefinition {
+                calendar_id: terms.calendar_id.clone(),
+                rules: CalendarRules::Compiled {
+                    code: BondCalendar::Sifma,
+                    rule_version: ModelId::new(SUPPORTED_BOND_CALENDAR_RULES).unwrap(),
+                },
+                coverage_from: BusinessDate::parse("1900-01-01").unwrap(),
+                coverage_until: BusinessDate::parse("2100-12-31").unwrap(),
+                effective: terms.effective,
+                provenance: terms.provenance.clone(),
             },
-            coverage_from: BusinessDate::parse("1900-01-01").unwrap(),
-            coverage_until: BusinessDate::parse("2100-12-31").unwrap(),
-            effective: terms.effective,
-            provenance: terms.provenance.clone(),
-        })))
+        )))
     };
     let resolved = |index: RateIndexDefinition| ResolvedFloating {
         index: record(MasterDefinition::RateIndex(Box::new(index))),
@@ -335,28 +337,13 @@ fn floating_resources_must_be_the_pinned_index_of_the_same_kind_and_currency() {
         known_at: UtcTimestamp::parse("2026-10-02T15:00:00Z").unwrap(),
     };
     validate_floating_resources(&note, &resolved(rate_index(&note)), lookup).unwrap();
-    // The bond and its index cannot read two revisions of one calendar.
-    let mut later = resolved(rate_index(&note));
-    later.calendar.version = Version::new(2).unwrap();
-    assert!(matches!(
-        validate_floating_resources(&note, &later, lookup),
-        Err(ReferenceError::InvalidInput(
-            "the bond and its rate index read different revisions of one calendar"
-        ))
-    ));
-    // A stored index naming an exact version reads that version, which is the calendar it
-    // declared.
-    let terms = note.contractual_terms.as_ref().unwrap();
-    let exact = |code| RateIndexDefinition {
-        calendar: CalendarReference::Exact {
-            pin: terms.calendar.clone(),
-            code,
-        },
+    // The calendar read is the one the index names.
+    let elsewhere = RateIndexDefinition {
+        calendar_id: ReferenceDataId::new("another-calendar").unwrap(),
         ..rate_index(&note)
     };
-    validate_floating_resources(&note, &resolved(exact(terms.calendar_code)), lookup).unwrap();
     assert!(matches!(
-        validate_floating_resources(&note, &resolved(exact(BondCalendar::Target2)), lookup),
+        validate_floating_resources(&note, &resolved(elsewhere), lookup),
         Err(ReferenceError::InvalidInput(
             "pinned floating resources conflict with terms"
         ))

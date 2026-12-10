@@ -482,7 +482,7 @@ All bond write requests require one `Idempotency-Key` header. PUT and DELETE add
 
 An identical retry returns the original committed response, including its original version, even after subsequent changes. A changed payload with the same key returns HTTP 409. Comparison uses normalized typed JSON, preserves exact decimal scale and includes operation order and expected versions. Transport whitespace/key order and server commit time are excluded. The repository never replaces the supplied source `last_updated` with the server clock; its independent `recorded_at` records commit time.
 
-Bond reference decimal fields are plain decimal **strings**, including coupon (decimal rate), face, call price, floating spread (bp), cap/floor, inflation base and amount outstanding. JSON numbers, scientific notation, rounding beyond supported precision and unknown fields fail reference ingress. These rules preserve exact persisted terms despite the workspace's numerical serde feature flags. New writes require explicit `contractual_terms` and exact issuer/calendar/convention pins. The [reference master contract](../convex-ports/REFERENCE_MASTER.md) explains supported schedules, rule versions, historical identity resolution and admission. The current service path admits supported fixed bullets; full product/convention certification remains separate.
+Bond reference decimal fields are plain decimal **strings**, including coupon (decimal rate), face, call price, floating spread (bp), cap/floor, inflation base and amount outstanding. JSON numbers, scientific notation, rounding beyond supported precision and unknown fields fail reference ingress. These rules preserve exact persisted terms despite the workspace's numerical serde feature flags. New writes require explicit `contractual_terms`, exact issuer and convention pins, and the id of a calendar in force from the bond's effective start; the bond reads that calendar's version in force at the cutoff. The [reference master contract](../convex-ports/REFERENCE_MASTER.md) explains supported schedules, rule versions, historical identity resolution and admission. The current service path admits supported fixed bullets; full product/convention certification remains separate.
 
 | Endpoint | Behavior |
 |---|---|
@@ -672,7 +672,7 @@ perpetuals, step-ups, and American or make-whole calls have no terms, and are re
   under its 30/360 day count, compounded at its coupon frequency. The perpetuity is
   priced and solved only at a yield of at least 1 bp.
 - **Horizon.** Calls are quoted through the 128th after settlement, or the last whose
-  cash the pinned calendar covers within the shared 150-year schedule bound. A
+  cash its calendar covers within the shared 150-year schedule bound. A
   calendar ending before the next call fails the bond.
 - **Measures.** It publishes `clean_price_mid`, `dirty_price_mid`, `accrued_interest`
   and `ytw_mid`, and no years to worst, since the worst may be the perpetuity; and the

@@ -7,10 +7,10 @@
 
 #![forbid(unsafe_code)]
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 
 use async_trait::async_trait;
-use convex_core::contracts::{RequestId, SchemaVersion, UtcTimestamp, Version};
+use convex_core::contracts::{ReferenceDataId, RequestId, SchemaVersion, UtcTimestamp, Version};
 use convex_core::ids::InstrumentId;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -254,6 +254,35 @@ pub struct CommittedReferenceCommand {
     pub result: ReferenceCommit,
 }
 
+/// The resources a bond's terms name, read for a valuation.
+#[derive(Debug, Clone)]
+pub struct BondResources {
+    /// Its pinned issuer.
+    pub issuer: MasterRecord,
+    /// Its calendar in force at the lookup.
+    pub calendar: MasterRecord,
+    /// Its pinned convention pack.
+    pub convention: MasterRecord,
+}
+
+/// The calendars read at one lookup, each once: the bonds of a snapshot that name one
+/// calendar read one version of it, with one read.
+#[derive(Debug, Clone)]
+pub struct CalendarReads {
+    lookup: ReferenceLookup,
+    read: HashMap<ReferenceDataId, MasterRecord>,
+}
+
+impl CalendarReads {
+    /// None read yet, at `lookup`.
+    pub fn at(lookup: ReferenceLookup) -> Self {
+        Self {
+            lookup,
+            read: HashMap::new(),
+        }
+    }
+}
+
 /// The single authoritative reference port. No database handle or query language escapes it.
 #[async_trait]
 pub trait ReferenceRepository: Send + Sync {
@@ -339,8 +368,9 @@ pub trait ReferenceRepository: Send + Sync {
         lookup: ReferenceLookup,
     ) -> Result<Option<IdentifierResolution>, ReferenceError>;
 
-    /// Resolve exact pinned resources and reject incomplete/unsupported service terms.
-    /// All consumed versions are immutable and cutoff checked; no latest-resource substitution.
+    /// Resolve the bond's pinned resources, and the calendars it names in force at the
+    /// cutoff, and reject incomplete or unsupported service terms. Every version read is
+    /// immutable and cutoff checked.
     async fn for_valuation(
         &self,
         id: &InstrumentId,
@@ -349,22 +379,30 @@ pub trait ReferenceRepository: Send + Sync {
         let Some(record) = self.get_at(id, lookup).await? else {
             return Ok(None);
         };
-        let mut resolved = self.resolve_pinned(record, lookup).await?;
+        let mut resolved = self
+            .resolve_reading(record, &mut CalendarReads::at(lookup))
+            .await?;
         resolved.pricing_rule = self.pricing_rule_for_valuation(id, lookup).await?;
         validate_resolved_bond(&resolved, lookup)?;
         Ok(Some(resolved))
     }
 
-    /// Resolve one read instrument version with its pinned resources, without a pricing
-    /// rule: a valuation adds the one in force. A tombstone is not found.
-    async fn resolve_pinned(
+    /// Resolve one read instrument version with its pinned resources and the calendars it
+    /// reads at `calendars`' lookup, without a pricing rule: a valuation adds the one in
+    /// force. Each calendar is read once across every bond resolved with `calendars`. A
+    /// tombstone is not found.
+    async fn resolve_reading(
         &self,
         record: ReferenceRecord,
-        lookup: ReferenceLookup,
+        calendars: &mut CalendarReads,
     ) -> Result<ResolvedBondReference, ReferenceError> {
         let bond = record.bond.as_ref().ok_or(ReferenceError::NotFound)?;
-        let (issuer, calendar, convention) = self.resources_for_valuation(bond, lookup).await?;
-        let floating = self.floating_resources_for_valuation(bond, lookup).await?;
+        let BondResources {
+            issuer,
+            calendar,
+            convention,
+        } = self.resources_reading(bond, calendars).await?;
+        let floating = self.floating_resources_reading(bond, calendars).await?;
         Ok(ResolvedBondReference {
             record,
             issuer,
@@ -375,12 +413,14 @@ pub trait ReferenceRepository: Send + Sync {
         })
     }
 
-    /// Resolve supplied inline terms without claiming a stored instrument version.
-    async fn resources_for_valuation(
+    /// The resources `bond`'s terms name, read for a valuation without claiming a stored
+    /// instrument version: its pinned issuer and convention, and its calendar in force at
+    /// `calendars`' lookup.
+    async fn resources_reading(
         &self,
         bond: &BondReferenceData,
-        lookup: ReferenceLookup,
-    ) -> Result<(MasterRecord, MasterRecord, MasterRecord), ReferenceError> {
+        calendars: &mut CalendarReads,
+    ) -> Result<BondResources, ReferenceError> {
         validate_bond_reference(bond)?;
         let terms = bond
             .contractual_terms
@@ -393,13 +433,7 @@ pub trait ReferenceRepository: Send + Sync {
             )
             .await?
             .ok_or(ReferenceError::InvalidInput("missing pinned issuer"))?;
-        let calendar = self
-            .get_master_version(
-                &MasterKey::Calendar(terms.calendar.id.clone()),
-                terms.calendar.version,
-            )
-            .await?
-            .ok_or(ReferenceError::InvalidInput("missing pinned calendar"))?;
+        let calendar = self.calendar_reading(&terms.calendar_id, calendars).await?;
         let convention = self
             .get_master_version(
                 &MasterKey::Convention(terms.convention.id.clone()),
@@ -407,55 +441,68 @@ pub trait ReferenceRepository: Send + Sync {
             )
             .await?
             .ok_or(ReferenceError::InvalidInput("missing pinned convention"))?;
-        validate_service_resources(bond, &issuer, &calendar, &convention, lookup)?;
-        Ok((issuer, calendar, convention))
+        validate_service_resources(bond, &issuer, &calendar, &convention, calendars.lookup)?;
+        Ok(BondResources {
+            issuer,
+            calendar,
+            convention,
+        })
     }
 
-    /// Resolve a floating rate note's exact pinned rate index and the index calendar it
-    /// reads at `lookup`; None for every other bond. The caller checks them with the rest of
-    /// the resolved reference.
-    async fn floating_resources_for_valuation(
+    /// A floating rate note's exact pinned rate index and the index calendar it reads at
+    /// `calendars`' lookup; None for every other bond. The caller checks them with the rest
+    /// of the resolved reference.
+    async fn floating_resources_reading(
         &self,
         bond: &BondReferenceData,
-        lookup: ReferenceLookup,
+        calendars: &mut CalendarReads,
     ) -> Result<Option<ResolvedFloating>, ReferenceError> {
         if !crate::reference_master::is_valued_floating(bond) {
             return Ok(None);
         }
-        let terms = bond
-            .contractual_terms
-            .as_ref()
-            .ok_or(ReferenceError::InvalidInput("missing terms"))?;
-        let pin = terms
-            .floating_mechanics
-            .as_ref()
-            .map(|m| m.index.clone())
-            .ok_or(ReferenceError::InvalidInput("missing floating mechanics"))?;
-        let index = self
-            .get_master_version(&MasterKey::RateIndex(pin.id), pin.version)
-            .await?
-            .ok_or(ReferenceError::InvalidInput("missing pinned rate index"))?;
+        let index = self.pinned_rate_index(bond).await?;
         let MasterDefinition::RateIndex(definition) = &index.definition else {
             return Err(ReferenceError::InvalidInput("wrong rate index resource"));
         };
-        let calendar = match &definition.calendar {
-            CalendarReference::Exact { pin, .. } => {
-                self.get_master_version(&MasterKey::Calendar(pin.id.clone()), pin.version)
-                    .await?
-            }
-            // A note reads one revision of each calendar, so where its index names the bond's
-            // calendar, the index reads the version the bond pins.
-            CalendarReference::InForce(id) if *id == terms.calendar.id => {
-                self.get_master_version(&MasterKey::Calendar(id.clone()), terms.calendar.version)
-                    .await?
-            }
-            CalendarReference::InForce(id) => {
-                self.get_master_at(&MasterKey::Calendar(id.clone()), lookup)
-                    .await?
-            }
-        }
-        .ok_or(ReferenceError::InvalidInput("missing index calendar"))?;
+        let calendar = self
+            .calendar_reading(&definition.calendar_id, calendars)
+            .await?;
         Ok(Some(ResolvedFloating { index, calendar }))
+    }
+
+    /// The rate index version a floating rate note's terms pin.
+    async fn pinned_rate_index(
+        &self,
+        bond: &BondReferenceData,
+    ) -> Result<MasterRecord, ReferenceError> {
+        let pin = bond
+            .contractual_terms
+            .as_ref()
+            .and_then(|terms| terms.floating_mechanics.as_ref())
+            .map(|mechanics| mechanics.index.clone())
+            .ok_or(ReferenceError::InvalidInput("missing floating mechanics"))?;
+        self.get_master_version(&MasterKey::RateIndex(pin.id), pin.version)
+            .await?
+            .ok_or(ReferenceError::InvalidInput("missing pinned rate index"))
+    }
+
+    /// The version of `calendar_id` in force at `calendars`' lookup, read once.
+    async fn calendar_reading(
+        &self,
+        calendar_id: &ReferenceDataId,
+        calendars: &mut CalendarReads,
+    ) -> Result<MasterRecord, ReferenceError> {
+        if let Some(record) = calendars.read.get(calendar_id) {
+            return Ok(record.clone());
+        }
+        let record = self
+            .get_master_at(&MasterKey::Calendar(calendar_id.clone()), calendars.lookup)
+            .await?
+            .ok_or(ReferenceError::InvalidInput(
+                "no version of a calendar a bond names is in force",
+            ))?;
+        calendars.read.insert(calendar_id.clone(), record.clone());
+        Ok(record)
     }
 
     /// A bond's pricing rule in force at `lookup`; none for a bond with no rule, which is

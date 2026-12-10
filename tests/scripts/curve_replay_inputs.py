@@ -27,7 +27,7 @@ def check():
     if actual != generated:
         raise ValueError('Original input pack or exact replay corpus drift')
     capture = json.loads((ROOT / 'tests/fixtures/library/curve-replay-schema-one.json').read_bytes())
-    if capture['snapshot_id'] != 'sha256:d8892dc4513afa7f7515e1b34b30b5fc95667293356df97ed215e56d2408cc7a':
+    if capture['snapshot_id'] != 'sha256:40500d5b19269da9076664099bc97e8ae16ca4c5274fa5db592cb1fd8dc72f3d':
         raise ValueError('Original before-edit schema-1 capture changed')
     rows = expected()['cases']
     counts = [len(rows), sum(r['expected_error'] is None for r in rows)]

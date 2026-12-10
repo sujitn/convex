@@ -15,7 +15,9 @@ use convex_analytics::workflow::{
     WorkoutContext, WorkoutInputs, WorkoutNotice, WorkoutPriceToWorst, WorkoutSelection,
     WorkoutSolveSettings, WorkoutWorstQuotation, MAX_WORKOUT_CASH_EVALUATIONS,
 };
-use convex_bonds::contracts::{BondContract, BondTerms};
+use std::sync::Arc;
+
+use convex_bonds::contracts::{BondCalendars, BondContract, BondTerms};
 use convex_core::{
     calendars::Calendar,
     cashflows::{latest_trade_date, PaymentDateEntitlement},
@@ -25,6 +27,7 @@ use convex_core::{
 };
 use rust_decimal::Decimal;
 
+use crate::calendars::{ResolvedCalendar, ResolvedCalendars};
 use crate::level_pricing::{check_level, LevelError};
 use crate::optional_valuation::{
     calendar_window, callable_terms, failure, library_failure, stored_call_terms, to_f64, Failure,
@@ -35,7 +38,7 @@ use crate::ports::{
     },
     output::BondQuoteOutput,
     reference_data::BondReferenceData,
-    reference_master::{CalendarDefinition, ResolvedBondReference},
+    reference_master::ResolvedBondReference,
 };
 use crate::pricing_router::PricingRouter;
 
@@ -228,25 +231,27 @@ impl ValuedToWorst {
 /// price to worst, so the worst's yield is the level to the solver's tolerance.
 pub fn calculate_on_workouts(
     reference: &ResolvedBondReference,
+    calendars: &ResolvedCalendars,
     method: &PricingMethod,
     level: Decimal,
     settlement: Date,
 ) -> Result<WorkoutCalculation, LevelError> {
-    calculate_stored(reference, method, level, settlement, calculate)
+    calculate_stored(reference, calendars, method, level, settlement, calculate)
 }
 
-/// `calculate` the stored bond `reference` resolves, on its pinned calendar, from `level`
+/// `calculate` the stored bond `reference` resolves, on the calendar it read, from `level`
 /// quoted by `method`: a refusal for a deleted reference, another calendar resource, or
 /// invalid input; unsupported for conventions the model does not value; an analytics
 /// failure otherwise.
 pub(crate) fn calculate_stored<T>(
     reference: &ResolvedBondReference,
+    calendars: &ResolvedCalendars,
     method: &PricingMethod,
     level: Decimal,
     settlement: Date,
     calculate: impl FnOnce(
         &BondReferenceData,
-        &CalendarDefinition,
+        Arc<ResolvedCalendar>,
         Date,
         WorkoutQuote,
     ) -> Result<T, Failure>,
@@ -258,9 +263,7 @@ pub(crate) fn calculate_stored<T>(
         .bond
         .as_ref()
         .ok_or_else(|| refused("the stored reference is deleted"))?;
-    let calendar = reference
-        .calendar_definition()
-        .ok_or_else(|| refused("the pinned calendar resource is not a calendar"))?;
+    let calendar = calendars.of(&reference.calendar).map_err(refused)?;
     calculate(bond, calendar, settlement, quote).map_err(|failure| match failure.code {
         ErrorCode::InvalidInput => LevelError::Refused(failure.message),
         ErrorCode::UnsupportedConvention => LevelError::Unsupported(failure.message),
@@ -270,7 +273,7 @@ pub(crate) fn calculate_stored<T>(
 
 fn calculate(
     bond: &BondReferenceData,
-    calendar: &CalendarDefinition,
+    calendar: Arc<ResolvedCalendar>,
     settlement: Date,
     quote: WorkoutQuote,
 ) -> Result<WorkoutCalculation, Failure> {
@@ -312,7 +315,7 @@ fn calculate(
 /// notice is stored, so no call is taken as already noticed.
 pub(crate) fn value_on_workouts(
     bond: &BondReferenceData,
-    calendar: &CalendarDefinition,
+    calendar: Arc<ResolvedCalendar>,
     settlement: Date,
     quote: WorkoutQuote,
 ) -> Result<WorkoutValuation, Failure> {
@@ -333,7 +336,7 @@ struct StoredWorkouts {
     contract: BondContract,
     /// The router builds a stored bond on one calendar for payment, reset, observation and
     /// exercise.
-    calendar: Box<dyn Calendar>,
+    calendar: Arc<ResolvedCalendar>,
     context: WorkoutContext,
     convention: DatedYieldConvention,
 }
@@ -341,7 +344,7 @@ struct StoredWorkouts {
 impl StoredWorkouts {
     fn new(
         bond: &BondReferenceData,
-        calendar: &CalendarDefinition,
+        calendar: Arc<ResolvedCalendar>,
         settlement: Date,
     ) -> Result<Self, Failure> {
         if !is_workout_callable(bond) {
@@ -351,15 +354,14 @@ impl StoredWorkouts {
             ));
         }
         let (terms, call) = stored_call_terms(bond)?;
-        calendar_window(bond, terms, calendar)?;
+        calendar_window(bond, terms, &calendar)?;
         let base = PricingRouter { bump_bps: 1.0 }
-            .to_fixed_rate_bond(bond)
+            .to_fixed_rate_bond(bond, calendar.as_ref())
             .map_err(|e| invalid(e.to_string()))?;
-        let contract = callable_terms(base, bond, call)?
-            .build()
+        let contract = callable_terms(base, bond, call, calendar.as_ref())?
+            .build_with_calendars(&BondCalendars::single(calendar.as_ref()))
             .map_err(|e| invalid(e.to_string()))?;
         let source = contract.terms();
-        let calendar = payment_calendar(source)?;
         let context = unnotified_context(source, calendar.as_ref(), settlement)?;
         let convention = street_convention(source);
         Ok(Self {
@@ -485,15 +487,6 @@ impl StoredWorkouts {
     }
 }
 
-/// The calendar a stored bond is built on, for payment, reset, observation and exercise.
-pub(crate) fn payment_calendar(terms: &BondTerms) -> Result<Box<dyn Calendar>, Failure> {
-    terms
-        .calendars
-        .payment
-        .try_to_calendar()
-        .map_err(|e| invalid(e.to_string()))
-}
-
 /// A purchase settling on `settlement`, traded on the latest date that settles then, with
 /// every call whose notice can still be given on or after that trade: no notice is stored,
 /// so no call is taken as already noticed.
@@ -546,10 +539,7 @@ pub(crate) fn workflow_failure(error: WorkflowError) -> Failure {
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use super::*;
-    use crate::ports::{
-        reference_data::CallScheduleEntry,
-        reference_master::{CallStyle, MasterDefinition},
-    };
+    use crate::ports::{reference_data::CallScheduleEntry, reference_master::CallStyle};
     use convex_analytics::{bond_quote::price_from_level, workflow::WorkoutValue};
     use convex_core::types::{Frequency, Mark, PriceKind};
     use rust_decimal::prelude::ToPrimitive;
@@ -574,27 +564,48 @@ mod tests {
             style,
         )
     }
-    /// The calendar the fixture bond's reference pins.
-    fn fixture_calendar(bond: &BondReferenceData) -> CalendarDefinition {
-        let resources = crate::reference_terms::resources(bond);
-        let MasterDefinition::Calendar(calendar) = &resources[1].definition else {
-            panic!("fixture calendar resource")
-        };
-        (**calendar).clone()
-    }
+    /// The calendar the fixture bond names: compiled SIFMA.
     fn value(
         bond: &BondReferenceData,
         settlement: &str,
         quote: WorkoutQuote,
     ) -> Result<WorkoutValuation, Failure> {
-        value_on_workouts(bond, &fixture_calendar(bond), date(settlement), quote)
+        value_on_workouts(
+            bond,
+            crate::calendars::fixture_sifma(),
+            date(settlement),
+            quote,
+        )
     }
     fn calculated(
         bond: &BondReferenceData,
         settlement: &str,
         quote: WorkoutQuote,
     ) -> WorkoutCalculation {
-        calculate(bond, &fixture_calendar(bond), date(settlement), quote).unwrap()
+        calculate(
+            bond,
+            crate::calendars::fixture_sifma(),
+            date(settlement),
+            quote,
+        )
+        .unwrap()
+    }
+
+    /// A callable on its workouts takes its payment dates from the calendar it is given,
+    /// not from the name it holds.
+    #[test]
+    fn a_callable_on_its_workouts_pays_on_the_calendar_it_is_given() {
+        use crate::calendars::{assert_payment_dates_follow_named_sifma, naming_sifma};
+        let bond = naming_sifma(callable(CallStyle::Bermudan));
+        assert_payment_dates_follow_named_sifma(date(SETTLEMENT), |record| {
+            let calendar = Arc::new(ResolvedCalendar::of(&record).unwrap());
+            let stored = StoredWorkouts::new(&bond, calendar, date(SETTLEMENT)).unwrap();
+            stored
+                .contract
+                .periods()
+                .map(|period| period.payment_date())
+                .collect()
+        });
     }
 
     #[test]
@@ -607,8 +618,10 @@ mod tests {
         )
         .unwrap();
         // The same contract and context, built here without the engine.
+        let sifma = crate::calendars::fixture_sifma();
+        let calendars = BondCalendars::single(sifma.as_ref());
         let base = PricingRouter { bump_bps: 1.0 }
-            .to_fixed_rate_bond(&bond)
+            .to_fixed_rate_bond(&bond, sifma.as_ref())
             .unwrap();
         let mut schedule =
             convex_bonds::types::CallSchedule::new(convex_bonds::types::CallType::Bermudan);
@@ -621,15 +634,9 @@ mod tests {
             });
         }
         let contract = convex_bonds::instruments::CallableBond::new(base, schedule)
-            .contract_terms()
+            .contract_terms_with_calendars(&calendars)
             .unwrap()
-            .build()
-            .unwrap();
-        let sifma = contract
-            .terms()
-            .calendars
-            .payment
-            .try_to_calendar()
+            .build_with_calendars(&calendars)
             .unwrap();
         // A Tuesday settles the Friday before's trade.
         let trade = date("2026-10-02");
@@ -732,7 +739,7 @@ mod tests {
         let ours = value(&bond, SETTLEMENT, WorkoutQuote::CleanPrice(decimal("95"))).unwrap();
         let street = price_from_level(
             &PricingRouter { bump_bps: 1.0 }
-                .to_fixed_rate_bond(&bond)
+                .to_fixed_rate_bond(&bond, crate::calendars::fixture_sifma().as_ref())
                 .unwrap(),
             date(SETTLEMENT),
             &Mark::Price {
@@ -848,7 +855,7 @@ mod tests {
         assert!(live.clean_price < decimal("40"), "{}", live.clean_price);
         let refused = calculate(
             &bond,
-            &fixture_calendar(&bond),
+            crate::calendars::fixture_sifma(),
             date(SETTLEMENT),
             distressed,
         )

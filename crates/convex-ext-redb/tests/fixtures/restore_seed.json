@@ -167,11 +167,7 @@
         "entity_id": "ISSUER-001",
         "version": 1
       },
-      "calendar": {
-        "id": "fixture-calendar",
-        "version": 1
-      },
-      "calendar_code": "sifma",
+      "calendar": "fixture-calendar",
       "convention": {
         "id": "fixture-convention",
         "version": 1

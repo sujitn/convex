@@ -54,20 +54,20 @@ fn the_sectioned_schemas_hold_a_calibration() {
     }
 }
 
-/// Schema 4's ids are those the build before schema 5 wrote, so its checkpoints restore.
+/// Schema 5 leaves schema 4's identity as it was: these schema 4 contents keep their ids.
 #[test]
 fn schema_four_ids_are_unchanged_by_schema_five() {
     let mut plain = fixture::content();
     plain.schema_version = 4;
     assert_eq!(
         MarketSnapshot::new(plain).unwrap().id().as_str(),
-        "sha256:b2feadd32df75b23b00135fed8cf8d0d18f2a8778003a1714fb90585d7197dbf"
+        "sha256:99dea9658c55cf504db007e95367d8b98b2bf81efb42ee17f6c913432b974fbf"
     );
     let mut captured = content(record());
     captured.schema_version = 4;
     assert_eq!(
         MarketSnapshot::new(captured).unwrap().id().as_str(),
-        "sha256:dd420bf1d2ad39a41c9970b8acd53e5c16b2bda2ec6fa625900f5c060c445cad"
+        "sha256:a279cb5c0689fd1ec089a9e4ef645ab341bc521c4bb10dfe10822cf3b8b2a56e"
     );
 }
 

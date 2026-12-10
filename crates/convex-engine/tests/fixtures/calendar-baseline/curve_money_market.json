@@ -1,0 +1,16 @@
+{
+  "P.3M.helper.3M.discount_factor": "0.9908838684106221",
+  "P.3M.helper.3M.model_quote": "3.6000000000000374",
+  "P.3M.helper.3M.pillar": "2027-01-07",
+  "P.3M.helper.3Mx6M.discount_factor": "0.9819238136114179",
+  "P.3M.helper.3Mx6M.model_quote": "0.0365000000000002",
+  "P.3M.helper.3Mx6M.pillar": "2027-04-07",
+  "P.3M.pillar.00.discount_factor": "1.0",
+  "P.3M.pillar.00.years": "0.0",
+  "P.3M.pillar.01.discount_factor": "0.9908838684106221",
+  "P.3M.pillar.01.years": "0.25205479452054796",
+  "P.3M.pillar.01.zero_rate": "0.03633312273303805",
+  "P.3M.pillar.02.discount_factor": "0.9819238136114179",
+  "P.3M.pillar.02.years": "0.4986301369863014",
+  "P.3M.pillar.02.zero_rate": "0.03658334136813212"
+}

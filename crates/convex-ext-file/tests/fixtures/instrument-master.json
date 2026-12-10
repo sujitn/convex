@@ -50,11 +50,7 @@
               "entity_id": "ENTITY-001",
               "version": 1
             },
-            "calendar": {
-              "id": "calendar-example",
-              "version": 1
-            },
-            "calendar_code": "weekends_only",
+            "calendar": "calendar-example",
             "convention": {
               "id": "convention-example",
               "version": 1

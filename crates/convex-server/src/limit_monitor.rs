@@ -1313,7 +1313,7 @@ impl Task {
             } else {
                 accepted_results(&self.engine, self.holders.keys().map(String::as_str))
             };
-            self.terms.retain(|(instrument, version), _| {
+            self.terms.retain(|instrument, version| {
                 watched
                     .get(instrument.as_str())
                     .is_some_and(|versions| versions.contains_key(&version.get()))

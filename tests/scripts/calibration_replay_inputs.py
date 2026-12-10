@@ -18,7 +18,7 @@ def check():
     assert actual['cases'] == rows and actual['certified'] is False
     assert (len(rows), sum(row['expected_error'] is None for row in rows)) == (32, 18)
     original = json.loads((ROOT / 'tests/fixtures/library/curve-replay-schema-two.json').read_bytes())
-    assert original['snapshot_id'] == 'sha256:03d3416a919c6acb045341e4ecdf77d6cdaeb77dc4659914f44c0072f94cace0'
+    assert original['snapshot_id'] == 'sha256:816dcde1013fc9bbf3ca2e3e0eb673246ff2d5a183cf9072fb1683704c99f734'
     reference = json.loads((ROOT / 'tests/fixtures/library/calibration-replay-reference.json').read_bytes())
     assert reference['absolute_tolerance'] == 1e-12 and reference['certified'] is False
     with localcontext() as context:

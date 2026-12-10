@@ -49,7 +49,7 @@ pub(crate) async fn put_calendar(
     let Ok(Json(calendar)) = payload else {
         return reference_error(ReferenceError::InvalidInput("invalid calendar JSON"));
     };
-    let change = MasterDefinition::Calendar(Box::new(calendar));
+    let change = MasterDefinition::Calendar(std::sync::Arc::new(calendar));
     put(&state, &ctx, &headers, change)
         .await
         .unwrap_or_else(|response| response)

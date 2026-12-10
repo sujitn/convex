@@ -2,6 +2,8 @@
 //! published fixings in the durable store, and stored discount and projection recipes,
 //! valued by `convex::library` at the observed clean mid, or at the discount margin a
 //! note's rule quotes it by.
+#[path = "support/calendars.rs"]
+mod calendars;
 #[path = "support/configuration_setup.rs"]
 mod configuration;
 #[path = "support/products.rs"]
@@ -341,7 +343,7 @@ async fn a_runtime_settling_before_a_payment_pins_that_coupons_fixings() {
         let recorded = setup.plan.assembly.as_of.datetime() - chrono::Duration::hours(1);
         let recorded = UtcTimestamp::from_datetime(recorded).unwrap();
         for record in &mut setup.plan.assembly.curve_recipes {
-            start_on(record, "2026-07-10", recorded);
+            recipes::start_on(record, "2026-07-10", recorded);
         }
         let outcome = run(&setup).await;
         let result = &outcome[0].result;
@@ -426,7 +428,7 @@ async fn value_live_carrying(
     let fresh = 86_400_000;
     plan.assembly.quotes[0].max_age_ms = fresh;
     for record in &mut plan.assembly.curve_recipes {
-        start_on(record, &curves_start.to_string(), now);
+        recipes::start_on(record, &curves_start.to_string(), now);
         record.max_age_ms = fresh;
     }
     let source = std::sync::Arc::new(SubscriptionSource::new());
@@ -464,7 +466,7 @@ async fn valued_over_curves_from(
     let recorded = UtcTimestamp::from_datetime(recorded).unwrap();
     for recipe in note_recipes() {
         let mut record = recipes::record(recipe);
-        start_on(&mut record, start, recorded);
+        recipes::start_on(&mut record, start, recorded);
         record.version = fixture::version(8);
         setup.storage.curves.save_recipe(&record).await.unwrap();
     }
@@ -487,18 +489,6 @@ async fn valued_over_curves_from(
     }
     engine.shutdown().await.unwrap();
     results
-}
-
-/// `record`'s curve starting on `start`, recorded at `recorded` and fresh for two hours.
-fn start_on(
-    record: &mut convex_ports::snapshot::SnapshotCurveRecipe,
-    start: &str,
-    recorded: UtcTimestamp,
-) {
-    record.recipe["reference_date"] = start.into();
-    record.recipe["source"]["FlatForward"]["nodes"][0]["pillar"]["Date"] = start.into();
-    (record.source_time, record.recorded_at) = (recorded, recorded);
-    record.max_age_ms = 7_200_000;
 }
 
 /// `result` complete with inputs of `Valid` quality when `is_complete`, else incomplete
@@ -600,7 +590,7 @@ async fn a_known_final_fixing_ends_the_carry_and_a_preliminary_one_does_not() {
         let recorded =
             UtcTimestamp::from_datetime(cutoff.datetime() - chrono::Duration::hours(1)).unwrap();
         for record in &mut assembly.curve_recipes {
-            start_on(record, "2026-10-16", recorded);
+            recipes::start_on(record, "2026-10-16", recorded);
         }
         let assembler = convex_engine::snapshot::SnapshotAssembler::new(
             setup.storage.bonds.clone(),
@@ -647,10 +637,12 @@ async fn a_notes_entitled_cash_is_projected_only_when_no_payment_falls_between()
     let setup = frn_setup(published(), true).await;
     let engine = request_runtime(&setup).await;
     let note = products::frn(fixture::bond());
+    let calendars = [calendars::fixture_sifma()].into_iter().collect();
     let cash = |from: &str, to: &str| {
         engine.entitled_cash(
             fixture::version(2),
             &note,
+            &calendars,
             Date::parse(from).unwrap(),
             Date::parse(to).unwrap(),
         )

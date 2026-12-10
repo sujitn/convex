@@ -5,14 +5,14 @@
 //! dated yields under the bond's 30/360 day count, compounded at its coupon frequency.
 //!
 //! The horizon is the model's: the 128th call after settlement, or the last call whose
-//! cash the pinned calendar covers within the shared schedule bounds. Every formula is the
+//! cash its calendar covers within the shared schedule bounds. Every formula is the
 //! pure crates' (`convex_analytics::workflow`): the engine builds the contract, its
 //! context and its horizon only.
 #![forbid(unsafe_code)]
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use std::collections::HashMap;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use convex_analytics::workflow::{
     quote_perpetual_price_to_worst, quote_perpetual_worst, quote_perpetual_yield_risk,
@@ -27,27 +27,28 @@ use convex_bonds::contracts::{
 use convex_core::{
     calendars::Calendar,
     cashflows::{DateOffset, MAX_CONTRACT_DAYS},
-    contracts::{ErrorCode, Version},
+    contracts::{ErrorCode, ReferenceDataId, UtcTimestamp, Version},
     ids::InstrumentId,
     Date,
 };
 use rust_decimal::Decimal;
 
+use crate::calendars::{ResolvedCalendar, ResolvedCalendars};
 use crate::level_pricing::LevelError;
 use crate::optional_valuation::{failure, to_f64, Failure, CALENDAR_MARGIN_DAYS};
 use crate::ports::{
     level_pricing::{PricingMethod, MAX_WORKOUT_CALLS},
     output::BondQuoteOutput,
     reference_data::BondReferenceData,
-    reference_master::{CalendarDefinition, ResolvedBondReference},
+    reference_master::{CalendarDefinition, MasterChange, MasterDefinition, ResolvedBondReference},
     reference_repository::{
         validate_bond_reference, ReferenceChange, ReferenceCommand, ReferenceError, ReferenceRecord,
     },
 };
 use crate::pricing_router::PricingRouter;
 use crate::workout_valuation::{
-    calculate_stored, invalid, payment_calendar, street_convention, unnotified_context,
-    workflow_failure, ValuedToWorst, WorkoutQuote,
+    calculate_stored, invalid, street_convention, unnotified_context, workflow_failure,
+    ValuedToWorst, WorkoutQuote,
 };
 
 /// Quantitative model for perpetuals: dated yields to each call within the horizon, and
@@ -155,16 +156,17 @@ impl PerpetualCalculation {
 /// worst, so the worst's yield is the level to the solver's tolerance.
 pub fn calculate_perpetual(
     reference: &ResolvedBondReference,
+    calendars: &ResolvedCalendars,
     method: &PricingMethod,
     level: Decimal,
     settlement: Date,
 ) -> Result<PerpetualCalculation, LevelError> {
-    calculate_stored(reference, method, level, settlement, calculate)
+    calculate_stored(reference, calendars, method, level, settlement, calculate)
 }
 
 fn calculate(
     bond: &BondReferenceData,
-    calendar: &CalendarDefinition,
+    calendar: Arc<ResolvedCalendar>,
     settlement: Date,
     quote: WorkoutQuote,
 ) -> Result<PerpetualCalculation, Failure> {
@@ -205,7 +207,7 @@ fn calculate(
 /// Value a stored perpetual on its workouts at `settlement`.
 pub(crate) fn value_perpetual(
     bond: &BondReferenceData,
-    calendar: &CalendarDefinition,
+    calendar: Arc<ResolvedCalendar>,
     settlement: Date,
     quote: WorkoutQuote,
 ) -> Result<PerpetualValuation, Failure> {
@@ -220,8 +222,8 @@ pub(crate) fn value_perpetual(
     }
 }
 
-/// Each perpetual's valuation, by what it depends on: the bond's version, which pins its
-/// calendar's, the settlement and the quote. A tick on a benchmark security revalues a
+/// Each perpetual's valuation, by what it depends on: the bond's version, its calendar's,
+/// the settlement and the quote. A tick on a benchmark security revalues a
 /// perpetual whose rule names its set only for its G-spread; the valuation is read from
 /// here. It holds at most 1,024 valuations and starts again when full.
 #[derive(Debug, Default)]
@@ -234,6 +236,8 @@ pub struct PerpetualValuationCache {
 struct ValuationKey {
     instrument_id: InstrumentId,
     version: Version,
+    /// The bond version fixes the calendar it names; the version read of it may change.
+    calendar_version: Version,
     settlement: Date,
     quote: WorkoutQuote,
 }
@@ -241,12 +245,12 @@ struct ValuationKey {
 const MAX_CACHED_VALUATIONS: usize = 1_024;
 
 impl PerpetualValuationCache {
-    /// [`value_perpetual`] of the stored bond `record` holds, on its pinned `calendar`,
-    /// once for each version, settlement and quote.
+    /// [`value_perpetual`] of the stored bond `record` holds, on `calendar`, once for each
+    /// version, calendar version, settlement and quote.
     pub(crate) fn value(
         &self,
         record: &ReferenceRecord,
-        calendar: &CalendarDefinition,
+        calendar: Arc<ResolvedCalendar>,
         settlement: Date,
         quote: WorkoutQuote,
     ) -> Result<PerpetualValuation, Failure> {
@@ -257,6 +261,7 @@ impl PerpetualValuationCache {
         let key = ValuationKey {
             instrument_id: record.instrument_id.clone(),
             version: record.version,
+            calendar_version: calendar.pin().version,
             settlement,
             quote,
         };
@@ -281,9 +286,17 @@ impl PerpetualValuationCache {
 }
 
 /// Admit each perpetual `command` creates or updates: its stored terms first, then the
-/// library's own perpetual admission, which also holds each regular period to 1/f year. A
-/// dated bond is admitted by its repository alone. The library's reason is logged.
-pub fn admit_perpetuals(command: &ReferenceCommand) -> Result<(), ReferenceError> {
+/// library's own perpetual admission, which also holds each regular period to 1/f year, on
+/// the version of the calendar it names in force at its effective start, which `calendar`
+/// gives by id and time, or refuses. A dated bond is admitted by its repository alone. The
+/// library's reason is logged.
+pub fn admit_perpetuals(
+    command: &ReferenceCommand,
+    calendar: impl Fn(
+        &ReferenceDataId,
+        UtcTimestamp,
+    ) -> Result<Option<Arc<ResolvedCalendar>>, ReferenceError>,
+) -> Result<(), ReferenceError> {
     for change in &command.changes {
         let (ReferenceChange::Create { bond } | ReferenceChange::Update { bond, .. }) = change
         else {
@@ -293,7 +306,16 @@ pub fn admit_perpetuals(command: &ReferenceCommand) -> Result<(), ReferenceError
             continue;
         }
         validate_bond_reference(bond)?;
-        if let Err(failure) = perpetual_contract(bond) {
+        let terms = bond
+            .contractual_terms
+            .as_ref()
+            .ok_or(ReferenceError::InvalidInput("missing contractual terms"))?;
+        let calendar = calendar(&terms.calendar_id, terms.effective.from)?.ok_or(
+            ReferenceError::InvalidInput(
+                "a calendar named by id is in force from the record's effective start",
+            ),
+        )?;
+        if let Err(failure) = perpetual_contract(bond, calendar.as_ref()) {
             tracing::info!(
                 instrument_id = bond.instrument_id.as_str(),
                 reason = failure.message.as_str(),
@@ -305,10 +327,64 @@ pub fn admit_perpetuals(command: &ReferenceCommand) -> Result<(), ReferenceError
     Ok(())
 }
 
+/// Whether `command` writes a version of `calendar_id` in force at `at`: perpetual
+/// admission then takes that version, never a stored one it supersedes.
+pub fn writes_calendar(
+    command: &ReferenceCommand,
+    calendar_id: &ReferenceDataId,
+    at: UtcTimestamp,
+) -> bool {
+    written_definition(command, calendar_id, at).is_some()
+}
+
+/// The version of `calendar_id` that `command` writes in force at `at`, as perpetual
+/// admission takes it; none when the command writes none. A version compiled to rules this
+/// build does not implement is refused: admission never falls back to a version it
+/// supersedes.
+pub fn written_calendar(
+    command: &ReferenceCommand,
+    calendar_id: &ReferenceDataId,
+    at: UtcTimestamp,
+) -> Option<Result<Arc<ResolvedCalendar>, ReferenceError>> {
+    let (change, definition) = written_definition(command, calendar_id, at)?;
+    let resolve = || {
+        definition.ensure_rules_implemented()?;
+        let version = Version::new(change.expected_version.map_or(1, |prior| prior.get() + 1))
+            .map_err(|_| ReferenceError::InvalidInput("invalid version"))?;
+        ResolvedCalendar::new(version, definition)
+            .map(Arc::new)
+            .map_err(ReferenceError::InvalidInput)
+    };
+    Some(resolve())
+}
+
+/// The change of `command` writing a version of `calendar_id` in force at `at`, with that
+/// version's definition.
+fn written_definition<'c>(
+    command: &'c ReferenceCommand,
+    calendar_id: &ReferenceDataId,
+    at: UtcTimestamp,
+) -> Option<(&'c MasterChange, &'c CalendarDefinition)> {
+    command
+        .master_changes
+        .iter()
+        .find_map(|change| match &change.definition {
+            MasterDefinition::Calendar(definition)
+                if &definition.calendar_id == calendar_id && definition.effective.contains(at) =>
+            {
+                Some((change, definition.as_ref()))
+            }
+            _ => None,
+        })
+}
+
 /// A stored perpetual's library contract: the router's fixed-coupon schedule to its first
 /// call, then its calls at their interval and price on calendar days' notice. Each call
 /// pays its price and accrued coupon on its date, adjusted as the bond's payments are.
-pub(crate) fn perpetual_contract(bond: &BondReferenceData) -> Result<PerpetualContract, Failure> {
+pub(crate) fn perpetual_contract(
+    bond: &BondReferenceData,
+    calendar: &dyn Calendar,
+) -> Result<PerpetualContract, Failure> {
     let perpetual = bond
         .contractual_terms
         .as_ref()
@@ -318,7 +394,7 @@ pub(crate) fn perpetual_contract(bond: &BondReferenceData) -> Result<PerpetualCo
     let notice = i32::try_from(perpetual.notice_days)
         .map_err(|_| invalid("the notice period overflows".into()))?;
     let mut terms = PricingRouter { bump_bps: 1.0 }
-        .fixed_rate_bond_ending(bond, perpetual.first_call_date.date())
+        .fixed_rate_bond_ending(bond, perpetual.first_call_date.date(), calendar)
         .map_err(|e| invalid(e.to_string()))?
         .contract_terms()
         .map_err(library)?;
@@ -334,7 +410,9 @@ pub(crate) fn perpetual_contract(bond: &BondReferenceData) -> Result<PerpetualCo
         },
         reset: None,
     });
-    terms.build_perpetual().map_err(library)
+    terms
+        .build_perpetual_with_calendars(&BondCalendars::single(calendar))
+        .map_err(library)
 }
 
 /// A stored perpetual bought at one settlement, as the perpetual workflow takes it.
@@ -342,7 +420,7 @@ struct StoredPerpetual {
     contract: PerpetualContract,
     /// The router builds a stored bond on one calendar for payment, reset, observation and
     /// exercise.
-    calendar: Box<dyn Calendar>,
+    calendar: Arc<ResolvedCalendar>,
     context: WorkoutContext,
     convention: DatedYieldConvention,
     horizon: Date,
@@ -351,33 +429,29 @@ struct StoredPerpetual {
 impl StoredPerpetual {
     fn new(
         bond: &BondReferenceData,
-        calendar: &CalendarDefinition,
+        calendar: Arc<ResolvedCalendar>,
         settlement: Date,
     ) -> Result<Self, Failure> {
-        let contract = perpetual_contract(bond)?;
+        let contract = perpetual_contract(bond, calendar.as_ref())?;
         let source = contract.terms();
         let coverage = |reason: &str| failure(ErrorCode::UnsupportedConvention, reason);
-        if source.schedule.start_date.add_days(-CALENDAR_MARGIN_DAYS)
-            < calendar.coverage_from.date()
-        {
+        if source.schedule.start_date.add_days(-CALENDAR_MARGIN_DAYS) < calendar.coverage_from() {
             return Err(coverage(
-                "the pinned calendar's coverage does not start before the perpetual's accrual",
+                "the calendar's coverage does not start before the perpetual's accrual",
             ));
         }
         let last_end = calendar
-            .coverage_until
-            .date()
+            .coverage_until()
             .add_days(-CALENDAR_MARGIN_DAYS)
             .min(source.schedule.start_date.add_days(MAX_CONTRACT_DAYS));
         let horizon = last_quoted_call(&contract, settlement, last_end)?.ok_or_else(|| {
-            coverage("the pinned calendar's coverage ends before the perpetual's next call")
+            coverage("the calendar's coverage ends before the perpetual's next call")
         })?;
-        let payment = payment_calendar(source)?;
-        let context = unnotified_context(source, payment.as_ref(), settlement)?;
+        let context = unnotified_context(source, calendar.as_ref(), settlement)?;
         let convention = street_convention(source);
         Ok(Self {
             contract,
-            calendar: payment,
+            calendar,
             context,
             convention,
             horizon,
@@ -390,7 +464,7 @@ impl StoredPerpetual {
             contract: &self.contract,
             context: &self.context,
             calendar_ids: &self.contract.terms().calendars,
-            calendars: &one_calendar(self.calendar.as_ref()),
+            calendars: &BondCalendars::single(self.calendar.as_ref()),
             horizon: self.horizon,
             reset_market: None,
         })
@@ -464,11 +538,11 @@ impl StoredPerpetual {
 /// however its payment date rolls.
 pub(crate) fn perpetual_entitled_cash(
     bond: &BondReferenceData,
+    calendar: &dyn Calendar,
     from: Date,
     to: Date,
 ) -> Result<Decimal, Failure> {
-    let contract = perpetual_contract(bond)?;
-    let calendar = payment_calendar(contract.terms())?;
+    let contract = perpetual_contract(bond, calendar)?;
     let next = contract.coupon_date_after(to).map_err(library)?;
     let end = contract.coupon_date_after(next).map_err(library)?;
     contract
@@ -476,20 +550,10 @@ pub(crate) fn perpetual_entitled_cash(
             end,
             contract.first_call(),
             &[],
-            &one_calendar(calendar.as_ref()),
+            &BondCalendars::single(calendar),
         )
         .and_then(|dated| dated.entitled_cash(from, to))
         .map_err(library)
-}
-
-/// A stored bond's calendars: its one calendar in every role.
-fn one_calendar(calendar: &dyn Calendar) -> BondCalendars<'_> {
-    BondCalendars {
-        payment: calendar,
-        reset: calendar,
-        observation: calendar,
-        exercise: calendar,
-    }
 }
 
 /// The last call quoted from `settlement`: the [`MAX_WORKOUT_CALLS`]th call after it, or
@@ -554,19 +618,53 @@ mod tests {
     fn perpetual() -> BondReferenceData {
         crate::products::perpetual(dated())
     }
-    /// The calendar the stored perpetual pins, covering 1900 to 2100.
-    fn calendar(bond: &BondReferenceData) -> CalendarDefinition {
-        let resources = crate::reference_terms::resources(bond);
+    /// The calendar the stored perpetual names, compiled weekends-only, covering 1900 to
+    /// `until`.
+    fn calendar_until(bond: &BondReferenceData, until: &str) -> Arc<ResolvedCalendar> {
+        let resources =
+            crate::reference_terms::resources_on(bond, crate::products::PERPETUAL_CALENDAR);
         let MasterDefinition::Calendar(calendar) = &resources[1].definition else {
             panic!("the calendar resource")
         };
-        (**calendar).clone()
+        let mut definition = (**calendar).clone();
+        definition.coverage_until = BusinessDate::parse(until).unwrap();
+        Arc::new(ResolvedCalendar::new(Version::FIRST, &definition).unwrap())
+    }
+    /// The calendar the stored perpetual names, covering 1900 to 2100.
+    fn calendar(bond: &BondReferenceData) -> Arc<ResolvedCalendar> {
+        calendar_until(bond, "2100-12-31")
     }
     fn workout(text: &str) -> PerpetualWorkout {
         match text {
             "perpetuity" => PerpetualWorkout::Perpetuity,
             call => PerpetualWorkout::Call { date: date(call) },
         }
+    }
+
+    /// A perpetual takes its payment dates from the calendar it is given, not from the name
+    /// it holds.
+    #[test]
+    fn a_perpetual_pays_on_the_calendar_it_is_given() {
+        use crate::calendars::{assert_payment_dates_follow_named_sifma, naming_sifma};
+        let bond = naming_sifma(perpetual());
+        let settlement = date("2026-10-06");
+        assert_payment_dates_follow_named_sifma(settlement, |record| {
+            let calendar = Arc::new(ResolvedCalendar::of(&record).unwrap());
+            let stored = StoredPerpetual::new(&bond, calendar.clone(), settlement).unwrap();
+            let contract = &stored.contract;
+            let end = contract.coupon_date_after(contract.first_call()).unwrap();
+            contract
+                .dated_through(
+                    end,
+                    contract.first_call(),
+                    &[],
+                    &BondCalendars::single(calendar.as_ref()),
+                )
+                .unwrap()
+                .periods()
+                .map(|period| period.payment_date())
+                .collect()
+        });
     }
 
     #[test]
@@ -580,7 +678,7 @@ mod tests {
                 let clean = decimal(&quote["clean_price"]);
                 let calculated = calculate(
                     &bond,
-                    &calendar,
+                    calendar.clone(),
                     settlement,
                     WorkoutQuote::CleanPrice(clean),
                 )
@@ -632,7 +730,7 @@ mod tests {
                 let level = decimal(&quote["yield"]);
                 let valued = value_perpetual(
                     &bond,
-                    &calendar,
+                    calendar.clone(),
                     settlement,
                     WorkoutQuote::YieldToWorst(level),
                 )
@@ -661,9 +759,9 @@ mod tests {
         let bond = perpetual();
         let settlement = date("2026-03-10");
         let price = WorkoutQuote::CleanPrice(Decimal::from(100));
-        let mut covered = calendar(&bond);
+        let covered = calendar(&bond);
         // Semiannual calls from January 2030: the 128th is in July 2093, 63.5 years on.
-        let calculated = calculate(&bond, &covered, settlement, price).unwrap();
+        let calculated = calculate(&bond, covered, settlement, price).unwrap();
         assert_eq!(calculated.horizon, date("2093-07-15"));
         assert_eq!(calculated.paths.len(), 129);
         assert_eq!(
@@ -672,12 +770,12 @@ mod tests {
         );
         // Covered to 2040, a call is quoted only when the coupon date after it is covered,
         // with a month's margin.
-        covered.coverage_until = BusinessDate::parse("2040-12-31").unwrap();
-        let calculated = calculate(&bond, &covered, settlement, price).unwrap();
+        let covered = calendar_until(&bond, "2040-12-31");
+        let calculated = calculate(&bond, covered, settlement, price).unwrap();
         assert_eq!(calculated.horizon, date("2040-01-15"));
         assert_eq!(calculated.paths.len(), 22);
-        covered.coverage_until = BusinessDate::parse("2030-07-31").unwrap();
-        let refused = calculate(&bond, &covered, settlement, price).err().unwrap();
+        let covered = calendar_until(&bond, "2030-07-31");
+        let refused = calculate(&bond, covered, settlement, price).err().unwrap();
         assert_eq!(refused.code, ErrorCode::UnsupportedConvention);
         assert!(refused.message.contains("next call"), "{}", refused.message);
     }
@@ -689,7 +787,7 @@ mod tests {
         let first_call = |settlement: &str| {
             calculate(
                 &bond,
-                &calendar,
+                calendar.clone(),
                 date(settlement),
                 WorkoutQuote::CleanPrice(Decimal::from(100)),
             )
@@ -730,7 +828,7 @@ mod tests {
             cache
                 .value(
                     record,
-                    &calendar,
+                    calendar.clone(),
                     date(settlement),
                     WorkoutQuote::CleanPrice(clean),
                 )
@@ -759,9 +857,14 @@ mod tests {
     #[test]
     fn a_perpetual_builds_no_dated_bond_and_a_dated_bond_no_perpetual() {
         let bond = perpetual();
-        assert!(PricingRouter::new().to_fixed_rate_bond(&bond).is_err());
+        assert!(PricingRouter::new()
+            .to_fixed_rate_bond(&bond, calendar(&bond).as_ref())
+            .is_err());
         assert_eq!(
-            perpetual_contract(&dated()).err().unwrap().message,
+            perpetual_contract(&dated(), calendar(&bond).as_ref())
+                .err()
+                .unwrap()
+                .message,
             NOT_A_PERPETUAL
         );
     }
@@ -769,7 +872,10 @@ mod tests {
     #[test]
     fn a_holder_is_entitled_to_the_coupons_between_two_settlements_and_no_principal() {
         let bond = perpetual();
-        let cash = |from: &str, to: &str| perpetual_entitled_cash(&bond, date(from), date(to));
+        let calendar = calendar(&bond);
+        let cash = |from: &str, to: &str| {
+            perpetual_entitled_cash(&bond, calendar.as_ref(), date(from), date(to))
+        };
         // 6.5% semiannual: 3.25 per 100 on each coupon date, the first call's included.
         assert_eq!(cash("2026-03-10", "2026-03-20").unwrap(), Decimal::ZERO);
         assert_eq!(
@@ -794,7 +900,13 @@ mod tests {
             .settings
             .business_day_convention = convex_core::calendars::BusinessDayConvention::Preceding;
         assert_eq!(
-            perpetual_entitled_cash(&preceding, date("2033-12-01"), date("2034-01-13")).unwrap(),
+            perpetual_entitled_cash(
+                &preceding,
+                calendar.as_ref(),
+                date("2033-12-01"),
+                date("2034-01-13")
+            )
+            .unwrap(),
             Decimal::new(325, 2)
         );
         // Sold for settlement on a coupon date, the holder is still paid that coupon, and
@@ -814,16 +926,24 @@ mod tests {
             }],
             master_changes: vec![],
         };
-        assert!(admit_perpetuals(&creating(perpetual())).is_ok());
+        let named = |_: &ReferenceDataId, _| Ok(Some(calendar(&perpetual())));
+        assert!(admit_perpetuals(&creating(perpetual()), named).is_ok());
+        // A perpetual is admitted on the calendar it names, which must be in force.
+        assert!(matches!(
+            admit_perpetuals(&creating(perpetual()), |_, _| Ok(None)),
+            Err(ReferenceError::InvalidInput(
+                "a calendar named by id is in force from the record's effective start"
+            ))
+        ));
         // The stored-terms checks admit a month-end grid reaching February; the library,
         // counting its last day short, does not.
         let month_end = crate::products::month_end_perpetual(dated());
         validate_bond_reference(&month_end).unwrap();
         assert!(matches!(
-            admit_perpetuals(&creating(month_end)),
+            admit_perpetuals(&creating(month_end), named),
             Err(ReferenceError::InvalidInput(PERPETUAL_NOT_ADMITTED))
         ));
         // A dated bond is left to its repository.
-        assert!(admit_perpetuals(&creating(dated())).is_ok());
+        assert!(admit_perpetuals(&creating(dated()), named).is_ok());
     }
 }

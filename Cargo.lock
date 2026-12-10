@@ -855,7 +855,6 @@ dependencies = [
  "http-body-util",
  "metrics",
  "metrics-exporter-prometheus",
- "redb",
  "reqwest",
  "rust_decimal",
  "rust_decimal_macros",

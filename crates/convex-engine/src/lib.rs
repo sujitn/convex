@@ -53,7 +53,7 @@ mod products;
 pub mod book_close;
 pub mod builder;
 pub mod calc_graph;
-mod calendars;
+pub mod calendars;
 pub mod calibration_replay;
 pub mod core_workflow;
 pub mod curve_builder;
@@ -306,6 +306,8 @@ pub struct PricingEngine {
     observations: Option<Arc<dyn ports::market_data_rules::ObservationSource>>,
     /// Benchmark yields shared by request-time level quotes.
     benchmark_yield_cache: level_pricing::BenchmarkYieldCache,
+    /// Each calendar version request-time quotes read, resolved once and shared by them.
+    calendars: calendars::ResolvedCalendars,
 }
 
 /// The master keys one reference commit wrote. A transient notice: a receiver that lags
@@ -343,7 +345,27 @@ impl PricingEngine {
             market_data_set_id: None,
             observations: None,
             benchmark_yield_cache: Default::default(),
+            calendars: Default::default(),
         }
+    }
+
+    /// The calendar version `record` holds, ready to take a bond's dates on, resolved once
+    /// for every request that reads it.
+    ///
+    /// # Errors
+    ///
+    /// A record that is not a calendar, or one compiled to rules this build does not
+    /// implement.
+    pub fn resolved_calendar(
+        &self,
+        record: &ports::reference_master::MasterRecord,
+    ) -> Result<Arc<calendars::ResolvedCalendar>, &'static str> {
+        self.calendars.of(record)
+    }
+
+    /// The calendar versions request-time quotes read, each resolved once.
+    pub fn calendars(&self) -> &calendars::ResolvedCalendars {
+        &self.calendars
     }
 
     /// Start once, restoring exact dependencies and accepted work before readiness.
@@ -822,6 +844,7 @@ impl PricingEngine {
     pub fn price_in_force(
         &self,
         bond: &ports::reference_data::BondReferenceData,
+        calendar: &calendars::ResolvedCalendar,
         in_force: Option<&level_pricing::PricingRuleInForce>,
         input: level_pricing::QuotedInput,
         settlement: convex_core::Date,
@@ -829,6 +852,7 @@ impl PricingEngine {
     ) -> Result<level_pricing::RulePricing, level_pricing::LevelError> {
         level_pricing::price_under_rule(
             bond,
+            calendar,
             in_force,
             input,
             settlement,
@@ -840,9 +864,11 @@ impl PricingEngine {
     /// [`Self::price_in_force`] for a trade of `size`: the rule's width for its size,
     /// scaled by its client tier's factor. A size beyond the schedule's last bucket, or a
     /// scaled width past its unit's widest, is refused.
+    #[allow(clippy::too_many_arguments)]
     pub fn price_for_trade(
         &self,
         bond: &ports::reference_data::BondReferenceData,
+        calendar: &calendars::ResolvedCalendar,
         in_force: Option<&level_pricing::PricingRuleInForce>,
         input: level_pricing::QuotedInput,
         size: level_pricing::TradeSize,
@@ -851,6 +877,7 @@ impl PricingEngine {
     ) -> Result<level_pricing::RulePricing, level_pricing::LevelError> {
         level_pricing::price_sized(
             bond,
+            calendar,
             in_force,
             input,
             Some(size),
@@ -864,9 +891,11 @@ impl PricingEngine {
     /// against the set the bond's rule `in_force` names, as [`Self::rule_in_force`] read
     /// it, with the G-spread at the rule's tenor basis, sharing each benchmark's solved
     /// yield as [`Self::price_in_force`] does.
+    #[allow(clippy::too_many_arguments)]
     pub fn price_by_method(
         &self,
         bond: &ports::reference_data::BondReferenceData,
+        calendar: &calendars::ResolvedCalendar,
         in_force: Option<&level_pricing::PricingRuleInForce>,
         method: &ports::level_pricing::PricingMethod,
         level: rust_decimal::Decimal,
@@ -875,6 +904,7 @@ impl PricingEngine {
     ) -> Result<level_pricing::RulePricing, level_pricing::LevelError> {
         level_pricing::price_by_method(
             bond,
+            calendar,
             in_force,
             method,
             level,
@@ -903,9 +933,11 @@ impl PricingEngine {
         )
     }
 
-    /// The benchmark set `id` in force at `lookup`, each security's pinned terms and its
-    /// Live clean price mid. A set not in force, a security not stored at its pinned
-    /// version by the cutoff, or one without a usable Live price refuses by name.
+    /// The benchmark set `id` in force at `lookup`, each security's pinned terms, the
+    /// version of its calendar in force at `lookup`, and its Live clean price mid. A set not
+    /// in force, a security not stored at its pinned version by the cutoff, one whose
+    /// calendar has no usable version then, or one without a usable Live price refuses by
+    /// name.
     async fn benchmark_set_quotes(
         &self,
         id: &convex_core::contracts::ReferenceDataId,
@@ -933,6 +965,7 @@ impl PricingEngine {
             .configuration_use_cases()
             .is_some_and(|cases| cases.accepts(DataQuality::Demo));
         let mut quotes = Vec::with_capacity(set.securities.len());
+        let mut calendar_reads = ports::reference_repository::CalendarReads::at(lookup);
         for security in set.securities {
             let key: convex_core::ids::InstrumentId = security.instrument_id.clone().into();
             let bond = repository
@@ -944,6 +977,24 @@ impl PricingEngine {
                     level_pricing::benchmark_unavailable(
                         &security,
                         "its pinned version is not stored at the cutoff",
+                    )
+                })?;
+            let calendar_id = &bond
+                .contractual_terms
+                .as_ref()
+                .ok_or_else(|| {
+                    level_pricing::benchmark_unavailable(&security, "it has no contractual terms")
+                })?
+                .calendar_id;
+            let calendar = repository
+                .calendar_reading(calendar_id, &mut calendar_reads)
+                .await
+                .ok()
+                .and_then(|record| self.calendars.of(&record).ok())
+                .ok_or_else(|| {
+                    level_pricing::benchmark_unavailable(
+                        &security,
+                        "no usable version of its calendar is in force at the cutoff",
                     )
                 })?;
             let record = live.iter().find(|record| {
@@ -962,6 +1013,7 @@ impl PricingEngine {
             quotes.push(BenchmarkQuote {
                 security,
                 bond,
+                calendar,
                 clean_price_mid: live_price.clean_price_mid,
                 snapshot_id: live_price.snapshot_id,
             });
@@ -973,24 +1025,18 @@ impl PricingEngine {
         })
     }
 
-    /// Validate inline terms and their exact resource pins before service pricing.
-    pub async fn validate_inline_reference(
+    /// Validate inline terms and their exact resource pins before service pricing, and
+    /// resolve the version of the calendar they name in force at `reads`' cutoff. Each
+    /// calendar is read once across every bond resolved with `reads`.
+    pub async fn resolve_inline_reference(
         &self,
         bond: &ports::reference_data::BondReferenceData,
-    ) -> Result<(), ports::reference_repository::ReferenceError> {
-        let time = convex_core::contracts::UtcTimestamp::from_datetime(chrono::Utc::now())
-            .map_err(|_| ports::reference_repository::ReferenceError::Unavailable)?;
-        self.storage
-            .bonds
-            .resources_for_valuation(
-                bond,
-                ports::reference_master::ReferenceLookup {
-                    as_of: time,
-                    known_at: time,
-                },
-            )
-            .await?;
-        Ok(())
+        reads: &mut ports::reference_repository::CalendarReads,
+    ) -> Result<Arc<calendars::ResolvedCalendar>, ports::reference_repository::ReferenceError> {
+        let resources = self.storage.bonds.resources_reading(bond, reads).await?;
+        self.calendars
+            .of(&resources.calendar)
+            .map_err(ports::reference_repository::ReferenceError::InvalidInput)
     }
 
     /// Commit a reference use case through the authoritative repository, then notify
@@ -1044,10 +1090,70 @@ pub async fn admit_reference_command(
     {
         return Ok(());
     }
-    perpetual_valuation::admit_perpetuals(command)?;
+    let stored = stored_perpetual_calendars(command, reference).await?;
+    perpetual_valuation::admit_perpetuals(command, |calendar_id, at| {
+        match perpetual_valuation::written_calendar(command, calendar_id, at) {
+            Some(written) => written.map(Some),
+            None => Ok(stored
+                .iter()
+                .find(|held| &held.calendar_id == calendar_id && held.effective_from == at)
+                .map(|held| held.calendar.clone())),
+        }
+    })?;
     market_overrides::admit_bond_levels(command, reference).await?;
     market_data_sets::admit_market_data_rules(command, reference).await?;
     curve_instances::admit_curve_definitions(command, reference).await
+}
+
+/// The stored version of a calendar a perpetual names, in force at its effective start.
+struct StoredPerpetualCalendar {
+    calendar_id: convex_core::contracts::ReferenceDataId,
+    effective_from: convex_core::contracts::UtcTimestamp,
+    calendar: std::sync::Arc<calendars::ResolvedCalendar>,
+}
+
+/// The stored version of each calendar a perpetual `command` writes names, in force at the
+/// perpetual's effective start, for one the command does not write itself.
+async fn stored_perpetual_calendars(
+    command: &ports::reference_repository::ReferenceCommand,
+    reference: &dyn ports::reference_repository::ReferenceRepository,
+) -> Result<Vec<StoredPerpetualCalendar>, ports::reference_repository::ReferenceError> {
+    use ports::reference_repository::{ReferenceChange, ReferenceError};
+    let known_at = convex_core::contracts::UtcTimestamp::from_datetime(chrono::Utc::now())
+        .map_err(|_| ReferenceError::Unavailable)?;
+    let mut stored = Vec::new();
+    for change in &command.changes {
+        let (ReferenceChange::Create { bond } | ReferenceChange::Update { bond, .. }) = change
+        else {
+            continue;
+        };
+        let Some(terms) = bond
+            .contractual_terms
+            .as_ref()
+            .filter(|_| bond.is_perpetual())
+        else {
+            continue;
+        };
+        let at = terms.effective.from;
+        if perpetual_valuation::writes_calendar(command, &terms.calendar_id, at) {
+            continue;
+        }
+        let lookup = ports::reference_master::ReferenceLookup {
+            as_of: at,
+            known_at,
+        };
+        let key = ports::reference_master::MasterKey::Calendar(terms.calendar_id.clone());
+        if let Some(record) = reference.get_master_at(&key, lookup).await? {
+            let calendar =
+                calendars::ResolvedCalendar::of(&record).map_err(ReferenceError::InvalidInput)?;
+            stored.push(StoredPerpetualCalendar {
+                calendar_id: terms.calendar_id.clone(),
+                effective_from: at,
+                calendar: std::sync::Arc::new(calendar),
+            });
+        }
+    }
+    Ok(stored)
 }
 
 /// Hexagonal port traits, re-exported from the [`convex_ports`] crate so that

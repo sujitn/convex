@@ -32,8 +32,8 @@ use convex_ports::market_data_set::{
 use convex_ports::market_override::{MarketOverrideKey, OverrideTarget};
 use convex_ports::quote_event::{DataState, QuoteSnapshot};
 use convex_ports::reference_master::{
-    select_master_at, CalendarReference, ConventionSettings, LegRate, MasterDefinition, MasterKey,
-    MasterKind, MasterRecord, ReferenceLookup,
+    select_master_at, ConventionSettings, LegRate, MasterDefinition, MasterKey, MasterKind,
+    MasterRecord, ReferenceLookup,
 };
 use convex_ports::reference_repository::{
     ReferenceCommand, ReferenceError, ReferenceRepository, MAX_REFERENCE_PAGE,
@@ -245,16 +245,7 @@ impl GroupInForce {
                     }
                 }
             }
-            for calendar in record.definition.calendar_references() {
-                match calendar {
-                    CalendarReference::InForce(id) => {
-                        in_force.insert(id.clone());
-                    }
-                    CalendarReference::Exact { pin, .. } => {
-                        pinned.push((MasterKey::Calendar(pin.id.clone()), pin.version));
-                    }
-                }
-            }
+            in_force.extend(record.definition.calendar_ids().into_iter().cloned());
             read.insert((key, version), record.definition);
         }
         for calendar_id in in_force {

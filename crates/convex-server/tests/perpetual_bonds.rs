@@ -61,7 +61,7 @@ fn named(id: &str) -> BondReferenceData {
 /// pack its commit carries.
 fn perpetual() -> (BondReferenceData, Vec<MasterChange>) {
     let bond = products::perpetual(named(PERPETUAL));
-    let resources = fixture::reference_terms::resources(&bond)
+    let resources = fixture::reference_terms::resources_on(&bond, products::PERPETUAL_CALENDAR)
         .into_iter()
         .filter(|change| {
             matches!(

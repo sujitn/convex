@@ -62,8 +62,7 @@ fn largest_reference(n: usize) -> ResolvedBondReference {
     let terms = bond.contractual_terms.as_mut().unwrap();
     terms.provenance = provenance();
     terms.issuer.entity_id = EntityId::new(id('n', 0)).unwrap();
-    terms.calendar.id = ReferenceDataId::new(id('c', 0)).unwrap();
-    terms.calendar.version = Version::new(u64::MAX).unwrap();
+    terms.calendar_id = ReferenceDataId::new(id('c', 0)).unwrap();
     terms.convention.id = ReferenceDataId::new(id('v', 0)).unwrap();
     for record in [
         &mut reference.issuer,
@@ -78,6 +77,7 @@ fn largest_reference(n: usize) -> ResolvedBondReference {
                 entity.provenance = provenance();
             }
             MasterDefinition::Calendar(calendar) => {
+                let calendar = std::sync::Arc::make_mut(calendar);
                 calendar.calendar_id = ReferenceDataId::new(id('c', 0)).unwrap();
                 if let CalendarRules::Compiled { rule_version, .. } = &mut calendar.rules {
                     *rule_version = ModelId::new(id('r', 0)).unwrap();
@@ -221,7 +221,8 @@ fn largest_note(n: usize) -> ResolvedBondReference {
     });
     let mut calendar = reference.calendar.clone();
     if let MasterDefinition::Calendar(definition) = &mut calendar.definition {
-        definition.calendar_id = ReferenceDataId::new(id('w', 0)).unwrap();
+        std::sync::Arc::make_mut(definition).calendar_id =
+            ReferenceDataId::new(id('w', 0)).unwrap();
     }
     calendar.version = Version::new(u64::MAX).unwrap();
     let effective = terms.effective;
@@ -233,11 +234,7 @@ fn largest_note(n: usize) -> ResolvedBondReference {
                 currency: convex_core::Currency::USD,
                 kind: RateIndexKind::Overnight,
                 fixing_source: SourceId::new(id('z', 0)).unwrap(),
-                // A record stored before calendars were named by id is the larger.
-                calendar: CalendarReference::Exact {
-                    pin: pin('w'),
-                    code: BondCalendar::Sifma,
-                },
+                calendar_id: ReferenceDataId::new(id('w', 0)).unwrap(),
                 publication_lag_business_days: 10,
                 publication_utc_seconds: 86_399,
                 conventions: most_conventions(),
@@ -467,8 +464,7 @@ fn note_on_table(calendar: &MasterRecord) -> ResolvedBondReference {
     let MasterDefinition::Calendar(table) = &calendar.definition else {
         panic!("not a calendar");
     };
-    let named = CalendarReference::InForce(table.calendar_id.clone());
-    let index = sofr_index(bond, "usd-sofr", named);
+    let index = sofr_index(bond, "usd-sofr", table.calendar_id.clone());
     reference.floating = Some(ResolvedFloating {
         index: MasterRecord {
             definition: MasterDefinition::RateIndex(Box::new(index)),
@@ -505,7 +501,7 @@ fn a_holiday_table_that_4096_notes_read_is_written_once() {
     };
     table.validate().unwrap();
     let calendar = MasterRecord {
-        definition: MasterDefinition::Calendar(Box::new(table)),
+        definition: MasterDefinition::Calendar(std::sync::Arc::new(table)),
         ..content.references[0].calendar.clone()
     };
     content.references = SnapshotReferences::new(vec![note_on_table(&calendar)]);

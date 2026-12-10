@@ -4,7 +4,9 @@
 //! of a curve's definition builds its group again; and once no group is in force, the bond
 //! is valued again without its curve. A calibrated group is fitted off the runtime's loop,
 //! and a bond prices on its capture; a holiday table approved for its calendar reaches the
-//! curve, and so does the table's revision.
+//! curve, and so does the table's revision. A bond's own calendar approved as a holiday
+//! table prices the bond, and the table's revision prices it from the instant it takes
+//! effect.
 #[allow(dead_code)] // This suite grants through it, and calls a running server.
 #[path = "support/approval_routes.rs"]
 mod approval_routes;
@@ -18,6 +20,7 @@ mod support;
 
 use convex_server::access::identity::{AccessMode, AccessSettings, TlsBoundary};
 use convex_server::access::*;
+use convex_server::ServerConfig;
 use live_server::{
     built_curve_live_setup, calibrated_curve_live_setup, master_change as change, Running,
     OVERRIDE_SET,
@@ -462,14 +465,25 @@ fn client_of(subject: &str) -> reqwest::Client {
         .unwrap()
 }
 
-/// USNY as a stored table of `holidays`, covering 1950 to 2100, in force from 2025.
-fn usny_table(holidays: &[chrono::NaiveDate]) -> Value {
+/// Calendar `calendar_id` as a stored table of `holidays`, covering `coverage_from` to
+/// 2100, in force `from`.
+fn calendar_table(
+    calendar_id: &str,
+    holidays: &[chrono::NaiveDate],
+    coverage_from: &str,
+    from: &str,
+) -> Value {
     json!({
-        "calendar_id": "USNY", "weekend_days": ["saturday", "sunday"], "holidays": holidays,
-        "coverage_from": "1950-01-01", "coverage_until": "2100-12-31",
-        "effective": {"from": "2025-01-01T00:00:00Z", "until": null},
+        "calendar_id": calendar_id, "weekend_days": ["saturday", "sunday"],
+        "holidays": holidays, "coverage_from": coverage_from, "coverage_until": "2100-12-31",
+        "effective": {"from": from, "until": null},
         "provenance": {"source": "fixture", "evidence_reference": "live-server"},
     })
+}
+
+/// USNY as a stored table of `holidays`, covering 1950 to 2100, in force from 2025.
+fn usny_table(holidays: &[chrono::NaiveDate]) -> Value {
+    calendar_table("USNY", holidays, "1950-01-01", "2025-01-01T00:00:00Z")
 }
 
 /// `count` weekdays from `from` on.
@@ -481,8 +495,10 @@ fn weekdays(from: chrono::NaiveDate, count: usize) -> Vec<chrono::NaiveDate> {
         .collect()
 }
 
-#[tokio::test]
-async fn an_approved_holiday_table_reaches_a_live_curve_and_so_does_its_revision() {
+/// A Live server over `config` under required access, where `writer-a` and `writer-b` may
+/// each write reference data and read results, so one proposes a calendar change and the
+/// other approves it. The issuer must outlive the server.
+async fn with_calendar_writers(mut config: ServerConfig) -> (fixture::IssuerFixture, Running) {
     let issuer = fixture::IssuerFixture::start().await;
     let mut document = fixture::policy();
     let roles = vec![Role::Reader, Role::ReferenceWriter];
@@ -501,7 +517,6 @@ async fn an_approved_holiday_table_reaches_a_live_curve_and_so_does_its_revision
     document.grants = approval_routes::grants(&issuer, subjects, &data, &BTreeMap::from(every));
     let policy_file = issuer.directory.path().join("policy.json");
     std::fs::write(&policy_file, serde_json::to_vec(&document).unwrap()).unwrap();
-    let (_dir, mut config) = calibrated_curve_live_setup().await;
     config.access = AccessSettings {
         mode: AccessMode::Required,
         policy_file: Some(policy_file.to_str().unwrap().into()),
@@ -509,37 +524,80 @@ async fn an_approved_holiday_table_reaches_a_live_curve_and_so_does_its_revision
         cors_origins: vec![],
         tls_boundary: TlsBoundary::LocalOnly,
     };
-    let mut server = Running::start(config).await;
-    // A calendar change is proposed by one writer and approved by another.
-    let decide = |subject: &str, (method, path): (Method, &str), key: &str, version, body| {
-        let mut request = client_of(subject)
-            .request(method, format!("{}{path}", server.base))
-            .header("idempotency-key", key)
-            .json(body);
-        if let Some(version) = version {
-            request = request.header("if-match", format!("\"{version}\""));
-        }
-        async move {
-            let response = request.send().await.unwrap();
-            let status = response.status();
-            (status, response.json::<Value>().await.unwrap())
-        }
-    };
-    let put = (Method::PUT, "/api/v1/reference/calendars");
-    let approve = || (Method::POST, "/api/v1/reference/calendars/approve");
-    let usny = json!({"calendar_id": "USNY"});
+    let server = Running::start(config).await;
+    (issuer, server)
+}
 
+const CALENDARS: &str = "/api/v1/reference/calendars";
+const APPROVE: &str = "/api/v1/reference/calendars/approve";
+
+/// `subject`'s request to `path` under idempotency key `key`, replacing `version` where
+/// one is named: its status and body.
+async fn decide(
+    server: &Running,
+    subject: &str,
+    (method, path): (Method, &str),
+    key: &str,
+    version: Option<u64>,
+    body: &Value,
+) -> (StatusCode, Value) {
+    let mut request = client_of(subject)
+        .request(method, format!("{}{path}", server.base))
+        .header("idempotency-key", key)
+        .json(body);
+    if let Some(version) = version {
+        request = request.header("if-match", format!("\"{version}\""));
+    }
+    let response = request.send().await.unwrap();
+    let status = response.status();
+    (status, response.json::<Value>().await.unwrap())
+}
+
+/// `calendar`, proposed by `writer-a` over `version` and approved by `writer-b` at its
+/// proposal's `proposal_version`: the version committed.
+async fn approved(
+    server: &Running,
+    calendar: &Value,
+    version: Option<u64>,
+    proposal_version: u64,
+) -> u64 {
+    let key = format!(
+        "{}-{proposal_version}",
+        calendar["calendar_id"].as_str().unwrap()
+    );
+    let (status, body) = decide(
+        server,
+        "writer-a",
+        (Method::PUT, CALENDARS),
+        &key,
+        version,
+        calendar,
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    let calendar_id = json!({"calendar_id": calendar["calendar_id"]});
+    let approve = (Method::POST, APPROVE);
+    let key = format!("{key}-approved");
+    let (status, body) = decide(
+        server,
+        "writer-b",
+        approve,
+        &key,
+        Some(proposal_version),
+        &calendar_id,
+    )
+    .await;
+    assert!(status.is_success(), "{status} {body}");
+    body["version"].as_u64().unwrap()
+}
+
+#[tokio::test]
+async fn an_approved_holiday_table_reaches_a_live_curve_and_so_does_its_revision() {
+    let (_dir, config) = calibrated_curve_live_setup().await;
+    let (_issuer, mut server) = with_calendar_writers(config).await;
     // The table at its bound: no holiday near today, so the curve's dates are weekdays.
     let first = weekdays(chrono::NaiveDate::from_ymd_opt(1950, 1, 2).unwrap(), 4096);
-    let table = usny_table(&first);
-    let (status, body) = decide("writer-a", put.clone(), "table", None, &table).await;
-    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
-    let (status, body) = decide("writer-b", approve(), "table-approved", Some(1), &usny).await;
-    assert_eq!(
-        (status, &body["version"]),
-        (StatusCode::CREATED, &json!(1)),
-        "{body}"
-    );
+    assert_eq!(approved(&server, &usny_table(&first), None, 1).await, 1);
 
     server.client = client_of("writer-a");
     server.commit("sofr-curves", sofr_resources()).await;
@@ -548,7 +606,13 @@ async fn an_approved_holiday_table_reaches_a_live_curve_and_so_does_its_revision
         server.post_quotes(prices).await.status(),
         StatusCode::ACCEPTED
     );
-    server.observe(SOURCE, 1, 0, &ois_at("0.034")).await;
+    // A sloped curve, so a later start moves every pillar's rate whatever today's date.
+    let sloped = [
+        ("ois:USD.SOFR:1Y", "0.030"),
+        ("ois:USD.SOFR:2Y", "0.034"),
+        ("ois:USD.SOFR:5Y", "0.040"),
+    ];
+    server.observe(SOURCE, 1, 0, &sloped).await;
     let (first_spread, first_version) = priced_after(&server, None).await;
 
     // Its revision closes the next five weekdays, so the OIS start later, and drops as many
@@ -556,18 +620,77 @@ async fn an_approved_holiday_table_reaches_a_live_curve_and_so_does_its_revision
     let today = chrono::Utc::now().date_naive();
     let closed = weekdays(today.succ_opt().unwrap(), 5);
     let revised: Vec<_> = first[5..].iter().chain(&closed).copied().collect();
-    let revision = usny_table(&revised);
-    let (status, body) = decide("writer-a", put, "revision", Some(1), &revision).await;
-    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
-    let (status, body) = decide("writer-b", approve(), "revision-approved", Some(3), &usny).await;
     assert_eq!(
-        (status, &body["version"]),
-        (StatusCode::OK, &json!(2)),
-        "{body}"
+        approved(&server, &usny_table(&revised), Some(1), 3).await,
+        2
     );
     let (second_spread, second_version) = priced_after(&server, Some(first_version)).await;
     assert!(second_version > first_version);
     assert_ne!(second_spread, first_spread);
+    server.stop().await;
+}
+
+/// The fixture bond's calendar as a stored table of `holidays`, covering 1900 to 2100 as its
+/// compiled version does, in force `from`.
+fn bond_calendar_table(holidays: &[chrono::NaiveDate], from: &str) -> Value {
+    calendar_table("fixture-calendar", holidays, "1900-01-01", from)
+}
+
+/// The bond's first result valued on `version` of its calendar: its yield and the instant
+/// it was valued at.
+async fn valued_on_calendar(
+    server: &Running,
+    version: u64,
+) -> (f64, chrono::DateTime<chrono::Utc>) {
+    server
+        .wait_for_result(|record| {
+            let result = &record["result"];
+            let provenance = &result["provenance"];
+            let read = provenance["input_versions"]
+                .as_array()?
+                .iter()
+                .find(|input| input["kind"] == "calendar" && input["id"] == "fixture-calendar")?;
+            (read["version"].as_u64()? == version).then_some(())?;
+            let ytm = result["results"]["ytm_mid"]["value"]["value"].as_f64()?;
+            let valued_at = provenance["valuation_time"].as_str()?.parse().ok()?;
+            Some((ytm, valued_at))
+        })
+        .await
+}
+
+#[tokio::test]
+async fn a_bond_on_an_approved_holiday_table_is_priced_on_it_and_on_its_revision_from_its_start() {
+    let (_dir, _, config) = live_server::live_setup().await;
+    let (_issuer, mut server) = with_calendar_writers(config).await;
+    server.client = client_of("writer-a");
+    let prices = live_server::images(&[support::fixture::quote_requirement().key], 1, "99.25");
+    assert_eq!(
+        server.post_quotes(prices).await.status(),
+        StatusCode::ACCEPTED
+    );
+    valued_on_calendar(&server, 1).await;
+
+    // The bond's calendar becomes a table at its bound, none of its holidays in the bond's
+    // life; the next tick reads it.
+    let first = weekdays(chrono::NaiveDate::from_ymd_opt(1950, 1, 2).unwrap(), 4096);
+    let table = bond_calendar_table(&first, "2025-01-01T00:00:00Z");
+    assert_eq!(approved(&server, &table, Some(1), 1).await, 2);
+    let (table_ytm, _) = valued_on_calendar(&server, 2).await;
+
+    // A revision closing the bond's next coupon date, 15 January 2027, takes effect in two
+    // seconds: the bond is valued again from then, with no quote since, and pays later.
+    let from = (chrono::Utc::now() + chrono::TimeDelta::seconds(2))
+        .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    let coupon_date = chrono::NaiveDate::from_ymd_opt(2027, 1, 15).unwrap();
+    let revised: Vec<_> = first[1..].iter().copied().chain([coupon_date]).collect();
+    let revision = bond_calendar_table(&revised, &from);
+    assert_eq!(approved(&server, &revision, Some(2), 3).await, 3);
+    let (revised_ytm, valued_at) = valued_on_calendar(&server, 3).await;
+    assert!(
+        valued_at >= from.parse::<chrono::DateTime<chrono::Utc>>().unwrap(),
+        "{valued_at} {from}"
+    );
+    assert_ne!(revised_ytm, table_ytm);
     server.stop().await;
 }
 

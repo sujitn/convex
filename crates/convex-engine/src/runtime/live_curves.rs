@@ -328,6 +328,11 @@ impl LiveCurves {
         group.is_due(now) && !self.fitting.contains(group_id)
     }
 
+    /// Read the selection again at the next build, as after a commit.
+    pub(super) fn read_selection_now(&mut self) {
+        self.reread_at = None;
+    }
+
     /// The next instant a read or a build is due, at `now` or later: now, once a fit landed.
     pub(super) fn next_due(&self, now: UtcTimestamp) -> UtcTimestamp {
         if self.landed_at.is_some() {
@@ -969,8 +974,8 @@ fn next_time_of_day(time: UtcTimestamp, utc_seconds: u32) -> Option<UtcTimestamp
 fn names_calendar(references: &GroupReferences, calendar_id: &ReferenceDataId) -> bool {
     references
         .values()
-        .flat_map(MasterDefinition::calendar_references)
-        .any(|named| named.calendar_id() == calendar_id)
+        .flat_map(MasterDefinition::calendar_ids)
+        .any(|named| named == calendar_id)
 }
 
 // The library's calibration replay fixture, whose two-deposit graph a test fits.
@@ -1696,7 +1701,7 @@ mod tests {
     fn a_group_reads_again_for_a_calendar_its_records_name() {
         use crate::floating_valuation::tests::{index, sofr};
         let index = index(sofr());
-        let named = index.calendar.calendar_id().clone();
+        let named = index.calendar_id.clone();
         let references: GroupReferences = BTreeMap::from([(
             (
                 MasterKey::RateIndex(index.rate_index_id.clone()),

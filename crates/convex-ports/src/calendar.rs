@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize, Serializer};
 
 use crate::reference_master::{
     BondCalendar, ConventionSettings, EffectiveInterval, MasterDefinition, MasterKey, MasterRecord,
-    ReferenceLookup, ReferencePin, ReferenceProvenance, SUPPORTED_BOND_CALENDAR_RULES,
+    ReferenceLookup, ReferenceProvenance, SUPPORTED_BOND_CALENDAR_RULES,
 };
 use crate::reference_repository::{ReferenceCommit, ReferenceError};
 
@@ -96,19 +96,6 @@ pub struct CalendarDefinition {
 }
 
 impl CalendarDefinition {
-    /// The calendar it compiles in, or none for a stored table.
-    pub fn compiled_code(&self) -> Option<BondCalendar> {
-        match self.rules {
-            CalendarRules::Compiled { code, .. } => Some(code),
-            CalendarRules::Holidays { .. } => None,
-        }
-    }
-
-    /// Whether its business days come from a stored holiday table.
-    pub fn is_stored_table(&self) -> bool {
-        matches!(self.rules, CalendarRules::Holidays { .. })
-    }
-
     /// Whether it covers every date from `from` to `until`, both inclusive.
     pub fn covers(&self, from: BusinessDate, until: BusinessDate) -> bool {
         self.coverage_from <= from && until <= self.coverage_until
@@ -236,79 +223,14 @@ impl TryFrom<CalendarWire> for CalendarDefinition {
     }
 }
 
-/// How a rate index or a rates leg names the calendar its dates fall on.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum CalendarReference {
-    /// The calendar by id: the version in force at the cutoff is read, so a revision reaches
-    /// every record naming it from the revision's effective start.
-    InForce(ReferenceDataId),
-    /// An exact version, checked against the code it declares. Records stored before
-    /// calendars were read at the cutoff name theirs so, and keep that meaning until they
-    /// are rewritten; a new record names its calendar by id.
-    Exact {
-        /// The exact calendar version.
-        pin: ReferencePin,
-        /// The compiled calendar the record declared that version to be.
-        code: BondCalendar,
-    },
-}
-
-impl CalendarReference {
-    /// The calendar named.
-    pub fn calendar_id(&self) -> &ReferenceDataId {
-        match self {
-            Self::InForce(id) => id,
-            Self::Exact { pin, .. } => &pin.id,
-        }
-    }
-
-    /// Whether it names its calendar by id, as every new record does.
-    pub fn is_named_by_id(&self) -> bool {
-        matches!(self, Self::InForce(_))
-    }
-
-    /// Whether `version` of `calendar` is what it reads: the calendar it names, and for an
-    /// exact version, that version, the compiled calendar it declared.
-    pub fn is_read_as(&self, version: Version, calendar: &CalendarDefinition) -> bool {
-        calendar.calendar_id == *self.calendar_id()
-            && match self {
-                Self::InForce(_) => true,
-                Self::Exact { pin, code } => {
-                    version == pin.version && calendar.compiled_code() == Some(*code)
-                }
-            }
-    }
-
-    /// The reference as written: `calendar` and, for an exact version, `calendar_code`.
-    pub(crate) fn into_fields(self) -> (CalendarField, Option<BondCalendar>) {
-        match self {
-            Self::InForce(id) => (CalendarField::Id(id), None),
-            Self::Exact { pin, code } => (CalendarField::Pin(pin), Some(code)),
-        }
-    }
-
-    /// The reference `calendar` and `calendar_code` write: an id alone, or an exact version
-    /// with its code.
-    pub(crate) fn from_fields(
-        calendar: CalendarField,
-        code: Option<BondCalendar>,
-    ) -> Result<Self, &'static str> {
-        match (calendar, code) {
-            (CalendarField::Id(id), None) => Ok(Self::InForce(id)),
-            (CalendarField::Pin(pin), Some(code)) => Ok(Self::Exact { pin, code }),
-            _ => Err("a calendar is named by its id alone, or by an exact version with its calendar_code"),
-        }
-    }
-}
-
 impl MasterDefinition {
     /// The calendars it names: a rate index's, and each rates leg's.
-    pub fn calendar_references(&self) -> Vec<&CalendarReference> {
+    pub fn calendar_ids(&self) -> Vec<&ReferenceDataId> {
         match self {
-            Self::RateIndex(index) => vec![&index.calendar],
+            Self::RateIndex(index) => vec![&index.calendar_id],
             Self::Convention(convention) => match &convention.settings {
                 ConventionSettings::Rates(rates) => {
-                    rates.legs.iter().map(|leg| &leg.calendar).collect()
+                    rates.legs.iter().map(|leg| &leg.calendar_id).collect()
                 }
                 ConventionSettings::Bond(_) => Vec::new(),
             },
@@ -327,64 +249,55 @@ pub(crate) fn validate_calendar_links(
 ) -> Result<(), ReferenceError> {
     for record in &commit.master_records {
         let start = record.definition.effective().from;
-        for reference in record.definition.calendar_references() {
-            if let CalendarReference::InForce(calendar_id) = reference {
-                let key = MasterKey::Calendar(calendar_id.clone());
-                if !is_in_force(commit, &key, start, current, resource)? {
-                    return Err(ReferenceError::InvalidInput(
-                        "a calendar named by id is in force from the record's effective start",
-                    ));
-                }
+        for calendar_id in record.definition.calendar_ids() {
+            let key = MasterKey::Calendar(calendar_id.clone());
+            if calendar_in_force(commit, &key, start, current, resource)?.is_none() {
+                return Err(ReferenceError::InvalidInput(
+                    "a calendar named by id is in force from the record's effective start",
+                ));
             }
         }
     }
     Ok(())
 }
 
-/// Whether a version of calendar `key`, in `commit` or stored, is in force at `at`.
-fn is_in_force(
+/// The version of calendar `key`, in `commit` or stored, that a read at `at` and the
+/// commit's time selects: the newest whose interval holds `at`.
+pub(crate) fn calendar_in_force(
     commit: &ReferenceCommit,
     key: &MasterKey,
     at: UtcTimestamp,
     current: &mut impl FnMut(&MasterKey) -> Result<Option<MasterRecord>, ReferenceError>,
     resource: &mut impl FnMut(&MasterKey, Version) -> Result<MasterRecord, ReferenceError>,
-) -> Result<bool, ReferenceError> {
+) -> Result<Option<MasterRecord>, ReferenceError> {
     let lookup = ReferenceLookup {
         as_of: at,
         known_at: commit.recorded_at,
     };
     let in_force = |record: &MasterRecord| record.is_selectable_at(lookup);
-    if commit
+    if let Some(record) = commit
         .master_records
         .iter()
-        .any(|record| record.definition.key() == *key && in_force(record))
+        .filter(|record| record.definition.key() == *key && in_force(record))
+        .max_by_key(|record| record.version)
     {
-        return Ok(true);
+        return Ok(Some(record.clone()));
     }
     let Some(newest) = current(key)? else {
-        return Ok(false);
+        return Ok(None);
     };
     if in_force(&newest) {
-        return Ok(true);
+        return Ok(Some(newest));
     }
     // A calendar is usually in force through its newest version; an older one may start
     // earlier.
     for version in (1..newest.version.get()).rev() {
         let version =
             Version::new(version).map_err(|_| ReferenceError::InvalidInput("invalid version"))?;
-        if in_force(&resource(key, version)?) {
-            return Ok(true);
+        let record = resource(key, version)?;
+        if in_force(&record) {
+            return Ok(Some(record));
         }
     }
-    Ok(false)
-}
-
-/// A record's `calendar` field as written: an id, or an exact version.
-#[derive(Serialize, Deserialize)]
-#[serde(untagged)]
-pub(crate) enum CalendarField {
-    /// The calendar's id.
-    Id(ReferenceDataId),
-    /// An exact calendar version.
-    Pin(ReferencePin),
+    Ok(None)
 }

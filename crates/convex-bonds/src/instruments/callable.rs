@@ -120,6 +120,27 @@ impl CallableBond {
     pub fn contract_terms(
         &self,
     ) -> Result<crate::contracts::BondTerms, crate::contracts::BondContractError> {
+        let terms = self.exercise_terms()?;
+        // Validate before exporting terms; reconstruction runs these checks again.
+        terms.clone().build()?;
+        Ok(terms)
+    }
+
+    /// [`CallableBond::contract_terms`], validated on `calendars`, which the caller
+    /// resolved for the calendars the bond names: no name is looked up.
+    pub fn contract_terms_with_calendars(
+        &self,
+        calendars: &crate::contracts::BondCalendars<'_>,
+    ) -> Result<crate::contracts::BondTerms, crate::contracts::BondContractError> {
+        let terms = self.exercise_terms()?;
+        terms.clone().build_with_calendars(calendars)?;
+        Ok(terms)
+    }
+
+    /// The base bond's terms with its calls and puts, not yet validated as a contract.
+    fn exercise_terms(
+        &self,
+    ) -> Result<crate::contracts::BondTerms, crate::contracts::BondContractError> {
         let mut terms = self.base.contract_terms()?;
         if let Some(schedule) = &self.call_schedule {
             terms.exercise.extend(crate::contracts::call_terms(
@@ -139,8 +160,6 @@ impl CallableBond {
                 "optional bond needs exercise terms",
             ));
         }
-        // Validate before exporting terms; reconstruction runs these checks again.
-        terms.clone().build()?;
         Ok(terms)
     }
 

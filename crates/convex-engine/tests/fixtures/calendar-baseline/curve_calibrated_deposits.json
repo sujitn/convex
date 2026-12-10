@@ -1,0 +1,16 @@
+{
+  "USD-FIXTURE.helper.deposit.1.discount_factor": "0.980018511460965",
+  "USD-FIXTURE.helper.deposit.1.model_quote": "0.019999999999802957",
+  "USD-FIXTURE.helper.deposit.1.pillar": "2027-10-04",
+  "USD-FIXTURE.helper.deposit.2.discount_factor": "0.9425811012489387",
+  "USD-FIXTURE.helper.deposit.2.model_quote": "0.02999999999998963",
+  "USD-FIXTURE.helper.deposit.2.pillar": "2028-10-02",
+  "USD-FIXTURE.pillar.00.discount_factor": "1.0",
+  "USD-FIXTURE.pillar.00.years": "0.0",
+  "USD-FIXTURE.pillar.01.discount_factor": "0.980018511460965",
+  "USD-FIXTURE.pillar.01.years": "1.0194444444444444",
+  "USD-FIXTURE.pillar.01.zero_rate": "0.01979884079022643",
+  "USD-FIXTURE.pillar.02.discount_factor": "0.9425811012489387",
+  "USD-FIXTURE.pillar.02.years": "2.0305555555555554",
+  "USD-FIXTURE.pillar.02.zero_rate": "0.0291217416483389"
+}

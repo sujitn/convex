@@ -3,9 +3,12 @@
 //! Also the Live quote rate and snapshot assembly over 1, 16 and 256 instruments, and a
 //! 512-quote burst at 256, which Live conflation can admit in one tick.
 //!
-//! Run with: cargo bench -p convex-engine --bench runtime_benchmarks --profile ci
+//! Run with: cargo bench -p convex-engine --bench runtime_benchmarks --profile ci; with
+//! `CONVEX_BENCH_CALENDAR=table` the Live cases price on a 4,096-holiday stored table.
 //! Report medians only (`tools/REPLAY-MEASUREMENTS.md`); CI sets no timing threshold.
 
+#[path = "../tests/support/calendars.rs"]
+mod calendars;
 #[path = "../tests/support/configuration_setup.rs"]
 mod configuration;
 #[path = "../tests/support/curve_replay.rs"]
@@ -156,6 +159,7 @@ fn bench_request_time(c: &mut Criterion) {
     let rt = runtime();
     let (_setup, engine, id) = rt.block_on(request_time_engine());
     let bond = fixture::bond();
+    let calendar = calendars::fixture_sifma();
     let settlement = Date::from_ymd(2026, 10, 6).unwrap();
     let mut group = c.benchmark_group("request_time");
     group.bench_function("request_context", |b| {
@@ -174,6 +178,7 @@ fn bench_request_time(c: &mut Criterion) {
                 .unwrap();
             let input = PricingInput::with_mid_price(
                 bond.clone(),
+                calendar.clone(),
                 settlement,
                 Some(dec!(99.25)),
                 Some(curves.discount),
@@ -273,9 +278,47 @@ const SATURATING_BURST: u64 = 512;
 /// so it measures the per-tick cost that does not scale with the quotes.
 const SINGLE: u64 = 1;
 
+/// Set to `table` to hold the bonds' calendar as a stored table at the 4,096-holiday bound
+/// instead of compiled SIFMA.
+const CALENDAR_FORM: &str = "CONVEX_BENCH_CALENDAR";
+
+/// Revise the fixture bonds' calendar to a stored table of 4,096 holidays: compiled
+/// SIFMA's, and as many weekdays from 1900 on as reach the bound, none in a bond's life, so
+/// every date a bond takes is the one compiled SIFMA gives.
+async fn store_calendar_at_the_bound(s: &Setup) {
+    use convex_ports::reference_master::{CalendarRules, MAX_CALENDAR_HOLIDAYS};
+    let at = UtcTimestamp::parse("2025-01-01T00:00:00Z").unwrap();
+    calendars::revise_fixture_calendar(
+        s.storage.bonds.as_ref(),
+        "bench-calendar-table",
+        at,
+        |definition| {
+            let mut table = calendars::as_table(definition);
+            let CalendarRules::Holidays { holidays, .. } = &mut table.rules else {
+                panic!("a stored table")
+            };
+            let mut day = definition.coverage_from.date();
+            while holidays.len() < MAX_CALENDAR_HOLIDAYS {
+                let date = BusinessDate::try_from(day).unwrap();
+                if day.is_weekday() && !holidays.contains(&date) {
+                    holidays.push(date);
+                }
+                day = day.add_days(1);
+            }
+            holidays.sort();
+            table.validate().unwrap();
+            table
+        },
+    )
+    .await;
+}
+
 /// `setup()` widened to `width` bonds on one Live plan.
 async fn wide_setup(width: usize) -> (Setup, RuntimePlan) {
     let s = setup().await;
+    if std::env::var(CALENDAR_FORM).is_ok_and(|form| form == "table") {
+        store_calendar_at_the_bound(&s).await;
+    }
     let mut plan = live_plan(&s);
     widen(&s, &mut plan, width).await;
     (s, plan)

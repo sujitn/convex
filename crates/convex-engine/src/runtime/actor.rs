@@ -23,6 +23,9 @@ struct LiveState {
     request: Option<LiveRequest>,
     /// Counts the requests captured; it names the selection of the one kept.
     epoch: u64,
+    /// When the newest version of a calendar the pinned inputs read was recorded, after
+    /// they were pinned: the first tick known by then pins them again.
+    calendar_committed_at: Option<UtcTimestamp>,
 }
 /// A Live tick's request and what it was captured for. While the selection is the same, a
 /// tick changes only the request's cutoffs, generation and curve records, so it is not
@@ -79,6 +82,9 @@ pub(super) struct Actor {
     live_curves: Option<super::live_curves::LiveCurves>,
     /// What the Live curves follow; the input loop holds it.
     curve_signals: CurveSignals,
+    /// The reference commits a Live runtime follows for the calendars its bonds read; the
+    /// input loop holds it.
+    reference_commits: Option<broadcast::Receiver<crate::ReferenceCommitNotice>>,
 }
 impl Actor {
     /// The runtime clock's time.
@@ -248,10 +254,14 @@ impl Actor {
                 pinned: None,
                 request: None,
                 epoch: 0,
+                calendar_committed_at: None,
             })
         } else {
             None
         };
+        let reference_commits = live_state
+            .is_some()
+            .then(|| engine.subscribe_reference_commits());
         let stored_curves = crate::curve_resolution::reads_stored_curves(
             services.plan.mode,
             &services.plan.assembly,
@@ -342,6 +352,7 @@ impl Actor {
             overrides,
             live_curves,
             curve_signals,
+            reference_commits,
         };
         // Reopen replay from the beginning, verify its accepted prefix, and only then continue.
         if let RuntimeInput::Replay(source) = &mut actor.services.input {
@@ -497,6 +508,7 @@ impl Actor {
             pinned,
             request: Some(LiveRequest { request, .. }),
             epoch,
+            calendar_committed_at,
             ..
         }) = self.live_state.as_mut()
         else {
@@ -508,6 +520,21 @@ impl Actor {
             request,
         )
         .await?;
+        // A calendar the inputs read was committed by this tick's cutoff, or a later version
+        // of one has taken effect: they are pinned again at the tick's cutoffs, and every
+        // bond is valued again on them.
+        let is_calendar_committed = calendar_committed_at.is_some_and(|at| at <= request.known_at);
+        let is_calendar_revised = is_calendar_committed
+            || pinned
+                .as_ref()
+                .is_some_and(|inputs| inputs.is_calendar_revised_by(request.as_of));
+        if is_calendar_committed {
+            *calendar_committed_at = None;
+        }
+        if is_calendar_revised {
+            *pinned = None;
+            self.baseline = None;
+        }
         let kept = pinned
             .take()
             .and_then(|mut inputs| inputs.serves_epoch(request, *epoch).then_some(inputs));
@@ -628,7 +655,13 @@ impl Actor {
         for (_, (old, records)) in retained {
             worker::activate(&self.graph, &self.services.plan, old.clone())?;
             for good in records {
-                worker::restore_good(&self.graph, &self.services.plan, &old, &good)?;
+                worker::restore_good(
+                    &self.graph,
+                    &self.services.plan,
+                    &old,
+                    &good,
+                    self.valuator.calendars(),
+                )?;
             }
         }
         if self.checkpoint.pending {
@@ -640,6 +673,7 @@ impl Actor {
                 &self.services.plan,
                 &snapshot,
                 &self.checkpoint.results,
+                self.valuator.calendars(),
             )?;
         }
         self.set_deadline(&snapshot);
@@ -762,8 +796,13 @@ impl Actor {
         }
         let previous = self.baseline.take();
         let rebinding = previous.is_some();
-        let (selected, baseline) =
-            worker::changed(plan, &snapshot, previous, &self.checkpoint.results)?;
+        let (selected, baseline) = worker::changed(
+            plan,
+            &snapshot,
+            previous,
+            &self.checkpoint.results,
+            self.valuator.calendars(),
+        )?;
         let built = if rebinding {
             worker::rebind(&self.graph, plan, snapshot, &selected)?
         } else {
@@ -931,6 +970,86 @@ impl Actor {
             Some(revalue_at) => self.revalue(revalue_at).await,
             None => Ok(()),
         }
+    }
+    /// Take the reference commits already queued into account, so a command or quote values
+    /// on the calendars they wrote.
+    async fn catch_up_calendars(
+        &mut self,
+        commits: &mut Option<broadcast::Receiver<crate::ReferenceCommitNotice>>,
+    ) -> Result<(), RuntimeError> {
+        let Some(receiver) = commits.as_mut() else {
+            return Ok(());
+        };
+        let mut written = Vec::new();
+        loop {
+            match receiver.try_recv() {
+                Ok(keys) => written.extend(keys.iter().cloned()),
+                Err(broadcast::error::TryRecvError::Lagged(_)) => {
+                    return self.note_calendar_commits(None).await
+                }
+                Err(broadcast::error::TryRecvError::Empty) => break,
+                Err(broadcast::error::TryRecvError::Closed) => {
+                    *commits = None;
+                    break;
+                }
+            }
+        }
+        if written.is_empty() {
+            return Ok(());
+        }
+        self.note_calendar_commits(Some(&written)).await
+    }
+    /// Commits of master records `keys`, or any, when commits were missed. Where one wrote
+    /// a calendar the pinned inputs read, value again at least as late as the commit, on
+    /// inputs pinned again.
+    async fn note_calendar_commits(
+        &mut self,
+        keys: Option<&[convex_ports::reference_master::MasterKey]>,
+    ) -> Result<(), RuntimeError> {
+        use convex_ports::reference_master::MasterKey;
+        let Some(pinned) = self
+            .live_state
+            .as_ref()
+            .and_then(|live| live.pinned.as_ref())
+        else {
+            // Nothing is pinned yet: the first pin reads at its own cutoffs.
+            return Ok(());
+        };
+        let calendar_ids: Vec<ReferenceDataId> = match keys {
+            Some(keys) => keys
+                .iter()
+                .filter_map(|key| match key {
+                    MasterKey::Calendar(calendar_id) if pinned.reads_calendar(calendar_id) => {
+                        Some(calendar_id.clone())
+                    }
+                    _ => None,
+                })
+                .collect(),
+            None => pinned.calendar_ids().cloned().collect(),
+        };
+        if calendar_ids.is_empty() {
+            return Ok(());
+        }
+        let now = self.now()?;
+        let at = bounded(self.assembler.latest_calendar_commit(&calendar_ids))
+            .await?
+            .map_or(now, |recorded| recorded.max(now));
+        if let Some(live) = self.live_state.as_mut() {
+            live.calendar_committed_at = live.calendar_committed_at.max(Some(at));
+        }
+        self.revalue(at).await
+    }
+    /// A later version of a calendar the pinned inputs read takes effect `from`: value again
+    /// from then, on inputs pinned again, and on curves whose selection is read again then.
+    async fn take_calendar_revision(&mut self, from: UtcTimestamp) -> Result<(), RuntimeError> {
+        let at = from.max(self.now()?);
+        if let Some(curves) = self.live_curves.as_mut() {
+            curves.read_selection_now();
+            if let Some(revalue_at) = curves.build_due(at).await? {
+                return self.revalue(revalue_at.max(at)).await;
+            }
+        }
+        self.revalue(at).await
     }
     async fn expire_data(&mut self) -> Result<(), RuntimeError> {
         self.revalue(self.now()?).await
@@ -1157,6 +1276,7 @@ impl Actor {
         let mut source_finished = false;
         let mut overrides = self.overrides.take();
         let mut curve_signals = std::mem::take(&mut self.curve_signals);
+        let mut reference_commits = self.reference_commits.take();
         loop {
             let deadline = self
                 .data_deadline
@@ -1165,6 +1285,11 @@ impl Actor {
                 Some(curves) => Some(self.instant_at(curves.next_due(self.now()?))),
                 None => None,
             };
+            let calendar_revision = self
+                .live_state
+                .as_ref()
+                .and_then(|live| live.pinned.as_ref()?.next_calendar_revision());
+            let calendar_revision_due = calendar_revision.map(|at| self.instant_at(at));
             tokio::select! {
                 biased;
                 changed = stop.changed() => {
@@ -1177,9 +1302,13 @@ impl Actor {
                 }
                 // A due build runs before the next command or quote values on the old curves.
                 _ = or_never(curves_due.map(tokio::time::sleep_until)) => { self.build_curves().await?; }
+                _ = or_never(calendar_revision_due.map(tokio::time::sleep_until)) => {
+                    if let Some(from) = calendar_revision { self.take_calendar_revision(from).await?; }
+                }
                 command = rx.recv() => match command {
                     Some(command) => {
                         self.catch_up_curves(&mut curve_signals).await?;
+                        self.catch_up_calendars(&mut reference_commits).await?;
                         self.process_command(command).await?;
                     }
                     None => { self.flush_outbox().await?; return Ok(()); }
@@ -1192,6 +1321,7 @@ impl Actor {
                     match event {
                         Ok(event) => {
                             self.catch_up_curves(&mut curve_signals).await?;
+                            self.catch_up_calendars(&mut reference_commits).await?;
                             let (as_of, known_at) = self.cutoffs(&event)?;
                             self.accept(event, as_of, known_at).await?;
                             self.conflate().await?;
@@ -1205,6 +1335,12 @@ impl Actor {
                     }
                 }
                 signal = curve_signals.next() => { self.note_curve_signals(Some(signal), &mut curve_signals)?; }
+                commit = or_never(reference_commits.as_mut().map(broadcast::Receiver::recv)) => match commit {
+                    Ok(keys) => self.note_calendar_commits(Some(&keys)).await?,
+                    Err(broadcast::error::RecvError::Lagged(_)) => self.note_calendar_commits(None).await?,
+                    // The engine is being dropped, so nothing more will commit.
+                    Err(broadcast::error::RecvError::Closed) => reference_commits = None,
+                },
             }
         }
     }

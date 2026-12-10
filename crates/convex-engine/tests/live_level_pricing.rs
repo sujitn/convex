@@ -41,11 +41,20 @@ const TEN_YEAR: &str = "UST-10Y";
 /// The corporate's spread over the 10-year, in basis points.
 const SPREAD_BPS: Decimal = dec!(125);
 
+/// The notes' own calendar, compiled SIFMA under another id than the corporate's.
+const TREASURY_CALENDAR: &str = "treasury-calendar";
+
+/// The 2- and 10-year notes, each on [`TREASURY_CALENDAR`].
 fn notes() -> [BondReferenceData; 2] {
     [
         government_note(TWO_YEAR, "2028-01-15", "0.035", "91282CAA9"),
         government_note(TEN_YEAR, "2035-01-15", "0.04125", "91282CBB6"),
     ]
+    .map(|mut note| {
+        note.contractual_terms.as_mut().unwrap().calendar_id =
+            ReferenceDataId::new(TREASURY_CALENDAR).unwrap();
+        note
+    })
 }
 
 fn spread_over_ten_year() -> Value {
@@ -66,6 +75,18 @@ fn rule_and_set(method: Value) -> Vec<MasterChange> {
     let effective = json!({"from": "2025-01-01T00:00:00Z", "until": null});
     let provenance = json!({"source": "desk", "evidence_reference": "live-level-test"});
     vec![
+        master(
+            "calendar",
+            json!({
+                "calendar_id": TREASURY_CALENDAR,
+                "code": "sifma",
+                "rule_version": "convex-calendar-v1",
+                "coverage_from": "1900-01-01",
+                "coverage_until": "2100-12-31",
+                "effective": {"from": "2000-01-01T00:00:00Z", "until": null},
+                "provenance": provenance,
+            }),
+        ),
         master(
             "benchmark_set",
             json!({
@@ -264,10 +285,12 @@ fn assert_valued(record: &PublishedValuation) {
 /// The clean price the level stage gives the corporate at `spread_bps` over the 10-year,
 /// from the notes' prices as the request-time path reads them.
 fn staged_clean_price(plan: &RuntimePlan, two_year: Decimal, ten_year: Decimal) -> Decimal {
-    let MasterDefinition::PricingRule(rule) =
-        rule_and_set(spread_over_ten_year()).remove(1).definition
+    let MasterDefinition::PricingRule(rule) = rule_and_set(spread_over_ten_year())
+        .pop()
+        .unwrap()
+        .definition
     else {
-        unreachable!("the second change is the rule")
+        unreachable!("the last change is the rule")
     };
     let quotes = notes()
         .into_iter()
@@ -279,6 +302,10 @@ fn staged_clean_price(plan: &RuntimePlan, two_year: Decimal, ten_year: Decimal) 
                 version: fixture::version(1),
             },
             bond,
+            calendar: level_rules::calendars::compiled(
+                TREASURY_CALENDAR,
+                convex_ports::reference_master::BondCalendar::Sifma,
+            ),
             clean_price_mid,
             snapshot_id: SnapshotId::new("sha256:fixture".to_owned()).unwrap(),
         })
@@ -300,6 +327,7 @@ fn staged_clean_price(plan: &RuntimePlan, two_year: Decimal, ten_year: Decimal) 
     };
     price_under_rule(
         &fixture::bond(),
+        &level_rules::calendars::fixture_sifma(),
         Some(&in_force),
         QuotedInput::Level(SPREAD_BPS),
         plan.settlement_date.date(),
@@ -337,8 +365,15 @@ async fn a_benchmark_tick_reprices_exactly_the_bonds_quoted_to_it() {
         // The G-spread is asked only of the bond priced against a set it matures within.
         assert!(measure(corporate, "g_spread_mid").is_some());
         assert!(measure(&first[PRICED_CORPORATE], "g_spread_mid").is_none());
+        // Its lineage names the notes' calendar, on which their yields were taken, as well
+        // as its own.
         let versions = corporate.result.provenance().input_versions.clone();
-        for (kind, id) in [("pricing_rule", CORPORATE), ("benchmark_set", "UST-OTR")] {
+        for (kind, id) in [
+            ("pricing_rule", CORPORATE),
+            ("benchmark_set", "UST-OTR"),
+            ("calendar", "fixture-calendar"),
+            ("calendar", TREASURY_CALENDAR),
+        ] {
             assert!(
                 versions
                     .iter()

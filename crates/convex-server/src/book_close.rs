@@ -864,16 +864,24 @@ impl IntoResponse for NoBookPnlReason {
     }
 }
 
-/// Entitled cash per 100 face by instrument, priced version and the two settlement dates,
-/// kept between reads: a version never changes. `None` when it cannot be projected.
+/// Entitled cash per 100 face by instrument, priced version, the calendar versions its
+/// result records and the two settlement dates, kept between reads: a version never
+/// changes. `None` when it cannot be projected.
 #[derive(Default)]
 pub(crate) struct EntitledCash {
     by_instrument: HashMap<String, HashMap<CashKey, Option<Decimal>>>,
     kept: usize,
 }
 
-/// A priced version and the two settlement dates its cash is between.
-type CashKey = (Version, convex_core::Date, convex_core::Date);
+/// A priced version, the calendar versions its result records, and the two settlement
+/// dates its cash is between.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct CashKey {
+    version: Version,
+    calendars: Vec<convex::rates::ReferencePin>,
+    from: convex_core::Date,
+    to: convex_core::Date,
+}
 
 impl EntitledCash {
     /// How many are kept.
@@ -916,6 +924,7 @@ pub(crate) fn current_positions<'h>(
             quoted: read.as_ref().map(|read| QuotedBond {
                 quote: &read.quote,
                 bond: read.bond,
+                calendars: &read.calendars,
             }),
         })
         .collect()
@@ -943,20 +952,27 @@ pub(crate) async fn holdings_now<'h>(
                 Some(quoted),
             ) => Some((
                 position.instrument_id.as_str(),
-                (*instrument_version, quoted.bond),
+                (*instrument_version, quoted),
             )),
             _ => None,
         })
         .collect();
     for holding in holdings.iter_mut().filter(|h| h.needs_entitled_cash()) {
-        let Some(&(version, bond)) = by_instrument.get(holding.instrument_id) else {
+        let Some(&(version, quoted)) = by_instrument.get(holding.instrument_id) else {
             continue;
         };
-        let key = (version, from, to);
+        let key = CashKey {
+            version,
+            calendars: quoted.calendars.pins().cloned().collect(),
+            from,
+            to,
+        };
         holding.entitled_cash = match cash.kept(holding.instrument_id, &key) {
             Some(kept) => kept,
             None => {
-                let projected = engine.entitled_cash(version, bond, from, to).await?;
+                let projected = engine
+                    .entitled_cash(version, quoted.bond, quoted.calendars, from, to)
+                    .await?;
                 cash.keep(holding.instrument_id, key, projected);
                 projected
             }

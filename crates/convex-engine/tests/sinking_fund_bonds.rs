@@ -21,7 +21,10 @@ use convex_engine::ports::reference_master::ScheduledSink;
 use convex_engine::ports::reference_repository::{validate_bond_reference, ReferenceError};
 use convex_engine::ports::storage::BidAskSpreadConfig;
 use convex_engine::pricing_router::{PricingInput, PricingRouter};
-use level_rules::{corporate, curve, government_note, rule_in_force, BENCHMARK_CLEAN_PRICE};
+use level_rules::{
+    calendars::fixture_sifma, corporate, curve, government_note, rule_in_force,
+    BENCHMARK_CLEAN_PRICE,
+};
 
 fn reference() -> Value {
     serde_json::from_str(include_str!("fixtures/sinking-fund-quotes.json")).unwrap()
@@ -57,6 +60,7 @@ fn router_quote(
 ) -> convex_engine::ports::output::BondQuoteOutput {
     let input = PricingInput::with_mid_price(
         bond.clone(),
+        fixture_sifma(),
         settlement,
         Some(clean_price_mid),
         Some(curve(settlement)),
@@ -80,6 +84,7 @@ fn a_price_per_current_face_is_valued_on_the_sinking_cash() {
         let quoted = decimal(&case["clean_price_per_current_face"]);
         let pricing = price_under_rule(
             &bond,
+            &fixture_sifma(),
             None,
             QuotedInput::Price(quoted),
             settlement,
@@ -100,6 +105,7 @@ fn a_price_per_current_face_is_valued_on_the_sinking_cash() {
         // Quoted mid only: the configuration's width is not applied to it.
         let mut input = PricingInput::with_mid_price(
             bond.clone(),
+            fixture_sifma(),
             settlement,
             Some(pricing.clean_price_mid),
             None,
@@ -146,6 +152,7 @@ fn a_yield_prices_the_sinking_cash_back() {
     for case in reference()["quotes"].as_array().unwrap() {
         let pricing = price_under_rule(
             &bond,
+            &fixture_sifma(),
             Some(&in_force),
             QuotedInput::Level(decimal(&case["ytm_mid"])),
             date(&case["settlement"]),
@@ -197,6 +204,7 @@ fn the_g_spread_reads_the_set_at_the_average_life() {
         in_force.rule.tenor_basis = basis;
         let pricing = price_under_rule(
             &bond,
+            &fixture_sifma(),
             Some(&in_force),
             QuotedInput::Price(decimal(&case["clean_price_per_current_face"])),
             settlement,
@@ -211,6 +219,7 @@ fn the_g_spread_reads_the_set_at_the_average_life() {
         );
         let input = PricingInput::with_mid_price(
             bond.clone(),
+            fixture_sifma(),
             settlement,
             Some(pricing.clean_price_mid),
             Some(curve(settlement)),
@@ -260,6 +269,7 @@ fn the_g_spread_is_published_where_its_read_point_lies_within_the_set() {
         in_force.rule.tenor_basis = basis;
         price_under_rule(
             &bond,
+            &fixture_sifma(),
             Some(&in_force),
             QuotedInput::Price(decimal(&case["clean_price_per_current_face"])),
             date(&case["settlement"]),
@@ -395,7 +405,7 @@ fn a_sinkers_risk_is_per_100_original_face_as_its_price_is() {
         let ytm = quote.ytm_mid.unwrap();
         let at_yield = |ytm| {
             router
-                .dirty_price_from_yield(&bond, settlement, ytm)
+                .dirty_price_from_yield(&bond, fixture_sifma().as_ref(), settlement, ytm)
                 .unwrap()
         };
         near(at_yield(ytm), dirty, 1e-10, "its yield's price");
@@ -405,6 +415,7 @@ fn a_sinkers_risk_is_per_100_original_face_as_its_price_is() {
         let at_z_spread = |bps| {
             price_under_rule(
                 &bond,
+                &fixture_sifma(),
                 Some(&z_spread),
                 QuotedInput::Level(bps),
                 settlement,

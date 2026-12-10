@@ -308,10 +308,10 @@ fn a_proposal_ends_exactly_when_it_is_closed() {
     }))
     .unwrap();
     let mut proposed = proposal.clone();
-    *proposed.change = MasterDefinition::Calendar(Box::new(calendar.clone()));
+    *proposed.change = MasterDefinition::Calendar(std::sync::Arc::new(calendar.clone()));
     proposed.validate().unwrap();
     calendar.coverage_until = calendar.coverage_from;
-    *proposed.change = MasterDefinition::Calendar(Box::new(calendar));
+    *proposed.change = MasterDefinition::Calendar(std::sync::Arc::new(calendar));
     assert_eq!(refused(proposed.validate()), "invalid calendar coverage");
     // A proposal changes only what approval policies govern, never another proposal.
     *proposal.change = MasterDefinition::Proposal(Box::new(proposal.clone()));
