@@ -989,8 +989,9 @@ the changes that matter when you upgrade.
   `BuiltCurve::from_calibration` take the shared capture too.
 - **A snapshot may price on a capture fitted earlier on its UTC date.** A product or risk
   operation still replays one only at its own instant.
-- **Breaking:** a restart rebuilds a committed checkpoint's snapshot to its id or refuses
-  the checkpoint; `SnapshotAssembler::restore` no longer retries earlier schemas.
+- **Breaking:** a Replay or Captured restart rebuilds its committed checkpoint's snapshot to
+  its id or refuses the checkpoint; a Live restart still starts from no quotes.
+  `SnapshotAssembler::restore` no longer retries earlier schemas.
 - **`snapshot_required_curves`** adds each curve the assembly's capture pins, as it adds
   each recipe's; a snapshot still requires every curve it holds.
 - **`telemetry::LIVE_CAPTURE_AGE_SECONDS`**, `CurvePath::LiveFit` and `telemetry::record`.
