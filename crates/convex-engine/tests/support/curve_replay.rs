@@ -1,10 +1,18 @@
 #![allow(dead_code)]
 #[path = "../../../../tests/fixtures/packed.rs"]
 mod packed;
-use crate::fixture;
+use super::fixture;
 
 use convex_core::contracts::*;
 use convex_ports::snapshot::*;
+
+/// `record`'s curve starting on `start`, recorded at `recorded` and fresh for two hours.
+pub fn start_on(record: &mut SnapshotCurveRecipe, start: &str, recorded: UtcTimestamp) {
+    record.recipe["reference_date"] = start.into();
+    record.recipe["source"]["FlatForward"]["nodes"][0]["pillar"]["Date"] = start.into();
+    (record.source_time, record.recorded_at) = (recorded, recorded);
+    record.max_age_ms = 7_200_000;
+}
 
 pub fn record(recipe: serde_json::Value) -> SnapshotCurveRecipe {
     SnapshotCurveRecipe {

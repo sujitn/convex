@@ -1,6 +1,7 @@
 //! Frozen-input CPU work and checked graph commit. No repository/provider reads in workers.
 use super::{RuntimeError, RuntimePlan, NO_APPLICABLE_MEASURE};
 use crate::{
+    calendars::ResolvedCalendars,
     context::*,
     curve_replay::BuiltSnapshot,
     floating_valuation::NoteFixings,
@@ -23,11 +24,13 @@ use std::{
     sync::Arc,
 };
 
-/// The context of one of the plan's own pins; the snapshot must hold that revision.
+/// The context of one of the plan's own pins; the snapshot must hold that revision. A
+/// G-spread's read point is taken on the bond's calendar, resolved through `calendars`.
 pub(super) fn context(
     plan: &RuntimePlan,
     snapshot: &MarketSnapshot,
     pin: &InstrumentPin,
+    calendars: &ResolvedCalendars,
 ) -> Result<ValuationContext, RuntimeError> {
     let instrument = &pin.instrument_id;
     let reference = snapshot
@@ -51,6 +54,7 @@ pub(super) fn context(
                     && crate::level_pricing::is_g_spread_published(
                         snapshot,
                         reference,
+                        calendars,
                         plan.settlement_date.date(),
                     ))
         })
@@ -192,14 +196,18 @@ struct Reads {
 impl Reads {
     /// Each pin's context is built once here, so a pin that `context` refuses is refused
     /// here too.
-    fn new(plan: &RuntimePlan, snapshot: &MarketSnapshot) -> Result<Self, RuntimeError> {
+    fn new(
+        plan: &RuntimePlan,
+        snapshot: &MarketSnapshot,
+        calendars: &ResolvedCalendars,
+    ) -> Result<Self, RuntimeError> {
         let configured = &snapshot.content().configuration.analytics_curves;
         let by_pin = plan
             .assembly
             .instruments
             .iter()
             .map(|pin| {
-                let ctx = context(plan, snapshot, pin)?;
+                let ctx = context(plan, snapshot, pin, calendars)?;
                 let spec = ctx.spec();
                 let curves = crate::snapshot::read_curve_ids(
                     spec.model_id.as_str(),
@@ -211,7 +219,7 @@ impl Reads {
                 );
                 Ok(PinReads {
                     curves: curves.into_iter().map(str::to_owned).collect(),
-                    note: crate::snapshot::valued_note(snapshot, spec),
+                    note: crate::snapshot::valued_note(snapshot, spec, calendars),
                 })
             })
             .collect::<Result<_, RuntimeError>>()?;
@@ -494,11 +502,12 @@ pub(super) fn changed(
     snapshot: &Arc<MarketSnapshot>,
     baseline: Option<Baseline>,
     results: &[Arc<PublishedValuation>],
+    calendars: &ResolvedCalendars,
 ) -> Result<(Vec<usize>, Baseline), RuntimeError> {
     let pins = &plan.assembly.instruments;
     let Some(mut baseline) = baseline.filter(|baseline| snapshot.same_frame(&baseline.snapshot))
     else {
-        let baseline = Baseline::first(snapshot, pins, Reads::new(plan, snapshot)?)?;
+        let baseline = Baseline::first(snapshot, pins, Reads::new(plan, snapshot, calendars)?)?;
         return Ok(((0..pins.len()).collect(), baseline));
     };
     if results.len() != pins.len() {
@@ -506,7 +515,7 @@ pub(super) fn changed(
     }
     let references = &baseline.snapshot.content().references;
     if !references.ptr_eq(&snapshot.content().references) {
-        baseline.reads = Reads::new(plan, snapshot)?;
+        baseline.reads = Reads::new(plan, snapshot, calendars)?;
     }
     let listed = snapshot.changed_quotes(&baseline.snapshot);
     let selected = baseline.advance(snapshot, pins, listed, |index| {
@@ -729,7 +738,7 @@ pub(super) async fn calculate(
             let index = tickets.len();
             let preparation = (|| {
                 let pin = pins.get(selected[index]).ok_or(RuntimeError::Worker)?;
-                let ctx = context(plan, snapshot, pin)?;
+                let ctx = context(plan, snapshot, pin, valuator.calendars())?;
                 let request = RequestId::new(format!(
                     "valuation-{}-{}",
                     ctx.cache_key(),
@@ -761,7 +770,7 @@ pub(super) async fn calculate(
             jobs.spawn_blocking(move || {
                 let started = std::time::Instant::now();
                 let snapshot = built.snapshot();
-                let note = crate::snapshot::valued_note(snapshot, ctx.spec());
+                let note = crate::snapshot::valued_note(snapshot, ctx.spec(), valuator.calendars());
                 let result = value(
                     &valuator,
                     Input::Built(&built),
@@ -889,6 +898,7 @@ pub(super) fn restore_results(
     plan: &RuntimePlan,
     snapshot: &MarketSnapshot,
     records: &[Arc<PublishedValuation>],
+    calendars: &ResolvedCalendars,
 ) -> Result<(), RuntimeError> {
     // Indexed once, so a restart is linear in the pins. Each pin owns exactly one
     // record: one record per subject, and as many records as pins.
@@ -897,7 +907,7 @@ pub(super) fn restore_results(
         return Err(RuntimeError::RecoveryConflict);
     }
     for pin in &plan.assembly.instruments {
-        let ctx = context(plan, snapshot, pin)?;
+        let ctx = context(plan, snapshot, pin, calendars)?;
         let record = index
             .get(&(pin.instrument_id.as_str(), pin.version.get()))
             .ok_or(RuntimeError::RecoveryConflict)?;
@@ -1008,12 +1018,13 @@ pub(super) fn restore_good(
     plan: &RuntimePlan,
     snapshot: &MarketSnapshot,
     envelope: &ResultEnvelope,
+    calendars: &ResolvedCalendars,
 ) -> Result<(), RuntimeError> {
     let ValuationSubject::InstrumentVersion { instrument_id, .. } = &envelope.provenance().subject
     else {
         return Err(RuntimeError::RecoveryConflict);
     };
-    let ctx = context(plan, snapshot, plan_pin(plan, instrument_id)?)?;
+    let ctx = context(plan, snapshot, plan_pin(plan, instrument_id)?, calendars)?;
     let node = NodeId::BondPrice {
         instrument_id: instrument_id.clone().into(),
     };
@@ -1437,10 +1448,10 @@ mod tests {
                 bump_bps: FiniteF64::new(10.0).unwrap(),
             },
         };
-        let reads = Reads::new(&plan, &first).unwrap();
+        let reads = Reads::new(&plan, &first, &Default::default()).unwrap();
         // The carry ends when Thursday's falls due: the result expires then.
         let thursday_due = time("2026-10-02T16:00:00Z");
-        let valued = context(&plan, &first, &pins[0]).unwrap();
+        let valued = context(&plan, &first, &pins[0], &Default::default()).unwrap();
         let note = reads.by_pin[0].note.as_ref();
         assert_eq!(
             live_expiry(&first, &valued, note).unwrap(),

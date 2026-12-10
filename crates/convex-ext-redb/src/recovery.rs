@@ -103,6 +103,11 @@ fn check_schema(version: u64) -> Result<(), TraitError> {
     if version > APPLICATION_SCHEMA_VERSION {
         return Err(TraitError::Unsupported("newer backup application schema"));
     }
+    if version < APPLICATION_SCHEMA_VERSION {
+        return Err(TraitError::Unsupported(
+            "earlier backup application schema: seed the store again",
+        ));
+    }
     Ok(())
 }
 

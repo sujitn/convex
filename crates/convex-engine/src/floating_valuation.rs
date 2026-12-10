@@ -6,19 +6,20 @@
 #![forbid(unsafe_code)]
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+use crate::calendars::{ResolvedCalendar, ResolvedCalendars};
 use crate::level_pricing::{check_level, LevelError};
-use crate::optional_valuation::{failure, holiday_table, library_failure, to_f64, Failure};
+use crate::optional_valuation::{failure, library_failure, to_f64, Failure};
 use crate::ports::{
     fixing::FixingKey,
     level_pricing::PricingMethod,
     reference_data::{BondReferenceData, BondType},
     reference_master::{
-        BondContractTerms, CalendarDefinition, MasterDefinition, RateIndexKind,
-        ResolvedBondReference,
+        BondContractTerms, MasterDefinition, MasterRecord, RateIndexKind, ResolvedBondReference,
     },
+    reference_repository::ReferenceRecord,
     snapshot::SnapshotFixing,
 };
-use crate::pricing_router::{calendar_id, PricingRouter};
+use crate::pricing_router::PricingRouter;
 use convex::library::{
     execute, BondCalendarPins, BondInput, BondMethod, BondOperation, BondReferenceRole,
     CalendarInput, LibraryInputs, LibraryOperation, LibraryRequest, LIBRARY_SCHEMA_VERSION,
@@ -32,6 +33,7 @@ use convex_bonds::contracts::{
     BondCalendars, BondContract, BondContractError, BondCoupon, BondProfiles,
     BondProjectionContext, BondTerms, OvernightRateTerms, TermRateTerms,
 };
+use convex_bonds::types::CalendarId;
 use convex_core::{
     calendars::checked::add_business_days,
     cashflows::{CashflowError, DateOffset, OvernightConvention, PaymentDateEntitlement},
@@ -48,6 +50,7 @@ use convex_core::{
 use convex_curves::contracts::{CurveKey, CurveRecipe, QuoteUnit};
 use rust_decimal::Decimal;
 use serde_json::Value;
+use std::sync::Arc;
 
 /// Quantitative model for floating rate notes: the library's frozen-projection DM inverse.
 pub const FLOATING_SNAPSHOT_MODEL: &str = "convex-floating-dm-v1";
@@ -308,12 +311,39 @@ impl NoteFixings {
 
 impl FloatingNote {
     /// Build the note from its pinned reference: the bullet schedule with an overnight or
-    /// term coupon, the bond calendar for payments and the index calendar for fixings.
-    pub(crate) fn new(reference: &ResolvedBondReference) -> Result<Self, Failure> {
+    /// term coupon, the bond calendar for payments and the index calendar for fixings, each
+    /// resolved through `calendars`.
+    pub(crate) fn new(
+        reference: &ResolvedBondReference,
+        calendars: &ResolvedCalendars,
+    ) -> Result<Self, Failure> {
+        let invalid = |reason: &str| failure(ErrorCode::InvalidInput, reason);
+        let resolved = reference
+            .floating
+            .as_ref()
+            .ok_or_else(|| invalid("missing pinned rate index"))?;
+        let read = reference
+            .calendar_records()
+            .map(|record| calendars.of(record).map_err(invalid))
+            .collect::<Result<Vec<_>, _>>()?;
+        Self::on_calendars(&reference.record, &resolved.index, |calendar_id| {
+            read.iter()
+                .find(|calendar| &calendar.pin().id == calendar_id)
+                .map(Arc::as_ref)
+        })
+    }
+
+    /// Build the note from one instrument version and its pinned rate `index`, on the
+    /// calendars `calendar` gives by id: the bond's for payments and the index's for
+    /// fixings.
+    pub(crate) fn on_calendars<'c>(
+        record: &ReferenceRecord,
+        index: &MasterRecord,
+        calendar: impl Fn(&ReferenceDataId) -> Option<&'c ResolvedCalendar>,
+    ) -> Result<Self, Failure> {
         let unsupported = |reason: String| failure(ErrorCode::UnsupportedConvention, reason);
         let invalid = |reason: String| failure(ErrorCode::InvalidInput, reason);
-        let bond = reference
-            .record
+        let bond = record
             .bond
             .as_ref()
             .ok_or_else(|| invalid("tombstone reference".into()))?;
@@ -333,27 +363,18 @@ impl FloatingNote {
                 "floating caps and floors need an option model".into(),
             ));
         }
-        let resolved = reference
-            .floating
-            .as_ref()
-            .ok_or_else(|| invalid("missing pinned rate index".into()))?;
-        let (MasterDefinition::RateIndex(index), MasterDefinition::Calendar(index_calendar)) =
-            (&resolved.index.definition, &resolved.calendar.definition)
-        else {
+        let MasterDefinition::RateIndex(index) = &index.definition else {
             return Err(invalid("wrong rate index resources".into()));
         };
-        let bond_calendar = reference
-            .calendar_definition()
-            .ok_or_else(|| invalid("wrong calendar resource".into()))?;
+        let read = |calendar_id| {
+            calendar(calendar_id)
+                .ok_or_else(|| invalid(format!("no version of calendar {calendar_id} is read")))
+        };
+        let bond_calendar = read(&terms.calendar_id)?;
+        let index_calendar = read(&index.calendar_id)?;
         let own = &mechanics.overrides;
         let declared = &index.conventions;
-        let index_code = index_calendar.compiled_code().ok_or_else(|| {
-            unsupported(format!(
-                "index calendar {} is a stored holiday table; a bond reads compiled calendars only",
-                index_calendar.calendar_id
-            ))
-        })?;
-        let mut native = native_terms(bond, terms, floating.spread, index_code)?;
+        let mut native = native_terms(bond, terms, floating.spread, bond_calendar, index_calendar)?;
         native.coupon = match index.kind {
             RateIndexKind::Overnight => {
                 let convention = OvernightConvention {
@@ -408,15 +429,14 @@ impl FloatingNote {
                 })
             }
         };
-        let (payment, index_table) = calendars(
+        let (payment, index_table) = holiday_tables(
             terms,
             native.schedule.end_date,
-            (bond_calendar, reference.calendar.version),
-            (index_calendar, resolved.calendar.version),
-            &native,
+            bond_calendar,
+            index_calendar,
         )?;
         Ok(Self {
-            instrument_id: InstrumentId::new(reference.record.instrument_id.as_str())
+            instrument_id: InstrumentId::new(record.instrument_id.as_str())
                 .map_err(|error| invalid(error.to_string()))?,
             pins: BondCalendarPins {
                 payment: payment.pin.clone(),
@@ -631,19 +651,21 @@ fn required<T>(value: Option<T>, field: &str) -> Result<T, Failure> {
     })
 }
 
-/// The bullet's own schedule and dates, with a constant spread over gearing 1 on the face
-/// notional, the contractual payment lag and the index calendar. The caller sets the coupon.
+/// The bullet's own schedule and dates on `bond_calendar`, with a constant spread over
+/// gearing 1 on the face notional, the contractual payment lag and the index calendar. The
+/// caller sets the coupon.
 fn native_terms(
     bond: &BondReferenceData,
     terms: &BondContractTerms,
     spread_bps: Decimal,
-    index_calendar: crate::ports::reference_master::BondCalendar,
+    bond_calendar: &ResolvedCalendar,
+    index_calendar: &ResolvedCalendar,
 ) -> Result<BondTerms, Failure> {
     let invalid = |reason: String| failure(ErrorCode::InvalidInput, reason);
     let mut fixed = bond.clone();
     fixed.coupon_rate = Some(Decimal::ZERO);
     let mut native = PricingRouter { bump_bps: 1.0 }
-        .to_fixed_rate_bond(&fixed)
+        .to_fixed_rate_bond(&fixed, bond_calendar)
         .map_err(|e| invalid(e.to_string()))?
         .contract_terms()
         .map_err(|e| invalid(e.to_string()))?;
@@ -665,45 +687,34 @@ fn native_terms(
         bond.face_value,
     );
     native.dates.payment_delay = DateOffset::BusinessDays(terms.payment_lag as i32);
-    let index = calendar_id(index_calendar);
+    let index = CalendarId::new(index_calendar.pin().id.as_str());
     native.calendars.reset = index.clone();
     native.calendars.observation = index;
     Ok(native)
 }
 
-/// Holiday tables for the bond's and the index's pinned calendars over the bond's life.
-fn calendars(
+/// Holiday tables for the bond's and the index's calendars over the bond's life.
+fn holiday_tables(
     terms: &BondContractTerms,
     maturity: Date,
-    bond: (&CalendarDefinition, convex_core::contracts::Version),
-    index: (&CalendarDefinition, convex_core::contracts::Version),
-    native: &BondTerms,
+    bond: &ResolvedCalendar,
+    index: &ResolvedCalendar,
 ) -> Result<(CalendarInput, CalendarInput), Failure> {
     let start = terms.dated_date.date().add_days(-CALENDAR_MARGIN_DAYS);
     let end = maturity.add_days(CALENDAR_MARGIN_DAYS);
-    let table = |(definition, version): (&CalendarDefinition, convex_core::contracts::Version),
-                 id: &convex_bonds::types::CalendarId| {
-        if start < definition.coverage_from.date() || end > definition.coverage_until.date() {
-            return Err(failure(
-                ErrorCode::UnsupportedConvention,
-                "a pinned calendar's coverage does not span the bond's life",
-            ));
-        }
-        let native = id
-            .try_to_calendar()
-            .map_err(|e| failure(ErrorCode::InvalidInput, e.to_string()))?;
-        let pin = convex::rates::ReferencePin {
-            id: ReferenceDataId::new(id.as_str()).map_err(|_| {
-                failure(ErrorCode::InvalidInput, "invalid native calendar identity")
-            })?,
-            version,
-        };
-        holiday_table(native.as_ref(), pin, start, end)
+    let table = |calendar: &ResolvedCalendar| {
+        calendar
+            .holiday_table(start, end)
+            .map_err(|reason| failure(ErrorCode::UnsupportedConvention, reason))
     };
-    Ok((
-        table(bond, &native.calendars.payment)?,
-        table(index, &native.calendars.observation)?,
-    ))
+    let payment = table(bond)?;
+    // A note whose index reads its own calendar takes the one table for both.
+    let index = if index.pin() == bond.pin() {
+        payment.clone()
+    } else {
+        table(index)?
+    };
+    Ok((payment, index))
 }
 
 /// Value one floating rate note at `quote`: from a clean price, the discount margin over
@@ -1152,9 +1163,7 @@ pub(crate) mod tests {
             currency: convex_core::Currency::USD,
             kind: RateIndexKind::Overnight,
             fixing_source: SourceId::new("fixture-administrator").unwrap(),
-            calendar: crate::ports::reference_master::CalendarReference::InForce(
-                terms.calendar.id.clone(),
-            ),
+            calendar_id: terms.calendar_id.clone(),
             publication_lag_business_days: 1,
             publication_utc_seconds: 13 * 3600,
             conventions,
@@ -1380,11 +1389,33 @@ pub(crate) mod tests {
         value(note, fixings, FloatingQuote::DiscountMarginBps(bps)).unwrap()
     }
 
+    /// A floating rate note takes its payment dates from the calendar it is given, not from
+    /// the name it and its index hold.
+    #[test]
+    fn a_note_pays_on_the_calendar_it_is_given() {
+        use crate::calendars::{assert_payment_dates_follow_named_sifma, naming_sifma};
+        let bond = naming_sifma(frn());
+        let mut definition = index(sofr());
+        definition.calendar_id = bond.contractual_terms.as_ref().unwrap().calendar_id.clone();
+        assert_payment_dates_follow_named_sifma(date(SETTLEMENT), |record| {
+            let mut reference = reference(bond.clone(), definition.clone());
+            reference.calendar = record.clone();
+            reference.floating.as_mut().unwrap().calendar = record;
+            let note = FloatingNote::new(&reference, &Default::default()).unwrap();
+            let contract = note.contract().unwrap();
+            contract
+                .periods()
+                .map(|period| period.payment_date())
+                .collect()
+        });
+    }
+
     /// A coupon is owed until its delayed payment date, so the cash between two
     /// settlements needs a fixing only when that date falls between them.
     #[test]
     fn a_notes_cash_needs_a_fixing_only_when_a_payment_falls_between() {
-        let note = FloatingNote::new(&reference(frn(), index(sofr()))).unwrap();
+        let note =
+            FloatingNote::new(&reference(frn(), index(sofr())), &Default::default()).unwrap();
         let date = |text: &str| Date::parse(text).unwrap();
         let cash = |from: &str, to: &str| note.entitled_cash(date(from), date(to));
         assert_eq!(cash("2026-10-01", "2026-10-14").unwrap(), Decimal::ZERO);
@@ -1405,7 +1436,8 @@ pub(crate) mod tests {
     /// accrued and dirty price, and the margin is published as quoted.
     #[test]
     fn a_note_priced_at_its_discount_margin_returns_the_price_it_was_solved_from() {
-        let note = FloatingNote::new(&reference(frn(), index(sofr()))).unwrap();
+        let note =
+            FloatingNote::new(&reference(frn(), index(sofr())), &Default::default()).unwrap();
         let fixings = fixings(&note);
         for clean in ["98.00", "100.10", "101.50"] {
             let solved = quote(&note, &fixings, clean).unwrap();
@@ -1430,7 +1462,8 @@ pub(crate) mod tests {
     /// The margin's CS01 is the price's change a basis point either side of the margin.
     #[test]
     fn a_notes_margin_cs01_is_its_price_a_basis_point_either_side() {
-        let note = FloatingNote::new(&reference(frn(), index(sofr()))).unwrap();
+        let note =
+            FloatingNote::new(&reference(frn(), index(sofr())), &Default::default()).unwrap();
         let fixings = fixings(&note);
         let solved = quote(&note, &fixings, "99.40").unwrap();
         let cs01 = solved.margin_cs01.unwrap();
@@ -1448,7 +1481,8 @@ pub(crate) mod tests {
     /// small fraction of the margin's CS01, of either sign.
     #[test]
     fn a_notes_rate_dv01_is_its_price_a_basis_point_either_side_of_both_curves() {
-        let note = FloatingNote::new(&reference(frn(), index(sofr()))).unwrap();
+        let note =
+            FloatingNote::new(&reference(frn(), index(sofr())), &Default::default()).unwrap();
         let fixings = fixings(&note);
         let solved = quote(&note, &fixings, "99.40").unwrap();
         let margin = Decimal::from_f64_retain(solved.discount_margin_bps).unwrap();
@@ -1482,7 +1516,8 @@ pub(crate) mod tests {
     /// shift.
     #[test]
     fn a_refused_rate_risk_leaves_the_price_and_the_margins_risk() {
-        let note = FloatingNote::new(&reference(frn(), index(sofr()))).unwrap();
+        let note =
+            FloatingNote::new(&reference(frn(), index(sofr())), &Default::default()).unwrap();
         let fixings = fixings(&note);
         let mut recipes = curves();
         recipes[1] = zero_curve(
@@ -1562,7 +1597,8 @@ pub(crate) mod tests {
             assert!(matches!(refused, LevelError::Refused(_)), "{refused}");
         }
         // At either end of the range, the price at the margin solves back to it.
-        let note = FloatingNote::new(&reference(frn(), index(sofr()))).unwrap();
+        let note =
+            FloatingNote::new(&reference(frn(), index(sofr())), &Default::default()).unwrap();
         let fixings = fixings(&note);
         for level in [*RANGE.start(), *RANGE.end()] {
             let priced = at_margin(&note, &fixings, level);
@@ -1577,7 +1613,8 @@ pub(crate) mod tests {
 
     #[test]
     fn the_library_request_matches_the_native_workflow_on_named_calendars() {
-        let note = FloatingNote::new(&reference(frn(), index(sofr()))).unwrap();
+        let note =
+            FloatingNote::new(&reference(frn(), index(sofr())), &Default::default()).unwrap();
         let fixings = fixings(&note);
         let ours = quote(&note, &fixings, "100.10").unwrap();
         // The same terms on the named SIFMA calendar, rule and curves, without the library.
@@ -1667,7 +1704,7 @@ pub(crate) mod tests {
             .unwrap()
             .overrides
             .lookback_business_days = Some(5);
-        let note = FloatingNote::new(&reference(bond, index(sofr()))).unwrap();
+        let note = FloatingNote::new(&reference(bond, index(sofr())), &Default::default()).unwrap();
         let BondCoupon::Overnight(coupon) = &note.terms.coupon else {
             panic!("overnight coupon")
         };
@@ -1678,7 +1715,7 @@ pub(crate) mod tests {
             lockout_business_days: None,
             ..sofr()
         };
-        let error = FloatingNote::new(&reference(frn(), index(declared)))
+        let error = FloatingNote::new(&reference(frn(), index(declared)), &Default::default())
             .err()
             .unwrap();
         assert_eq!(error.code, ErrorCode::UnsupportedConvention);
@@ -1692,7 +1729,7 @@ pub(crate) mod tests {
             observation_shift: Some(true),
             ..sofr()
         };
-        let error = FloatingNote::new(&reference(frn(), index(shifted)))
+        let error = FloatingNote::new(&reference(frn(), index(shifted)), &Default::default())
             .err()
             .unwrap();
         assert!(
@@ -1702,7 +1739,7 @@ pub(crate) mod tests {
         );
         let mut capped = frn();
         capped.floating_terms.as_mut().unwrap().cap = Some(Decimal::from_str("0.08").unwrap());
-        let error = FloatingNote::new(&reference(capped, index(sofr())))
+        let error = FloatingNote::new(&reference(capped, index(sofr())), &Default::default())
             .err()
             .unwrap();
         assert!(
@@ -1714,7 +1751,8 @@ pub(crate) mod tests {
 
     #[test]
     fn due_fixings_follow_the_publication_rule_and_missing_ones_fail_the_note() {
-        let note = FloatingNote::new(&reference(frn(), index(sofr()))).unwrap();
+        let note =
+            FloatingNote::new(&reference(frn(), index(sofr())), &Default::default()).unwrap();
         let known_at = UtcTimestamp::parse(KNOWN_AT).unwrap();
         let due = NoteFixings::new(note.clone(), date(AS_OF), date(AS_OF))
             .unwrap()
@@ -1753,7 +1791,12 @@ pub(crate) mod tests {
         settlement: Date,
     ) -> (usize, usize) {
         use convex_ports::snapshot::SnapshotIssueKind;
-        let note = crate::snapshot::note_fixings(snapshot, id, settlement);
+        let note = crate::snapshot::note_fixings(
+            snapshot,
+            id,
+            settlement,
+            &crate::calendars::ResolvedCalendars::default(),
+        );
         let keys = crate::snapshot::fixing_reads(snapshot, note.as_ref()).keys;
         let quality = snapshot.quality_of(&snapshot.inputs(id, &[], &keys));
         let count = |kind| quality.issues.iter().filter(|i| i.reason == kind).count();
@@ -1780,13 +1823,14 @@ pub(crate) mod tests {
             ..sofr()
         };
         let second = reference(bond, index(sofr()));
-        let note = FloatingNote::new(&first).unwrap();
+        let note = FloatingNote::new(&first, &Default::default()).unwrap();
         let held = fixings(&note);
-        let second_only: Vec<FixingKey> = fixings(&FloatingNote::new(&second).unwrap())
-            .into_iter()
-            .map(|f| f.key)
-            .filter(|key| !held.iter().any(|f| &f.key == key))
-            .collect();
+        let second_only: Vec<FixingKey> =
+            fixings(&FloatingNote::new(&second, &Default::default()).unwrap())
+                .into_iter()
+                .map(|f| f.key)
+                .filter(|key| !held.iter().any(|f| &f.key == key))
+                .collect();
         assert!(!second_only.is_empty());
         let mut other_index = held[0].key.clone();
         other_index.index_id = IndexId::new("EUR-ESTR").unwrap();
@@ -1829,7 +1873,8 @@ pub(crate) mod tests {
     /// then reads that coupon's fixings even on a later date; one settling after does not.
     #[test]
     fn a_note_settling_before_a_payment_reads_that_coupons_fixings() {
-        let note = FloatingNote::new(&reference(frn(), index(sofr()))).unwrap();
+        let note =
+            FloatingNote::new(&reference(frn(), index(sofr())), &Default::default()).unwrap();
         // The coupon from 15 July is paid on Monday 19 October.
         let as_of = date("2026-10-20");
         let known_at = UtcTimestamp::parse("2026-10-20T15:00:00Z").unwrap();
@@ -1851,7 +1896,8 @@ pub(crate) mod tests {
     #[test]
     fn a_snapshot_assembled_for_another_settlement_misses_the_fixings_it_does_not_hold() {
         use convex_ports::snapshot::{MarketSnapshot, SnapshotReferences};
-        let note = FloatingNote::new(&reference(frn(), index(sofr()))).unwrap();
+        let note =
+            FloatingNote::new(&reference(frn(), index(sofr())), &Default::default()).unwrap();
         // The coupon from 15 July is paid on Monday 19 October.
         let (as_of, before) = (date("2026-10-20"), date("2026-10-16"));
         let known_at = UtcTimestamp::parse("2026-10-20T15:00:00Z").unwrap();
@@ -1912,7 +1958,8 @@ pub(crate) mod tests {
     /// when the awaited Tuesday's falls due a day later.
     #[test]
     fn a_carry_ends_when_the_index_observation_after_the_carried_one_falls_due() {
-        let note = FloatingNote::new(&reference(frn(), index(sofr()))).unwrap();
+        let note =
+            FloatingNote::new(&reference(frn(), index(sofr())), &Default::default()).unwrap();
         let observations = NoteFixings::new(note, date("2026-10-13"), date("2026-10-20")).unwrap();
         let time = |text: &str| UtcTimestamp::parse(text).unwrap();
         let carry_at = |known_at| {
@@ -2003,7 +2050,8 @@ pub(crate) mod tests {
     #[test]
     fn an_observation_awaiting_publication_before_the_projection_starts_carries_the_latest_due_fixing(
     ) {
-        let note = FloatingNote::new(&reference(frn(), index(sofr()))).unwrap();
+        let note =
+            FloatingNote::new(&reference(frn(), index(sofr())), &Default::default()).unwrap();
         let (thursday, friday, saturday) =
             (date("2026-10-01"), date("2026-10-02"), date("2026-10-03"));
         let known_at = UtcTimestamp::parse("2026-10-03T10:00:00Z").unwrap();
@@ -2079,7 +2127,7 @@ pub(crate) mod tests {
             });
             index.kind = RateIndexKind::Term;
             index.publication_lag_business_days = lag;
-            let note = FloatingNote::new(&reference(frn(), index)).unwrap();
+            let note = FloatingNote::new(&reference(frn(), index), &Default::default()).unwrap();
             let unpinned = due_at(&note, friday, known_at, None);
             assert_eq!(due_at(&note, friday, known_at, Some(reset)), unpinned);
             let pinned = due_at(&note, friday, known_at, Some(friday));

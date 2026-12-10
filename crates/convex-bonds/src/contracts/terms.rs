@@ -179,6 +179,19 @@ pub struct BondCalendars<'a> {
     pub exercise: &'a dyn Calendar,
 }
 
+impl<'a> BondCalendars<'a> {
+    /// One calendar in every role.
+    #[must_use]
+    pub fn single(calendar: &'a dyn Calendar) -> Self {
+        Self {
+            payment: calendar,
+            reset: calendar,
+            observation: calendar,
+            exercise: calendar,
+        }
+    }
+}
+
 /// Non-par price for one internal principal reduction. Unlisted reductions
 /// pay at par. Effective notional and payment dates remain separate.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

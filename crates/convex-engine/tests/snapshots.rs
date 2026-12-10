@@ -1,3 +1,5 @@
+#[path = "support/calendars.rs"]
+mod calendars;
 #[path = "../../convex-ports/tests/support/snapshot_fixtures.rs"]
 mod fixture;
 
@@ -820,6 +822,7 @@ fn risk_measures_publish_the_router_quote_in_explicit_units() {
         .price_at(
             &PricingInput {
                 bond: content.references[0].record.bond.clone().unwrap(),
+                calendar: calendars::fixture_sifma(),
                 settlement_date: ctx.spec().settlement_date.date(),
                 market_price_bid: None,
                 market_price_mid: Some(ExactDecimal::parse("99.25").unwrap().decimal()),

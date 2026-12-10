@@ -1,9 +1,13 @@
 //! A curve built from its definition and a set of supplied values is the stored recipe it
 //! replaces: the same canonical recipe, and the same curve under every query.
+#[path = "support/calendars.rs"]
+mod calendar_support;
 #[path = "support/calibration_replay.rs"]
 mod calibration_support;
 #[path = "../../convex-ports/tests/support/snapshot_fixtures.rs"]
 mod fixture;
+#[path = "support/rates_fixtures.rs"]
+mod rates;
 #[path = "support/curve_replay.rs"]
 mod support;
 
@@ -19,18 +23,8 @@ use convex_ports::market_data_set::{OverrideVersion, ResolvedObservation};
 use convex_ports::market_override::{MarketOverride, OverrideReason, OverrideTarget};
 use convex_ports::quote_event::{QuoteUnit as PortsUnit, QuoteValue};
 use convex_ports::reference_master::*;
+use rates::*;
 use serde_json::{json, Value};
-
-fn time(value: &str) -> UtcTimestamp {
-    UtcTimestamp::parse(value).unwrap()
-}
-
-fn provenance() -> ReferenceProvenance {
-    ReferenceProvenance {
-        source: SourceId::new("fixture").unwrap(),
-        evidence_reference: "golden".into(),
-    }
-}
 
 fn ports_unit(unit: QuoteUnit) -> PortsUnit {
     match unit {
@@ -222,17 +216,6 @@ fn take(recipe: &Value) -> Taken {
         definition,
         observables,
         values,
-    }
-}
-
-fn stamp(label: &str) -> InstanceStamp {
-    InstanceStamp {
-        label: label.into(),
-        version: Version::new(7).unwrap(),
-        recorded_at: time("2026-10-02T15:00:00Z"),
-        source: SourceId::new("convex-curve-instances").unwrap(),
-        model_id: ModelId::new("curve-definitions-v1").unwrap(),
-        max_age_ms: 86_400_000,
     }
 }
 
@@ -455,107 +438,6 @@ fn every_expressible_curve_pack_case_builds_from_its_definitions() {
     );
 }
 
-/// A deposit observable on a fictional index, for a spot tenor in years.
-fn deposit(years: u32) -> ObservableDefinition {
-    ObservableDefinition {
-        market_data_key: MarketDataKey::new(format!("deposit:USD.FIXTURE:{years}Y")).unwrap(),
-        kind: ObservableKind::Deposit {
-            rate_index_id: ReferenceDataId::new("USD.FIXTURE").unwrap(),
-        },
-        schedule: Some(ObservableSchedule::Spot {
-            tenor: convex_core::ids::Tenor::Years(years),
-        }),
-        convention: Some(ReferencePin {
-            id: ReferenceDataId::new("USD-DEPOSIT").unwrap(),
-            version: Version::new(1).unwrap(),
-        }),
-        qualifier: None,
-        unit: PortsUnit::DecimalRate,
-        sides: SuppliedSides::Mid,
-        effective: effective(),
-        provenance: provenance(),
-    }
-}
-
-/// The deposit's one-leg convention: no spot lag, ACT/360, following on a weekends-only
-/// calendar.
-fn deposit_convention() -> MasterDefinition {
-    MasterDefinition::Convention(Box::new(ConventionDefinition {
-        convention_id: ReferenceDataId::new("USD-DEPOSIT").unwrap(),
-        settings: ConventionSettings::Rates(RatesConvention {
-            spot_lag_business_days: 0,
-            legs: vec![LegConvention {
-                rate: LegRate::Fixed,
-                frequency: convex_core::types::Frequency::Zero,
-                day_count: convex_core::daycounts::DayCountConvention::Act360,
-                business_day_convention: convex_core::calendars::BusinessDayConvention::Following,
-                calendar: CalendarReference::InForce(
-                    ReferenceDataId::new("actual-calendar").unwrap(),
-                ),
-                payment_lag_business_days: 0,
-                end_of_month: false,
-                stub: BondStub::None,
-            }],
-        }),
-        effective: effective(),
-        provenance: provenance(),
-    }))
-}
-
-/// The calibrated two-deposit discount curve the calibration replay fixture captures.
-fn deposit_curve() -> CurveDefinition {
-    let node = |label: &str, years: u32| NodeDefinition {
-        label: ReferenceDataId::new(label).unwrap(),
-        market_data_key: deposit(years).market_data_key,
-        side: ObservationSide::Mid,
-        date_rule: NodeDateRule::EndDate,
-        clash: None,
-        declared_spread: None,
-        tolerance: Some(ExactDecimal::parse("0.000000000001").unwrap()),
-        required: true,
-    };
-    CurveDefinition {
-        curve_id: CurveId::new("USD-FIXTURE").unwrap(),
-        currency: convex_core::Currency::USD,
-        construction: json!({
-            "role": {"kind": "Discount", "collateral_currency": "USD"},
-            "time_basis": "Act360", "representation": {"ZeroRates": {"compounding": "Continuous"}},
-            "interpolation": "Linear", "extrapolation": "Flat", "calibration": "Piecewise",
-            "fit": {"family": "rates",
-                "bootstrap": {"lower_zero": -0.08, "upper_zero": 0.15, "max_iterations": 100},
-                "overlap_policy": "Reject",
-                "history": {"unpublished": "Forecast", "final_only": true, "on_payment": "Include"},
-                "controls": controls()}}),
-        form: CurveForm::Calibrated,
-        origin: None,
-        nodes: vec![node("deposit.1", 1), node("deposit.2", 2)],
-        depends_on: vec![],
-        effective: effective(),
-        provenance: provenance(),
-    }
-}
-
-fn deposit_values() -> BTreeMap<MarketDataKey, ResolvedObservation> {
-    [(1, "0.02", 21), (2, "0.03", 22)]
-        .into_iter()
-        .map(|(years, value, revision)| {
-            (
-                deposit(years).market_data_key,
-                ResolvedObservation {
-                    source: SourceId::new("rates-feed").unwrap(),
-                    unit: PortsUnit::DecimalRate,
-                    bid: None,
-                    ask: None,
-                    mid: Some(ExactDecimal::parse(value).unwrap()),
-                    quality: DataQuality::Valid,
-                    source_time: time("2026-10-02T15:00:00Z"),
-                    revision: Version::new(revision).unwrap(),
-                },
-            )
-        })
-        .collect()
-}
-
 #[test]
 fn a_calibrated_curve_builds_the_inputs_its_capture_replays() {
     let definition = deposit_curve();
@@ -636,462 +518,6 @@ fn a_calibrated_curve_builds_the_inputs_its_capture_replays() {
         })
         .unwrap();
     assert!(matches!(curve.recipe().source, CurveSource::Helpers(_)));
-}
-
-/// Reference resources for a USD multi-curve group on a SIFMA calendar.
-struct Rates {
-    references: BTreeMap<(MasterKey, Version), MasterDefinition>,
-    observables: BTreeMap<MarketDataKey, ObservableDefinition>,
-    values: BTreeMap<MarketDataKey, ResolvedObservation>,
-}
-
-/// The fits' shared numerical controls.
-fn controls() -> Value {
-    json!({"jacobian_step": 1e-6, "minimum_singular_ratio": 1e-10, "svd_iterations": 1000})
-}
-
-fn pin(id: &str) -> ReferencePin {
-    ReferencePin {
-        id: ReferenceDataId::new(id).unwrap(),
-        version: Version::new(1).unwrap(),
-    }
-}
-
-fn effective() -> EffectiveInterval {
-    EffectiveInterval {
-        from: time("2000-01-01T00:00:00Z"),
-        until: None,
-    }
-}
-
-fn calendar(id: &str, code: BondCalendar) -> MasterDefinition {
-    MasterDefinition::Calendar(Box::new(CalendarDefinition {
-        calendar_id: ReferenceDataId::new(id).unwrap(),
-        rules: CalendarRules::Compiled {
-            code,
-            rule_version: ModelId::new(SUPPORTED_BOND_CALENDAR_RULES).unwrap(),
-        },
-        coverage_from: BusinessDate::parse("1900-01-01").unwrap(),
-        coverage_until: BusinessDate::parse("2100-12-31").unwrap(),
-        effective: effective(),
-        provenance: provenance(),
-    }))
-}
-
-fn leg(
-    rate: LegRate,
-    frequency: convex_core::types::Frequency,
-    day_count: convex_core::daycounts::DayCountConvention,
-) -> LegConvention {
-    LegConvention {
-        rate,
-        frequency,
-        day_count,
-        business_day_convention: convex_core::calendars::BusinessDayConvention::ModifiedFollowing,
-        calendar: CalendarReference::InForce(ReferenceDataId::new("USNY").unwrap()),
-        payment_lag_business_days: 0,
-        end_of_month: false,
-        stub: BondStub::ShortFirst,
-    }
-}
-
-fn floating(index: &str) -> LegRate {
-    LegRate::Floating {
-        rate_index: pin(index),
-    }
-}
-
-impl Rates {
-    fn new() -> Self {
-        use convex_core::daycounts::DayCountConvention::*;
-        use convex_core::types::Frequency::*;
-        let mut references = BTreeMap::new();
-        let mut put = |key: MasterKey, definition: MasterDefinition| {
-            references.insert((key, Version::new(1).unwrap()), definition);
-        };
-        put(
-            MasterKey::Calendar(ReferenceDataId::new("USNY").unwrap()),
-            calendar("USNY", BondCalendar::Sifma),
-        );
-        for (id, kind, conventions) in [
-            (
-                "USD.SOFR",
-                RateIndexKind::Overnight,
-                FloatingConventions::default(),
-            ),
-            (
-                "USD.TERM3M",
-                RateIndexKind::Term,
-                FloatingConventions {
-                    fixing_offset_business_days: Some(-2),
-                    projection_day_count: Some(Act360),
-                    ..FloatingConventions::default()
-                },
-            ),
-            (
-                "USD.TERM6M",
-                RateIndexKind::Term,
-                FloatingConventions {
-                    fixing_offset_business_days: Some(-2),
-                    projection_day_count: Some(Act360),
-                    ..FloatingConventions::default()
-                },
-            ),
-        ] {
-            put(
-                MasterKey::RateIndex(ReferenceDataId::new(id).unwrap()),
-                MasterDefinition::RateIndex(Box::new(RateIndexDefinition {
-                    rate_index_id: ReferenceDataId::new(id).unwrap(),
-                    index_id: IndexId::new(id).unwrap(),
-                    currency: convex_core::Currency::USD,
-                    kind,
-                    fixing_source: SourceId::new("official-fixings").unwrap(),
-                    calendar: CalendarReference::InForce(ReferenceDataId::new("USNY").unwrap()),
-                    publication_lag_business_days: 1,
-                    publication_utc_seconds: 0,
-                    conventions,
-                    effective: effective(),
-                    provenance: provenance(),
-                })),
-            );
-        }
-        for (id, legs) in [
-            (
-                "USD-SOFR-OIS",
-                vec![
-                    leg(LegRate::Fixed, Annual, Act360),
-                    leg(floating("USD.SOFR"), Annual, Act360),
-                ],
-            ),
-            ("USD-3M-DEPOSIT", vec![leg(LegRate::Fixed, Zero, Act360)]),
-            ("USD-6M-DEPOSIT", vec![leg(LegRate::Fixed, Zero, Act360)]),
-            (
-                "USD-3M-FRA",
-                vec![leg(floating("USD.TERM3M"), Zero, Act360)],
-            ),
-            (
-                "USD-3M-IRS",
-                vec![
-                    leg(LegRate::Fixed, SemiAnnual, Thirty360US),
-                    leg(floating("USD.TERM3M"), Quarterly, Act360),
-                ],
-            ),
-            (
-                "USD-3M6M-BASIS",
-                vec![
-                    leg(floating("USD.TERM3M"), Quarterly, Act360),
-                    leg(floating("USD.TERM6M"), SemiAnnual, Act360),
-                ],
-            ),
-        ] {
-            put(
-                MasterKey::Convention(ReferenceDataId::new(id).unwrap()),
-                MasterDefinition::Convention(Box::new(ConventionDefinition {
-                    convention_id: ReferenceDataId::new(id).unwrap(),
-                    settings: ConventionSettings::Rates(RatesConvention {
-                        spot_lag_business_days: 2,
-                        legs,
-                    }),
-                    effective: effective(),
-                    provenance: provenance(),
-                })),
-            );
-        }
-        let mut rates = Self {
-            references,
-            observables: BTreeMap::new(),
-            values: BTreeMap::new(),
-        };
-        use convex_core::ids::Tenor::*;
-        let sofr = || ReferenceDataId::new("USD.SOFR").unwrap();
-        let term3m = || ReferenceDataId::new("USD.TERM3M").unwrap();
-        let term6m = || ReferenceDataId::new("USD.TERM6M").unwrap();
-        let spot = |tenor| Some(ObservableSchedule::Spot { tenor });
-        for (kind, schedule, convention, unit, value) in [
-            (
-                ObservableKind::Ois {
-                    rate_index_id: sofr(),
-                },
-                spot(Years(1)),
-                "USD-SOFR-OIS",
-                PortsUnit::DecimalRate,
-                "0.034",
-            ),
-            (
-                ObservableKind::Ois {
-                    rate_index_id: sofr(),
-                },
-                spot(Years(2)),
-                "USD-SOFR-OIS",
-                PortsUnit::DecimalRate,
-                "0.0345",
-            ),
-            (
-                ObservableKind::Ois {
-                    rate_index_id: sofr(),
-                },
-                spot(Years(5)),
-                "USD-SOFR-OIS",
-                PortsUnit::DecimalRate,
-                "0.0355",
-            ),
-            (
-                ObservableKind::Deposit {
-                    rate_index_id: term3m(),
-                },
-                spot(Months(3)),
-                "USD-3M-DEPOSIT",
-                PortsUnit::PercentRate,
-                "3.6",
-            ),
-            (
-                ObservableKind::Fra {
-                    rate_index_id: term3m(),
-                },
-                Some(ObservableSchedule::ForwardStart {
-                    start: Months(3),
-                    tenor: Months(3),
-                }),
-                "USD-3M-FRA",
-                PortsUnit::DecimalRate,
-                "0.0365",
-            ),
-            (
-                ObservableKind::Swap {
-                    rate_index_id: term3m(),
-                },
-                spot(Years(2)),
-                "USD-3M-IRS",
-                PortsUnit::DecimalRate,
-                "0.037",
-            ),
-            (
-                ObservableKind::Swap {
-                    rate_index_id: term3m(),
-                },
-                spot(Years(5)),
-                "USD-3M-IRS",
-                PortsUnit::DecimalRate,
-                "0.038",
-            ),
-            (
-                ObservableKind::Deposit {
-                    rate_index_id: term6m(),
-                },
-                spot(Months(6)),
-                "USD-6M-DEPOSIT",
-                PortsUnit::DecimalRate,
-                "0.0375",
-            ),
-            (
-                ObservableKind::TenorBasis {
-                    rate_index_id: term3m(),
-                    basis_rate_index_id: term6m(),
-                },
-                spot(Years(2)),
-                "USD-3M6M-BASIS",
-                PortsUnit::SpreadBasisPoints,
-                "10",
-            ),
-            (
-                ObservableKind::TenorBasis {
-                    rate_index_id: term3m(),
-                    basis_rate_index_id: term6m(),
-                },
-                spot(Years(5)),
-                "USD-3M6M-BASIS",
-                PortsUnit::SpreadBasisPoints,
-                "12",
-            ),
-        ] {
-            rates.quote(kind, schedule, Some(convention), unit, value);
-        }
-        rates
-    }
-
-    /// Define an observable and its day's mid, and return its key.
-    fn quote(
-        &mut self,
-        kind: ObservableKind,
-        schedule: Option<ObservableSchedule>,
-        convention: Option<&str>,
-        unit: PortsUnit,
-        value: &str,
-    ) -> MarketDataKey {
-        let mut observable = ObservableDefinition {
-            market_data_key: MarketDataKey::new("pending").unwrap(),
-            kind,
-            schedule,
-            convention: convention.map(pin),
-            qualifier: None,
-            unit,
-            sides: SuppliedSides::Mid,
-            effective: effective(),
-            provenance: provenance(),
-        };
-        let key = MarketDataKey::new(observable.canonical_key().unwrap()).unwrap();
-        observable.market_data_key = key.clone();
-        observable.validate().unwrap();
-        self.values.insert(
-            key.clone(),
-            ResolvedObservation {
-                source: SourceId::new("rates-feed").unwrap(),
-                unit,
-                bid: None,
-                ask: None,
-                mid: Some(ExactDecimal::parse(value).unwrap()),
-                quality: DataQuality::Valid,
-                source_time: time("2026-10-07T12:00:00Z"),
-                revision: Version::new(1).unwrap(),
-            },
-        );
-        self.observables.insert(key.clone(), observable);
-        key
-    }
-
-    /// Change one stored rates convention.
-    fn change(&mut self, id: &str, change: impl FnOnce(&mut RatesConvention)) {
-        let key = MasterKey::Convention(ReferenceDataId::new(id).unwrap());
-        let first = Version::new(1).unwrap();
-        let Some(MasterDefinition::Convention(convention)) = self.references.get_mut(&(key, first))
-        else {
-            panic!("no convention {id}");
-        };
-        let ConventionSettings::Rates(settings) = &mut convention.settings else {
-            panic!("{id} is a bond convention");
-        };
-        change(settings);
-    }
-
-    /// Calendar `id`, version 1, to change.
-    fn calendar_mut(&mut self, id: &str) -> &mut CalendarDefinition {
-        let key = MasterKey::Calendar(ReferenceDataId::new(id).unwrap());
-        let Some(MasterDefinition::Calendar(calendar)) =
-            self.references.get_mut(&(key, Version::FIRST))
-        else {
-            panic!("no calendar {id}");
-        };
-        calendar
-    }
-}
-
-fn calibrated_node(key: &str, label: &str) -> NodeDefinition {
-    NodeDefinition {
-        label: ReferenceDataId::new(label).unwrap(),
-        market_data_key: MarketDataKey::new(key).unwrap(),
-        side: ObservationSide::Mid,
-        date_rule: NodeDateRule::EndDate,
-        clash: None,
-        declared_spread: None,
-        tolerance: Some(ExactDecimal::parse("0.0000001").unwrap()),
-        required: true,
-    }
-}
-
-fn rate_fit() -> Value {
-    let resets: Vec<Value> = [("USD.TERM3M", 3), ("USD.TERM6M", 6)]
-        .into_iter()
-        .map(|(index, months)| {
-            json!({"rate_index_id": index, "tenor_months": months,
-                "rate_period": "ResetInterval", "reset_adjustment": "ModifiedFollowing",
-                "fixing_adjustment": "Unadjusted", "index_end_of_month": false,
-                "index_end_adjustment": "Unadjusted"})
-        })
-        .collect();
-    json!({"family": "rates",
-        "bootstrap": {"lower_zero": -0.08, "upper_zero": 0.15, "max_iterations": 100},
-        "overlap_policy": "Reject",
-        "swaps": {"notional": "1000000", "side": "PayFixed", "rounding": "Unrounded",
-            "negative_coupons": "Allow",
-            "fixing_policy": {"unpublished": "Forecast", "final_only": true},
-            "collateral_agreement": {"id": "CSA-USD", "version": 1},
-            "term_resets": resets},
-        "history": {"unpublished": "Forecast", "final_only": true, "on_payment": "Include"},
-        "controls": controls()})
-}
-
-fn rate_curve(
-    id: &str,
-    role: Value,
-    form: CurveForm,
-    fit: Option<Value>,
-    nodes: Vec<NodeDefinition>,
-    depends_on: &[&str],
-) -> CurveDefinition {
-    let mut construction = json!({"role": role, "time_basis": "Act365Fixed",
-        "representation": {"ZeroRates": {"compounding": "Continuous"}},
-        "interpolation": "Linear", "extrapolation": "Flat",
-        "calibration": if fit.is_some() { "Piecewise" } else { "Direct" }});
-    if let Some(fit) = fit {
-        construction["fit"] = fit;
-        construction["fra_settlement"] = json!("AtStart");
-    }
-    CurveDefinition {
-        curve_id: CurveId::new(id).unwrap(),
-        currency: convex_core::Currency::USD,
-        construction,
-        form,
-        origin: None,
-        nodes,
-        depends_on: depends_on
-            .iter()
-            .map(|id| CurveId::new(*id).unwrap())
-            .collect(),
-        effective: effective(),
-        provenance: provenance(),
-    }
-}
-
-fn usd_group() -> Vec<CurveDefinition> {
-    vec![
-        rate_curve(
-            "D.OIS",
-            json!({"kind": "Discount", "collateral_currency": "USD"}),
-            CurveForm::Calibrated,
-            Some(rate_fit()),
-            vec![
-                calibrated_node("ois:USD.SOFR:1Y", "1Y"),
-                calibrated_node("ois:USD.SOFR:2Y", "2Y"),
-                calibrated_node("ois:USD.SOFR:5Y", "5Y"),
-            ],
-            &[],
-        ),
-        rate_curve(
-            "P.SOFR",
-            json!({"kind": "Projection", "index_id": "USD.SOFR"}),
-            CurveForm::OvernightProjection {
-                discount: CurveId::new("D.OIS").unwrap(),
-            },
-            None,
-            vec![],
-            &["D.OIS"],
-        ),
-        rate_curve(
-            "P.3M",
-            json!({"kind": "Projection", "index_id": "USD.TERM3M"}),
-            CurveForm::Calibrated,
-            Some(rate_fit()),
-            vec![
-                calibrated_node("deposit:USD.TERM3M:3M", "3M"),
-                calibrated_node("fra:USD.TERM3M:3M3M", "3Mx6M"),
-                calibrated_node("swap:USD.TERM3M:2Y", "2Y"),
-                calibrated_node("swap:USD.TERM3M:5Y", "5Y"),
-            ],
-            &["D.OIS"],
-        ),
-        rate_curve(
-            "P.6M",
-            json!({"kind": "Projection", "index_id": "USD.TERM6M"}),
-            CurveForm::Calibrated,
-            Some(rate_fit()),
-            vec![
-                calibrated_node("deposit:USD.TERM6M:6M", "6M"),
-                calibrated_node("tenor_basis:USD.TERM3M/USD.TERM6M:2Y", "2Y"),
-                calibrated_node("tenor_basis:USD.TERM3M/USD.TERM6M:5Y", "5Y"),
-            ],
-            &["D.OIS", "P.3M"],
-        ),
-    ]
 }
 
 #[test]
@@ -1177,48 +603,6 @@ fn a_multi_curve_rates_group_calibrates_from_its_definitions() {
         .sum();
     assert_eq!(helpers, 10);
     assert!(replay.replay().curves().len() >= 4);
-}
-
-/// A one-group request over the multi-curve resources.
-fn build_group(
-    rates: &Rates,
-    definitions: Vec<CurveDefinition>,
-) -> Result<CurveInstances, CurveInstanceError> {
-    let definitions: Vec<DefinitionVersion> = definitions
-        .into_iter()
-        .map(|definition| DefinitionVersion {
-            version: Version::new(1).unwrap(),
-            definition,
-        })
-        .collect();
-    let observations = ResolvedObservations {
-        origin: ObservationOrigin::Supplied,
-        values: rates.values.clone(),
-    };
-    let stamp = InstanceStamp {
-        recorded_at: time("2026-10-07T12:00:00Z"),
-        ..stamp("1")
-    };
-    let built = build_curve_instances(InstanceRequest {
-        group: None,
-        definitions: &definitions,
-        observables: &rates.observables,
-        observations: &observations,
-        overrides: &BTreeMap::new(),
-        references: &rates.references,
-        reference_date: Date::parse("2026-10-07").unwrap(),
-        as_of: stamp.recorded_at,
-        stamp: &stamp,
-    })?;
-    // Whatever builds, a snapshot rebuilds.
-    convex_engine::calibration_replay::rebuild_captured_curves(
-        &built.recipes,
-        built.calibration.as_ref(),
-        stamp.recorded_at,
-        stamp.recorded_at,
-    )
-    .unwrap_or_else(|error| panic!("a build replays: {error:?}"));
-    Ok(built)
 }
 
 #[test]
@@ -1939,19 +1323,6 @@ fn one_index_publishes_by_one_rule_in_a_capture() {
     );
 }
 
-/// The 3M projection as a native curve of its deposit and its FRA.
-fn money_market_curve() -> CurveDefinition {
-    let mut curve = usd_group().remove(2);
-    curve.form = CurveForm::MoneyMarket;
-    curve.depends_on.clear();
-    curve.nodes.truncate(2);
-    curve.construction.as_object_mut().unwrap().remove("fit");
-    curve.construction["representation"] = "DiscountFactors".into();
-    curve.construction["interpolation"] = "LogLinear".into();
-    curve.construction["extrapolation"] = "None".into();
-    curve
-}
-
 /// A deposit and an FRA from its end build a stored money market curve that reprices both.
 #[test]
 fn a_money_market_curve_builds_from_a_deposit_and_an_fra() {
@@ -2109,7 +1480,7 @@ fn a_build_refuses_dates_its_pinned_calendar_does_not_cover() {
     let Some(MasterDefinition::RateIndex(index)) = index else {
         panic!("no rate index");
     };
-    index.calendar = CalendarReference::InForce(ReferenceDataId::new("FIXING").unwrap());
+    index.calendar_id = ReferenceDataId::new("FIXING").unwrap();
     cover(&mut rates, "FIXING", "2027-06-30", "2100-12-31");
     assert_eq!(
         invalid(build_group(&rates, vec![money_market_curve()])),
@@ -2422,30 +1793,11 @@ fn a_curve_reads_as_many_overrides_as_its_record_names() {
     );
 }
 
-/// Replace USNY with a stored table listing compiled SIFMA's closures on working days from
-/// 2000 to 2100, the dates it covers.
+/// Replace USNY with a stored table listing compiled SIFMA's closures on working days over
+/// the dates it covers.
 fn store_sifma_as_a_table(rates: &mut Rates) {
     let held = rates.calendar_mut("USNY");
-    let sifma = convex_bonds::types::CalendarId::sifma()
-        .try_to_calendar()
-        .unwrap();
-    let (from, until) = (
-        Date::parse("2000-01-01").unwrap(),
-        Date::parse("2100-12-31").unwrap(),
-    );
-    let mut holidays = Vec::new();
-    let mut day = from;
-    while day <= until {
-        if day.is_weekday() && !sifma.is_business_day(day) {
-            holidays.push(BusinessDate::try_from(day).unwrap());
-        }
-        day = day.add_days(1);
-    }
-    held.rules = CalendarRules::Holidays {
-        weekend_days: vec![Weekday::Saturday, Weekday::Sunday],
-        holidays,
-    };
-    held.validate().unwrap();
+    *held = calendar_support::as_table(held);
 }
 
 /// A stored table of compiled SIFMA's holidays builds what compiled SIFMA builds: the same
@@ -2491,50 +1843,18 @@ fn a_stored_sifma_table_builds_what_compiled_sifma_builds() {
     }
 }
 
-/// Every calendar of the USD group, the legs' and the indices', named by an exact pin to
-/// USNY version 1 with `code`, as a record stored before calendars were named by id.
-fn pin_usny_exactly(rates: &mut Rates, code: BondCalendar) {
-    let exact = CalendarReference::Exact {
-        pin: pin("USNY"),
-        code,
-    };
-    for definition in rates.references.values_mut() {
-        match definition {
-            MasterDefinition::Convention(convention) => {
-                if let ConventionSettings::Rates(settings) = &mut convention.settings {
-                    for leg in &mut settings.legs {
-                        leg.calendar = exact.clone();
-                    }
-                }
-            }
-            MasterDefinition::RateIndex(index) => index.calendar = exact.clone(),
-            _ => {}
-        }
-    }
-}
-
-/// A calendar named by id is refused when its revision is compiled to rules this build does
-/// not implement, so no build takes a revision's dates on another rule set. A record
-/// stored as an exact pin to that version builds as it did, on its declared calendar.
+/// A calendar is refused when its revision is compiled to rules this build does not
+/// implement, so no build takes a revision's dates on another rule set.
 #[test]
-fn a_calendar_named_by_id_is_compiled_to_the_rules_this_build_implements() {
-    let other_rules = || {
-        let mut rates = Rates::new();
-        rates.calendar_mut("USNY").rules = CalendarRules::Compiled {
-            code: BondCalendar::Sifma,
-            rule_version: ModelId::new("convex-calendar-v2").unwrap(),
-        };
-        rates
+fn a_calendar_is_compiled_to_the_rules_this_build_implements() {
+    let mut rates = Rates::new();
+    rates.calendar_mut("USNY").rules = CalendarRules::Compiled {
+        code: BondCalendar::Sifma,
+        rule_version: ModelId::new("convex-calendar-v2").unwrap(),
     };
     assert_eq!(
-        unsupported(build_group(&other_rules(), usd_group())),
+        unsupported(build_group(&rates, usd_group())),
         "calendar rule version"
-    );
-    let mut pinned = other_rules();
-    pin_usny_exactly(&mut pinned, BondCalendar::Sifma);
-    assert_eq!(
-        build_group(&pinned, usd_group()).unwrap(),
-        build_group(&Rates::new(), usd_group()).unwrap()
     );
 }
 
@@ -2545,7 +1865,7 @@ fn an_optional_node_without_a_value_reads_no_calendar() {
     let mut rates = Rates::new();
     rates.change("USD-3M-FRA", |convention| {
         for leg in &mut convention.legs {
-            leg.calendar = CalendarReference::InForce(ReferenceDataId::new("UNHELD").unwrap());
+            leg.calendar_id = ReferenceDataId::new("UNHELD").unwrap();
         }
     });
     let mut group = usd_group();
@@ -2571,8 +1891,7 @@ fn an_optional_node_without_a_value_reads_no_calendar() {
     assert_eq!(calendars, ["USNY"]);
 }
 
-/// A build reads one revision of each calendar, and a calendar a record stored as an exact
-/// pin is that version, the compiled calendar it declared.
+/// A build reads one revision of each calendar.
 #[test]
 fn a_build_reads_one_revision_of_each_calendar() {
     let mut two = Rates::new();
@@ -2586,19 +1905,6 @@ fn a_build_reads_one_revision_of_each_calendar() {
     assert_eq!(
         invalid(build_group(&two, usd_group())),
         "a build reads one revision of each calendar"
-    );
-    let pinned = |code| {
-        let mut rates = Rates::new();
-        pin_usny_exactly(&mut rates, code);
-        rates
-    };
-    assert_eq!(
-        build_group(&pinned(BondCalendar::Sifma), usd_group()).unwrap(),
-        build_group(&Rates::new(), usd_group()).unwrap()
-    );
-    assert_eq!(
-        invalid(build_group(&pinned(BondCalendar::Target2), usd_group())),
-        "a pinned calendar carries its declared code"
     );
 }
 

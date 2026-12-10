@@ -73,9 +73,19 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     }
     // A perpetual is admitted before anything is written; a curve definition is admitted
     // as its command commits, since it reads the observables earlier commands store.
+    // Every calendar a perpetual names is written by the import itself: the store is new.
+    let written = |calendar_id: &_, at| {
+        input
+            .references
+            .iter()
+            .find_map(|r| {
+                convex_engine::perpetual_valuation::written_calendar(&r.command, calendar_id, at)
+            })
+            .transpose()
+    };
     for r in &input.references {
         r.command.validate()?;
-        convex_engine::perpetual_valuation::admit_perpetuals(&r.command)?;
+        convex_engine::perpetual_valuation::admit_perpetuals(&r.command, written)?;
     }
     for c in &input.curves {
         c.validate()?;

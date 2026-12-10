@@ -332,8 +332,7 @@ fn a_bond_convention_is_written_bare_and_a_rates_convention_under_rates() {
             "frequency": "Annual",
             "day_count": "Act360",
             "business_day_convention": "ModifiedFollowing",
-            "calendar": {"id": "USNY", "version": 1},
-            "calendar_code": "sifma",
+            "calendar": "USNY",
             "payment_lag_business_days": 2,
             "end_of_month": false,
             "stub": "short_first"

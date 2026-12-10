@@ -5,39 +5,38 @@
 #![forbid(unsafe_code)]
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+use crate::calendars::ResolvedCalendar;
 use crate::level_pricing::{check_level, LevelError};
 use crate::perpetual_valuation::{PERPETUAL_MEASURES, PERPETUAL_SNAPSHOT_MODEL};
 use crate::ports::{
     level_pricing::PricingMethod,
     reference_data::{BondReferenceData, BondType},
-    reference_master::{
-        is_mandatory_sinker, BondContractTerms, CalendarDefinition, CallStyle, CallTerms,
-    },
+    reference_master::{is_mandatory_sinker, BondContractTerms, CallStyle, CallTerms},
     storage::BondPricingConfig,
 };
 use crate::pricing_router::PricingRouter;
 use crate::workout_valuation::{WORKOUT_MEASURES, WORKOUT_SNAPSHOT_MODEL};
 use convex::library::{
-    execute, BondCalendarPins, BondInput, CalendarInput, LibraryError, LibraryErrorCode,
-    LibraryInputs, LibraryOperation, LibraryRequest, OptionalInput, OptionalModelInput,
-    OptionalOperation, LIBRARY_SCHEMA_VERSION,
+    execute, BondCalendarPins, BondInput, LibraryError, LibraryErrorCode, LibraryInputs,
+    LibraryOperation, LibraryRequest, OptionalInput, OptionalModelInput, OptionalOperation,
+    LIBRARY_SCHEMA_VERSION,
 };
 use convex_analytics::optional_bond as o;
 use convex_bonds::{
+    contracts::BondCalendars,
     instruments::CallableBond,
     types::{CallEntry, CallSchedule, CallType},
 };
 use convex_core::{
     calendars::Calendar,
     cashflows::PaymentDateEntitlement,
-    contracts::{ErrorCode, ReferenceDataId, UtcTimestamp, Version},
+    contracts::{ErrorCode, UtcTimestamp},
     fixings::{FixingContext, UnpublishedFixingPolicy},
     Date,
 };
 use convex_curves::contracts::{CurveKey, CurveRecipe};
 use rust_decimal::{prelude::ToPrimitive, Decimal};
 use serde_json::Value;
-use std::collections::BTreeSet;
 
 /// Quantitative model for callables: HW1F trees under the configuration's explicit assumption.
 pub const OPTIONAL_SNAPSHOT_MODEL: &str = "convex-optional-hw1f-v1";
@@ -284,8 +283,7 @@ pub(crate) struct CallableValuation {
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn value_callable(
     bond: &BondReferenceData,
-    calendar: &CalendarDefinition,
-    calendar_version: Version,
+    calendar: &ResolvedCalendar,
     recipes: &[CurveRecipe],
     discount: &CurveKey,
     configuration: &BondPricingConfig,
@@ -312,7 +310,7 @@ pub(crate) fn value_callable(
     let invalid = |reason: String| failure(ErrorCode::InvalidInput, reason);
     let router = PricingRouter { bump_bps: 1.0 };
     let base = router
-        .to_fixed_rate_bond(bond)
+        .to_fixed_rate_bond(bond, calendar)
         .map_err(|e| invalid(e.to_string()))?;
     // Accrued from the same schedule the bullet path uses; the model's must agree.
     let accrued = to_f64(
@@ -320,35 +318,19 @@ pub(crate) fn value_callable(
             .map_err(|e| invalid(e.to_string()))?,
         "accrued",
     )?;
-    let contract = callable_terms(base, bond, call)?;
-    let pin = |id: &convex_bonds::types::CalendarId| {
-        Ok(convex::rates::ReferencePin {
-            id: ReferenceDataId::new(id.as_str())
-                .map_err(|_| invalid("invalid native calendar identity".into()))?,
-            version: calendar_version,
-        })
-    };
-    let ids = &contract.calendars;
+    let contract = callable_terms(base, bond, call, calendar)?;
+    // The router builds a stored bond on its one calendar in every role.
+    let pin = calendar.pin();
     let pins = BondCalendarPins {
-        payment: pin(&ids.payment)?,
-        reset: pin(&ids.reset)?,
-        observation: pin(&ids.observation)?,
-        exercise: pin(&ids.exercise)?,
+        payment: pin.clone(),
+        reset: pin.clone(),
+        observation: pin.clone(),
+        exercise: pin.clone(),
     };
     let (start, end) = calendar_window(bond, terms, calendar)?;
-    let mut calendars = Vec::new();
-    let mut seen = BTreeSet::new();
-    for (id, pin) in [
-        (&ids.payment, &pins.payment),
-        (&ids.reset, &pins.reset),
-        (&ids.observation, &pins.observation),
-        (&ids.exercise, &pins.exercise),
-    ] {
-        if seen.insert(id.as_str()) {
-            let native = id.try_to_calendar().map_err(|e| invalid(e.to_string()))?;
-            calendars.push(holiday_table(native.as_ref(), pin.clone(), start, end)?);
-        }
-    }
+    let calendars = vec![calendar
+        .holiday_table(start, end)
+        .map_err(|reason| failure(ErrorCode::UnsupportedConvention, reason))?];
     let input = OptionalInput {
         bond: BondInput {
             terms: contract,
@@ -527,6 +509,7 @@ pub(crate) fn callable_terms(
     base: convex_bonds::prelude::FixedRateBond,
     bond: &BondReferenceData,
     call: &CallTerms,
+    calendar: &dyn Calendar,
 ) -> Result<convex_bonds::contracts::BondTerms, Failure> {
     let invalid = |reason: String| failure(ErrorCode::InvalidInput, reason);
     let schedule = CallSchedule {
@@ -554,15 +537,15 @@ pub(crate) fn callable_terms(
         make_whole_spread: None,
     };
     CallableBond::new(base, schedule)
-        .contract_terms()
+        .contract_terms_with_calendars(&BondCalendars::single(calendar))
         .map_err(|e| invalid(e.to_string()))
 }
 
-/// The bond's life plus a margin each side, which the pinned calendar must cover.
+/// The bond's life plus a margin each side, which its calendar must cover.
 pub(crate) fn calendar_window(
     bond: &BondReferenceData,
     terms: &BondContractTerms,
-    calendar: &CalendarDefinition,
+    calendar: &ResolvedCalendar,
 ) -> Result<(Date, Date), Failure> {
     let maturity = bond.maturity_date.ok_or_else(|| {
         failure(
@@ -572,50 +555,21 @@ pub(crate) fn calendar_window(
     })?;
     let start = terms.dated_date.date().add_days(-CALENDAR_MARGIN_DAYS);
     let end = maturity.add_days(CALENDAR_MARGIN_DAYS);
-    if start < calendar.coverage_from.date() || end > calendar.coverage_until.date() {
+    if !calendar.covers(start, end) {
         return Err(failure(
             ErrorCode::UnsupportedConvention,
-            "the pinned calendar's coverage does not span the bond's life",
+            "a calendar's coverage does not span the bond's life",
         ));
     }
     Ok((start, end))
-}
-
-/// The library takes explicit holiday tables, never a calendar code: list the pinned
-/// calendar's non-weekend closures over the window. Its weekends must be Saturday and Sunday.
-pub(crate) fn holiday_table(
-    calendar: &dyn Calendar,
-    pin: convex::rates::ReferencePin,
-    start: Date,
-    end: Date,
-) -> Result<CalendarInput, Failure> {
-    let mut holidays = Vec::new();
-    let mut date = start;
-    while date <= end {
-        let weekend = date.weekday().num_days_from_monday() >= 5;
-        if weekend && calendar.is_business_day(date) {
-            return Err(failure(
-                ErrorCode::UnsupportedConvention,
-                "calendar weekends are not Saturday and Sunday",
-            ));
-        }
-        if !weekend && !calendar.is_business_day(date) {
-            holidays.push(date);
-        }
-        date = date.add_days(1);
-    }
-    Ok(CalendarInput {
-        pin,
-        holidays,
-        weekend_days: vec![5, 6],
-    })
 }
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use super::*;
-    use crate::ports::{reference_master::MasterDefinition, storage::OptionModelAssumption};
+    use crate::calendars::fixture_sifma;
+    use crate::ports::storage::OptionModelAssumption;
     use convex_curves::contracts::{build_curve_set, CurveSet};
     use std::str::FromStr;
 
@@ -664,15 +618,17 @@ mod tests {
         )
     }
     fn value(bond: &BondReferenceData, quote: CallableQuote) -> Result<CallableValuation, Failure> {
-        let resources = crate::reference_terms::resources(bond);
-        let MasterDefinition::Calendar(calendar) = &resources[1].definition else {
-            panic!("fixture calendar resource")
-        };
+        value_on(bond, &fixture_sifma(), quote)
+    }
+    fn value_on(
+        bond: &BondReferenceData,
+        calendar: &ResolvedCalendar,
+        quote: CallableQuote,
+    ) -> Result<CallableValuation, Failure> {
         let recipe = recipe();
         value_callable(
             bond,
             calendar,
-            Version::new(1).unwrap(),
             std::slice::from_ref(&recipe),
             &recipe.key,
             &config(),
@@ -680,6 +636,29 @@ mod tests {
             UtcTimestamp::parse("2026-10-02T15:00:00Z").unwrap(),
             quote,
         )
+    }
+
+    /// A callable on trees takes its dates from the calendar it is given, not from the name
+    /// it holds: under SIFMA's name, a table of SIFMA's holidays values it bit for bit as
+    /// compiled SIFMA does, and closing a coupon date too moves its value.
+    #[test]
+    fn a_callable_on_trees_is_valued_on_the_calendar_it_is_given() {
+        use crate::calendars::{named_sifma, naming_sifma, NamedSifma};
+        let bond = naming_sifma(callable(CallStyle::Bermudan));
+        let valued = |form| {
+            let calendar = ResolvedCalendar::of(&named_sifma(form)).unwrap();
+            let valued = value_on(
+                &bond,
+                &calendar,
+                CallableQuote::CleanPrice(Decimal::from_str("101.25").unwrap()),
+            )
+            .unwrap();
+            (oas_bps(&valued), valued.accrued)
+        };
+        let compiled = valued(NamedSifma::Compiled);
+        assert_eq!(valued(NamedSifma::Table), compiled);
+        let coupon_date = Date::parse("2027-07-15").unwrap();
+        assert_ne!(valued(NamedSifma::TableClosing(coupon_date)).0, compiled.0);
     }
 
     #[test]
@@ -697,10 +676,13 @@ mod tests {
                 notice_days: Some(30),
             });
         }
-        let contract = CallableBond::new(router.to_fixed_rate_bond(&bond).unwrap(), schedule)
-            .contract_terms()
+        let sifma = fixture_sifma();
+        let calendars = BondCalendars::single(sifma.as_ref());
+        let base = router.to_fixed_rate_bond(&bond, sifma.as_ref()).unwrap();
+        let contract = CallableBond::new(base, schedule)
+            .contract_terms_with_calendars(&calendars)
             .unwrap()
-            .build()
+            .build_with_calendars(&calendars)
             .unwrap();
         let curves = build_curve_set(&[recipe()], &CurveSet::new()).unwrap();
         let model = o::OptionalBondModel::assumed(
@@ -715,12 +697,6 @@ mod tests {
             "fictional fixture assumption".into(),
         )
         .unwrap();
-        let exercise = contract
-            .terms()
-            .calendars
-            .exercise
-            .try_to_calendar()
-            .unwrap();
         let settlement = Date::parse("2026-10-06").unwrap();
         let prepared = o::prepare_fixed(
             &contract,
@@ -733,7 +709,7 @@ mod tests {
                 discount: curves.curves.get(&recipe().key).unwrap().as_ref(),
                 projection: None,
                 model: &model,
-                exercise_calendar: exercise.as_ref(),
+                exercise_calendar: sifma.as_ref(),
             },
             SETTINGS,
         )
@@ -889,11 +865,7 @@ mod tests {
             .unwrap();
         let start = Date::parse("2019-12-01").unwrap();
         let end = Date::parse("2030-02-28").unwrap();
-        let pin = convex::rates::ReferencePin {
-            id: ReferenceDataId::new("SIFMA").unwrap(),
-            version: Version::new(1).unwrap(),
-        };
-        let table = holiday_table(sifma.as_ref(), pin, start, end).unwrap();
+        let table = fixture_sifma().holiday_table(start, end).unwrap();
         assert!(table.holidays.len() > 80);
         let mut date = start;
         while date <= end {

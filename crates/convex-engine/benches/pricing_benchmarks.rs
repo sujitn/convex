@@ -2,6 +2,8 @@
 //!
 //! Run with: cargo bench -p convex-engine
 
+#[path = "../tests/support/calendars.rs"]
+mod calendars;
 #[path = "../../convex-ports/tests/support/reference_terms.rs"]
 mod reference_terms;
 
@@ -100,6 +102,7 @@ fn create_pricing_inputs(
     settlement: Date,
     curve: &BuiltCurve,
 ) -> Vec<PricingInput> {
+    let calendar = calendars::fixture_sifma();
     bonds
         .into_iter()
         .enumerate()
@@ -109,6 +112,7 @@ fn create_pricing_inputs(
 
             PricingInput {
                 bond,
+                calendar: calendar.clone(),
                 settlement_date: settlement,
                 market_price_bid: None,
                 market_price_mid: Some(Decimal::from_f64_retain(price).unwrap()),
@@ -248,6 +252,7 @@ fn bench_single_bond_pricing(c: &mut Criterion) {
 
     let input = PricingInput {
         bond,
+        calendar: calendars::fixture_sifma(),
         settlement_date: settlement,
         market_price_bid: None,
         market_price_mid: Some(dec!(100.0)),
@@ -271,6 +276,7 @@ fn bench_single_bond_no_curves(c: &mut Criterion) {
 
     let input = PricingInput {
         bond,
+        calendar: calendars::fixture_sifma(),
         settlement_date: settlement,
         market_price_bid: None,
         market_price_mid: Some(dec!(100.0)),

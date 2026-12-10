@@ -7,8 +7,8 @@ use convex_ports::{
     fixing::{FixingKey, FixingRepository},
     level_pricing::{PricingMethod, MAX_SNAPSHOT_BENCHMARK_SETS, RULE_DOES_NOT_APPLY},
     quote_event::{QuoteEvent, QuoteField, QuoteInput, QuoteKey},
-    reference_master::{ReferenceLookup, ResolvedBondReference},
-    reference_repository::ReferenceRepository,
+    reference_master::{MasterDefinition, MasterKey, ReferenceLookup, ResolvedBondReference},
+    reference_repository::{CalendarReads, ReferenceRepository},
     snapshot::*,
     storage::{ConfigStore, PricingSpec},
     TraitError,
@@ -21,6 +21,7 @@ use std::{
 
 use crate::{
     cache::ValuationCache,
+    calendars::{ResolvedCalendar, ResolvedCalendars},
     context::*,
     floating_valuation::{FixingCarry, FloatingNote, NoteFixings},
     market_ingestion::{IngestionOutcome, IngestionPolicy, MarketDataAssembler},
@@ -73,6 +74,8 @@ pub const FACTOR_MEASURE: &str = "factor";
 pub const SINKING_FUND_MEASURES: [&str; 27] = with_factor(RUNTIME_MEASURES);
 /// The kind a result's provenance names each curve version it read under.
 const CURVE_INPUT_KIND: &str = "curve";
+/// The kind a result's provenance names each calendar version it took dates on by.
+pub(crate) const CALENDAR_INPUT_KIND: &str = "calendar";
 /// The spread to the benchmark set's interpolated yield, published only for a fixed bullet
 /// or a sinking-fund bond whose pricing rule names a set it reads within.
 pub const G_SPREAD_MEASURE: &str = "g_spread_mid";
@@ -160,16 +163,18 @@ pub(crate) fn valuation_quality(
     Ok(snapshot.quality_of(&valuation_inputs(snapshot, spec, &fixings)?))
 }
 /// The observations of the floating rate note one valuation context values, by the
-/// snapshot's date; none for any other subject.
+/// snapshot's date, on the calendars `calendars` resolves; none for any other subject.
 pub(crate) fn valued_note(
     snapshot: &MarketSnapshot,
     spec: &ValuationContextSpec,
+    calendars: &ResolvedCalendars,
 ) -> Option<NoteFixings> {
     match &spec.subject {
         ValuationSubject::InstrumentVersion { instrument_id, .. } => note_fixings(
             snapshot,
             instrument_id.as_str(),
             spec.settlement_date.date(),
+            calendars,
         ),
         _ => None,
     }
@@ -355,6 +360,8 @@ impl SnapshotAssembler {
             known_at: request.known_at,
         };
         let mut references = Vec::with_capacity(request.instruments.len());
+        // Each calendar is read once at the cutoff, whatever the bonds naming it.
+        let mut calendars = CalendarReads::at(lookup);
         for pin in &request.instruments {
             let id = convex_core::ids::InstrumentId::from(pin.instrument_id.clone());
             let record = self
@@ -380,7 +387,7 @@ impl SnapshotAssembler {
             }
             let mut resolved = self
                 .references
-                .resolve_pinned(record, lookup)
+                .resolve_reading(record, &mut calendars)
                 .await
                 .map_err(reference_error)?;
             // The rule in force at the cutoff, pinned with the references.
@@ -422,16 +429,78 @@ impl SnapshotAssembler {
         validate_request(request, &[], SnapshotBounds::Live)?;
         let configuration = self.configuration(request).await?;
         let references = self.references(request, &configuration).await?;
+        let calendars = calendar_versions(&references.references);
+        let lookup = ReferenceLookup {
+            as_of: request.as_of,
+            known_at: request.known_at,
+        };
+        let mut next_calendar_revision: Option<UtcTimestamp> = None;
+        for (calendar_id, version) in &calendars {
+            if let Some(from) = self.next_revision(calendar_id, *version, lookup).await? {
+                next_calendar_revision =
+                    Some(next_calendar_revision.map_or(from, |next| next.min(from)));
+            }
+        }
         Ok(PinnedInputs {
             activation: activation_revision(request),
             configuration_pin: request.configuration.clone(),
             instruments: request.instruments.clone(),
             configuration,
             references,
+            calendars: calendars.into_keys().collect(),
+            next_calendar_revision,
             notes: FloatingNotes::default(),
             epoch: None,
             last: None,
         })
+    }
+    /// The first start of a version of `calendar_id` later than `version`, known at
+    /// `lookup`: where a revision already committed takes effect. A calendar is revised,
+    /// never ended, so each later version known starts after `lookup.as_of`.
+    async fn next_revision(
+        &self,
+        calendar_id: &ReferenceDataId,
+        version: Version,
+        lookup: ReferenceLookup,
+    ) -> Result<Option<UtcTimestamp>, TraitError> {
+        let key = MasterKey::Calendar(calendar_id.clone());
+        let mut held = self
+            .references
+            .get_master(&key)
+            .await
+            .map_err(reference_error)?;
+        let mut next: Option<UtcTimestamp> = None;
+        while let Some(record) = held.filter(|record| record.version > version) {
+            if record.recorded_at <= lookup.known_at {
+                let from = record.definition.effective().from;
+                next = Some(next.map_or(from, |next| next.min(from)));
+            }
+            held = match Version::new(record.version.get() - 1) {
+                Ok(earlier) if earlier > version => self
+                    .references
+                    .get_master_version(&key, earlier)
+                    .await
+                    .map_err(reference_error)?,
+                _ => None,
+            };
+        }
+        Ok(next)
+    }
+    /// When the newest version of each of `calendar_ids` was recorded: the latest of them.
+    pub(crate) async fn latest_calendar_commit(
+        &self,
+        calendar_ids: impl IntoIterator<Item = &ReferenceDataId>,
+    ) -> Result<Option<UtcTimestamp>, TraitError> {
+        let mut latest = None;
+        for calendar_id in calendar_ids {
+            let newest = self
+                .references
+                .get_master(&MasterKey::Calendar(calendar_id.clone()))
+                .await
+                .map_err(reference_error)?;
+            latest = latest.max(newest.map(|record| record.recorded_at));
+        }
+        Ok(latest)
     }
     /// Resolve over quote state the caller already ingested and inputs it pinned, without
     /// publishing. Live mode keeps both in memory; market data is not stored. Fixings are
@@ -919,9 +988,11 @@ fn same_fields(sorted: &[QuoteField], fields: &[QuoteField]) -> bool {
 }
 
 /// The pricing configuration and pinned references of one selection, resolved once at
-/// the cutoff of its first snapshot. Every record is an exact pinned version, so
-/// none changes while the selection holds; each snapshot still checks them at its own
-/// cutoff (`MarketSnapshot::new`). Every snapshot shares the one references section, so
+/// the cutoff of its first snapshot. Every record but a calendar is an exact pinned
+/// version, so none changes while the selection holds; a calendar is read in force at the
+/// cutoff, so a commit of one these inputs read, or a later version taking effect, makes
+/// them pinned again. Each snapshot still checks them at its own cutoff
+/// (`MarketSnapshot::new`). Every snapshot shares the one references section, so
 /// its checks that read no cutoff and its digest are done once.
 pub(crate) struct PinnedInputs {
     activation: Option<Version>,
@@ -929,6 +1000,11 @@ pub(crate) struct PinnedInputs {
     instruments: Vec<InstrumentPin>,
     configuration: convex_ports::storage::BondPricingConfig,
     references: ResolvedReferences,
+    /// The calendars `references` read.
+    calendars: BTreeSet<ReferenceDataId>,
+    /// The first instant after the pin's cutoff that a later version of one of `calendars`,
+    /// known at the pin, takes effect: these inputs serve no tick from then.
+    next_calendar_revision: Option<UtcTimestamp>,
     /// The floating rate notes of `references`, by the date and settlement of the last
     /// snapshot these inputs resolved: each tick on that date reads the same ones.
     notes: FloatingNotes,
@@ -960,6 +1036,38 @@ impl PinnedInputs {
         }
         serves
     }
+    /// Whether a later version of a calendar these inputs read has taken effect by `as_of`.
+    pub(crate) fn is_calendar_revised_by(&self, as_of: UtcTimestamp) -> bool {
+        self.next_calendar_revision
+            .is_some_and(|from| from <= as_of)
+    }
+    /// The first instant a later version of a calendar these inputs read takes effect.
+    pub(crate) fn next_calendar_revision(&self) -> Option<UtcTimestamp> {
+        self.next_calendar_revision
+    }
+    /// Whether these inputs read `calendar_id`.
+    pub(crate) fn reads_calendar(&self, calendar_id: &ReferenceDataId) -> bool {
+        self.calendars.contains(calendar_id)
+    }
+    /// Every calendar these inputs read.
+    pub(crate) fn calendar_ids(&self) -> impl Iterator<Item = &ReferenceDataId> {
+        self.calendars.iter()
+    }
+}
+
+/// The calendars `references` read, each at its version: each bond's, and each floating
+/// note's index calendar.
+fn calendar_versions(references: &[ResolvedBondReference]) -> BTreeMap<ReferenceDataId, Version> {
+    references
+        .iter()
+        .flat_map(ResolvedBondReference::calendar_records)
+        .filter_map(|record| match &record.definition {
+            MasterDefinition::Calendar(calendar) => {
+                Some((calendar.calendar_id.clone(), record.version))
+            }
+            _ => None,
+        })
+        .collect()
 }
 
 fn activation_revision(request: &SnapshotAssembly) -> Option<Version> {
@@ -1169,6 +1277,8 @@ pub struct SnapshotValuator {
     benchmark_yield_cache: crate::level_pricing::BenchmarkYieldCache,
     /// Perpetuals' valuations, so a benchmark tick revalues only their G-spreads.
     perpetual_valuations: crate::perpetual_valuation::PerpetualValuationCache,
+    /// Each calendar version the valued bonds read, resolved once and shared by them.
+    calendars: ResolvedCalendars,
 }
 impl SnapshotValuator {
     /// Composition root supplies actual build identity and an explicit bounded cache.
@@ -1178,7 +1288,12 @@ impl SnapshotValuator {
             cache: ValuationCache::new(cache_capacity)?,
             benchmark_yield_cache: Default::default(),
             perpetual_valuations: Default::default(),
+            calendars: Default::default(),
         })
+    }
+    /// The calendar versions the valued bonds read, each resolved once.
+    pub(crate) fn calendars(&self) -> &ResolvedCalendars {
+        &self.calendars
     }
     /// Explicit administrative cache release; published snapshots/results remain unchanged.
     pub fn clear_cache(&self) {
@@ -1208,7 +1323,7 @@ impl SnapshotValuator {
         let recipe_curves = crate::curve_replay::replay_snapshot_curves(snapshot);
         crate::telemetry::observe_curve_build(crate::telemetry::CurvePath::Valuation, started);
         let recipe_curves = recipe_curves.map_err(TraitError::from)?;
-        let note = valued_note(snapshot, context.spec());
+        let note = valued_note(snapshot, context.spec(), &self.calendars);
         let quality = valuation_quality(snapshot, context.spec(), note.as_ref())?.quality;
         self.price(
             snapshot,
@@ -1228,7 +1343,7 @@ impl SnapshotValuator {
         request_id: RequestId,
         calculated_at: UtcTimestamp,
     ) -> Result<SnapshotValuationResult, TraitError> {
-        let note = valued_note(built.snapshot(), context.spec());
+        let note = valued_note(built.snapshot(), context.spec(), &self.calendars);
         let quality = valuation_quality(built.snapshot(), context.spec(), note.as_ref())?.quality;
         self.value_built_judged(built, context, request_id, calculated_at, quality)
     }
@@ -1311,6 +1426,10 @@ impl SnapshotValuator {
                 "configuration does not apply to pinned instrument",
             ));
         }
+        let calendar = self
+            .calendars
+            .of(&reference.calendar)
+            .map_err(TraitError::Unsupported)?;
         let selected = snapshot.quotes_for(instrument_id.as_str());
         if selected.len() != 1 {
             return Err(TraitError::InvalidInput(
@@ -1391,20 +1510,24 @@ impl SnapshotValuator {
                 snapshot,
                 spec,
                 reference,
+                &calendar,
                 recipe_curves,
                 read_by,
                 mark,
                 quality,
             )?
         } else if model == crate::workout_valuation::WORKOUT_SNAPSHOT_MODEL {
-            workout_measures(spec, reference, read_by, mark, quality)?
+            workout_measures(spec, reference, calendar, read_by, mark, quality)?
         } else if model == crate::perpetual_valuation::PERPETUAL_SNAPSHOT_MODEL {
-            perpetual_measures(snapshot, spec, reference, read_by, mark, quality, self)?
+            perpetual_measures(
+                snapshot, spec, reference, calendar, read_by, mark, quality, self,
+            )?
         } else if model == crate::floating_valuation::FLOATING_SNAPSHOT_MODEL {
             floating_measures(
                 snapshot,
                 spec,
                 reference,
+                &self.calendars,
                 recipe_curves,
                 read_by,
                 mark,
@@ -1478,6 +1601,7 @@ impl SnapshotValuator {
                 crate::level_pricing::price_in_snapshot(
                     snapshot,
                     reference,
+                    &self.calendars,
                     quoted,
                     spec.settlement_date.date(),
                     read_by
@@ -1498,6 +1622,7 @@ impl SnapshotValuator {
             };
             let input = PricingInput {
                 bond: bond.clone(),
+                calendar,
                 settlement_date: spec.settlement_date.date(),
                 market_price_bid: None,
                 market_price_mid,
@@ -1683,6 +1808,7 @@ fn model_measures(
 fn workout_measures(
     spec: &ValuationContextSpec,
     reference: &ResolvedBondReference,
+    calendar: Arc<ResolvedCalendar>,
     method: &PricingMethod,
     mark: Option<rust_decimal::Decimal>,
     quality: DataQuality,
@@ -1691,6 +1817,7 @@ fn workout_measures(
     let valued = valued_on_workouts(
         spec,
         reference,
+        calendar,
         method,
         mark,
         crate::workout_valuation::value_on_workouts,
@@ -1713,10 +1840,12 @@ fn workout_measures(
 /// price, or a yield to worst, each valuation solved once through `valuator`'s cache. Its
 /// G-spread, asked only when its rule names a set the snapshot holds, reads that set at
 /// the worst call, each security's yield solved once through the valuator's yields.
+#[allow(clippy::too_many_arguments)]
 fn perpetual_measures(
     snapshot: &MarketSnapshot,
     spec: &ValuationContextSpec,
     reference: &ResolvedBondReference,
+    calendar: Arc<ResolvedCalendar>,
     method: &PricingMethod,
     mark: Option<rust_decimal::Decimal>,
     quality: DataQuality,
@@ -1726,6 +1855,7 @@ fn perpetual_measures(
     let valued = valued_on_workouts(
         spec,
         reference,
+        calendar,
         method,
         mark,
         |_, calendar, settlement, quote| {
@@ -1744,6 +1874,7 @@ fn perpetual_measures(
                 let spread = crate::level_pricing::perpetual_g_spread_in_snapshot(
                     snapshot,
                     reference,
+                    &valuator.calendars,
                     valued,
                     spec.settlement_date.date(),
                     &valuator.benchmark_yield_cache,
@@ -1765,11 +1896,12 @@ fn perpetual_measures(
 fn valued_on_workouts<V>(
     spec: &ValuationContextSpec,
     reference: &ResolvedBondReference,
+    calendar: Arc<ResolvedCalendar>,
     method: &PricingMethod,
     mark: Option<rust_decimal::Decimal>,
     value: impl FnOnce(
         &convex_ports::reference_data::BondReferenceData,
-        &convex_ports::reference_master::CalendarDefinition,
+        Arc<ResolvedCalendar>,
         convex_core::Date,
         crate::workout_valuation::WorkoutQuote,
     ) -> Result<V, crate::optional_valuation::Failure>,
@@ -1780,9 +1912,6 @@ fn valued_on_workouts<V>(
         .bond
         .as_ref()
         .ok_or(TraitError::InvalidInput("tombstone reference"))?;
-    let calendar = reference
-        .calendar_definition()
-        .ok_or(TraitError::InvalidInput("wrong calendar resource"))?;
     Ok(mark
         .ok_or_else(|| {
             failure(
@@ -1878,6 +2007,8 @@ fn settlement_date(request: &SnapshotAssembly) -> Result<convex_core::Date, Trai
 pub(crate) struct FloatingNotes {
     /// The valuation date and settlement the notes are of.
     built_for: Option<(convex_core::Date, convex_core::Date)>,
+    /// The calendar versions the notes read, each resolved once.
+    calendars: ResolvedCalendars,
     /// The floating references' notes, in reference order, leaving out any whose terms
     /// cannot be built.
     notes: Vec<NoteFixings>,
@@ -1895,7 +2026,7 @@ impl FloatingNotes {
         if self.built_for != Some((as_of, settlement)) {
             self.notes = references
                 .floating()
-                .filter_map(|reference| note_at(reference, as_of, settlement))
+                .filter_map(|reference| note_at(reference, as_of, settlement, &self.calendars))
                 .collect();
             self.built_for = Some((as_of, settlement));
         }
@@ -1936,16 +2067,23 @@ fn required_fixings(
 }
 
 /// The floating rate note `instrument_id`'s observations by `snapshot`'s date, for a
-/// holder settling on `settlement`; none for a bond with a fixed coupon.
+/// holder settling on `settlement`, on the calendars `calendars` resolves; none for a bond
+/// with a fixed coupon.
 pub(crate) fn note_fixings(
     snapshot: &MarketSnapshot,
     instrument_id: &str,
     settlement: convex_core::Date,
+    calendars: &ResolvedCalendars,
 ) -> Option<NoteFixings> {
     let reference = snapshot
         .reference(instrument_id)
         .filter(|reference| reference.floating.is_some())?;
-    note_at(reference, as_of_date(snapshot.content().as_of), settlement)
+    note_at(
+        reference,
+        as_of_date(snapshot.content().as_of),
+        settlement,
+        calendars,
+    )
 }
 
 /// `reference`'s note and its observations by `as_of` for a holder settling on
@@ -1955,8 +2093,9 @@ fn note_at(
     reference: &ResolvedBondReference,
     as_of: convex_core::Date,
     settlement: convex_core::Date,
+    calendars: &ResolvedCalendars,
 ) -> Option<NoteFixings> {
-    FloatingNote::new(reference)
+    FloatingNote::new(reference, calendars)
         .and_then(|note| NoteFixings::new(note, as_of, settlement))
         .ok()
 }
@@ -2027,6 +2166,7 @@ fn floating_measures(
     snapshot: &MarketSnapshot,
     spec: &ValuationContextSpec,
     reference: &ResolvedBondReference,
+    calendars: &ResolvedCalendars,
     recipe_curves: &convex_curves::contracts::CurveBuildOutput,
     method: &PricingMethod,
     mark: Option<rust_decimal::Decimal>,
@@ -2048,7 +2188,7 @@ fn floating_measures(
     };
     let valued = mark.ok_or_else(missing).and_then(|mark| {
         let quote = FloatingQuote::quoted_by(method, mark).map_err(level_failure)?;
-        let note = FloatingNote::new(reference)?;
+        let note = FloatingNote::new(reference, calendars)?;
         // The library builds curves from recipes: the discount role must be a collateral
         // recipe and `frn_reference_curve` a projection recipe of the note's own index.
         let recipe = |id: &str, discount: bool| -> Result<convex_curves::contracts::CurveKey, Failure> {
@@ -2189,10 +2329,12 @@ fn floating_measures(
 /// Callable measures on HW1F trees from `convex::library`, at its `mark` quoted by
 /// `method`: a clean price, or an OAS. A plan measure the optional model does not publish
 /// never reaches this context.
+#[allow(clippy::too_many_arguments)]
 fn callable_measures(
     snapshot: &MarketSnapshot,
     spec: &ValuationContextSpec,
     reference: &ResolvedBondReference,
+    calendar: &ResolvedCalendar,
     recipe_curves: &convex_curves::contracts::CurveBuildOutput,
     method: &PricingMethod,
     mark: Option<rust_decimal::Decimal>,
@@ -2253,13 +2395,9 @@ fn callable_measures(
             .map(|r| serde_json::from_value(r.recipe.clone()))
             .collect::<Result<Vec<_>, _>>()
             .map_err(|_| failure(ErrorCode::InvalidInput, "undecodable curve recipe"))?;
-        let calendar = reference
-            .calendar_definition()
-            .ok_or_else(|| failure(ErrorCode::InvalidInput, "wrong calendar resource"))?;
         optional::value_callable(
             bond,
             calendar,
-            reference.calendar.version,
             &recipes,
             key,
             configuration,
@@ -2350,7 +2488,7 @@ pub(crate) fn consumed_versions(
                 ("entity", entity.entity_id.as_str())
             }
             convex_ports::reference_master::MasterDefinition::Calendar(calendar) => {
-                ("calendar", calendar.calendar_id.as_str())
+                (CALENDAR_INPUT_KIND, calendar.calendar_id.as_str())
             }
             convex_ports::reference_master::MasterDefinition::Convention(convention) => {
                 ("convention", convention.convention_id.as_str())
@@ -2374,7 +2512,7 @@ pub(crate) fn consumed_versions(
             floating.index.version,
         )?;
         push(
-            "calendar",
+            CALENDAR_INPUT_KIND,
             calendar.calendar_id.as_str(),
             floating.calendar.version,
         )?;
@@ -2393,6 +2531,21 @@ pub(crate) fn consumed_versions(
             .and_then(|id| snapshot.benchmark_set(id))
         {
             push("benchmark_set", set.benchmark_set_id.as_str(), set.version)?;
+            // Each benchmark security's yield was taken on its own calendar.
+            for security in &set.securities {
+                let Some(held) = crate::level_pricing::held_benchmark(snapshot, security) else {
+                    continue;
+                };
+                if let convex_ports::reference_master::MasterDefinition::Calendar(calendar) =
+                    &held.calendar.definition
+                {
+                    push(
+                        CALENDAR_INPUT_KIND,
+                        calendar.calendar_id.as_str(),
+                        held.calendar.version,
+                    )?;
+                }
+            }
         }
     }
     if let Some(capture) = &snapshot.content().configuration_capture {

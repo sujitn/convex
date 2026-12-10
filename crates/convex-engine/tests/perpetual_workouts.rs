@@ -38,7 +38,8 @@ async fn perpetual_setup(method: Value, field: QuoteField, mark: Decimal) -> Set
     let mut setup = setup().await;
     let bond = products::perpetual(fixture::bond());
     // The issuer is stored already.
-    let mut master_changes = fixture::reference_terms::resources(&bond).split_off(1);
+    let mut master_changes =
+        fixture::reference_terms::resources_on(&bond, products::PERPETUAL_CALENDAR).split_off(1);
     master_changes.push(products::pricing_rule("BOND-001", method));
     setup
         .storage
@@ -202,8 +203,11 @@ async fn a_perpetual_the_library_refuses_is_not_committed() {
             bond: Box::new(bond),
             expected_version: fixture::version(1),
         }],
-        master_changes: fixture::reference_terms::resources(&products::perpetual(fixture::bond()))
-            .split_off(1),
+        master_changes: fixture::reference_terms::resources_on(
+            &products::perpetual(fixture::bond()),
+            products::PERPETUAL_CALENDAR,
+        )
+        .split_off(1),
     };
     let refused = engine
         .commit_reference(&command(bond), fixture::time("2025-06-01T00:00:00Z"))
@@ -222,6 +226,90 @@ async fn a_perpetual_the_library_refuses_is_not_committed() {
         .unwrap()
         .unwrap();
     assert_eq!(stored.version, fixture::version(1));
+}
+
+/// A perpetual is admitted on the calendar version in force at its effective start. When the
+/// command itself writes that version, compiled to rules this build does not implement, the
+/// perpetual is refused for that reason, never admitted on the stored version it supersedes.
+#[tokio::test]
+async fn a_perpetual_on_a_calendar_revision_this_build_cannot_read_is_refused() {
+    use convex_ports::reference_master::{
+        CalendarRules, MasterChange, MasterDefinition, MasterKey,
+    };
+    let setup = setup().await;
+    let engine = make_engine(
+        &setup,
+        archive(&setup),
+        setup.plan.clone(),
+        setup.store.clone(),
+        RuntimeInput::Captured,
+    );
+    let bond = products::perpetual(fixture::bond());
+    let at = fixture::time("2025-06-01T00:00:00Z");
+    engine
+        .commit_reference(
+            &ReferenceCommand {
+                idempotency_key: RequestId::new("perpetual").unwrap(),
+                changes: vec![ReferenceChange::Update {
+                    bond: Box::new(bond.clone()),
+                    expected_version: fixture::version(1),
+                }],
+                master_changes: fixture::reference_terms::resources_on(
+                    &bond,
+                    products::PERPETUAL_CALENDAR,
+                )
+                .split_off(1),
+            },
+            at,
+        )
+        .await
+        .unwrap();
+    let calendar_id = bond.contractual_terms.as_ref().unwrap().calendar_id.clone();
+    let held = setup
+        .storage
+        .bonds
+        .get_master(&MasterKey::Calendar(calendar_id))
+        .await
+        .unwrap()
+        .unwrap();
+    let MasterDefinition::Calendar(definition) = &held.definition else {
+        panic!("the perpetual's calendar")
+    };
+    let mut revised = (**definition).clone();
+    revised.rules = CalendarRules::Compiled {
+        code: products::PERPETUAL_CALENDAR,
+        rule_version: ModelId::new("unimplemented-calendar-v9").unwrap(),
+    };
+    let refused = engine
+        .commit_reference(
+            &ReferenceCommand {
+                idempotency_key: RequestId::new("perpetual-on-future-rules").unwrap(),
+                changes: vec![ReferenceChange::Update {
+                    bond: Box::new(bond),
+                    expected_version: fixture::version(2),
+                }],
+                master_changes: vec![MasterChange {
+                    expected_version: Some(held.version),
+                    definition: MasterDefinition::Calendar(std::sync::Arc::new(revised)),
+                }],
+            },
+            at,
+        )
+        .await
+        .err()
+        .unwrap();
+    assert!(matches!(
+        refused,
+        ReferenceError::Unsupported("calendar rule version is not implemented by this build")
+    ));
+    let stored = setup
+        .storage
+        .bonds
+        .get(&convex_core::ids::InstrumentId::new("BOND-001"))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(stored.version, fixture::version(2));
 }
 
 /// The G-spread at the worst call is the yield to worst over the set's yield interpolated
@@ -244,6 +332,7 @@ fn the_g_spread_reads_the_set_at_the_worst_call() {
     let note_yield = |note: &BondReferenceData| {
         let input = PricingInput::with_mid_price(
             note.clone(),
+            level_rules::calendars::fixture_sifma(),
             settlement,
             Some(BENCHMARK_CLEAN_PRICE),
             None,

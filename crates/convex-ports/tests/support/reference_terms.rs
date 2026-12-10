@@ -45,7 +45,13 @@ pub fn complete(mut bond: BondReferenceData) -> BondReferenceData {
     bond
 }
 
+/// `bond`'s issuer, calendar and convention, its calendar compiled SIFMA.
 pub fn resources(bond: &BondReferenceData) -> Vec<MasterChange> {
+    resources_on(bond, BondCalendar::Sifma)
+}
+
+/// `bond`'s issuer, calendar and convention, its calendar compiled to `code`.
+pub fn resources_on(bond: &BondReferenceData, code: BondCalendar) -> Vec<MasterChange> {
     let terms = bond.contractual_terms.as_ref().unwrap();
     let provenance = terms.provenance.clone();
     let effective = terms.effective;
@@ -63,10 +69,10 @@ pub fn resources(bond: &BondReferenceData) -> Vec<MasterChange> {
         },
         MasterChange {
             expected_version: None,
-            definition: MasterDefinition::Calendar(Box::new(CalendarDefinition {
-                calendar_id: terms.calendar.id.clone(),
+            definition: MasterDefinition::Calendar(std::sync::Arc::new(CalendarDefinition {
+                calendar_id: terms.calendar_id.clone(),
                 rules: CalendarRules::Compiled {
-                    code: terms.calendar_code,
+                    code,
                     rule_version: ModelId::new(SUPPORTED_BOND_CALENDAR_RULES).unwrap(),
                 },
                 coverage_from: BusinessDate::parse("1900-01-01").unwrap(),
@@ -112,12 +118,12 @@ pub fn floating_note(mut bond: BondReferenceData, rate_index_id: &str) -> BondRe
     bond
 }
 
-/// SOFR as rate index `rate_index_id` on `calendar`, published a business day late at
-/// 13:00 UTC, with a two-day lookback, in force with `bond`'s terms.
+/// SOFR as rate index `rate_index_id` on calendar `calendar_id`, published a business day
+/// late at 13:00 UTC, with a two-day lookback, in force with `bond`'s terms.
 pub fn sofr_index(
     bond: &BondReferenceData,
     rate_index_id: &str,
-    calendar: CalendarReference,
+    calendar_id: ReferenceDataId,
 ) -> RateIndexDefinition {
     let terms = bond.contractual_terms.as_ref().unwrap();
     RateIndexDefinition {
@@ -126,7 +132,7 @@ pub fn sofr_index(
         currency: bond.currency,
         kind: RateIndexKind::Overnight,
         fixing_source: SourceId::new("fixture-administrator").unwrap(),
-        calendar,
+        calendar_id,
         publication_lag_business_days: 1,
         publication_utc_seconds: 13 * 3600,
         conventions: FloatingConventions {

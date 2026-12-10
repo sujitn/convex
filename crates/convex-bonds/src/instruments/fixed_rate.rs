@@ -4,7 +4,7 @@ use once_cell::sync::OnceCell;
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 
-use convex_core::calendars::BusinessDayConvention;
+use convex_core::calendars::{BusinessDayConvention, Calendar};
 use convex_core::daycounts::DayCountConvention;
 use convex_core::types::{Currency, Date, Frequency};
 
@@ -277,6 +277,19 @@ impl FixedRateBond {
     /// Resolve the shared schedule with typed validation failure instead of panic.
     /// Checked builders/deserialization call this before accepting the bond.
     pub fn try_schedule(&self) -> BondResult<&Schedule> {
+        self.check_economic_bounds()?;
+        self.schedule
+            .get_or_try_init(|| Schedule::generate(self.schedule_config()))
+    }
+
+    /// The shared schedule on `calendar`, which stands for the calendar the bond names.
+    fn try_schedule_with_calendar(&self, calendar: &dyn Calendar) -> BondResult<&Schedule> {
+        self.check_economic_bounds()?;
+        self.schedule
+            .get_or_try_init(|| Schedule::generate_with_calendar(self.schedule_config(), calendar))
+    }
+
+    fn check_economic_bounds(&self) -> BondResult<()> {
         if self.face_value <= Decimal::ZERO
             || self.face_value > Decimal::from(1_000_000_000_000_000_000_i64)
             || self.coupon_rate < Decimal::ZERO
@@ -290,48 +303,51 @@ impl FixedRateBond {
                 "invalid fixed bond economic bounds",
             ));
         }
-        self.schedule.get_or_try_init(|| {
-            // Determine stub type based on whether we have explicit first/penultimate dates
-            let stub_type = if self.first_coupon_date.is_some() {
-                StubType::ShortFirst
-            } else if self.penultimate_coupon_date.is_some() {
-                StubType::ShortLast
-            } else {
-                // Default: generate backward from maturity (no explicit stub)
-                StubType::None
-            };
+        Ok(())
+    }
 
-            let config = ScheduleConfig::new(self.dated_date, self.maturity, self.frequency)
-                .with_calendar(self.calendar.clone())
-                .with_business_day_convention(self.business_day_convention)
-                .with_end_of_month(self.end_of_month)
-                .with_stub_type(stub_type);
+    /// The schedule's configuration. Generation from maturity backward keeps the regular
+    /// coupon dates whatever the `dated_date`.
+    fn schedule_config(&self) -> ScheduleConfig {
+        // Determine stub type based on whether we have explicit first/penultimate dates
+        let stub_type = if self.first_coupon_date.is_some() {
+            StubType::ShortFirst
+        } else if self.penultimate_coupon_date.is_some() {
+            StubType::ShortLast
+        } else {
+            // Default: generate backward from maturity (no explicit stub)
+            StubType::None
+        };
 
-            let config = if let Some(first) = self.first_coupon_date {
-                config.with_first_regular_date(first)
-            } else {
-                config
-            };
+        let config = ScheduleConfig::new(self.dated_date, self.maturity, self.frequency)
+            .with_calendar(self.calendar.clone())
+            .with_business_day_convention(self.business_day_convention)
+            .with_end_of_month(self.end_of_month)
+            .with_stub_type(stub_type);
 
-            let config = if let Some(penult) = self.penultimate_coupon_date {
-                config.with_penultimate_date(penult)
-            } else {
-                config
-            };
+        let config = if let Some(first) = self.first_coupon_date {
+            config.with_first_regular_date(first)
+        } else {
+            config
+        };
 
-            let config = match self.ex_coupon_rule.or_else(|| {
-                self.ex_dividend_days
-                    .map(|days| convex_core::cashflows::ExCouponRule {
-                        offset: convex_core::cashflows::DateOffset::BusinessDays(-(days as i32)),
-                        anchor: convex_core::cashflows::ExDateAnchor::ContractualEnd,
-                        boundary: convex_core::cashflows::ExCouponBoundary::OnDate,
-                    })
-            }) {
-                Some(rule) => config.with_ex_coupon(rule),
-                None => config,
-            };
-            Schedule::generate(config)
-        })
+        let config = if let Some(penult) = self.penultimate_coupon_date {
+            config.with_penultimate_date(penult)
+        } else {
+            config
+        };
+
+        match self.ex_coupon_rule.or_else(|| {
+            self.ex_dividend_days
+                .map(|days| convex_core::cashflows::ExCouponRule {
+                    offset: convex_core::cashflows::DateOffset::BusinessDays(-(days as i32)),
+                    anchor: convex_core::cashflows::ExDateAnchor::ContractualEnd,
+                    boundary: convex_core::cashflows::ExCouponBoundary::OnDate,
+                })
+        }) {
+            Some(rule) => config.with_ex_coupon(rule),
+            None => config,
+        }
     }
 
     /// Checked accrued per 100 face, using actual validated coupon periods.
@@ -948,12 +964,31 @@ impl FixedRateBondBuilder {
         self
     }
 
-    /// Builds the `FixedRateBond`.
+    /// Builds the `FixedRateBond`, its schedule on the calendar it names.
     ///
     /// # Errors
     ///
     /// Returns an error if required fields are missing or values are invalid.
     pub fn build(self) -> BondResult<FixedRateBond> {
+        let bond = self.assemble()?;
+        bond.try_schedule()?;
+        Ok(bond)
+    }
+
+    /// Builds the `FixedRateBond`, its schedule on `calendar`, which the caller resolved for
+    /// the calendar the bond names: the name is never looked up.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if required fields are missing or values are invalid.
+    pub fn build_with_calendar(self, calendar: &dyn Calendar) -> BondResult<FixedRateBond> {
+        let bond = self.assemble()?;
+        bond.try_schedule_with_calendar(calendar)?;
+        Ok(bond)
+    }
+
+    /// The bond, its schedule not yet generated.
+    fn assemble(self) -> BondResult<FixedRateBond> {
         let identifiers = self
             .identifiers
             .ok_or_else(|| BondError::missing_field("identifiers"))?;
@@ -1014,7 +1049,6 @@ impl FixedRateBondBuilder {
             bond_type: self.bond_type.unwrap_or(BondType::FixedRateCorporate),
             schedule: OnceCell::new(),
         };
-        bond.try_schedule()?;
         Ok(bond)
     }
 }

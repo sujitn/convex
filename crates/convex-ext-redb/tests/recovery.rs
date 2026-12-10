@@ -2,13 +2,14 @@ use convex_core::contracts::{RequestId, UtcTimestamp, Version};
 use convex_ext_redb::create_redb_storage;
 // Offline backup and restore run on Unix only.
 #[cfg(unix)]
-use convex_ext_redb::{backup_database, restore_database};
+use convex_ext_redb::{backup_database, restore_database, APPLICATION_SCHEMA_VERSION};
 #[cfg(unix)]
 use convex_ports::error::TraitError;
 use convex_ports::reference_data::BondReferenceData;
 use convex_ports::reference_repository::{ReferenceChange, ReferenceCommand, ReferenceError};
 use convex_ports::storage::*;
 use serde::Deserialize;
+use sha2::Digest;
 use std::path::Path;
 use std::process::Command;
 #[path = "../../convex-ports/tests/support/configuration_fixtures.rs"]
@@ -369,7 +370,10 @@ fn unclean_process_restart_and_offline_restore_preserve_all_committed_records() 
     verify_child(&path);
     let backup = directory.path().join("backup");
     let manifest = backup_database(&path, &backup).unwrap();
-    assert_eq!(manifest.application_schema_version, 1);
+    assert_eq!(
+        manifest.application_schema_version,
+        APPLICATION_SCHEMA_VERSION
+    );
     assert_eq!(manifest.sha256.len(), 64);
     let restored = directory.path().join("restored.redb");
     assert_eq!(restore_database(&backup, &restored).unwrap(), manifest);
@@ -476,20 +480,49 @@ fn corrupt_truncated_incomplete_and_newer_backups_are_rejected_before_publicatio
     assert!(restore_database(&backup, &target).is_err());
     assert!(!target.exists());
     std::fs::write(backup.join("data.redb"), &original_data).unwrap();
-    let mut newer = manifest.clone();
-    newer.application_schema_version = 2;
-    std::fs::write(
-        backup.join("manifest.json"),
-        serde_json::to_vec(&newer).unwrap(),
-    )
-    .unwrap();
+    // A backup of a newer or an earlier schema is refused: an earlier store is seeded again.
+    for version in [
+        APPLICATION_SCHEMA_VERSION + 1,
+        APPLICATION_SCHEMA_VERSION - 1,
+    ] {
+        let mut other = manifest.clone();
+        other.application_schema_version = version;
+        std::fs::write(
+            backup.join("manifest.json"),
+            serde_json::to_vec(&other).unwrap(),
+        )
+        .unwrap();
+        assert!(matches!(
+            restore_database(&backup, &target),
+            Err(TraitError::Unsupported(_))
+        ));
+        assert!(!target.exists());
+    }
+    // A store marked with the earlier schema, under a current manifest, is refused once
+    // copied.
+    let earlier = directory.path().join("earlier.redb");
+    drop(create_redb_storage(&earlier).unwrap());
+    {
+        let db = redb::Database::open(&earlier).unwrap();
+        let write = db.begin_write().unwrap();
+        write
+            .open_table(redb::TableDefinition::<&str, u64>::new("convex_schema"))
+            .unwrap()
+            .insert("version", APPLICATION_SCHEMA_VERSION - 1)
+            .unwrap();
+        write.commit().unwrap();
+    }
     assert!(matches!(
-        restore_database(&backup, &target),
-        Err(TraitError::Unsupported(_))
+        create_redb_storage(&earlier),
+        Err(TraitError::Unsupported(
+            "earlier application schema: seed the store again"
+        ))
     ));
-    assert!(!target.exists());
+    let earlier_data = std::fs::read(&earlier).unwrap();
     let mut inconsistent = manifest;
-    inconsistent.application_schema_version = 0;
+    inconsistent.bytes = earlier_data.len() as u64;
+    inconsistent.sha256 = format!("{:x}", sha2::Sha256::digest(&earlier_data));
+    std::fs::write(backup.join("data.redb"), &earlier_data).unwrap();
     std::fs::write(
         backup.join("manifest.json"),
         serde_json::to_vec(&inconsistent).unwrap(),
@@ -502,6 +535,7 @@ fn corrupt_truncated_incomplete_and_newer_backups_are_rejected_before_publicatio
         ))
     ));
     assert!(!target.exists());
+    std::fs::write(backup.join("data.redb"), &original_data).unwrap();
     std::fs::remove_file(backup.join("manifest.json")).unwrap();
     assert!(restore_database(&backup, &target).is_err());
     assert!(!target.exists());

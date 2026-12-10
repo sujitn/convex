@@ -29,6 +29,7 @@ use convex_analytics::workflow::PerpetualWorkout;
 use convex_core::contracts::{SourceId, UtcTimestamp};
 use convex_core::ids::InstrumentId;
 use convex_core::Date;
+use convex_engine::calendars::ResolvedCalendar;
 use convex_engine::level_pricing::{BenchmarkYield, PricingRuleInForce, QuotedInput};
 use convex_engine::perpetual_valuation::{
     calculate_perpetual, PerpetualPath, PERPETUAL_SNAPSHOT_MODEL,
@@ -172,12 +173,21 @@ async fn calculate(
         )
         .await?
     } else if is_on_workouts {
-        calculate_callable(&request, &reference, bond, in_force.as_ref())?
+        calculate_callable(engine, &request, &reference, bond, in_force.as_ref())?
     } else if is_perpetual {
         calculate_perpetual_quote(engine, &request, &reference, bond, in_force.as_ref())?
     } else {
+        let calendar = crate::handlers::bond_calendar(engine, &reference.calendar)?;
         let bond = reference.record.bond.take().ok_or_else(not_found)?;
-        calculate_by_router(engine, &mut context, &request, bond, in_force.as_ref()).await?
+        calculate_by_router(
+            engine,
+            &mut context,
+            &request,
+            bond,
+            calendar,
+            in_force.as_ref(),
+        )
+        .await?
     };
     with_stored_quote_headers(
         Json(body).into_response(),
@@ -195,11 +205,13 @@ async fn calculate_by_router(
     context: &mut RequestContext,
     request: &CalculatorRequest,
     bond: BondReferenceData,
+    calendar: Arc<ResolvedCalendar>,
     in_force: Option<&PricingRuleInForce>,
 ) -> Result<Value, ApiError> {
     let curves = context.curves_for(&bond).await?;
     let mut pricing = engine.price_by_method(
         &bond,
+        &calendar,
         in_force,
         &request.method,
         request.level,
@@ -211,6 +223,7 @@ async fn calculate_by_router(
         .ok_or_else(|| ApiError::calculation("the router values dated bonds only"))?;
     let mut input = PricingInput::with_mid_price(
         bond,
+        calendar,
         request.settlement_date,
         Some(pricing.clean_price_mid),
         Some(curves.discount),
@@ -241,6 +254,7 @@ async fn calculate_by_router(
 /// A callable on its workouts, from a price or a yield to worst: its valuation, each call's
 /// and maturity's yield at its clean price, and the worst with the years to it.
 fn calculate_callable(
+    engine: &PricingEngine,
     request: &CalculatorRequest,
     reference: &ResolvedBondReference,
     bond: &BondReferenceData,
@@ -248,6 +262,7 @@ fn calculate_callable(
 ) -> Result<Value, ApiError> {
     let calculation = calculate_on_workouts(
         reference,
+        engine.calendars(),
         &request.method,
         request.level,
         request.settlement_date,
@@ -282,6 +297,7 @@ fn calculate_perpetual_quote(
 ) -> Result<Value, ApiError> {
     let calculation = calculate_perpetual(
         reference,
+        engine.calendars(),
         &request.method,
         request.level,
         request.settlement_date,

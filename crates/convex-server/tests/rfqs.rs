@@ -703,7 +703,9 @@ async fn a_perpetuals_request_is_priced_at_its_live_mid() {
     perpetual.cusip = Some("fixture-cusip-perpetual".into());
     let perpetual = products::perpetual(perpetual);
     // Its own calendar and convention pack; the issuer is stored.
-    let resources = support::fixture::reference_terms::resources(&perpetual).split_off(1);
+    let resources =
+        support::fixture::reference_terms::resources_on(&perpetual, products::PERPETUAL_CALENDAR)
+            .split_off(1);
     let storage = convex_ext_redb::open_redb_storage(&database)
         .unwrap()
         .storage;

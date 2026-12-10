@@ -30,7 +30,8 @@ produce `AmbiguousIdentifier`; there is no arbitrary supplier preference.
 
 `resolve_at` returns the exact mapping version, stable target and target version.
 This resolves identity; production valuation additionally uses `for_valuation`,
-which resolves and checks the bond's pinned issuer, calendar and convention.
+which resolves and checks the bond's pinned issuer and convention, and the version of its
+calendar in force at the cutoff.
 Entity parent relationships use exact version pins; missing parents, cycles and
 chains beyond 128 entities are rejected.
 
@@ -44,8 +45,8 @@ has been removed.
 
 New writes require `BondReferenceData.contractual_terms`. The object supplies an
 effective interval, dated/accrual-start date, explicit stub policy and payment lag,
-redemption amount, issuer/calendar/convention version pins, matching calendar
-dispatch and convention settings, and bounded source/evidence provenance. Existing
+redemption amount, issuer and convention version pins, the id of its calendar, matching
+convention settings, and bounded source/evidence provenance. Existing
 issue/maturity/first-coupon dates, frequency, face, currency and coupon remain on
 the bond record. Redemption is an amount in the same face units as `face_value`;
 coupon is a decimal rate. All reference decimals use exact plain decimal strings.
@@ -92,9 +93,9 @@ Each mechanic is taken from the note's `overrides`, then the index's `convention
 then the note's own fields: frequency, day count, payment lag and calendar. A value
 none of them supplies is refused when the note is valued, and the reason names the
 field. Conventions of the other index kind, and a note whose index enum names the
-other kind, are invalid. An index naming the note's own calendar reads the version the
-note pins, so a note and its index read one revision of each calendar, as the result
-lineage records.
+other kind, are invalid. A note and its index each name a calendar by id and read the
+version in force at the cutoff, so when they name one calendar they read one revision of
+it, as the result lineage records.
 `floating_mechanics` is optional and omitted when absent.
 Puts, sinking funds and inflation terms remain unsupported.
 
@@ -120,20 +121,19 @@ days. Custom/joint calendars and certification of the compiled rules remain sepa
 work.
 
 A calendar is revised, never ended: a new version is open-ended and covers every date
-the version it replaces covers. A rate index and a rates leg name their calendar by id
-and read the version in force at the cutoff, so a revision reaches them from its
-effective start; the calendar must be in force when the record naming it starts. A
-curve build refuses a calendar named by id whose version in force is compiled to rules
-this build does not implement; a curve record stored with an exact pin builds on the
-compiled calendar its code names. A calibration capture holds a stored table whole, and
-a compiled calendar's holidays from 400 days before the build's reference date to 400
-days after the last date the capture reaches. A record stored with an exact pin and
-code keeps it, and a new write in that form is refused. A bond pins its calendar's exact version and code, and a bond's calendar must
-be compiled. A calendar change is approved: `ProposalDefinition` holds a calendar as
+the version it replaces covers. A bond, a rate index and a rates leg name their calendar
+by id (`"calendar": "USNY"`) and read the version in force at the cutoff, so a revision
+reaches them from its effective start; the calendar must be in force when the record
+naming it starts. A bond's calendar may be compiled or a stored table. A build or a
+valuation refuses a calendar whose version in force is compiled to rules this build does
+not implement. A calibration capture holds a stored table whole, and a compiled
+calendar's holidays from 400 days before the build's reference date to 400 days after
+the last date the capture reaches. A result records each calendar version it took dates
+on, and a book close reads exactly those versions. A calendar change is approved: `ProposalDefinition` holds a calendar as
 well as an override or a policy, and an approval policy governs calendars under
 `ApprovalScope::ReferenceData`.
 
-Resource IDs, versions, issuer identity, calendar code, date coverage and convention
+Resource IDs, versions, issuer identity, calendar ids, date coverage and convention
 settings must agree. Resources must exist, be known by the information cutoff and
 be effective at the economic instant. Calendar settings are never inferred from
 currency. The service refuses optional, floating, inflation-linked and other

@@ -13,7 +13,7 @@ use convex_ports::{
     quote_event::{FieldUpdate, QuoteEvent, QuoteEventKind, QuoteField},
     reference_data::{BondReferenceData, BondType, CallScheduleEntry, FloatingRateTerms},
     reference_master::{
-        CalendarReference, CallStyle, CallTerms, ConventionDefinition, FloatingConventions,
+        BondCalendar, CallStyle, CallTerms, ConventionDefinition, FloatingConventions,
         FloatingMechanics, MasterChange, MasterDefinition, PerpetualTerms, RateIndexDefinition,
         RateIndexKind, ReferencePin,
     },
@@ -21,6 +21,10 @@ use convex_ports::{
 };
 use rust_decimal::Decimal;
 use std::str::FromStr;
+
+/// The compiled calendar the fixture perpetual's own calendar, `fixture-calendar-weekends`,
+/// holds.
+pub const PERPETUAL_CALENDAR: BondCalendar = BondCalendar::WeekendsOnly;
 
 fn version(value: u64) -> Version {
     Version::new(value).unwrap()
@@ -189,8 +193,7 @@ pub fn perpetual(mut bond: BondReferenceData) -> BondReferenceData {
     terms.settings.business_day_convention =
         convex_core::calendars::BusinessDayConvention::Following;
     terms.settings.end_of_month = false;
-    terms.calendar.id = ReferenceDataId::new("fixture-calendar-weekends").unwrap();
-    terms.calendar_code = convex_ports::reference_master::BondCalendar::WeekendsOnly;
+    terms.calendar_id = ReferenceDataId::new("fixture-calendar-weekends").unwrap();
     terms.convention.id = ReferenceDataId::new("fixture-convention-perpetual").unwrap();
     terms.perpetual = Some(PerpetualTerms {
         first_call_date: BusinessDate::try_from(date(&stated["schedule"]["end_date"])).unwrap(),
@@ -242,7 +245,7 @@ pub fn index(bond: &BondReferenceData) -> MasterChange {
             currency: bond.currency,
             kind: RateIndexKind::Overnight,
             fixing_source: SourceId::new("fixture-administrator").unwrap(),
-            calendar: CalendarReference::InForce(terms.calendar.id.clone()),
+            calendar_id: terms.calendar_id.clone(),
             publication_lag_business_days: 1,
             publication_utc_seconds: 13 * 3600,
             conventions: FloatingConventions {

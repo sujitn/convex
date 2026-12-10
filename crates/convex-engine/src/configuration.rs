@@ -360,7 +360,7 @@ impl ConfigurationUseCases {
             }
             for pin in &document.assembly.instruments {
                 // The plan was validated above.
-                let context = match plan.validated_context(&snapshot, pin) {
+                let context = match plan.validated_context(&snapshot, pin, valuator.calendars()) {
                     Ok(context) => context,
                     Err(crate::runtime::RuntimeError::Configuration(reason))
                         if reason == crate::runtime::NO_APPLICABLE_MEASURE =>

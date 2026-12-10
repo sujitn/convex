@@ -574,9 +574,13 @@ impl Intake<'_> {
             face: request.face.decimal(),
             width_factor,
         };
+        let calendar = engine
+            .resolved_calendar(&reference.calendar)
+            .map_err(str::to_owned)?;
         let pricing = engine
             .price_for_trade(
                 bond,
+                &calendar,
                 in_force.as_ref(),
                 quoted,
                 size,

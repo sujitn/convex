@@ -45,6 +45,7 @@ use std::collections::HashMap;
 use std::ops::RangeInclusive;
 use std::sync::{Arc, Mutex};
 
+use crate::calendars::{ResolvedCalendar, ResolvedCalendars};
 use crate::curve_builder::BuiltCurve;
 use crate::perpetual_valuation::PerpetualValuation;
 use crate::ports::{
@@ -134,6 +135,8 @@ pub struct BenchmarkQuote {
     pub security: BenchmarkSecurity,
     /// Its terms at that version.
     pub bond: BondReferenceData,
+    /// The calendar its terms name, at the version read for it.
+    pub calendar: Arc<ResolvedCalendar>,
     /// Its clean price mid in the Live record read.
     pub clean_price_mid: Decimal,
     /// The Live snapshot that record valued.
@@ -439,6 +442,8 @@ pub struct BenchmarkYieldCache {
 struct SolvedYieldKey {
     instrument_id: InstrumentId,
     version: Version,
+    /// The bond version fixes the calendar it names; the version read of it may change.
+    calendar_version: Version,
     settlement: Date,
     clean_price_mid: Decimal,
 }
@@ -453,6 +458,7 @@ impl BenchmarkYieldCache {
         let key = SolvedYieldKey {
             instrument_id: benchmark.security.instrument_id.clone(),
             version: benchmark.security.version,
+            calendar_version: benchmark.calendar.pin().version,
             settlement,
             clean_price_mid: benchmark.clean_price_mid,
         };
@@ -465,7 +471,7 @@ impl BenchmarkYieldCache {
         {
             return Ok(solved);
         }
-        let fixed = fixed_rate_bond(benchmark.bond)?;
+        let fixed = fixed_rate_bond(benchmark.bond, benchmark.calendar.as_ref())?;
         let frequency = fixed.frequency();
         let ytm = convex_analytics::functions::yield_to_maturity(
             &fixed,
@@ -494,13 +500,23 @@ impl BenchmarkYieldCache {
 /// over ([`PricingMethod::level_curve`]). A level or a set on anything but a fixed bullet is refused.
 pub fn price_under_rule(
     bond: &BondReferenceData,
+    calendar: &ResolvedCalendar,
     in_force: Option<&PricingRuleInForce>,
     input: QuotedInput,
     settlement: Date,
     level_curve: Option<&BuiltCurve>,
     yields: &BenchmarkYieldCache,
 ) -> Result<RulePricing, LevelError> {
-    price_sized(bond, in_force, input, None, settlement, level_curve, yields)
+    price_sized(
+        bond,
+        calendar,
+        in_force,
+        input,
+        None,
+        settlement,
+        level_curve,
+        yields,
+    )
 }
 
 /// A trade's size and its client's tier: the size picks the bucket of the rule's width
@@ -516,8 +532,10 @@ pub struct TradeSize {
 /// The stage under `in_force` for a trade of `size`, or for a request with none, which
 /// takes the first bucket's width. For a trade, a size beyond the schedule's last bucket,
 /// or a scaled width past its unit's widest, is refused.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn price_sized(
     bond: &BondReferenceData,
+    calendar: &ResolvedCalendar,
     in_force: Option<&PricingRuleInForce>,
     input: QuotedInput,
     size: Option<TradeSize>,
@@ -526,7 +544,7 @@ pub(crate) fn price_sized(
     yields: &BenchmarkYieldCache,
 ) -> Result<RulePricing, LevelError> {
     let Some(in_force) = in_force else {
-        return price_without_rule(bond, input, settlement);
+        return price_without_rule(bond, calendar, input, settlement);
     };
     let width = in_force
         .width
@@ -543,6 +561,7 @@ pub(crate) fn price_sized(
     let benchmarks = in_force.benchmark_set.as_deref().map(benchmark_inputs);
     let pricing = price_with_rule(
         bond,
+        calendar,
         method,
         width,
         benchmarks.as_deref(),
@@ -567,8 +586,10 @@ pub(crate) fn price_sized(
 /// mid only, since no width is applied. The set the bond's rule `in_force` names is as
 /// read: a benchmark spread is to one of its securities, and the G-spread is over it, at
 /// the rule's tenor basis. With none, every method but a benchmark spread is priced.
+#[allow(clippy::too_many_arguments)]
 pub fn price_by_method(
     bond: &BondReferenceData,
+    calendar: &ResolvedCalendar,
     in_force: Option<&PricingRuleInForce>,
     method: &PricingMethod,
     level: Decimal,
@@ -581,6 +602,7 @@ pub fn price_by_method(
         .map(benchmark_inputs);
     price_with_rule(
         bond,
+        calendar,
         method,
         None,
         benchmarks.as_deref(),
@@ -599,6 +621,7 @@ fn benchmark_inputs(set: &BenchmarkSetQuotes) -> Vec<BenchmarkInput<'_>> {
         .map(|quote| BenchmarkInput {
             security: &quote.security,
             bond: &quote.bond,
+            calendar: quote.calendar.clone(),
             clean_price_mid: quote.clean_price_mid,
         })
         .collect()
@@ -613,6 +636,7 @@ fn benchmark_inputs(set: &BenchmarkSetQuotes) -> Vec<BenchmarkInput<'_>> {
 pub fn price_in_snapshot(
     snapshot: &MarketSnapshot,
     reference: &ResolvedBondReference,
+    calendars: &ResolvedCalendars,
     quoted: Decimal,
     settlement: Date,
     level_curve: Option<&BuiltCurve>,
@@ -623,16 +647,18 @@ pub fn price_in_snapshot(
         .bond
         .as_ref()
         .ok_or_else(|| refused("the bond's reference is a tombstone"))?;
+    let calendar = calendars.of(&reference.calendar).map_err(refused)?;
     let Some(rule) = reference.pricing_rule.as_ref() else {
-        return price_without_rule(bond, QuotedInput::Price(quoted), settlement);
+        return price_without_rule(bond, &calendar, QuotedInput::Price(quoted), settlement);
     };
     let benchmarks = match &rule.benchmark_set_id {
         None => None,
-        Some(id) => Some(snapshot_benchmarks(snapshot, rule, id)?),
+        Some(id) => Some(snapshot_benchmarks(snapshot, calendars, rule, id)?),
     };
     // Live publishes mid measures only, so no width is read or applied.
     price_with_rule(
         bond,
+        &calendar,
         &rule.method,
         None,
         benchmarks.as_deref(),
@@ -648,6 +674,7 @@ pub fn price_in_snapshot(
 /// snapshot does not hold is refused by its id.
 fn snapshot_benchmarks<'a>(
     snapshot: &'a MarketSnapshot,
+    calendars: &ResolvedCalendars,
     rule: &ResolvedPricingRule,
     id: &ReferenceDataId,
 ) -> Result<Vec<BenchmarkInput<'a>>, LevelError> {
@@ -660,30 +687,34 @@ fn snapshot_benchmarks<'a>(
             ))
         })?
         .iter()
-        .map(|security| snapshot_benchmark(snapshot, security))
+        .map(|security| snapshot_benchmark(snapshot, calendars, security))
         .collect()
 }
 
-/// A benchmark security's terms as `snapshot` holds them, at the version its set pins.
-fn held_benchmark<'a>(
+/// A benchmark security's reference as `snapshot` holds it, at the version its set pins.
+pub(crate) fn held_benchmark<'a>(
     snapshot: &'a MarketSnapshot,
     security: &BenchmarkSecurity,
-) -> Option<&'a BondReferenceData> {
+) -> Option<&'a ResolvedBondReference> {
     snapshot
         .reference(security.instrument_id.as_str())
-        .filter(|reference| reference.record.version == security.version)
-        .and_then(|reference| reference.record.bond.as_ref())
+        .filter(|reference| {
+            reference.record.version == security.version && reference.record.bond.is_some()
+        })
 }
 
 /// A benchmark security as `snapshot` holds it: its terms at the version the set pins,
 /// and the mid price of its quote.
 fn snapshot_benchmark<'a>(
     snapshot: &'a MarketSnapshot,
+    calendars: &ResolvedCalendars,
     security: &'a BenchmarkSecurity,
 ) -> Result<BenchmarkInput<'a>, LevelError> {
     let unavailable = |reason| benchmark_unavailable(security, reason);
-    let bond = held_benchmark(snapshot, security)
+    let (reference, bond) = held_benchmark(snapshot, security)
+        .and_then(|reference| Some((reference, reference.record.bond.as_ref()?)))
         .ok_or_else(|| unavailable("the runtime does not value its pinned version"))?;
+    let calendar = calendars.of(&reference.calendar).map_err(refused)?;
     let clean_price_mid = snapshot
         .quotes_for(security.instrument_id.as_str())
         .iter()
@@ -695,6 +726,7 @@ fn snapshot_benchmark<'a>(
     Ok(BenchmarkInput {
         security,
         bond,
+        calendar,
         clean_price_mid,
     })
 }
@@ -702,12 +734,13 @@ fn snapshot_benchmark<'a>(
 /// A bond with no rule is quoted by price, at the configuration's width.
 fn price_without_rule(
     bond: &BondReferenceData,
+    calendar: &ResolvedCalendar,
     input: QuotedInput,
     settlement: Date,
 ) -> Result<RulePricing, LevelError> {
     match input {
         QuotedInput::Price(price) => {
-            let factor = sinking_fund_factor(bond, settlement)?;
+            let factor = sinking_fund_factor(bond, calendar, settlement)?;
             Ok(RulePricing {
                 clean_price_mid: at_factor(price, factor)?,
                 bid_ask: BidAsk::ConfigurationWidth,
@@ -731,6 +764,7 @@ fn price_without_rule(
 #[allow(clippy::too_many_arguments)]
 fn price_with_rule(
     bond: &BondReferenceData,
+    calendar: &ResolvedCalendar,
     method: &PricingMethod,
     width: Option<QuoteWidth>,
     benchmarks: Option<&[BenchmarkInput<'_>]>,
@@ -746,7 +780,7 @@ fn price_with_rule(
     if width.is_some() && !is_quoted_two_way(bond) {
         return Err(refused(WIDTH_NEEDS_TWO_WAY));
     }
-    let factor = sinking_fund_factor(bond, settlement)?;
+    let factor = sinking_fund_factor(bond, calendar, settlement)?;
     let benchmarks = match benchmarks {
         Some(set) => Some(price_benchmarks(set, settlement, yields)?),
         None => None,
@@ -773,6 +807,7 @@ fn price_with_rule(
         QuotedInput::Level(level) => {
             let (clean, benchmark, two_way) = level_to_clean_price(
                 bond,
+                calendar,
                 method,
                 level,
                 width,
@@ -789,7 +824,7 @@ fn price_with_rule(
     };
     let (g_spread_set, g_spread_refused) = match benchmarks {
         Some(all) => {
-            let read = g_spread_read(bond, tenor_basis, settlement)?;
+            let read = g_spread_read(bond, calendar, tenor_basis, settlement)?;
             match g_spread_set(all, read, tenor_basis, settlement, bond.currency)? {
                 Ok(set) => (Some(set), None),
                 Err(reason) => (None, Some(reason)),
@@ -825,8 +860,10 @@ fn two_way_at(
 
 /// The clean price a level gives under `method`, the benchmark a spread named, and, at
 /// `width`, the two-way: each side's level priced as the mid is.
+#[allow(clippy::too_many_arguments)]
 fn level_to_clean_price(
     bond: &BondReferenceData,
+    calendar: &ResolvedCalendar,
     method: &PricingMethod,
     level: Decimal,
     width: Option<QuoteWidth>,
@@ -836,7 +873,7 @@ fn level_to_clean_price(
 ) -> Result<(Decimal, Option<BenchmarkYield>, Option<TwoWay>), LevelError> {
     // The level is checked before the bond is built.
     check_level(method, level)?;
-    let fixed = fixed_cash_bond(bond)?;
+    let fixed = fixed_cash_bond(bond, calendar)?;
     let frequency = with_fixed_cash!(&fixed, bond => bond.frequency());
     let spread = |kind| Mark::Spread {
         value: Spread::new(level, kind),
@@ -984,17 +1021,24 @@ pub fn check_level(method: &PricingMethod, level: Decimal) -> Result<(), LevelEr
     }
 }
 
-/// The bond as the router builds it.
-fn fixed_rate_bond(bond: &BondReferenceData) -> Result<FixedRateBond, LevelError> {
+/// The bond as the router builds it, on `calendar`.
+fn fixed_rate_bond(
+    bond: &BondReferenceData,
+    calendar: &ResolvedCalendar,
+) -> Result<FixedRateBond, LevelError> {
     PricingRouter::new()
-        .to_fixed_rate_bond(bond)
+        .to_fixed_rate_bond(bond, calendar)
         .map_err(analytics_error)
 }
 
-/// The bond as the router values it: a bullet, or a sinking-fund bond on its sinks.
-fn fixed_cash_bond(bond: &BondReferenceData) -> Result<FixedCashBond, LevelError> {
+/// The bond as the router values it, on `calendar`: a bullet, or a sinking-fund bond on
+/// its sinks.
+fn fixed_cash_bond(
+    bond: &BondReferenceData,
+    calendar: &ResolvedCalendar,
+) -> Result<FixedCashBond, LevelError> {
     PricingRouter::new()
-        .to_fixed_cash_bond(bond)
+        .to_fixed_cash_bond(bond, calendar)
         .map_err(analytics_error)
 }
 
@@ -1003,10 +1047,14 @@ fn fixed_cash_bond(bond: &BondReferenceData) -> Result<FixedCashBond, LevelError
 /// other bond, the price as given.
 pub fn per_original_face(
     bond: &BondReferenceData,
+    calendar: &ResolvedCalendar,
     clean_price: Decimal,
     settlement: Date,
 ) -> Result<Decimal, LevelError> {
-    at_factor(clean_price, sinking_fund_factor(bond, settlement)?)
+    at_factor(
+        clean_price,
+        sinking_fund_factor(bond, calendar, settlement)?,
+    )
 }
 
 /// `clean_price` times `factor`, when there is one.
@@ -1024,12 +1072,13 @@ fn at_factor(clean_price: Decimal, factor: Option<Decimal>) -> Result<Decimal, L
 /// outstanding after any sink on that date. None for any other bond.
 fn sinking_fund_factor(
     bond: &BondReferenceData,
+    calendar: &ResolvedCalendar,
     settlement: Date,
 ) -> Result<Option<Decimal>, LevelError> {
     if !is_mandatory_sinker(bond) {
         return Ok(None);
     }
-    fixed_cash_bond(bond)?
+    fixed_cash_bond(bond, calendar)?
         .factor(settlement)
         .map_err(analytics_error)
 }
@@ -1046,6 +1095,7 @@ struct GSpreadRead {
 /// maturity, or at its average life.
 fn g_spread_read(
     bond: &BondReferenceData,
+    calendar: &ResolvedCalendar,
     basis: TenorBasis,
     settlement: Date,
 ) -> Result<GSpreadRead, LevelError> {
@@ -1060,8 +1110,8 @@ fn g_spread_read(
             })
         }
         TenorBasis::AverageLife => {
-            let average_life = fixed_cash_bond(bond)?
-                .average_life(settlement)
+            let average_life = fixed_cash_bond(bond, calendar)?
+                .average_life(settlement, calendar)
                 .map_err(analytics_error)?;
             Ok(GSpreadRead {
                 tenor: BenchmarkTenor::AverageLife(average_life),
@@ -1149,6 +1199,7 @@ fn analytics_error(error: impl std::fmt::Display) -> LevelError {
 struct BenchmarkInput<'a> {
     security: &'a BenchmarkSecurity,
     bond: &'a BondReferenceData,
+    calendar: Arc<ResolvedCalendar>,
     clean_price_mid: Decimal,
 }
 
@@ -1245,6 +1296,7 @@ fn reads_within(
 pub fn is_g_spread_published(
     snapshot: &MarketSnapshot,
     reference: &ResolvedBondReference,
+    calendars: &ResolvedCalendars,
     settlement: Date,
 ) -> bool {
     let (Some(bond), Some(rule)) = (&reference.record.bond, &reference.pricing_rule) else {
@@ -1256,15 +1308,20 @@ pub fn is_g_spread_published(
     let maturities = snapshot.benchmark_securities(rule).and_then(|securities| {
         securities
             .iter()
-            .map(|security| held_benchmark(snapshot, security).and_then(|held| held.maturity_date))
+            .map(|security| {
+                held_benchmark(snapshot, security)
+                    .and_then(|held| held.record.bond.as_ref()?.maturity_date)
+            })
             .collect::<Option<Vec<_>>>()
     });
     // The set is looked up before the bond is built for an average life.
     // A workout's read point is the valuation's worst call, which only the valuation gives.
     maturities.is_some_and(|maturities| {
         rule.tenor_basis == TenorBasis::Workout
-            || g_spread_read(bond, rule.tenor_basis, settlement)
-                .is_ok_and(|read| reads_within(read.days, settlement, maturities.into_iter()))
+            || calendars.of(&reference.calendar).is_ok_and(|calendar| {
+                g_spread_read(bond, &calendar, rule.tenor_basis, settlement)
+                    .is_ok_and(|read| reads_within(read.days, settlement, maturities.into_iter()))
+            })
     })
 }
 
@@ -1273,6 +1330,7 @@ pub fn is_g_spread_published(
 pub(crate) fn perpetual_g_spread_in_snapshot(
     snapshot: &MarketSnapshot,
     reference: &ResolvedBondReference,
+    calendars: &ResolvedCalendars,
     valuation: &PerpetualValuation,
     settlement: Date,
     yields: &BenchmarkYieldCache,
@@ -1287,7 +1345,7 @@ pub(crate) fn perpetual_g_spread_in_snapshot(
         .as_ref()
         .and_then(|rule| Some((rule, rule.benchmark_set_id.as_ref()?)))
         .ok_or_else(|| refused(NO_BENCHMARK_SET))?;
-    let benchmarks = snapshot_benchmarks(snapshot, rule, id)?;
+    let benchmarks = snapshot_benchmarks(snapshot, calendars, rule, id)?;
     perpetual_g_spread(&benchmarks, bond, valuation, settlement, yields)
 }
 

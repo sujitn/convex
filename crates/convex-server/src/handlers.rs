@@ -16,6 +16,7 @@ use convex_analytics::risk::{Duration as AnalyticsDuration, KeyRateDuration, Key
 use convex_bonds::types::BondIdentifiers;
 use convex_core::Currency;
 use convex_core::Date;
+use convex_engine::calendars::ResolvedCalendar;
 use convex_engine::level_pricing::{per_original_face, BidAsk};
 use convex_engine::optional_valuation::is_runtime_product;
 use convex_engine::pricing_router::GSpreadSet;
@@ -536,6 +537,7 @@ pub async fn get_bond_quote(
         .await?;
         return with_pricing_rule_headers(response, mark.in_force.as_ref());
     }
+    let calendar = bond_calendar(&state.engine, &reference.calendar)?;
     let rule = state
         .engine
         .pinned_rule_for_request(&bond.instrument_id, reference.pricing_rule)
@@ -544,6 +546,7 @@ pub async fn get_bond_quote(
         &state.engine,
         &mut context,
         bond,
+        calendar,
         rule,
         Some(quoted),
         settlement_date,
@@ -575,8 +578,8 @@ struct StagedInput {
     pricing_rule: Option<serde_json::Value>,
 }
 
-/// Stage a bullet or zero under `context` for every route: read `rule` and its set, then
-/// the bond's curves, then price `quoted` under the rule. Without a mark nothing is read
+/// Stage a bullet or zero on `calendar` under `context` for every route: read `rule` and its
+/// set, then the bond's curves, then price `quoted` under the rule. Without a mark nothing is read
 /// and the router values the bond as it was. The rule's width, when it applies, gives the
 /// router each side's clean price; the configuration's percent-of-price width is taken
 /// only by a bond quoted by price whose rule sets no width.
@@ -584,6 +587,7 @@ async fn staged_input(
     engine: &PricingEngine,
     context: &mut convex_engine::RequestContext,
     bond: BondReferenceData,
+    calendar: Arc<ResolvedCalendar>,
     rule: Option<convex_engine::ports::level_pricing::RequestPricingRule>,
     quoted: Option<convex_engine::level_pricing::QuotedInput>,
     settlement_date: Date,
@@ -599,6 +603,7 @@ async fn staged_input(
             engine
                 .price_in_force(
                     &bond,
+                    &calendar,
                     in_force.as_ref(),
                     quoted,
                     settlement_date,
@@ -622,6 +627,7 @@ async fn staged_input(
     };
     let mut input = convex_engine::pricing_router::PricingInput::with_mid_price(
         bond,
+        calendar,
         settlement_date,
         market_price_mid,
         Some(curves.discount),
@@ -695,11 +701,12 @@ fn invalid_quote_input(error: impl Into<String>) -> axum::response::Response {
 /// sent per 100 current face and valued per 100 original face.
 fn supplied_price(
     bond: &BondReferenceData,
+    calendar: &ResolvedCalendar,
     market_price: Option<Decimal>,
     settlement: Date,
 ) -> Result<Option<Decimal>, convex_engine::level_pricing::LevelError> {
     market_price
-        .map(|price| per_original_face(bond, price, settlement))
+        .map(|price| per_original_face(bond, calendar, price, settlement))
         .transpose()
 }
 
@@ -801,14 +808,6 @@ async fn price_one_bond(
         }
     };
 
-    if let Err(error) = state.engine.validate_inline_reference(&request.bond).await {
-        return (
-            StatusCode::UNPROCESSABLE_ENTITY,
-            Json(serde_json::json!({"error": error.to_string(), "code": "INVALID_REFERENCE"})),
-        )
-            .into_response();
-    }
-
     // Parse settlement date
     let settlement_date = match parse_date(&request.settlement_date) {
         Ok(d) => d,
@@ -838,6 +837,19 @@ async fn price_one_bond(
         Ok(known_at) => known_at,
         Err(error) => return error.into_response(),
     };
+    let calendar =
+        match state
+            .engine
+            .resolve_inline_reference(&request.bond, &mut calendar_reads(known_at))
+            .await
+        {
+            Ok(calendar) => calendar,
+            Err(error) => return (
+                StatusCode::UNPROCESSABLE_ENTITY,
+                Json(serde_json::json!({"error": error.to_string(), "code": "INVALID_REFERENCE"})),
+            )
+                .into_response(),
+        };
     // Callables and floating rate notes price through the runtime, except in what-if
     // mode.
     let runtime = !supplied && is_runtime_product(&request.bond);
@@ -882,6 +894,7 @@ async fn price_one_bond(
                 &state.engine,
                 context,
                 request.bond,
+                calendar,
                 quoted,
                 settlement_date,
             )
@@ -896,14 +909,19 @@ async fn price_one_bond(
                 Ok(curves) => curves,
                 Err(error) => return invalid_quote_input(error),
             };
-            let market_price =
-                match supplied_price(&request.bond, request.market_price, settlement_date) {
-                    Ok(price) => price,
-                    Err(error) => return invalid_quote_input(error.to_string()),
-                };
+            let market_price = match supplied_price(
+                &request.bond,
+                &calendar,
+                request.market_price,
+                settlement_date,
+            ) {
+                Ok(price) => price,
+                Err(error) => return invalid_quote_input(error.to_string()),
+            };
             StagedInput {
                 input: PricingInput::with_mid_price(
                     request.bond,
+                    calendar,
                     settlement_date,
                     market_price,
                     discount,
@@ -949,6 +967,28 @@ async fn price_one_bond(
         .unwrap_or_else(IntoResponse::into_response)
 }
 
+/// The version of a stored bond's calendar `record` holds, resolved once by the engine.
+pub(crate) fn bond_calendar(
+    engine: &PricingEngine,
+    record: &convex_engine::ports::reference_master::MasterRecord,
+) -> Result<Arc<ResolvedCalendar>, crate::error::ApiError> {
+    engine
+        .resolved_calendar(record)
+        .map_err(crate::error::ApiError::unsupported_product)
+}
+
+/// Calendar reads at the request cutoff `known_at`, each calendar read once.
+fn calendar_reads(
+    known_at: convex_core::contracts::UtcTimestamp,
+) -> convex_engine::ports::reference_repository::CalendarReads {
+    convex_engine::ports::reference_repository::CalendarReads::at(
+        convex_engine::ports::reference_master::ReferenceLookup {
+            as_of: known_at,
+            known_at,
+        },
+    )
+}
+
 /// Why a `level` is refused without a configuration: the level is priced under the bond's
 /// stored rule, which neither supplied curves nor a yield-only quote read.
 const LEVEL_NEEDS_CONFIGURATION: &str =
@@ -960,6 +1000,7 @@ async fn inline_staged_input(
     engine: &PricingEngine,
     context: &mut convex_engine::RequestContext,
     bond: BondReferenceData,
+    calendar: Arc<ResolvedCalendar>,
     quoted: Option<convex_engine::level_pricing::QuotedInput>,
     settlement_date: Date,
 ) -> Result<StagedInput, crate::error::ApiError> {
@@ -967,7 +1008,16 @@ async fn inline_staged_input(
         Some(_) => engine.rule_for_inline_terms(context, &bond).await?,
         None => None,
     };
-    staged_input(engine, context, bond, rule, quoted, settlement_date).await
+    staged_input(
+        engine,
+        context,
+        bond,
+        calendar,
+        rule,
+        quoted,
+        settlement_date,
+    )
+    .await
 }
 
 /// One callable or floating rate note named by inline terms, which must equal the stored
@@ -1044,8 +1094,15 @@ async fn runtime_mark(
             (Some(model_rule_json(model, in_force, quoted)), quoted)
         }
         _ => {
-            let pricing =
-                engine.price_in_force(bond, in_force.as_ref(), quoted, settlement_date, None)?;
+            let calendar = bond_calendar(engine, &reference.calendar)?;
+            let pricing = engine.price_in_force(
+                bond,
+                &calendar,
+                in_force.as_ref(),
+                quoted,
+                settlement_date,
+                None,
+            )?;
             (
                 in_force
                     .as_ref()
@@ -1185,12 +1242,21 @@ pub async fn batch_price(
         instrument_ids.iter().map(|_| None).collect();
     let mut routed = Vec::with_capacity(request.bonds.len());
     let mut valued = Vec::new();
+    // Each calendar the batch names is read once, at its cutoff.
+    let mut reads = calendar_reads(known_at);
     for (index, item) in request.bonds.into_iter().enumerate() {
         let refused = |error: String| Some(Err(convex_engine::EngineError::PricingError(error)));
-        if let Err(error) = state.engine.validate_inline_reference(&item.bond).await {
-            outcomes[index] = refused(error.to_string());
-            continue;
-        }
+        let calendar = match state
+            .engine
+            .resolve_inline_reference(&item.bond, &mut reads)
+            .await
+        {
+            Ok(calendar) => calendar,
+            Err(error) => {
+                outcomes[index] = refused(error.to_string());
+                continue;
+            }
+        };
         let quoted = match optional_quoted_input(item.market_price, item.level) {
             Ok(quoted) => quoted,
             Err(error) => {
@@ -1213,6 +1279,7 @@ pub async fn batch_price(
                     &state.engine,
                     context,
                     item.bond,
+                    calendar,
                     quoted,
                     settlement_date,
                 )
@@ -1227,7 +1294,8 @@ pub async fn batch_price(
             }
             None => {
                 let market_price =
-                    match supplied_price(&item.bond, item.market_price, settlement_date) {
+                    match supplied_price(&item.bond, &calendar, item.market_price, settlement_date)
+                    {
                         Ok(price) => price,
                         Err(error) => {
                             outcomes[index] = refused(error.to_string());
@@ -1237,6 +1305,7 @@ pub async fn batch_price(
                 StagedInput {
                     input: PricingInput::with_mid_price(
                         item.bond,
+                        calendar,
                         settlement_date,
                         market_price,
                         None,

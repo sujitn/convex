@@ -2,6 +2,9 @@
 //! for the level stage's bench and tests: no store and no Live runtime.
 #![allow(dead_code)] // Each suite uses a subset of these fixtures.
 
+#[path = "calendars.rs"]
+pub mod calendars;
+
 use rust_decimal::Decimal;
 use rust_decimal_macros::dec;
 use serde_json::json;
@@ -88,6 +91,7 @@ pub fn rule_in_force(
         .map(|((note, _), security)| BenchmarkQuote {
             security,
             bond: note.clone(),
+            calendar: calendars::fixture_sifma(),
             clean_price_mid: BENCHMARK_CLEAN_PRICE,
             snapshot_id: SnapshotId::new("sha256:fixture".to_owned()).unwrap(),
         })

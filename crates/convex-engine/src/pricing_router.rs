@@ -3,6 +3,7 @@
 #[cfg(test)]
 use crate::reference_terms;
 
+use crate::calendars::ResolvedCalendar;
 use crate::curve_builder::BuiltCurve;
 use crate::error::EngineError;
 use crate::ports::level_pricing::{is_quoted_two_way, is_router_valued, SINKER_MID_ONLY};
@@ -15,11 +16,13 @@ use convex_analytics::bond_quote::{
 };
 use convex_analytics::risk::STANDARD_KEY_RATE_TENORS;
 use convex_analytics::spreads::GovernmentCurve;
-use convex_bonds::contracts::AverageLife;
+use convex_bonds::contracts::{AverageLife, BondCalendars};
 use convex_bonds::instruments::{SinkingFundBond, SinkingFundPayment, SinkingFundSchedule};
 #[cfg(test)]
 use convex_bonds::prelude::Bond;
 use convex_bonds::prelude::{FixedRateBond, FixedRateBondBuilder};
+use convex_bonds::types::CalendarId;
+use convex_core::calendars::Calendar;
 use convex_core::contracts::FactorTenor;
 use convex_core::daycounts::DayCountConvention;
 #[cfg(test)]
@@ -31,6 +34,7 @@ use convex_core::Date;
 use rust_decimal::prelude::ToPrimitive;
 use rust_decimal::Decimal;
 use std::str::FromStr;
+use std::sync::Arc;
 #[cfg(test)]
 use tracing::debug;
 
@@ -60,6 +64,8 @@ pub fn runtime_key_rate_tenors() -> Vec<FactorTenor> {
 pub struct PricingInput {
     /// Bond reference data
     pub bond: BondReferenceData,
+    /// The calendar the bond names, at the version read for it.
+    pub calendar: Arc<ResolvedCalendar>,
     /// Settlement date
     pub settlement_date: Date,
 
@@ -98,8 +104,10 @@ impl PricingInput {
     }
 
     /// Create input with only a mid price.
+    #[allow(clippy::too_many_arguments)]
     pub fn with_mid_price(
         bond: BondReferenceData,
+        calendar: Arc<ResolvedCalendar>,
         settlement_date: Date,
         market_price: Option<Decimal>,
         discount_curve: Option<BuiltCurve>,
@@ -109,6 +117,7 @@ impl PricingInput {
     ) -> Self {
         Self {
             bond,
+            calendar,
             settlement_date,
             market_price_bid: None,
             market_price_mid: market_price,
@@ -240,12 +249,17 @@ impl FixedCashBond {
             .ok_or_else(|| EngineError::PricingError("the factor overflows".into()))
     }
 
-    /// Its average life from `settlement`.
-    pub(crate) fn average_life(&self, settlement: Date) -> Result<AverageLife, EngineError> {
+    /// Its average life from `settlement`; a bullet's contract is built on `calendar`, the
+    /// one it was built on.
+    pub(crate) fn average_life(
+        &self,
+        settlement: Date,
+        calendar: &dyn Calendar,
+    ) -> Result<AverageLife, EngineError> {
         match self {
             Self::Bullet(bond) => bond
                 .contract_terms()
-                .and_then(|terms| terms.build())
+                .and_then(|terms| terms.build_with_calendars(&BondCalendars::single(calendar)))
                 .and_then(|contract| contract.average_life(settlement)),
             Self::Sinker(bond) => bond.average_life(settlement),
         }
@@ -263,20 +277,23 @@ impl PricingRouter {
     pub fn new() -> Self {
         Self { bump_bps: 10.0 }
     }
-    /// Convert BondReferenceData to a FixedRateBond for analytics.
+    /// The fixed-rate bond `ref_data` describes, its dates taken on `calendar`, the
+    /// calendar it names.
     pub(crate) fn to_fixed_rate_bond(
         &self,
         ref_data: &BondReferenceData,
+        calendar: &dyn Calendar,
     ) -> Result<FixedRateBond, EngineError> {
-        self.fixed_rate_bond_ending(ref_data, dated_maturity(ref_data)?)
+        self.fixed_rate_bond_ending(ref_data, dated_maturity(ref_data)?, calendar)
     }
 
     /// The fixed-rate bond whose stated schedule ends on `end`: a dated bond's maturity,
-    /// or a perpetual's first call.
+    /// or a perpetual's first call. Its dates are taken on `calendar`, the calendar it names.
     pub(crate) fn fixed_rate_bond_ending(
         &self,
         ref_data: &BondReferenceData,
         end: Date,
+        calendar: &dyn Calendar,
     ) -> Result<FixedRateBond, EngineError> {
         let coupon_rate = ref_data
             .coupon_rate
@@ -289,7 +306,6 @@ impl PricingRouter {
             .contractual_terms
             .as_ref()
             .ok_or_else(|| EngineError::PricingError("Missing contractual terms".into()))?;
-        let calendar = calendar_id(terms.calendar_code);
 
         let mut builder = FixedRateBondBuilder::new()
             .identifiers(
@@ -304,7 +320,7 @@ impl PricingRouter {
             .frequency(frequency)
             .day_count(day_count)
             .currency(ref_data.currency)
-            .calendar(calendar.clone())
+            .calendar(CalendarId::new(terms.calendar_id.as_str()))
             .business_day_convention(terms.settings.business_day_convention)
             .end_of_month(terms.settings.end_of_month)
             .settlement_days(terms.settings.settlement_days)
@@ -331,29 +347,33 @@ impl PricingRouter {
         }
 
         builder
-            .build()
+            .build_with_calendar(calendar)
             .map_err(|e| EngineError::PricingError(format!("Failed to build bond: {}", e)))
     }
 
-    /// The fixed-cash bond `ref_data` describes: a sinking-fund bond on its mandatory
-    /// sinks, or a bullet.
+    /// The fixed-cash bond `ref_data` describes, on `calendar`: a sinking-fund bond on its
+    /// mandatory sinks, or a bullet.
     pub(crate) fn to_fixed_cash_bond(
         &self,
         ref_data: &BondReferenceData,
+        calendar: &dyn Calendar,
     ) -> Result<FixedCashBond, EngineError> {
         if is_mandatory_sinker(ref_data) {
-            self.to_sinking_fund_bond(ref_data)
+            self.to_sinking_fund_bond(ref_data, calendar)
                 .map(FixedCashBond::Sinker)
         } else {
-            self.to_fixed_rate_bond(ref_data).map(FixedCashBond::Bullet)
+            self.to_fixed_rate_bond(ref_data, calendar)
+                .map(FixedCashBond::Bullet)
         }
     }
 
-    /// A sinking-fund bond's base bullet with its stored mandatory sinks. Each amount and
-    /// price was admitted only if the library's binary schedule holds it exactly.
+    /// A sinking-fund bond's base bullet with its stored mandatory sinks, on `calendar`.
+    /// Each amount and price was admitted only if the library's binary schedule holds it
+    /// exactly.
     pub(crate) fn to_sinking_fund_bond(
         &self,
         ref_data: &BondReferenceData,
+        calendar: &dyn Calendar,
     ) -> Result<SinkingFundBond, EngineError> {
         let terms = ref_data
             .contractual_terms
@@ -375,9 +395,10 @@ impl PricingRouter {
                 ))
             })
             .collect::<Result<Vec<_>, EngineError>>()?;
-        SinkingFundBond::new(
-            self.to_fixed_rate_bond(ref_data)?,
+        SinkingFundBond::with_calendars(
+            self.to_fixed_rate_bond(ref_data, calendar)?,
             SinkingFundSchedule::from_payments(payments),
+            &BondCalendars::single(calendar),
         )
         .map_err(pricing_error)
     }
@@ -461,6 +482,7 @@ impl PricingRouter {
     pub fn dirty_price_from_yield(
         &self,
         bond: &BondReferenceData,
+        calendar: &dyn Calendar,
         settlement: Date,
         ytm: Decimal,
     ) -> Result<Decimal, EngineError> {
@@ -483,7 +505,7 @@ impl PricingRouter {
             let ytm = ytm
                 .to_f64()
                 .ok_or_else(|| EngineError::PricingError("an unrepresentable yield".into()))?;
-            with_fixed_cash!(&self.to_fixed_cash_bond(bond)?, fixed => {
+            with_fixed_cash!(&self.to_fixed_cash_bond(bond, calendar)?, fixed => {
                 convex_analytics::functions::dirty_price_from_yield(
                     fixed, settlement, ytm, frequency,
                 )
@@ -567,7 +589,7 @@ impl PricingRouter {
         let fixed = if input.bond.bond_type == BondType::ZeroCoupon {
             None
         } else {
-            Some(self.to_fixed_cash_bond(&input.bond)?)
+            Some(self.to_fixed_cash_bond(&input.bond, input.calendar.as_ref())?)
         };
         let zero = if fixed.is_none() {
             Some(self.to_zero_coupon_bond(&input.bond)?)
@@ -838,26 +860,10 @@ fn dated_maturity(bond: &BondReferenceData) -> Result<Date, EngineError> {
     })
 }
 
-/// The native calendar of a pinned calendar dispatch.
-pub(crate) fn calendar_id(
-    code: crate::ports::reference_master::BondCalendar,
-) -> convex_bonds::types::CalendarId {
-    match code {
-        crate::ports::reference_master::BondCalendar::WeekendsOnly => {
-            convex_bonds::types::CalendarId::weekend_only()
-        }
-        crate::ports::reference_master::BondCalendar::Sifma => {
-            convex_bonds::types::CalendarId::sifma()
-        }
-        crate::ports::reference_master::BondCalendar::Target2 => {
-            convex_bonds::types::CalendarId::target2()
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::calendars::fixture_sifma;
     use crate::ports::reference_data::IssuerType;
     use convex_core::ids::InstrumentId;
     use rust_decimal_macros::dec;
@@ -919,6 +925,7 @@ mod tests {
         bond.day_count = "UNKNOWN-CONTRACT-DAY-COUNT".into();
         let input = PricingInput::with_mid_price(
             bond,
+            fixture_sifma(),
             Date::from_ymd(2025, 1, 15).unwrap(),
             Some(dec!(100)),
             None,
@@ -939,6 +946,7 @@ mod tests {
         bond.contractual_terms = None;
         let input = PricingInput::with_mid_price(
             bond,
+            fixture_sifma(),
             Date::from_ymd(2025, 1, 15).unwrap(),
             Some(dec!(100)),
             None,
@@ -951,6 +959,7 @@ mod tests {
         bond.frequency = 3;
         let input = PricingInput::with_mid_price(
             bond,
+            fixture_sifma(),
             Date::from_ymd(2025, 1, 15).unwrap(),
             Some(dec!(100)),
             None,
@@ -973,11 +982,11 @@ mod tests {
         terms.redemption_value = convex_core::contracts::ExactDecimal::parse("102.50").unwrap();
         let settlement = Date::from_ymd(2020, 5, 1).unwrap();
         let before = router
-            .to_fixed_rate_bond(&original)
+            .to_fixed_rate_bond(&original, fixture_sifma().as_ref())
             .unwrap()
             .cash_flows(settlement);
         let after = router
-            .to_fixed_rate_bond(&revised)
+            .to_fixed_rate_bond(&revised, fixture_sifma().as_ref())
             .unwrap()
             .cash_flows(settlement);
         assert_ne!(before[0].date, after[0].date);
@@ -987,7 +996,7 @@ mod tests {
         );
         assert_eq!(serde_json::to_vec(&original).unwrap(), encoded);
         let replay = router
-            .to_fixed_rate_bond(&original)
+            .to_fixed_rate_bond(&original, fixture_sifma().as_ref())
             .unwrap()
             .cash_flows(settlement);
         assert_eq!(replay, before);
@@ -1020,12 +1029,52 @@ mod tests {
         built
     }
 
+    /// A bullet and a sinking fund bond take their payment dates from the calendar they are
+    /// given, not from the name they hold.
+    #[test]
+    fn a_bullet_and_a_sinker_pay_on_the_calendar_they_are_given() {
+        use crate::calendars::{assert_payment_dates_follow_named_sifma, naming_sifma};
+        use convex_bonds::traits::Bond;
+        let fixture: BondReferenceData = serde_json::from_str(include_str!(
+            "../../convex-ports/tests/fixtures/reference_bond.json"
+        ))
+        .unwrap();
+        let settlement = Date::from_ymd(2026, 10, 6).unwrap();
+        let router = PricingRouter::new();
+        let bullet = naming_sifma(fixture.clone());
+        assert_payment_dates_follow_named_sifma(settlement, |record| {
+            let calendar = ResolvedCalendar::of(&record).unwrap();
+            let bond = router.to_fixed_rate_bond(&bullet, &calendar).unwrap();
+            bond.cash_flows(settlement)
+                .iter()
+                .map(|flow| flow.date)
+                .collect()
+        });
+        // The fixture sinker pays unadjusted; rolled, its payments read the calendar.
+        let mut sinker = naming_sifma(crate::products::sinker(fixture));
+        sinker
+            .contractual_terms
+            .as_mut()
+            .unwrap()
+            .settings
+            .business_day_convention = convex_core::calendars::BusinessDayConvention::Following;
+        assert_payment_dates_follow_named_sifma(settlement, |record| {
+            let calendar = ResolvedCalendar::of(&record).unwrap();
+            let bond = router.to_sinking_fund_bond(&sinker, &calendar).unwrap();
+            bond.cash_flows(settlement)
+                .iter()
+                .map(|flow| flow.date)
+                .collect()
+        });
+    }
+
     #[test]
     fn test_price_at_par() {
         let router = PricingRouter::new();
         let bond = create_test_bond();
 
         let input = PricingInput {
+            calendar: fixture_sifma(),
             bond,
             settlement_date: Date::from_ymd(2025, 1, 15).unwrap(),
             market_price_bid: None,
@@ -1067,6 +1116,7 @@ mod tests {
         let curve = create_test_curve(settlement);
 
         let input = PricingInput {
+            calendar: fixture_sifma(),
             bond,
             settlement_date: settlement,
             market_price_bid: None,
@@ -1101,6 +1151,7 @@ mod tests {
         let swap_curve = create_test_curve(settlement);
 
         let input = PricingInput {
+            calendar: fixture_sifma(),
             bond,
             settlement_date: settlement,
             market_price_bid: None,
@@ -1176,6 +1227,7 @@ mod tests {
         let gov_curve = create_test_government_curve(settlement);
 
         let input = PricingInput {
+            calendar: fixture_sifma(),
             bond,
             settlement_date: settlement,
             market_price_bid: None,
@@ -1216,6 +1268,7 @@ mod tests {
         let swap_curve = create_test_curve(settlement);
 
         let input = PricingInput {
+            calendar: fixture_sifma(),
             bond,
             settlement_date: settlement,
             market_price_bid: None,
@@ -1256,6 +1309,7 @@ mod tests {
         let discount_curve = create_test_curve(settlement);
 
         let input = PricingInput {
+            calendar: fixture_sifma(),
             bond,
             settlement_date: settlement,
             market_price_bid: None,
@@ -1375,6 +1429,7 @@ mod tests {
     fn test_price_callable_with_oas() {
         let input = PricingInput::with_mid_price(
             create_callable_test_bond(),
+            fixture_sifma(),
             Date::from_ymd(2025, 1, 15).unwrap(),
             Some(dec!(100)),
             None,
@@ -1390,6 +1445,7 @@ mod tests {
     fn test_price_callable_with_ytw() {
         let input = PricingInput::with_mid_price(
             create_callable_test_bond(),
+            fixture_sifma(),
             Date::from_ymd(2025, 1, 15).unwrap(),
             Some(dec!(100)),
             None,
@@ -1452,6 +1508,7 @@ mod tests {
     fn test_price_frn_with_discount_margin() {
         let input = PricingInput::with_mid_price(
             create_frn_test_bond(),
+            fixture_sifma(),
             Date::from_ymd(2025, 1, 15).unwrap(),
             Some(dec!(100)),
             None,
@@ -1469,6 +1526,7 @@ mod tests {
         let bond = create_test_bond();
 
         let input = PricingInput {
+            calendar: fixture_sifma(),
             bond,
             settlement_date: Date::from_ymd(2025, 1, 15).unwrap(),
             market_price_bid: None,
@@ -1497,6 +1555,7 @@ mod tests {
         let bond = create_test_bond();
 
         let input = PricingInput {
+            calendar: fixture_sifma(),
             bond,
             settlement_date: Date::from_ymd(2025, 1, 15).unwrap(),
             market_price_bid: None,
@@ -1565,6 +1624,7 @@ mod tests {
         let discount_curve = create_test_curve(settlement);
 
         let input = PricingInput {
+            calendar: fixture_sifma(),
             bond,
             settlement_date: settlement,
             market_price_bid: None,
@@ -1637,6 +1697,7 @@ mod tests {
         let discount_curve = create_test_curve(settlement);
 
         let input = PricingInput {
+            calendar: fixture_sifma(),
             bond,
             settlement_date: settlement,
             market_price_bid: None,
@@ -1722,6 +1783,7 @@ mod tests {
         let discount_curve = create_test_curve(settlement);
 
         let input = PricingInput {
+            calendar: fixture_sifma(),
             bond,
             settlement_date: settlement,
             market_price_bid: None,
@@ -1802,6 +1864,7 @@ mod tests {
         let discount_curve = create_test_curve(settlement);
 
         let input = PricingInput {
+            calendar: fixture_sifma(),
             bond,
             settlement_date: settlement,
             market_price_bid: None,
@@ -1879,6 +1942,7 @@ mod tests {
         let discount_curve = create_test_curve(settlement);
 
         let input = PricingInput {
+            calendar: fixture_sifma(),
             bond,
             settlement_date: settlement,
             market_price_bid: None,
@@ -2029,6 +2093,7 @@ mod tests {
                 let price = 100.0 + price_offset;
 
                 PricingInput {
+                    calendar: fixture_sifma(),
                     bond,
                     settlement_date: settlement,
                     market_price_bid: None,
@@ -2095,6 +2160,7 @@ mod tests {
                 let price = 100.0 + price_offset;
 
                 PricingInput {
+                    calendar: fixture_sifma(),
                     bond,
                     settlement_date: settlement,
                     market_price_bid: None,
@@ -2170,6 +2236,7 @@ mod tests {
         let inputs: Vec<PricingInput> = bonds
             .into_iter()
             .map(|bond| PricingInput {
+                calendar: fixture_sifma(),
                 bond,
                 settlement_date: settlement,
                 market_price_bid: None,
@@ -2220,6 +2287,7 @@ mod tests {
         let inputs: Vec<PricingInput> = bonds
             .into_iter()
             .map(|bond| PricingInput {
+                calendar: fixture_sifma(),
                 bond,
                 settlement_date: settlement,
                 market_price_bid: None,
@@ -2303,6 +2371,7 @@ mod tests {
         let spread_config = BidAskSpreadConfig::symmetric(10.0);
 
         let input = PricingInput {
+            calendar: fixture_sifma(),
             bond: bond.clone(),
             settlement_date: settlement,
             market_price_bid: None, // No market bid
@@ -2440,6 +2509,7 @@ mod tests {
         let spread_config = BidAskSpreadConfig::asymmetric(5.0, 15.0);
 
         let input = PricingInput {
+            calendar: fixture_sifma(),
             bond,
             settlement_date: settlement,
             market_price_bid: None,
@@ -2493,6 +2563,7 @@ mod tests {
 
         // Provide market bid/ask prices
         let input = PricingInput {
+            calendar: fixture_sifma(),
             bond,
             settlement_date: settlement,
             market_price_bid: Some(dec!(99.5)), // Market bid

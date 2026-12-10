@@ -45,8 +45,7 @@ use convex_ports::calibration::{CalibrationCurvePin, SnapshotCalibration};
 use convex_ports::curve_definition::{CurveForm, NodeDateRule, NodeDefinition};
 use convex_ports::market_data_keys::{ObservableDefinition, ObservableKind};
 use convex_ports::reference_master::{
-    BondStub, CalendarReference, LegConvention, LegRate, RateIndexDefinition, RateIndexKind,
-    RatesConvention,
+    BondStub, LegConvention, LegRate, RateIndexDefinition, RateIndexKind, RatesConvention,
 };
 use convex_ports::reference_repository::ReferenceError;
 use rust_decimal::Decimal;
@@ -256,13 +255,13 @@ struct Calendars {
 }
 
 impl Calendars {
-    /// Record the calendar `reference` names, and return it, ready to take dates on.
+    /// Record calendar `calendar_id`, and return it, ready to take dates on.
     fn note(
         &mut self,
-        reference: &CalendarReference,
+        calendar_id: &ReferenceDataId,
         request: InstanceRequest<'_>,
     ) -> Result<ResolvedCalendar, CurveInstanceError> {
-        let calendar = dates::resolved_calendar(reference, request)?;
+        let calendar = dates::resolved_calendar(calendar_id, request)?;
         self.read.insert(calendar.pin().id.clone());
         Ok(calendar)
     }
@@ -274,7 +273,7 @@ impl Calendars {
         index: &RateIndexDefinition,
         request: InstanceRequest<'_>,
     ) -> Result<convex::rates::ReferencePin, CurveInstanceError> {
-        let calendar = self.note(&index.calendar, request)?.pin().clone();
+        let calendar = self.note(&index.calendar_id, request)?.pin().clone();
         let rule = PublicationRule {
             calendar: calendar.clone(),
             lag: index.publication_lag_business_days as i32,
@@ -315,7 +314,7 @@ impl Calendars {
         self.read
             .iter()
             .map(|id| {
-                let calendar = dates::calendar_by_id(id, request)?;
+                let calendar = dates::resolved_calendar(id, request)?;
                 if calendar.validate_date(start).is_err() || calendar.validate_date(end).is_err() {
                     return Err(CurveInstanceError::Invalid(
                         "a capture's calendars cover its dates and 400 days either side",
@@ -750,7 +749,7 @@ fn rate_recipe(
         let (helper_terms, pillar) = match &observable.kind {
             ObservableKind::Deposit { .. } | ObservableKind::Fra { .. } => {
                 let instrument = dates::money_market_terms(observable, curve.member, request)?;
-                let calendar = calendars.note(&instrument.leg.calendar, request)?.pin().clone();
+                let calendar = calendars.note(&instrument.leg.calendar_id, request)?.pin().clone();
                 if let Some(index) = instrument.index {
                     calendars.observe(index, request)?;
                 }
@@ -959,7 +958,7 @@ fn last_payment(
     request: InstanceRequest<'_>,
 ) -> Result<Date, CurveInstanceError> {
     let paid = |leg: &LegConvention| {
-        let calendar = dates::resolved_calendar(&leg.calendar, request)?;
+        let calendar = dates::resolved_calendar(&leg.calendar_id, request)?;
         date_rules(leg)
             .payment_date(instrument.end, &calendar)
             .map_err(|error| CurveInstanceError::Swap(error.into()))
@@ -993,7 +992,7 @@ fn leg_terms(
     calendars: &mut Calendars,
     request: InstanceRequest<'_>,
 ) -> Result<LegTerms, CurveInstanceError> {
-    let calendar = calendars.note(&leg.calendar, request)?;
+    let calendar = calendars.note(&leg.calendar_id, request)?;
     let pin = calendar.pin().clone();
     let adjusted = |date| {
         calendar
@@ -1138,7 +1137,7 @@ fn cash_recipe(
         let convention = dates::convention(node.observable, request)?;
         let leg = dates::first_leg(convention)?;
         let instrument = dates::instrument_dates(node.observable, convention, request)?;
-        let calendar = calendars.note(&leg.calendar, request)?.pin().clone();
+        let calendar = calendars.note(&leg.calendar_id, request)?.pin().clone();
         calendars.reach(instrument.end);
         let pillar = pillar_of(node.node, instrument.end);
         node.pillar = Some(CurvePoint::Date(pillar));

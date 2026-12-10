@@ -110,15 +110,12 @@ fn content() -> SnapshotContent {
             let terms = bond.contractual_terms.as_mut().unwrap();
             terms.effective.until = Some(at(start_ms() + 200_000, 0));
         }
-        // A changed calendar is another revision of it, which the terms pin.
+        // A changed calendar is another revision of it, read at the cutoff.
         if i >= 4 {
-            let revision = fixture::version(i as u64 - 2);
-            let terms = bond.contractual_terms.as_mut().unwrap();
-            terms.calendar.version = revision;
-            reference.calendar.version = revision;
+            reference.calendar.version = fixture::version(i as u64 - 2);
         }
         if let (4, MasterDefinition::Calendar(calendar)) = (i, &mut reference.calendar.definition) {
-            calendar.effective.until = Some(at(start_ms() + 250_000, 0));
+            std::sync::Arc::make_mut(calendar).effective.until = Some(at(start_ms() + 250_000, 0));
         }
         if i == 5 {
             reference.calendar.recorded_at = at(start_ms() + 1_000, 0);

@@ -14,7 +14,8 @@ use convex_engine::level_pricing::{price_under_rule, BenchmarkYieldCache, Quoted
 use convex_engine::ports::reference_data::BondReferenceData;
 use convex_engine::pricing_router::{PricingInput, PricingRouter};
 use level_rules::{
-    corporate, curve, government_note, rule_in_force, BENCHMARK_CLEAN_PRICE, SETTLEMENT,
+    calendars::fixture_sifma, corporate, curve, government_note, rule_in_force,
+    BENCHMARK_CLEAN_PRICE, SETTLEMENT,
 };
 
 /// `bond`'s street yield at its own frequency, from `clean_price_mid`.
@@ -26,6 +27,7 @@ fn street_yield(
 ) -> f64 {
     let input = PricingInput::with_mid_price(
         bond.clone(),
+        fixture_sifma(),
         settlement,
         Some(clean_price_mid),
         Some(discount.clone()),
@@ -58,6 +60,7 @@ fn a_benchmark_spread_over_an_annual_pay_benchmark_is_over_its_semi_annual_yield
     );
     let pricing = price_under_rule(
         &corporate,
+        &fixture_sifma(),
         Some(&in_force),
         QuotedInput::Level(dec!(125)),
         settlement,
@@ -101,6 +104,7 @@ fn a_rule_width_widens_what_the_rule_quotes() {
     let price = |in_force: &PricingRuleInForce, bond: &BondReferenceData, input| {
         price_under_rule(
             bond,
+            &fixture_sifma(),
             Some(in_force),
             input,
             settlement,
@@ -191,6 +195,7 @@ fn a_two_way_replaces_the_inputs_bid_ask() {
     let held = || {
         let mut input = PricingInput::with_mid_price(
             corporate("CORP", "2030-01-15", "0.05375"),
+            fixture_sifma(),
             settlement,
             Some(dec!(98)),
             None,
@@ -271,6 +276,7 @@ fn the_calculator_prices_any_method_mid_only() {
         let method: PricingMethod = serde_json::from_value(method).unwrap();
         price_by_method(
             bond,
+            &fixture_sifma(),
             set,
             &method,
             level,
@@ -282,6 +288,7 @@ fn the_calculator_prices_any_method_mid_only() {
     let under_rule = |method: serde_json::Value, level| {
         price_under_rule(
             &corporate,
+            &fixture_sifma(),
             Some(&rule_in_force(method, &notes)),
             QuotedInput::Level(level),
             settlement,
@@ -366,12 +373,21 @@ fn an_asset_swap_spread_prices_over_the_swap_curve() {
     let yields = BenchmarkYieldCache::default();
     let price = |level, swap| {
         let level = QuotedInput::Level(level);
-        price_under_rule(&corporate, Some(&rule), level, settlement, swap, &yields)
+        price_under_rule(
+            &corporate,
+            &fixture_sifma(),
+            Some(&rule),
+            level,
+            settlement,
+            swap,
+            &yields,
+        )
     };
     let clean_price_mid = price(dec!(125), Some(&swap)).unwrap().clean_price_mid;
     let quote = PricingRouter::new()
         .price(&PricingInput::with_mid_price(
             corporate.clone(),
+            fixture_sifma(),
             settlement,
             Some(clean_price_mid),
             None,

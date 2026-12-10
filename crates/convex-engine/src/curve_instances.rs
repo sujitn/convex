@@ -884,7 +884,7 @@ fn input_versions(
     }
     for (calendar_id, version) in calendars {
         inputs.push(InputVersion {
-            kind: id("calendar")?,
+            kind: id(crate::snapshot::CALENDAR_INPUT_KIND)?,
             id: id(calendar_id.as_str())?,
             version,
         });
@@ -927,13 +927,9 @@ fn calendars_read(
             continue;
         };
         for leg in &rates.legs {
-            named.insert(leg.calendar.calendar_id());
+            named.insert(&leg.calendar_id);
             if let LegRate::Floating { rate_index } = &leg.rate {
-                named.insert(
-                    dates::rate_index(rate_index, request)?
-                        .calendar
-                        .calendar_id(),
-                );
+                named.insert(&dates::rate_index(rate_index, request)?.calendar_id);
             }
         }
     }

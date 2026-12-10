@@ -28,8 +28,8 @@ fn supplied_quote_fixture(case: &Value) -> (Arc<convex_engine::PricingEngine>, B
     terms.settings.business_day_convention =
         serde_json::from_value(case["business_day_convention"].clone()).unwrap();
     terms.settings.settlement_days = 0;
-    terms.calendar.id = ReferenceDataId::new(format!("supplied-calendar-{id}")).unwrap();
-    terms.calendar_code = if case["terms"]["calendar"] == "SIFMA" {
+    terms.calendar_id = ReferenceDataId::new(format!("supplied-calendar-{id}")).unwrap();
+    let calendar = if case["terms"]["calendar"] == "SIFMA" {
         BondCalendar::Sifma
     } else {
         BondCalendar::WeekendsOnly
@@ -44,7 +44,7 @@ fn supplied_quote_fixture(case: &Value) -> (Arc<convex_engine::PricingEngine>, B
     // The existing engine fixture owns the common issuer; add only these exact
     // calendar/convention revisions, so no guessed convention reaches pricing.
     let storage = convex_ext_redb::create_test_storage().unwrap();
-    let mut resources = reference_terms::resources(&bond);
+    let mut resources = reference_terms::resources_on(&bond, calendar);
     resources.remove(0);
     use futures_util::FutureExt;
     storage

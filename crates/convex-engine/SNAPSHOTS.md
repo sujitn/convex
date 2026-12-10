@@ -265,8 +265,8 @@ bullets, zeros and callables and every result keeps its own `Complete` meaning.
 
 The inputs are exactly the pinned ones:
 - terms: the stored bond and its `call_terms` (see `REFERENCE_MASTER.md`);
-- calendar: the library takes holiday tables, never a calendar code, so the pinned
-  calendar's non-weekend closures are listed over the bond's life plus 31 days on
+- calendar: the library takes holiday tables, never a calendar code, so the closures
+  of the calendar version the bond reads are listed over the bond's life plus 31 days on
   each side. That window must lie inside the calendar's declared coverage;
 - discount curve: the configuration's discount role, which must be a stored curve
   recipe; all of the snapshot's recipes are supplied;

@@ -150,7 +150,7 @@ A book's limits keep their own routes and records, under the same kind of rule.
 
 ## Calendars
 
-A calendar change moves every date that pins the calendar, so it is approved like an
+A calendar change moves every date on the calendar, so it is approved like an
 override:
 
 - **Propose:** `PUT /api/v1/reference/calendars` with the calendar's whole definition, as the

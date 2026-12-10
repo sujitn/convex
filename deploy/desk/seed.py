@@ -55,7 +55,7 @@ FIXING_SOURCE = 'demo-administrator'
 FIXING_LAG_DAYS = 1  # published the next business day,
 FIXING_HOUR_UTC = 13  # at 13:00 UTC
 SOFR = Decimal('0.0430')
-CALENDAR = {'id': 'cal-sifma', 'version': 1}
+CALENDAR = 'cal-sifma'
 EFFECTIVE = {'from': '2020-01-01T00:00:00Z', 'until': None}
 PROVENANCE = {'source': 'desk-demo', 'evidence_reference': 'synthetic'}
 TIERS = {'1': '0.75', '2': '1', '3': '1.5'}  # client tier: width factor
@@ -239,7 +239,7 @@ def bond(instrument_id: str, issuer_id: str, *, issue: date, maturity: date | No
     terms = {
         'effective': EFFECTIVE, 'dated_date': issue.isoformat(), 'penultimate_coupon_date': None,
         'redemption_value': '100', 'issuer': {'entity_id': issuer_id, 'version': 1}, 'calendar': CALENDAR,
-        'calendar_code': 'sifma', 'convention': {'id': convention, 'version': 1}, 'settings': CONVENTIONS[convention],
+        'convention': {'id': convention, 'version': 1}, 'settings': CONVENTIONS[convention],
         'provenance': PROVENANCE, 'stub': 'none', 'payment_lag': payment_lag, **(contractual or {}),
     }
     reference = {
@@ -563,12 +563,12 @@ def references(universe: Universe, recorded: str, curve_masters: list, cutoff_ut
     assert not unheld, f'every bond is held or a benchmark: {unheld}'
     entities = [master('entity', {'entity_id': issuer_id, 'legal_name': issuer.legal_name, 'parent': None, 'country': 'US',
                                   'effective': EFFECTIVE, 'provenance': PROVENANCE}) for issuer_id, issuer in ISSUERS.items()]
-    calendar = master('calendar', {'calendar_id': CALENDAR['id'], 'code': 'sifma', 'rule_version': 'convex-calendar-v1',
+    calendar = master('calendar', {'calendar_id': CALENDAR, 'code': 'sifma', 'rule_version': 'convex-calendar-v1',
                                    'coverage_from': '1990-01-01', 'coverage_until': '2100-12-31',
                                    'effective': EFFECTIVE, 'provenance': PROVENANCE})
     rate_index = master('rate_index', {
         'rate_index_id': 'usd-sofr', 'index_id': INDEX_ID, 'currency': 'USD', 'kind': 'overnight',
-        'fixing_source': FIXING_SOURCE, 'calendar': CALENDAR['id'],
+        'fixing_source': FIXING_SOURCE, 'calendar': CALENDAR,
         'publication_lag_business_days': FIXING_LAG_DAYS, 'publication_utc_seconds': FIXING_HOUR_UTC * 3600,
         'conventions': {'lookback_business_days': 2, 'observation_shift': False, 'lockout_business_days': 0},
         'effective': EFFECTIVE, 'provenance': PROVENANCE})

@@ -20,16 +20,18 @@
 )]
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use convex::portfolio::pnl_explain::{
     CloseMarginRisk, CloseYieldRisk, ExplainHolding, HoldingRisk, MarginNow, YieldNow,
 };
 use convex::portfolio::pnl_since_close::HoldingSinceClose;
-use convex_core::contracts::{ExactDecimal, InstrumentId, UtcTimestamp, Version};
+use convex_core::contracts::{ExactDecimal, InstrumentId, Provenance, ReferenceDataId, Version};
 use convex_core::{Currency, Date};
 use convex_math::decimal::BoundedDecimal;
 use rust_decimal::Decimal;
 
+use crate::calendars::ResolvedCalendar;
 use crate::error::EngineError;
 use crate::floating_valuation::FloatingNote;
 use crate::limits::detail;
@@ -40,9 +42,11 @@ use crate::ports::book_close::{
 use crate::ports::output::BondQuoteOutput;
 use crate::ports::reference_data::{BondReferenceData, BondType};
 use crate::ports::reference_master::{
-    is_mandatory_sinker, is_valued_floating, QuantityUnit, ReferenceLookup, MAX_BOOK_POSITIONS,
+    is_mandatory_sinker, is_valued_floating, QuantityUnit, MAX_BOOK_POSITIONS,
 };
 use crate::pricing_router::PricingRouter;
+use crate::snapshot::CALENDAR_INPUT_KIND;
+use convex::rates::ReferencePin;
 
 /// A position's accepted Live result read as a quote, with the instrument version it
 /// priced.
@@ -154,13 +158,83 @@ pub fn dirty_price(value: &PositionValue) -> Result<Option<Decimal>, EngineError
         .map_err(|error| EngineError::PricingError(format!("dirty price: {error}")))
 }
 
-/// A position's quote now, with the terms it priced.
+/// A position's quote now, with the terms it priced and the calendars it took its dates on.
 #[derive(Debug, Clone, Copy)]
 pub struct QuotedBond<'a> {
     /// The quote its value was read from.
     pub quote: &'a BondQuoteOutput,
     /// The terms it priced.
     pub bond: &'a BondReferenceData,
+    /// The calendars its result records.
+    pub calendars: &'a RecordedCalendars,
+}
+
+/// The calendars a result took its dates on, each at the version its provenance records:
+/// its bond's, and a floating rate note's index calendar.
+#[derive(Debug, Clone, Default)]
+pub struct RecordedCalendars(Vec<Arc<ResolvedCalendar>>);
+
+impl RecordedCalendars {
+    /// The calendar versions `provenance` records, read from `read` by id and version;
+    /// `None` when one is not there.
+    pub fn of(
+        provenance: &Provenance,
+        read: impl Fn(&ReferencePin) -> Option<Arc<ResolvedCalendar>>,
+    ) -> Option<Self> {
+        recorded_calendar_versions(provenance)
+            .map(|pin| read(&pin))
+            .collect::<Option<_>>()
+            .map(Self)
+    }
+
+    /// The version of `calendar_id` recorded.
+    pub fn get(&self, calendar_id: &ReferenceDataId) -> Option<&ResolvedCalendar> {
+        self.0
+            .iter()
+            .find(|calendar| &calendar.pin().id == calendar_id)
+            .map(Arc::as_ref)
+    }
+
+    /// Each calendar version recorded.
+    pub fn pins(&self) -> impl Iterator<Item = &ReferencePin> {
+        self.0.iter().map(|calendar| calendar.pin())
+    }
+
+    /// The version recorded of the calendar `bond` names.
+    fn of_bond(&self, bond: &BondReferenceData) -> Result<&ResolvedCalendar, EngineError> {
+        bond.contractual_terms
+            .as_ref()
+            .and_then(|terms| self.get(&terms.calendar_id))
+            .ok_or_else(|| {
+                EngineError::PricingError(
+                    "the result records no version of the bond's calendar".into(),
+                )
+            })
+    }
+}
+
+impl FromIterator<Arc<ResolvedCalendar>> for RecordedCalendars {
+    fn from_iter<I: IntoIterator<Item = Arc<ResolvedCalendar>>>(calendars: I) -> Self {
+        Self(calendars.into_iter().collect())
+    }
+}
+
+/// Each calendar version `provenance` records.
+pub fn recorded_calendar_versions(
+    provenance: &Provenance,
+) -> impl Iterator<Item = ReferencePin> + '_ {
+    provenance
+        .input_versions
+        .iter()
+        .filter(|input| input.kind.as_str() == CALENDAR_INPUT_KIND)
+        .filter_map(|input| {
+            ReferenceDataId::new(input.id.as_str())
+                .ok()
+                .map(|id| ReferencePin {
+                    id,
+                    version: input.version,
+                })
+        })
 }
 
 /// One position of the book now, with its value.
@@ -279,10 +353,10 @@ pub fn explain_holdings<'a>(
             let quoted = current.get(id).and_then(|position| position.quoted);
             // On the close's settlement date, the close's dirty price; across a roll, a
             // yield to maturity priced again there.
-            let rolled = |bond, ytm: Option<Decimal>| match ytm {
+            let rolled = |quoted: QuotedBond<'_>, ytm: Option<Decimal>| match ytm {
                 _ if !is_rolled => since_close.close_dirty_price,
                 Some(ytm) if since_close.needs_entitled_cash() => {
-                    rolled_price(&router, bond, settlement, ytm, id)
+                    rolled_price(&router, quoted, settlement, ytm, id)
                 }
                 _ => None,
             };
@@ -308,7 +382,7 @@ pub fn explain_holdings<'a>(
                         Some(YieldNow {
                             decimal_yield: quoted_yield(quoted.quote, *yield_type)?,
                             spread: quoted_spread(quoted.quote).as_ref().map(Into::into),
-                            rolled_dirty_price: rolled(quoted.bond, ytm),
+                            rolled_dirty_price: rolled(quoted, ytm),
                         })
                     }),
                 }),
@@ -323,7 +397,7 @@ pub fn explain_holdings<'a>(
                     now: quoted.and_then(|quoted| {
                         Some(MarginNow {
                             margin_bps: quoted.quote.discount_margin_mid?,
-                            rolled_dirty_price: rolled(quoted.bond, None),
+                            rolled_dirty_price: rolled(quoted, None),
                         })
                     }),
                 }),
@@ -334,17 +408,20 @@ pub fn explain_holdings<'a>(
         .collect()
 }
 
-/// The dirty price per 100 of `bond` at `settlement` on the yield to maturity `ytm`, priced
-/// by the router on the terms now; `None`, logged, when it cannot be.
+/// The dirty price per 100 of `quoted`'s bond at `settlement` on the yield to maturity
+/// `ytm`, priced by the router on the terms and calendar its result read; `None`, logged,
+/// when it cannot be.
 fn rolled_price(
     router: &PricingRouter,
-    bond: &BondReferenceData,
+    quoted: QuotedBond<'_>,
     settlement: Date,
     ytm: Decimal,
     instrument_id: &str,
 ) -> Option<Decimal> {
-    router
-        .dirty_price_from_yield(bond, settlement, ytm)
+    quoted
+        .calendars
+        .of_bond(quoted.bond)
+        .and_then(|calendar| router.dirty_price_from_yield(quoted.bond, calendar, settlement, ytm))
         .inspect_err(|error| {
             tracing::debug!(%error, instrument = instrument_id, "rolled price: not priced");
         })
@@ -354,41 +431,47 @@ fn rolled_price(
 impl crate::PricingEngine {
     /// The cash per 100 face a holder of one priced bond version settling at `from` is
     /// owed and one settling at `to` is not: `None` when it cannot be projected. `bond` is
-    /// the version's terms.
+    /// the version's terms, and `calendars` the ones its result records.
     ///
     /// A fixed bullet or callable reads its bullet schedule, a sinking-fund bond its sinks
     /// and its coupons on the face outstanding, and a zero its redemption, as the router
     /// builds them, so the cash comes from the schedule its accrued reads. A perpetual
     /// reads its coupons, and no principal, from the contract its valuation builds. A
-    /// valued floating rate note reads its contract, built with its pinned calendars and
-    /// rate index as its valuation builds it: its cash is not projected when a coupon
-    /// falls between the two dates. Any other bond is not projected. Nothing is read or
-    /// built when the dates are equal.
+    /// valued floating rate note reads its contract, built with its pinned rate index and
+    /// its recorded calendars as its valuation builds it: its cash is not projected when a
+    /// coupon falls between the two dates. Any other bond is not projected. Nothing is read
+    /// or built when the dates are equal.
     ///
     /// # Errors
     ///
-    /// `to` before `from`, terms the router refuses to build, or a floater whose pinned
-    /// resources cannot be read.
+    /// `to` before `from`, terms the router refuses to build, a calendar the result does
+    /// not record, or a floater whose rate index cannot be read.
     pub async fn entitled_cash(
         &self,
         version: Version,
         bond: &BondReferenceData,
+        calendars: &RecordedCalendars,
         from: Date,
         to: Date,
     ) -> Result<Option<Decimal>, EngineError> {
         let note = if to > from && is_valued_floating(bond) {
-            Some(self.floating_note(&bond.instrument_id, version).await?)
+            Some(
+                self.floating_note(&bond.instrument_id, version, calendars)
+                    .await?,
+            )
         } else {
             None
         };
-        cash_between(bond, note.as_ref(), from, to)
+        cash_between(bond, calendars, note.as_ref(), from, to)
     }
 
-    /// A floating rate note's version, resolved with its pinned resources.
+    /// A floating rate note's version, built with its pinned rate index and the calendars
+    /// its result records.
     async fn floating_note(
         &self,
         instrument_id: &convex_core::ids::InstrumentId,
         version: Version,
+        calendars: &RecordedCalendars,
     ) -> Result<FloatingNote, EngineError> {
         let refused =
             |reason: String| EngineError::PricingError(format!("entitled cash: {reason}"));
@@ -398,23 +481,23 @@ impl crate::PricingEngine {
             .await
             .map_err(|error| refused(error.to_string()))?
             .ok_or_else(|| refused("the priced version is missing".into()))?;
-        let now = UtcTimestamp::from_datetime(chrono::Utc::now())
-            .map_err(|_| refused("the clock is outside the supported range".into()))?;
-        let lookup = ReferenceLookup {
-            as_of: now,
-            known_at: now,
-        };
-        let resolved = repo
-            .resolve_pinned(record, lookup)
+        let bond = record
+            .bond
+            .as_ref()
+            .ok_or_else(|| refused("the priced version is deleted".into()))?;
+        let index = repo
+            .pinned_rate_index(bond)
             .await
             .map_err(|error| refused(error.to_string()))?;
-        FloatingNote::new(&resolved).map_err(|failure| refused(failure.message))
+        FloatingNote::on_calendars(&record, &index, |calendar_id| calendars.get(calendar_id))
+            .map_err(|failure| refused(failure.message))
     }
 }
 
 /// [`crate::PricingEngine::entitled_cash`] once a valued floater's note is built.
 fn cash_between(
     bond: &BondReferenceData,
+    calendars: &RecordedCalendars,
     floating: Option<&FloatingNote>,
     from: Date,
     to: Date,
@@ -428,28 +511,39 @@ fn cash_between(
         return Ok(Some(Decimal::ZERO));
     }
     let router = PricingRouter::new();
+    let calendar = calendars.of_bond(bond)?;
     let projected = |result: convex_bonds::BondResult<Decimal>| {
         result
             .map(Some)
             .map_err(|error| EngineError::PricingError(format!("entitled cash: {error}")))
     };
     match bond.bond_type {
-        BondType::FixedBullet | BondType::FixedCallable => projected(
-            convex_bonds::cashflows::entitled_cash(&router.to_fixed_rate_bond(bond)?, from, to),
-        ),
-        BondType::Amortizing if is_mandatory_sinker(bond) => projected(
-            convex_bonds::cashflows::entitled_cash(&router.to_sinking_fund_bond(bond)?, from, to),
-        ),
+        BondType::FixedBullet | BondType::FixedCallable => {
+            projected(convex_bonds::cashflows::entitled_cash(
+                &router.to_fixed_rate_bond(bond, calendar)?,
+                from,
+                to,
+            ))
+        }
+        BondType::Amortizing if is_mandatory_sinker(bond) => {
+            projected(convex_bonds::cashflows::entitled_cash(
+                &router.to_sinking_fund_bond(bond, calendar)?,
+                from,
+                to,
+            ))
+        }
         BondType::ZeroCoupon => projected(convex_bonds::cashflows::entitled_cash(
             &router.to_zero_coupon_bond(bond)?,
             from,
             to,
         )),
-        BondType::Perpetual => crate::perpetual_valuation::perpetual_entitled_cash(bond, from, to)
-            .map(Some)
-            .map_err(|failure| {
-                EngineError::PricingError(format!("entitled cash: {}", failure.message))
-            }),
+        BondType::Perpetual => {
+            crate::perpetual_valuation::perpetual_entitled_cash(bond, calendar, from, to)
+                .map(Some)
+                .map_err(|failure| {
+                    EngineError::PricingError(format!("entitled cash: {}", failure.message))
+                })
+        }
         BondType::FloatingRate => match floating.map(|note| note.entitled_cash(from, to)) {
             Some(Ok(cash)) => Ok(Some(cash)),
             Some(Err(convex_bonds::contracts::BondContractError::Unsupported { .. })) | None => {
@@ -468,12 +562,26 @@ fn cash_between(
 #[allow(clippy::unwrap_used, clippy::panic)]
 mod tests {
     use super::*;
+    use crate::calendars::{compiled_for_test, fixture_sifma};
     use crate::ports::book_close::{BookCloseDefinition, CloseBasis, CloseTaker, ClosedPosition};
     use crate::ports::reference_master::{EffectiveInterval, ReferenceProvenance};
     use crate::pricing_router::PricingInput;
-    use convex_core::contracts::{BusinessDate, ReferenceDataId, SnapshotId, SourceId};
+    use convex_core::contracts::{BusinessDate, SnapshotId, SourceId, UtcTimestamp};
     use convex_core::types::{Spread, SpreadType};
     use rust_decimal_macros::dec;
+
+    /// The fixture bond's compiled SIFMA, as a result records it.
+    fn on_sifma() -> RecordedCalendars {
+        RecordedCalendars(vec![fixture_sifma()])
+    }
+
+    /// The fixture perpetual's own weekends-only calendar, as a result records it.
+    fn on_weekends() -> RecordedCalendars {
+        RecordedCalendars(vec![Arc::new(compiled_for_test(
+            "fixture-calendar-weekends",
+            crate::products::PERPETUAL_CALENDAR,
+        ))])
+    }
 
     fn bond() -> BondReferenceData {
         serde_json::from_str(include_str!(
@@ -826,6 +934,7 @@ mod tests {
         let closed = close(vec![("HELD", dec!(1000), valued("HELD", at_close))]);
         let now_value = valued("HELD", now_quote);
         let held = id("HELD");
+        let calendars = on_sifma();
         let now = [CurrentPosition {
             instrument_id: &held,
             quantity: dec!(1000),
@@ -833,6 +942,7 @@ mod tests {
             quoted: Some(QuotedBond {
                 quote: now_quote,
                 bond,
+                calendars: &calendars,
             }),
         }];
         let holdings = holdings_since_close(&closed, &now).unwrap();
@@ -870,6 +980,7 @@ mod tests {
             PricingRouter::new()
                 .price(&PricingInput::with_mid_price(
                     bond.clone(),
+                    fixture_sifma(),
                     date(settlement),
                     Some(clean),
                     None,
@@ -899,6 +1010,7 @@ mod tests {
         };
         let now_value = valued("HELD", &now_quote);
         let (held, unrisked) = (id("HELD"), id("UNRISKED"));
+        let calendars = on_sifma();
         let now = [
             CurrentPosition {
                 instrument_id: &unrisked,
@@ -907,6 +1019,7 @@ mod tests {
                 quoted: Some(QuotedBond {
                     quote: &unrisked_quote,
                     bond: &bond,
+                    calendars: &calendars,
                 }),
             },
             CurrentPosition {
@@ -916,6 +1029,7 @@ mod tests {
                 quoted: Some(QuotedBond {
                     quote: &now_quote,
                     bond: &bond,
+                    calendars: &calendars,
                 }),
             },
         ];
@@ -1057,22 +1171,49 @@ mod tests {
     fn cash_is_projected_from_the_schedule_the_router_builds() {
         let bond = bond();
         // 5.375% ACT/ACT: the 15 January 2027 coupon is on 184 days of a 365-day year.
-        let coupon = cash_between(&bond, None, date("2026-10-06"), date("2027-01-19"))
-            .unwrap()
-            .unwrap();
+        let coupon = cash_between(
+            &bond,
+            &on_sifma(),
+            None,
+            date("2026-10-06"),
+            date("2027-01-19"),
+        )
+        .unwrap()
+        .unwrap();
         assert!((coupon - dec!(5.375) * dec!(184) / dec!(365)).abs() < dec!(0.000000000001));
         assert_eq!(
-            cash_between(&bond, None, date("2026-10-06"), date("2026-10-06")).unwrap(),
+            cash_between(
+                &bond,
+                &on_sifma(),
+                None,
+                date("2026-10-06"),
+                date("2026-10-06")
+            )
+            .unwrap(),
             Some(Decimal::ZERO)
         );
-        assert!(cash_between(&bond, None, date("2026-10-07"), date("2026-10-06")).is_err());
+        assert!(cash_between(
+            &bond,
+            &on_sifma(),
+            None,
+            date("2026-10-07"),
+            date("2026-10-06")
+        )
+        .is_err());
         let floater = BondReferenceData {
             bond_type: BondType::FloatingRate,
             ..bond.clone()
         };
         // A floater whose note was not built is not projected.
         assert_eq!(
-            cash_between(&floater, None, date("2026-10-06"), date("2027-01-19")).unwrap(),
+            cash_between(
+                &floater,
+                &on_sifma(),
+                None,
+                date("2026-10-06"),
+                date("2027-01-19")
+            )
+            .unwrap(),
             None
         );
         let amortizing = BondReferenceData {
@@ -1080,7 +1221,14 @@ mod tests {
             ..bond
         };
         assert_eq!(
-            cash_between(&amortizing, None, date("2026-10-06"), date("2027-01-19")).unwrap(),
+            cash_between(
+                &amortizing,
+                &on_sifma(),
+                None,
+                date("2026-10-06"),
+                date("2027-01-19")
+            )
+            .unwrap(),
             None
         );
     }
@@ -1098,6 +1246,7 @@ mod tests {
         for case in pack["entitled_cash"].as_array().unwrap() {
             let cash = cash_between(
                 &sinker,
+                &on_sifma(),
                 None,
                 date(&text(&case["from"])),
                 date(&text(&case["to"])),
@@ -1116,7 +1265,7 @@ mod tests {
     fn a_perpetuals_entitled_cash_is_its_coupons_through_its_calls() {
         let perpetual = crate::products::perpetual(bond());
         let cash = |from: &str, to: &str| {
-            cash_between(&perpetual, None, date(from), date(to))
+            cash_between(&perpetual, &on_weekends(), None, date(from), date(to))
                 .unwrap()
                 .unwrap()
         };

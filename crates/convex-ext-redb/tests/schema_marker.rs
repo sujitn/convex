@@ -52,8 +52,8 @@ fn configurations_without_a_schema_marker_are_refused_and_left_untouched() {
 }
 
 #[test]
-fn a_newer_marker_or_a_marker_without_history_is_refused() {
-    for version in [1, 2] {
+fn an_earlier_or_newer_marker_or_a_marker_without_history_is_refused() {
+    for version in [1, 2, 3] {
         let (_directory, db) = unmarked_database(&[]);
         let write = db.begin_write().unwrap();
         write
@@ -71,6 +71,34 @@ fn a_newer_marker_or_a_marker_without_history_is_refused() {
             Err(redb::TableError::TableDoesNotExist(_))
         ));
     }
+}
+
+#[test]
+fn a_store_of_the_earlier_schema_is_refused_by_name_and_left_untouched() {
+    let (_directory, db) = unmarked_database(&[]);
+    let write = db.begin_write().unwrap();
+    write
+        .open_table(SCHEMA)
+        .unwrap()
+        .insert("version", 1)
+        .unwrap();
+    write.commit().unwrap();
+    assert!(matches!(
+        migrate_database(&db),
+        Err(TraitError::Unsupported(
+            "earlier application schema: seed the store again"
+        ))
+    ));
+    let read = db.begin_read().unwrap();
+    assert_eq!(
+        read.open_table(SCHEMA)
+            .unwrap()
+            .get("version")
+            .unwrap()
+            .unwrap()
+            .value(),
+        1
+    );
 }
 
 #[test]
