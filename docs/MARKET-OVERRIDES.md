@@ -161,7 +161,15 @@ override:
   `{"calendar_id": "USNY"}`, `If-Match` naming the proposal's version. The caller needs a
   grant for the source the proposed calendar names, as its proposer did.
 - **Read:** `GET /api/v1/reference/calendars/proposals` lists the open proposals.
-  `GET /api/v1/reference/masters/calendar` lists the calendars.
+  `GET /api/v1/reference/masters/calendar` lists the calendars, and
+  `GET /api/v1/reference/calendars/holidays?calendar_id=&version=&year=` reads one version's
+  weekend days and holidays in a year, as pricing reads them. A compiled calendar and a stored
+  table of the same weekend days and holidays read the same. A year a compiled calendar's
+  holiday data does not reach is refused, not read as having no holidays.
+
+The admin app's Calendars, Overrides and Approvals screens list open proposals, and approve or
+withdraw each through its own route. The admin app holds one token, so approving under a
+controller's policy takes the controller's token.
 
 What commits is the definition as proposed: its effective dates and provenance, the source of
 its holidays, are not rewritten at approval. The proposal's history keeps who proposed it and

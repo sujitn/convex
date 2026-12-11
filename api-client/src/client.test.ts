@@ -139,4 +139,22 @@ describe('call', () => {
     leaving.abort()
     await expect(reading).rejects.toThrow(/abort/i)
   })
+  it('sends a PUT body as written and answers with its status', async () => {
+    const sent: RequestInit[] = []
+    vi.stubGlobal('fetch', async (_path: string, init: RequestInit) => {
+      sent.push(init)
+      return new Response('{"version":2}', { status: 202, headers: { 'Content-Type': 'application/json' } })
+    })
+    const raw = '{"rate": 1.0}'
+    const reply = await call('T', '/api/v1/reference/calendars', {
+      method: 'PUT',
+      raw,
+      headers: { 'Idempotency-Key': 'k', 'If-Match': '1' },
+    })
+    expect(reply.status).toBe(202)
+    expect(reply.data).toEqual({ version: 2 })
+    expect(sent[0]?.method).toBe('PUT')
+    expect(sent[0]?.body).toBe(raw)
+    expect(sent[0]?.headers).toMatchObject({ 'If-Match': '1', Authorization: 'Bearer T' })
+  })
 })

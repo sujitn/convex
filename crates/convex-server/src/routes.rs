@@ -250,6 +250,10 @@ pub(crate) fn router_over(state: Arc<AppState>, websocket_enabled: bool) -> Rout
             )),
         )
         .route(
+            "/api/v1/reference/masters/versions",
+            get(reference::list_master_versions),
+        )
+        .route(
             "/api/v1/reference/masters/:kind",
             get(reference::list_masters),
         )
@@ -268,6 +272,10 @@ pub(crate) fn router_over(state: Arc<AppState>, websocket_enabled: bool) -> Rout
         .route(
             "/api/v1/reference/calendars/proposals",
             get(crate::calendars::get_proposals),
+        )
+        .route(
+            "/api/v1/reference/calendars/holidays",
+            get(crate::calendars::get_holidays),
         )
         // Quotes (Pricing)
         .route(

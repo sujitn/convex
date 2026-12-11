@@ -1321,7 +1321,7 @@ fn recorded_instruments(names: &RecordNames) -> BTreeSet<&str> {
 }
 
 /// The JSON values a response scan counts in `value`: it, and each value inside it.
-fn json_values(value: &serde_json::Value) -> usize {
+pub(crate) fn json_values(value: &serde_json::Value) -> usize {
     1 + match value {
         serde_json::Value::Object(map) => map.values().map(json_values).sum(),
         serde_json::Value::Array(items) => items.iter().map(json_values).sum(),

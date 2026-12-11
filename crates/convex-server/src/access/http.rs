@@ -21,6 +21,10 @@ const MAX_BODY: usize = 2 * 1024 * 1024;
 /// A configuration document (at most 2 MiB) with its fixtures and operator metadata.
 pub(crate) const MAX_CONFIGURATION_REQUEST: usize = 4 * 1024 * 1024;
 pub(crate) const MAX_RESPONSE: usize = 4 * 1024 * 1024;
+/// The most bytes of a book transport reply the response scan reads.
+pub(crate) const MAX_BOOK_RESPONSE: usize = 32 * 1024 * 1024;
+/// The most JSON values the response scan reads in a book transport reply.
+pub(crate) const MAX_BOOK_RESPONSE_VALUES: usize = 1_048_576;
 // Existing book/reference ports carry a whole captured definition. Other routes
 // keep their original transport bounds; authorization still scans every value.
 fn book_transport(path: &str) -> bool {
@@ -29,6 +33,7 @@ fn book_transport(path: &str) -> bool {
         "/api/v1/reference/transactions"
             | "/api/v1/reference/import"
             | "/api/v1/reference/masters/:kind"
+            | "/api/v1/reference/masters/versions"
             | "/api/v1/reference/commits/:key"
             | "/api/v1/analytics/snapshots/:snapshot_id"
             | "/api/v1/analytics/results/:result_id"
@@ -282,14 +287,16 @@ fn requirement(
         "/api/v1/reference/calendars"
         | "/api/v1/reference/calendars/approve"
         | "/api/v1/reference/calendars/withdraw"
-        | "/api/v1/reference/calendars/proposals" => {
+        | "/api/v1/reference/calendars/proposals"
+        | "/api/v1/reference/calendars/holidays" => {
             req.action = if read { ReferenceRead } else { ReferenceWrite };
             req.data = vec![D::Reference];
             req.inspect_output_resources = false;
             req.resources.push(Resource::new(R::Instrument, "*"));
         }
-        // Books keep their own listing and scope.
-        "/api/v1/reference/masters/:kind" => {
+        // Books keep their own listing and scope. A resource's history is read as its listing
+        // is, and the reply scan checks what each version names, a calendar's source included.
+        "/api/v1/reference/masters/:kind" | "/api/v1/reference/masters/versions" => {
             req.action = ReferenceRead;
             req.data = vec![D::Reference];
             req.resources.push(Resource::new(R::Instrument, "*"));
@@ -697,7 +704,11 @@ fn resources_bounded(value: &serde_json::Value, book: bool) -> Result<Vec<Resour
         }
         put(result, seen, Resource::new(kind, id), book)
     }
-    let maximum = if book { 1_048_576 } else { 65536 };
+    let maximum = if book {
+        MAX_BOOK_RESPONSE_VALUES
+    } else {
+        65536
+    };
     let mut seen = BTreeSet::new();
     let mut frontier = vec![value];
     let mut count = 0usize;
@@ -825,7 +836,14 @@ pub(crate) async fn enforce(
                     let body = std::mem::replace(result.body_mut(), Body::empty());
                     let bytes = match tokio::time::timeout(
                         Duration::from_secs(3),
-                        to_bytes(body, if book { 32 * 1024 * 1024 } else { MAX_RESPONSE }),
+                        to_bytes(
+                            body,
+                            if book {
+                                MAX_BOOK_RESPONSE
+                            } else {
+                                MAX_RESPONSE
+                            },
+                        ),
                     )
                     .await
                     {

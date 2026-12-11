@@ -432,6 +432,17 @@ async fn a_curve_group_builds_the_same_from_one_frozen_version() {
     let (status, built) = desk.curves(&pin(&close)).await;
     assert_eq!(status, StatusCode::OK, "{built}");
     assert_eq!(built["recipes"].as_array().unwrap().len(), 1, "{built}");
+    // The admin app reads a direct group's built pillars from these fields.
+    let recipe = &built["recipes"][0];
+    assert_eq!(
+        (&recipe["curve_id"], &recipe["quality"]),
+        (&json!("D.GOV"), &json!("Valid"))
+    );
+    let nodes = recipe["recipe"]["source"]["Nodes"].as_array().unwrap();
+    assert!(nodes
+        .iter()
+        .all(|node| node["pillar"].is_object() && node["quote"]["value"].is_number()));
+    assert!(built["calibration"].is_null(), "{built}");
     assert!(built.to_string().contains("0.041"), "{built}");
     // The five-year node's definition gains a spread. The frozen version is built as it was,
     // and a set frozen from now on reads the new definition.

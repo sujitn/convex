@@ -8,12 +8,14 @@
 
 use std::sync::Arc;
 
-use axum::extract::rejection::JsonRejection;
-use axum::extract::State;
+use axum::extract::rejection::{JsonRejection, QueryRejection};
+use axum::extract::{Query, State};
 use axum::http::HeaderMap;
 use axum::response::{IntoResponse, Response};
 use axum::{Extension, Json};
-use convex_core::contracts::ReferenceDataId;
+use convex_core::contracts::{BusinessDate, ReferenceDataId, Version};
+use convex_engine::calendars::ResolvedCalendar;
+use convex_engine::ports::calendar::Weekday;
 use convex_engine::ports::reference_master::{
     CalendarDefinition, MasterDefinition, MasterKey, MasterKind, MasterRecord,
 };
@@ -23,6 +25,7 @@ use serde::{Deserialize, Serialize};
 use crate::access::{AccessContext, Action};
 use crate::approvals::{authorize_calendar_sources, open_proposals, put};
 use crate::handlers::AppState;
+use crate::limits::read_master;
 use crate::reference::reference_error;
 
 /// The calendar whose open proposal is approved or withdrawn.
@@ -82,4 +85,75 @@ pub(crate) async fn get_proposals(
         return refusal;
     }
     Json(ProposalList { proposals }).into_response()
+}
+
+/// `GET /api/v1/reference/calendars/holidays` query.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct HolidaysQuery {
+    calendar_id: ReferenceDataId,
+    version: Version,
+    year: i32,
+}
+
+/// One calendar version's days off in one year, inside its coverage.
+#[derive(Serialize)]
+struct CalendarYear {
+    calendar_id: ReferenceDataId,
+    version: Version,
+    year: i32,
+    /// The first date of the year the calendar covers.
+    from: BusinessDate,
+    /// The last date of the year the calendar covers.
+    until: BusinessDate,
+    weekend_days: Vec<Weekday>,
+    holidays: Vec<BusinessDate>,
+}
+
+/// `GET /api/v1/reference/calendars/holidays?calendar_id=&version=&year=`: one calendar
+/// version's weekend days and holidays in a year, as pricing reads them, compiled or a
+/// stored table. A year its coverage starts or ends in is read over the dates it covers; a
+/// year it does not cover is refused. The caller needs the source the calendar names.
+pub(crate) async fn get_holidays(
+    State(state): State<Arc<AppState>>,
+    ctx: Option<Extension<AccessContext>>,
+    query: Result<Query<HolidaysQuery>, QueryRejection>,
+) -> Response {
+    holidays(&state, &ctx, query)
+        .await
+        .unwrap_or_else(|response| response)
+}
+
+async fn holidays(
+    state: &AppState,
+    ctx: &Option<Extension<AccessContext>>,
+    query: Result<Query<HolidaysQuery>, QueryRejection>,
+) -> Result<Response, Response> {
+    let invalid = |reason| reference_error(ReferenceError::InvalidInput(reason));
+    let Ok(Query(query)) = query else {
+        return Err(invalid("name one version of one calendar, and a year"));
+    };
+    let key = MasterKey::Calendar(query.calendar_id.clone());
+    let record = read_master(state, &key, Some(query.version)).await?;
+    authorize_calendar_sources(state, ctx, Action::ReferenceRead, [&record.definition])?;
+    let unsupported = |reason| reference_error(ReferenceError::Unsupported(reason));
+    // Resolved apart from the calendars pricing holds, which an operator's read of an old
+    // version would otherwise displace.
+    let calendar = ResolvedCalendar::of(&record).map_err(unsupported)?;
+    // A year past what the calendar's rules read is the caller's to change, as one past
+    // its coverage is.
+    let days = calendar
+        .holidays_in(query.year)
+        .map_err(invalid)?
+        .ok_or_else(|| invalid("the calendar does not cover the year"))?;
+    Ok(Json(CalendarYear {
+        calendar_id: query.calendar_id,
+        version: record.version,
+        year: query.year,
+        from: days.from,
+        until: days.until,
+        weekend_days: days.weekend_days,
+        holidays: days.holidays,
+    })
+    .into_response())
 }

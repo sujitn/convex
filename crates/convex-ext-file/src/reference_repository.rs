@@ -270,6 +270,21 @@ impl ReferenceRepository for MemoryReferenceRepository {
             .collect())
     }
 
+    async fn list_master_versions(
+        &self,
+        key: &MasterKey,
+        from: Version,
+        limit: usize,
+    ) -> Result<Vec<MasterRecord>, ReferenceError> {
+        let state = self.state.read().map_err(|_| ReferenceError::Unavailable)?;
+        let last = Version::new(u64::MAX).map_err(|_| ReferenceError::Unavailable)?;
+        let versions = state
+            .master_history
+            .range((key.clone(), from)..=(key.clone(), last))
+            .map(|(_, record)| Ok(record.clone()));
+        master_version_page(versions, from, limit)
+    }
+
     async fn get_master_version(
         &self,
         key: &MasterKey,

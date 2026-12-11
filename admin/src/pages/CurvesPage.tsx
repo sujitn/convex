@@ -2,15 +2,11 @@ import { useQuery } from '@tanstack/react-query'
 import { useState } from 'react'
 import { type MasterRecord, useSession } from '@convex/api-client'
 import { ErrorNotice, JsonBlock, Pager, Panel, Table } from '../components/ui'
+import { curveNodes, pillarLabel } from '../lib/curves'
 import { useMasterPage } from '../lib/queries'
 import type { CurvePage } from '../lib/types'
 
 const PAGE = 50
-
-interface CurveNode {
-  pillar: unknown
-  quote: { unit: string; value: number }
-}
 
 /** One node of a curve definition, as the reference master stores it. */
 interface NodeDefinition {
@@ -44,11 +40,7 @@ export function CurvesPage() {
  * reference transaction on the Reference screen.
  */
 function CurveDefinitions() {
-  const { page, items, selected, setSelected, chosen, first, next } = useMasterPage(
-    'curve_definition',
-    PAGE,
-    ['curve-definitions'],
-  )
+  const { page, items, selected, setSelected, chosen, first, next } = useMasterPage('curve_definition', PAGE)
   const definitionOf = (item: MasterRecord) => item.definition.definition as unknown as CurveDefinitionView
   const nodes = chosen ? definitionOf(chosen).nodes : []
   return (
@@ -120,7 +112,7 @@ function CurveRecipes() {
           <div className="grid gap-4 lg:grid-cols-2">
             <Table
               columns={['Pillar', 'Quote', 'Unit']}
-              rows={nodes.map((n) => [JSON.stringify(n.pillar), n.quote.value, n.quote.unit])}
+              rows={nodes.map((n) => [pillarLabel(n.pillar), n.quote.value, n.quote.unit])}
             />
             <JsonBlock value={recipe.data} />
           </div>
@@ -128,10 +120,4 @@ function CurveRecipes() {
       </div>
     </Panel>
   )
-}
-
-/** Direct recipes list their nodes; other calibrations show as JSON only. */
-function curveNodes(record: Record<string, unknown> | undefined): CurveNode[] {
-  const recipe = record?.recipe as { source?: { Nodes?: CurveNode[] } } | undefined
-  return recipe?.source?.Nodes ?? []
 }

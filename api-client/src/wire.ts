@@ -1,6 +1,7 @@
 // Wire shapes both apps read: the Live runtime's published results, as
 // `GET /api/v1/runtime/results` pages them and the stream sends them, a page of stored
-// bonds, and a page of master resources. Only the fields the screens read are named.
+// bonds, master resources and their versions, and a calendar's year. Only the fields the
+// screens read are named.
 
 export interface Measure {
   value: { value: number | string; unit: string }
@@ -75,15 +76,40 @@ export async function readAllPages(
   }
 }
 
-/** A master resource as `GET /api/v1/reference/masters/:kind` lists it. */
+/** A master resource's version, as the reference routes return it. */
 export interface MasterRecord<Definition = Record<string, unknown>> {
   version: number
   recorded_at: string
   definition: { kind: string; definition: Definition }
 }
 
+/** A master resource's key, as the server writes it: its kind and its identity in that kind. */
+export interface MasterKey {
+  kind: string
+  id: unknown
+}
+
+/** A master resource as `GET /api/v1/reference/masters/:kind` lists it, with the key that reads its versions. */
+export interface ListedMaster<Definition = Record<string, unknown>> extends MasterRecord<Definition> {
+  key: MasterKey
+}
+
 /** One page of `GET /api/v1/reference/masters/:kind`, resumed after `next`. */
 export interface MasterPage<Definition = Record<string, unknown>> {
-  items: MasterRecord<Definition>[]
+  items: ListedMaster<Definition>[]
   next: string | null
+}
+
+/** One page of `GET /api/v1/reference/masters/versions`, oldest first, resumed from `next_from`. */
+export interface MasterVersionsPage<Definition = Record<string, unknown>> {
+  versions: MasterRecord<Definition>[]
+  next_from: number | null
+}
+
+/** One calendar version's days off in one year, from `from` to `until`: the dates of the year it covers. */
+export interface CalendarYear {
+  from: string
+  until: string
+  weekend_days: string[]
+  holidays: string[]
 }

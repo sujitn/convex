@@ -3,7 +3,7 @@ import { useState, type ChangeEvent } from 'react'
 import { ApiFailure, rawObject, useSession } from '@convex/api-client'
 import { PendingRestart } from '../components/PendingRestart'
 import { Badge, Button, ErrorNotice, Field, JsonBlock, JsonEditor, Panel, Table, inputClass, parseJson } from '../components/ui'
-import { configurationWriteHeaders, newIdempotencyKey } from '../lib/admin'
+import { writeHeaders, newIdempotencyKey } from '../lib/admin'
 import { useRecentActivations, useRuntimeHealth } from '../lib/queries'
 import type { ActivationOutcome, StagedVersion, VersionDiff } from '../lib/types'
 
@@ -193,7 +193,7 @@ function Changes({ configurationId }: { configurationId: string }) {
       return (
         await call<unknown>(`${base}/stage`, {
           method: 'POST',
-          headers: configurationWriteHeaders(newIdempotencyKey('stage')),
+          headers: writeHeaders(newIdempotencyKey('stage')),
           raw: rawObject({
             document: documentText,
             fixtures: fixturesText,
@@ -216,7 +216,7 @@ function Changes({ configurationId }: { configurationId: string }) {
       return (
         await call<ActivationOutcome>(`${base}/${rollback ? 'rollback' : 'activate'}`, {
           method: 'POST',
-          headers: configurationWriteHeaders(newIdempotencyKey(target.action), expected),
+          headers: writeHeaders(newIdempotencyKey(target.action), expected),
           raw: rawObject({
             [rollback ? 'to_revision' : 'configuration_version']: number,
             reason: JSON.stringify(reason),

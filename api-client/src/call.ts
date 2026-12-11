@@ -3,7 +3,7 @@ import { decodeFailure } from './failure'
 // Same-origin calls only: the server's policy allows connections to itself alone.
 
 export interface CallOptions {
-  method?: 'GET' | 'POST'
+  method?: 'GET' | 'POST' | 'PUT'
   /** A value to encode; use only for bodies whose numbers carry no written scale. */
   body?: unknown
   /** JSON text or a file sent exactly as given. */
@@ -15,6 +15,8 @@ export interface CallOptions {
 
 export interface Reply<T> {
   data: T
+  /** The HTTP status: a write that only proposes a change answers 202. */
+  status: number
   /** The response text, for exact re-reading with `readExact`. */
   text: string
   headers: Headers
@@ -47,7 +49,7 @@ export async function call<T>(token: string | null, path: string, options: CallO
     parsed = null
   }
   if (!response.ok) throw decodeFailure(response.status, parsed, text)
-  return { data: parsed as T, text, headers: response.headers }
+  return { data: parsed as T, status: response.status, text, headers: response.headers }
 }
 
 
