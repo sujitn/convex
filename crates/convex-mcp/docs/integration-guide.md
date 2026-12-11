@@ -12,16 +12,22 @@ cargo build --release -p convex-mcp
 
 # Build with HTTP transport (for remote hosting)
 cargo build --release -p convex-mcp --features http
+
+# Build with the server tools, which read from and propose to a Convex server
+cargo build --release -p convex-mcp --features server-tools
 ```
 
 ### Running the Server
 
 ```bash
-# Run with stdio transport (demo mode)
-./target/release/convex-mcp-server --demo
+# Run with stdio transport
+./target/release/convex-mcp-server
 
-# Run with HTTP transport (demo mode)
-./target/release/convex-mcp-server --http --port 8080 --demo
+# Run with HTTP transport
+./target/release/convex-mcp-server --http --port 8080
+
+# Run with the server tools, over stdio only
+CONVEX_SERVER_TOKEN=... ./target/release/convex-mcp-server --server-url https://convex.example
 ```
 
 ---
@@ -36,7 +42,6 @@ Add to your `claude_desktop_config.json`:
   "mcpServers": {
     "convex": {
       "command": "C:\\path\\to\\convex-mcp-server.exe",
-      "args": ["--demo"],
       "env": {}
     }
   }
@@ -49,7 +54,6 @@ Add to your `claude_desktop_config.json`:
   "mcpServers": {
     "convex": {
       "command": "/path/to/convex-mcp-server",
-      "args": ["--demo"],
       "env": {}
     }
   }
@@ -71,8 +75,7 @@ Add to your project's `.mcp.json`:
 {
   "mcpServers": {
     "convex": {
-      "command": "./target/release/convex-mcp-server",
-      "args": ["--demo"]
+      "command": "./target/release/convex-mcp-server"
     }
   }
 }
@@ -83,8 +86,7 @@ Or use globally in `~/.claude/settings.json`:
 {
   "mcpServers": {
     "convex": {
-      "command": "convex-mcp-server",
-      "args": ["--demo"]
+      "command": "convex-mcp-server"
     }
   }
 }
@@ -100,8 +102,7 @@ Add to `.cursor/mcp.json` in your project:
 {
   "mcpServers": {
     "convex": {
-      "command": "convex-mcp-server",
-      "args": ["--demo"]
+      "command": "convex-mcp-server"
     }
   }
 }
@@ -117,8 +118,7 @@ In VS Code settings, add:
 {
   "cline.mcpServers": {
     "convex": {
-      "command": "convex-mcp-server",
-      "args": ["--demo"]
+      "command": "convex-mcp-server"
     }
   }
 }
@@ -135,8 +135,7 @@ Add to `.continue/config.json`:
   "mcpServers": [
     {
       "name": "convex",
-      "command": "convex-mcp-server",
-      "args": ["--demo"]
+      "command": "convex-mcp-server"
     }
   ]
 }
@@ -152,8 +151,7 @@ Add to `~/.config/zed/mcp.json`:
 {
   "servers": {
     "convex": {
-      "command": "convex-mcp-server",
-      "args": ["--demo"]
+      "command": "convex-mcp-server"
     }
   }
 }
@@ -163,27 +161,21 @@ Add to `~/.config/zed/mcp.json`:
 
 ## Available Tools
 
-Once connected, the following tools are available:
+The [README's tool table](../README.md#tools) lists every tool. With `--server-url`, the
+[server tools](../README.md#server-tools) join them: `curve_definition`, `market_data_set`,
+`active_overrides` and `propose_override`. A client passes the URL and the token to the process:
 
-### Bond Management
-- `create_bond` - Create a fixed rate bond
-- `list_all_bonds` - List all stored bonds
-
-### Yield Calculations
-- `calculate_yield` - Calculate yield to maturity from price
-
-### Curve Management
-- `create_curve` - Create a yield curve from zero rates
-- `get_zero_rate` - Get zero rate at a specific tenor
-- `list_all_curves` - List all stored curves
-
-### Spread Analytics
-- `calculate_z_spread` - Calculate Z-spread for a bond
-
-### Demo Mode (when enabled)
-- `get_market_snapshot` - Get December 2025 market overview
-- `list_demo_bonds` - List all demo bonds with details
-- `list_demo_curves` - List all demo curves with details
+```json
+{
+  "mcpServers": {
+    "convex": {
+      "command": "/path/to/convex-mcp-server",
+      "args": ["--server-url", "https://convex.example"],
+      "env": {"CONVEX_SERVER_TOKEN": "..."}
+    }
+  }
+}
+```
 
 ---
 
@@ -191,14 +183,14 @@ Once connected, the following tools are available:
 
 After connecting, try these prompts:
 
-1. **View demo data:**
-   > "List all the demo bonds available"
-
-2. **Calculate yield:**
+1. **Calculate yield:**
    > "Calculate the yield to maturity for UST.10Y at price 100.25"
 
-3. **Create a bond:**
+2. **Create a bond:**
    > "Create a new 5-year bond with 5% coupon"
 
-4. **Calculate spreads:**
+3. **Calculate spreads:**
    > "Calculate the Z-spread for AAPL.10Y using the USD.TSY curve"
+
+4. **With the server tools, review a close:**
+   > "Which observations in today's DESK-CLOSE set are stale, and which overrides are open?"

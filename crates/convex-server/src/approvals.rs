@@ -3,8 +3,10 @@
 //! Market overrides and approval policies are written only here, and calendars here or, where
 //! their rule commits them at once, through the generic reference routes. Where the rule in
 //! force needs no second subject the change commits at once; otherwise it waits as a
-//! proposal, and approving it commits the change and closes the proposal together. Under
-//! local development requests carry no subject, so every change commits at once.
+//! proposal, and approving it commits the change and closes the proposal together. A change
+//! sent to a route that only proposes always waits as a proposal. Under local development
+//! requests carry no subject: every other change commits at once, and any caller may approve
+//! or withdraw a proposal.
 //!
 //! A book's limits keep their own routes and records, under the same rule type.
 #![forbid(unsafe_code)]
@@ -151,33 +153,42 @@ pub(crate) fn evidence(idempotency_key: &RequestId) -> Result<ReferenceProvenanc
 }
 
 /// The rule in force at `at` for `change`: its policy's, or the default where none is. Only
-/// overrides, approval policies and calendars are governed.
+/// overrides, approval policies and calendars are governed. Requests under local development
+/// carry no identity, so no rule there needs a second subject: a change commits at once, and
+/// any caller approves a proposal.
 async fn rule_for(
-    repo: &dyn ReferenceRepository,
+    state: &AppState,
     change: &MasterDefinition,
     at: UtcTimestamp,
 ) -> Result<ApprovalRule, Response> {
+    let repo: &dyn ReferenceRepository = state.engine.reference_repository().as_ref();
     let scope = match change {
-        MasterDefinition::ApprovalPolicy(_) => return Ok(ApprovalRule::POLICIES),
-        MasterDefinition::Calendar(_) => ApprovalScope::ReferenceData,
-        MasterDefinition::MarketOverride(held) if held.is_desk_mark() => ApprovalScope::DeskMarks,
-        MasterDefinition::MarketOverride(held) => {
-            ApprovalScope::Purpose(market_data_set(repo, &held.set_id).await?.purpose)
+        MasterDefinition::ApprovalPolicy(_) => None,
+        MasterDefinition::Calendar(_) => Some(ApprovalScope::ReferenceData),
+        MasterDefinition::MarketOverride(held) if held.is_desk_mark() => {
+            Some(ApprovalScope::DeskMarks)
         }
+        MasterDefinition::MarketOverride(held) => Some(ApprovalScope::Purpose(
+            market_data_set(repo, &held.set_id).await?.purpose,
+        )),
         _ => {
             return Err(reference_error(ReferenceError::InvalidInput(
                 "no approval rule governs this kind of change",
             )))
         }
     };
-    policy_rule(repo, change.kind(), scope, at).await
-}
-
-/// Whether a change under `rule` by `caller`, who holds its proposer role, commits at once
-/// rather than waiting as a proposal: under local development, or where the rule needs no
-/// second subject and admits the caller.
-fn commits_at_once_for(state: &AppState, caller: &Grantee, rule: &ApprovalRule) -> bool {
-    state.access.is_local_development() || rule.commits_at_once(caller.kind)
+    let rule = match scope {
+        Some(scope) => policy_rule(repo, change.kind(), scope, at).await?,
+        None => ApprovalRule::POLICIES,
+    };
+    Ok(if state.access.is_local_development() {
+        ApprovalRule {
+            needs_second_subject: false,
+            ..rule
+        }
+    } else {
+        rule
+    })
 }
 
 /// Admit a generic reference write: one naming no calendar, or one whose calendar rule in
@@ -209,9 +220,9 @@ pub(crate) async fn admit_reference_write<'a>(
     if committed.is_some() {
         return Ok(Some(writes));
     }
-    let rule = rule_for(repo, &calendar.definition, now().map_err(reference_error)?).await?;
+    let rule = rule_for(state, &calendar.definition, now().map_err(reference_error)?).await?;
     require_role(&caller, rule.proposer_role)?;
-    if commits_at_once_for(state, &caller, &rule) {
+    if rule.commits_at_once(caller.kind) {
         Ok(Some(writes))
     } else {
         Err(route_required(
@@ -304,6 +315,17 @@ fn approved(change: &MasterDefinition, approval: &Approval<'_>) -> MasterDefinit
     change
 }
 
+/// How a change is submitted.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Submission {
+    /// As its approval rule says: at once where the rule allows it for the caller, otherwise
+    /// as a proposal.
+    ByRule,
+    /// Always as a proposal, under any rule and under local development, and never in place
+    /// of an open proposal that could still be approved.
+    ProposalOnly,
+}
+
 /// A change to submit, with the current record it replaces.
 pub(crate) struct Replacement {
     pub(crate) definition: MasterDefinition,
@@ -311,23 +333,25 @@ pub(crate) struct Replacement {
 }
 
 /// Commit `changes` in one command, or open a proposal of each where their approval rule
-/// needs a second subject; all take the first one's rule. Returns the records written, which
-/// are proposals where they await approval.
+/// needs a second subject or `submission` asks for one; all take the first one's rule. Returns
+/// the records written, which are proposals where they await approval.
 pub(crate) async fn submit(
     state: &AppState,
     ctx: &Option<Extension<AccessContext>>,
     writes: &mut ApprovalWrites,
     idempotency_key: RequestId,
     changes: Vec<Replacement>,
+    submission: Submission,
 ) -> Result<Vec<MasterRecord>, Response> {
     let repo: &dyn ReferenceRepository = state.engine.reference_repository().as_ref();
     let caller = grantee(state, ctx)?;
     let first = changes
         .first()
         .ok_or_else(|| reference_error(ReferenceError::InvalidInput("nothing to change")))?;
-    let rule = rule_for(repo, &first.definition, now().map_err(reference_error)?).await?;
+    let read_at = now().map_err(reference_error)?;
+    let rule = rule_for(state, &first.definition, read_at).await?;
     require_role(&caller, rule.proposer_role)?;
-    let at_once = commits_at_once_for(state, &caller, &rule);
+    let at_once = submission == Submission::ByRule && rule.commits_at_once(caller.kind);
     let mut proposals = Vec::with_capacity(changes.len());
     for change in &changes {
         let target = Box::new(change.definition.key());
@@ -338,6 +362,24 @@ pub(crate) async fn submit(
                 .await
                 .map_err(reference_error)?
         });
+    }
+    if submission == Submission::ProposalOnly
+        && changes.iter().zip(&proposals).any(|(change, proposal)| {
+            let held_version = change.replaced.as_ref().map(|record| record.version);
+            proposal
+                .as_ref()
+                .is_some_and(|record| is_approvable(record, &rule, held_version, read_at))
+        })
+    {
+        return Err(conflict(
+            "PROPOSAL_OPEN",
+            "a proposal to change this is open; it is approved or withdrawn first",
+        ));
+    }
+    for change in &changes {
+        if let MasterDefinition::MarketOverride(held) = &change.definition {
+            within_set_bound(repo, held, change.replaced.as_ref(), read_at).await?;
+        }
     }
     let replaced = changes.iter().filter_map(|change| change.replaced.as_ref());
     let floor = replaced.chain(proposals.iter().flatten());
@@ -385,14 +427,41 @@ pub(crate) async fn submit(
         .map_err(reference_error)
 }
 
-/// Submit one change a person asked for: `If-Match` names the version it replaces, absent
-/// for the first, and `Idempotency-Key` is required. Answers `200` or `201` with the record
-/// committed, or `202` with the open proposal.
+/// Whether `definition` is an override that has expired by `at`, which no read returns.
+fn is_expired_override(definition: &MasterDefinition, at: UtcTimestamp) -> bool {
+    matches!(definition,
+        MasterDefinition::MarketOverride(change) if change.effective.has_ended_by(at))
+}
+
+/// Whether `record` is an open proposal that could still be approved at `at`, where what it
+/// changes is at `held_version`: open no longer than `rule` allows, made against that version,
+/// and not an override that has expired.
+fn is_approvable(
+    record: &MasterRecord,
+    rule: &ApprovalRule,
+    held_version: Option<Version>,
+    at: UtcTimestamp,
+) -> bool {
+    let MasterDefinition::Proposal(proposal) = &record.definition else {
+        return false;
+    };
+    proposal.is_open()
+        && !rule.has_lapsed(proposal.effective.from, at)
+        && proposal.base_version == held_version
+        && !is_expired_override(&proposal.change, at)
+}
+
+/// Submit one change a person or an agent asked for, as `submission` says: `If-Match` names
+/// the version it replaces, absent for the first or for an override that has expired, and
+/// `Idempotency-Key` is required. Answers `200` or `201` with the record committed, or `202`
+/// with the open proposal. A route that only proposes never replays a commit made under its
+/// key.
 pub(crate) async fn put(
     state: &AppState,
     ctx: &Option<Extension<AccessContext>>,
     headers: &HeaderMap,
     definition: MasterDefinition,
+    submission: Submission,
 ) -> Result<Response, Response> {
     let idempotency_key = key(headers).map_err(reference_error)?;
     let expected_version = optional_expected(headers).map_err(reference_error)?;
@@ -405,33 +474,47 @@ pub(crate) async fn put(
     if let Some(prior) = prior {
         let subject = recorded_subject(ctx);
         return match prior.master_records.first() {
-            Some(record) if is_retry(record, &definition, &subject, &idempotency_key)? => {
+            Some(record)
+                if (submission == Submission::ByRule
+                    || matches!(record.definition, MasterDefinition::Proposal(_)))
+                    && is_retry(record, &definition, &subject, &idempotency_key)? =>
+            {
                 Ok(written(record))
             }
             _ => Err(reference_error(different_payload())),
         };
     }
+    let at = now().map_err(reference_error)?;
     let replaced = current(repo, definition.key())
         .await
         .map_err(reference_error)?;
-    if replaced.as_ref().map(|record| record.version) != expected_version {
+    // An override that has expired is named by no version, as if none had been written.
+    let named = replaced
+        .as_ref()
+        .filter(|record| !is_expired_override(&record.definition, at));
+    if named.map(|record| record.version) != expected_version {
         return Err(conflict(
             "VERSION_CONFLICT",
-            "If-Match must name the current version, or be absent for the first",
+            "If-Match must name the current version, or be absent for the first or an \
+             expired override",
         ));
-    }
-    if let MasterDefinition::MarketOverride(change) = &definition {
-        within_set_bound(repo, change, replaced.as_ref()).await?;
     }
     let change = Replacement {
         definition,
         replaced,
     };
-    submit(state, ctx, &mut writes, idempotency_key, vec![change])
-        .await?
-        .first()
-        .map(written)
-        .ok_or_else(|| reference_error(ReferenceError::Unavailable))
+    submit(
+        state,
+        ctx,
+        &mut writes,
+        idempotency_key,
+        vec![change],
+        submission,
+    )
+    .await?
+    .first()
+    .map(written)
+    .ok_or_else(|| reference_error(ReferenceError::Unavailable))
 }
 
 /// Whether `record` is what `subject` asking for `change` under `idempotency_key` committed
@@ -465,7 +548,7 @@ pub(crate) fn written(record: &MasterRecord) -> Response {
     with_reference_version((status, Json(record)).into_response(), record.version)
 }
 
-/// Whether `record` awaits approval.
+/// Whether `record` is an open proposal.
 pub(crate) fn is_open_proposal(record: &MasterRecord) -> bool {
     matches!(&record.definition, MasterDefinition::Proposal(proposal) if proposal.is_open())
 }
@@ -559,7 +642,7 @@ async fn decide<K: Into<MasterKey>>(
         [proposal.change.as_ref()],
     )?;
     let now = now().map_err(reference_error)?;
-    let rule = rule_for(repo, &proposal.change, now).await?;
+    let rule = rule_for(state, &proposal.change, now).await?;
     let held = current(repo, target).await.map_err(reference_error)?;
     let floor = held.iter().map(|record| record.recorded_at);
     // The proposal's end follows its start.
@@ -596,7 +679,7 @@ async fn decide<K: Into<MasterKey>>(
                         "the proposed override has already expired; propose again",
                     ));
                 }
-                within_set_bound(repo, change, held.as_ref()).await?;
+                within_set_bound(repo, change, held.as_ref(), now).await?;
             }
             let version = Version::new(proposal.base_version.map_or(1, |v| v.get() + 1))
                 .map_err(|_| reference_error(ReferenceError::Unavailable))?;
@@ -717,7 +800,7 @@ pub(crate) async fn put_policy(
         Ok(definition) => MasterDefinition::ApprovalPolicy(Box::new(definition)),
         Err(response) => return response,
     };
-    put(&state, &ctx, &headers, definition)
+    put(&state, &ctx, &headers, definition, Submission::ByRule)
         .await
         .unwrap_or_else(|response| response)
 }

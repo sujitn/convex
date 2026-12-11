@@ -26,7 +26,7 @@ use convex_engine::ports::reference_repository::{ReferenceError, ReferenceReposi
 use serde::{Deserialize, Serialize};
 
 use crate::access::AccessContext;
-use crate::approvals::{open_proposals, put};
+use crate::approvals::{open_proposals, put, Submission};
 use crate::handlers::AppState;
 use crate::limits::conflict;
 use crate::reference::{now, reference_error};
@@ -50,33 +50,52 @@ pub(crate) struct OverrideRequest {
     expires_at: UtcTimestamp,
 }
 
-/// `PUT /api/v1/market/overrides`: override one target in one set. See
-/// [`crate::approvals::put`] for the headers and replies.
+/// `PUT /api/v1/market/overrides`: override one target in one set, at once or as a proposal
+/// as its set's approval policy says. See [`crate::approvals::put`] for the headers and
+/// replies.
 pub(crate) async fn put_override(
     State(state): State<Arc<AppState>>,
     ctx: Option<Extension<AccessContext>>,
     headers: HeaderMap,
     payload: Result<Json<OverrideRequest>, JsonRejection>,
 ) -> Response {
-    let Ok(Json(request)) = payload else {
-        return reference_error(ReferenceError::InvalidInput("invalid market override JSON"));
-    };
-    if request.reason == OverrideReason::DeskMark {
-        return reference_error(ReferenceError::InvalidInput(
-            "the desk marks its levels through /api/v1/market/levels",
-        ));
-    }
-    propose(&state, &ctx, &headers, request)
+    submit_override(&state, &ctx, &headers, payload, Submission::ByRule)
         .await
         .unwrap_or_else(|response| response)
 }
 
-async fn propose(
+/// `POST /api/v1/market/overrides/propose`: propose an override of one target in one set,
+/// whatever its set's approval policy, answering `202` with the proposal. It refuses a target
+/// with an open proposal that could still be approved, and a key a commit was made under.
+/// The headers are [`put_override`]'s.
+pub(crate) async fn propose_override(
+    State(state): State<Arc<AppState>>,
+    ctx: Option<Extension<AccessContext>>,
+    headers: HeaderMap,
+    payload: Result<Json<OverrideRequest>, JsonRejection>,
+) -> Response {
+    submit_override(&state, &ctx, &headers, payload, Submission::ProposalOnly)
+        .await
+        .unwrap_or_else(|response| response)
+}
+
+async fn submit_override(
     state: &AppState,
     ctx: &Option<Extension<AccessContext>>,
     headers: &HeaderMap,
-    request: OverrideRequest,
+    payload: Result<Json<OverrideRequest>, JsonRejection>,
+    submission: Submission,
 ) -> Result<Response, Response> {
+    let Ok(Json(request)) = payload else {
+        return Err(reference_error(ReferenceError::InvalidInput(
+            "invalid market override JSON",
+        )));
+    };
+    if request.reason == OverrideReason::DeskMark {
+        return Err(reference_error(ReferenceError::InvalidInput(
+            "the desk marks its levels through /api/v1/market/levels",
+        )));
+    }
     let from = now().map_err(reference_error)?;
     let change = new_override(
         MarketOverrideKey {
@@ -96,17 +115,17 @@ async fn propose(
         ..change
     };
     let change = MasterDefinition::MarketOverride(Box::new(change));
-    put(state, ctx, headers, change).await
+    put(state, ctx, headers, change, submission).await
 }
 
 /// Refuse to commit or propose `change` where its set already holds
-/// [`MAX_SET_OVERRIDES`] in force. A mark is exempt: the desk has one a bond it quotes.
+/// [`MAX_SET_OVERRIDES`] in force at `at`. A mark is exempt: the desk has one a bond it quotes.
 pub(crate) async fn within_set_bound(
     repo: &dyn ReferenceRepository,
     change: &MarketOverride,
     replaced: Option<&MasterRecord>,
+    at: UtcTimestamp,
 ) -> Result<(), Response> {
-    let at = now().map_err(reference_error)?;
     let counts = |record: &MasterRecord| {
         matches!(&record.definition, MasterDefinition::MarketOverride(held)
             if !held.is_desk_mark() && !held.effective.has_ended_by(at))

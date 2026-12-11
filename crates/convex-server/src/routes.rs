@@ -87,6 +87,10 @@ pub(crate) fn router_over(state: Arc<AppState>, websocket_enabled: bool) -> Rout
             get(crate::market_overrides::get_overrides).put(crate::market_overrides::put_override),
         )
         .route(
+            "/api/v1/market/overrides/propose",
+            post(crate::market_overrides::propose_override),
+        )
+        .route(
             "/api/v1/market/overrides/approve",
             post(approvals::approve::<MarketOverrideKey>),
         )
@@ -252,6 +256,10 @@ pub(crate) fn router_over(state: Arc<AppState>, websocket_enabled: bool) -> Rout
         .route(
             "/api/v1/reference/masters/versions",
             get(reference::list_master_versions),
+        )
+        .route(
+            "/api/v1/reference/masters/record",
+            get(reference::get_master_record),
         )
         .route(
             "/api/v1/reference/masters/:kind",

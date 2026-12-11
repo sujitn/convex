@@ -16,6 +16,8 @@ categories = ["finance", "mathematics", "api-bindings"]
 default = ["stdio"]
 stdio = ["rmcp/transport-io"]
 http = ["rmcp/transport-streamable-http-server", "axum", "tower", "tower-http"]
+# Tools that read market data and propose overrides through a Convex server's /api/v1 routes.
+server-tools = ["dep:reqwest", "dep:uuid", "serde_json/raw_value"]
 
 [[bin]]
 name = "convex-mcp-server"
@@ -55,6 +57,10 @@ tower-http = { version = "0.6", features = ["cors"], optional = true }
 
 # CLI
 clap = { version = "4", features = ["derive"] }
+
+# Convex server client (optional)
+reqwest = { version = "0.13", default-features = false, features = ["rustls"], optional = true }
+uuid = { workspace = true, optional = true }
 
 [dev-dependencies]
 criterion = { workspace = true }

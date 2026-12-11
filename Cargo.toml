@@ -67,6 +67,7 @@ convex-engine = { path = "crates/convex-engine" }
 convex-ext-redb = { path = "crates/convex-ext-redb" }
 convex-ext-file = { path = "crates/convex-ext-file" }
 convex-server = { path = "crates/convex-server" }
+convex-mcp = { path = "crates/convex-mcp" }
 
 # Core dependencies - shared across all crates
 chrono = { version = "0.4", features = ["serde"] }

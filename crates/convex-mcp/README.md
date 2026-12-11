@@ -12,6 +12,9 @@ cargo build --release -p convex-mcp
 
 # stdio + streamable HTTP
 cargo build --release -p convex-mcp --features http
+
+# stdio + the server tools, a client of a Convex server
+cargo build --release -p convex-mcp --features server-tools
 ```
 
 ## Run
@@ -64,6 +67,46 @@ See [docs/integration-guide.md](docs/integration-guide.md) for additional client
 | `library` | Run a complete `LibraryRequest` JSON (no stored handles). |
 | `library_schema` | JSON schema of `LibraryRequest`. |
 
+## Server tools
+
+Built with `server-tools` and started with `--server-url`, the server also reads market data
+from a [Convex server](../convex-server/README.md) and proposes overrides to it, under one
+token:
+
+```bash
+CONVEX_SERVER_TOKEN=... convex-mcp-server --server-url https://convex.example
+```
+
+| Tool | Purpose |
+|------|---------|
+| `curve_definition` | One curve definition by `curve_id`, or one curve group by `curve_group_id`, current or at a version. |
+| `market_data_set` | A set's definition; or, for a business date, its frozen set's counts by kind, quality and source, what is missing, and the values of up to 64 market data keys and 64 bonds asked for. |
+| `active_overrides` | A set's overrides in force and open proposals, optionally of one curve, bond or market data key. |
+| `propose_override` | Propose an override of an observation, curve node, curve shift or bond level, with a note. |
+
+- **Proposals only.** `propose_override` calls the route that never commits, so an override
+  applies only once a person approves it, on the admin app's Approvals screen or through the
+  approve route. No tool approves. The server refuses a service's approval where the set's
+  [policy](../../docs/MARKET-OVERRIDES.md#approval-policies) needs a person, as its defaults do.
+- **The token.** It is read from `CONVEX_SERVER_TOKEN`, never from an argument, and never
+  written to a log or an error. Without one, or with an empty one, no `Authorization` header is
+  sent, which only a server under `local_development` admits. Grant its subject as
+  [ACCESS.md](../convex-server/ACCESS.md)
+  describes: a `service` with `reader` and `trader`, or `controller` for control sets.
+- **The URL.** https, or http to a loopback address such as `http://127.0.0.1:8080`. No
+  redirect is followed, and plain http bypasses any proxy.
+- **Over stdio only.** `--http` with `--server-url` is refused: the HTTP transport
+  authenticates no one, so whoever reached it would act as the token.
+- **Exact text.** Records come back as the server wrote them, so decimals keep their digits.
+  A list holds at most 256 entries, with its total beside it.
+- **Failures** carry the server's `code`, status and `retryable`, and `retry_after_seconds` on
+  a 429. A failed proposal names its `idempotency_key`; a retry under it returns the same
+  proposal rather than opening another.
+
+Against the [desk demo](../../deploy/desk/README.md), which runs under local development,
+`--server-url http://127.0.0.1:8080` (its default port) needs no token, and an agent's proposal
+waits on the admin app's Approvals screen, where any caller may approve it.
+
 ## CLI
 
 ```
@@ -74,6 +117,8 @@ Options:
   -p, --port <PORT>    HTTP port [default: 8080]
       --host <HOST>    HTTP host [default: 127.0.0.1]
       --allow-origin <ORIGIN>  Exact HTTP browser origin; repeat for more
+      --server-url <URL>       Convex server for the server tools (stdio only; token from
+                               CONVEX_SERVER_TOKEN)
   -v, --verbose        Enable verbose logging
   -h, --help           Print help
   -V, --version        Print version

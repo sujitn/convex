@@ -435,9 +435,10 @@ async fn the_generic_routes_take_a_calendar_only_where_its_rule_commits_it_at_on
     );
 }
 
-/// The path reading the versions of the resource `key` names, with `pairs` after it.
-fn versions_path(key: &Value, pairs: &[(&str, u64)]) -> String {
-    let mut url = reqwest::Url::parse("http://server/api/v1/reference/masters/versions").unwrap();
+/// The path of the masters `route` reading the resource `key` names, with `pairs` after it.
+fn masters_path(route: &str, key: &Value, pairs: &[(&str, u64)]) -> String {
+    let base = format!("http://server/api/v1/reference/masters/{route}");
+    let mut url = reqwest::Url::parse(&base).unwrap();
     let mut query = url.query_pairs_mut();
     query.append_pair("key", &key.to_string());
     for (name, value) in pairs {
@@ -479,7 +480,7 @@ impl Server {
 }
 
 #[tokio::test]
-async fn a_calendar_reads_its_versions_and_its_holidays_as_pricing_reads_them() {
+async fn a_calendar_reads_its_record_its_versions_and_its_holidays_as_pricing_reads_them() {
     let server = server().await;
     server
         .commit_offline("usny-1", calendar_change("USNY"))
@@ -499,7 +500,8 @@ async fn a_calendar_reads_its_versions_and_its_holidays_as_pricing_reads_them() 
     assert_eq!(status, StatusCode::OK, "{listed}");
     let key = &listed["items"][0]["key"];
     assert_eq!(key, &json!({"kind": "calendar", "id": "USNY"}));
-    let history = |from: u64, limit: u64| versions_path(key, &[("from", from), ("limit", limit)]);
+    let history =
+        |from: u64, limit: u64| masters_path("versions", key, &[("from", from), ("limit", limit)]);
     let (status, first) = server.read("reader", &history(1, 2)).await;
     assert_eq!(status, StatusCode::OK, "{first}");
     let versions = |page: &Value| -> Vec<u64> {
@@ -524,6 +526,19 @@ async fn a_calendar_reads_its_versions_and_its_holidays_as_pricing_reads_them() 
         last["versions"][0]["definition"],
         listed["items"][0]["definition"]
     );
+    // Its record route reads the current version as the listing gives it, or the version
+    // named.
+    let record = |pairs: &[(&str, u64)]| masters_path("record", key, pairs);
+    let (status, current) = server.read("reader", &record(&[])).await;
+    assert_eq!(status, StatusCode::OK, "{current}");
+    assert_eq!(current, listed["items"][0]);
+    let (status, oldest) = server.read("reader", &record(&[("version", 1)])).await;
+    assert_eq!(status, StatusCode::OK, "{oldest}");
+    assert_eq!(oldest["key"], *key);
+    assert_eq!(oldest["version"], 1);
+    assert_eq!(oldest["definition"], first["versions"][0]["definition"]);
+    let (status, body) = server.read("reader", &record(&[("version", 4)])).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
 
     // A key names a listed kind and a resource that exists, and a page holds at most 100.
     for (key, status) in [
@@ -537,8 +552,10 @@ async fn a_calendar_reads_its_versions_and_its_holidays_as_pricing_reads_them() 
             StatusCode::NOT_FOUND,
         ),
     ] {
-        let (refused, body) = server.read("reader", &versions_path(&key, &[])).await;
-        assert_eq!(refused, status, "{key}: {body}");
+        for route in ["versions", "record"] {
+            let (refused, body) = server.read("reader", &masters_path(route, &key, &[])).await;
+            assert_eq!(refused, status, "{route} {key}: {body}");
+        }
     }
     let (status, body) = server.read("reader", &history(1, 101)).await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
@@ -594,7 +611,7 @@ async fn a_calendar_reads_its_versions_and_its_holidays_as_pricing_reads_them() 
     let (status, body) = server.holidays("reader", "USNY", 3, 1965).await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
 
-    // Both need the source the calendar names, and an identity.
+    // Each needs the source the calendar names, and an identity.
     for subject in ["reader-fixture", "reader-public", "nobody"] {
         let expected = match subject {
             "reader-fixture" => StatusCode::OK,
@@ -603,6 +620,8 @@ async fn a_calendar_reads_its_versions_and_its_holidays_as_pricing_reads_them() 
         };
         let (status, body) = server.read(subject, &history(1, 2)).await;
         assert_eq!(status, expected, "{subject} history: {body}");
+        let (status, body) = server.read(subject, &record(&[])).await;
+        assert_eq!(status, expected, "{subject} record: {body}");
         let (status, body) = server.holidays(subject, "USNY", 1, 2026).await;
         assert_eq!(status, expected, "{subject} holidays: {body}");
     }

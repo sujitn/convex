@@ -9,6 +9,8 @@
 
 pub mod error;
 pub mod server;
+#[cfg(feature = "server-tools")]
+pub mod server_tools;
 
 pub use server::ConvexMcpServer;
 

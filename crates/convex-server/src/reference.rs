@@ -22,7 +22,7 @@ use serde::{Deserialize, Serialize};
 use crate::access::http::{MAX_BOOK_RESPONSE, MAX_BOOK_RESPONSE_VALUES};
 use crate::access::AccessContext;
 use crate::handlers::AppState;
-use crate::limits::json_values;
+use crate::limits::{json_values, read_master};
 
 pub(crate) fn reference_error(error: ReferenceError) -> Response {
     crate::error::ApiError::from(error).into_response()
@@ -263,6 +263,45 @@ const MAX_MASTER_KEY_BYTES: usize = 1_024;
 /// The most versions one page of a resource's history holds.
 const MAX_MASTER_VERSIONS_PAGE: usize = 100;
 
+/// A listed resource's key, as its listing names it in JSON; any other kind is refused.
+fn listed_key(text: &str) -> Result<MasterKey, ReferenceError> {
+    let invalid = ReferenceError::InvalidInput("invalid master key");
+    if text.len() > MAX_MASTER_KEY_BYTES {
+        return Err(invalid);
+    }
+    let key: MasterKey = serde_json::from_str(text).map_err(|_| invalid)?;
+    listed_kind(Some(key.kind()))?;
+    Ok(key)
+}
+
+/// One record of a listed resource: its key in JSON, and a version (default the current).
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct MasterRecordQuery {
+    key: String,
+    version: Option<Version>,
+}
+
+/// `GET /api/v1/reference/masters/record?key=&version=`: one listed resource's current record,
+/// or the version named, with its key, as its listing gives it. A missing resource or version
+/// answers 404.
+pub(crate) async fn get_master_record(
+    State(state): State<Arc<AppState>>,
+    query: Result<Query<MasterRecordQuery>, QueryRejection>,
+) -> Response {
+    let Ok(Query(query)) = query else {
+        return reference_error(ReferenceError::InvalidInput("invalid master record query"));
+    };
+    let key = match listed_key(&query.key) {
+        Ok(key) => key,
+        Err(error) => return reference_error(error),
+    };
+    match read_master(&state, &key, query.version).await {
+        Ok(record) => Json(ListedMaster { key, record }).into_response(),
+        Err(refusal) => refusal,
+    }
+}
+
 /// History page: the resource's key in JSON, as its listing names it, and versions from
 /// `from` (default 1), at most `limit` (default and most 100).
 #[derive(Deserialize)]
@@ -301,12 +340,7 @@ async fn master_versions(
     let Ok(Query(query)) = query else {
         return Err(invalid("invalid master history query"));
     };
-    if query.key.len() > MAX_MASTER_KEY_BYTES {
-        return Err(invalid("invalid master key"));
-    }
-    let key: MasterKey =
-        serde_json::from_str(&query.key).map_err(|_| invalid("invalid master key"))?;
-    listed_kind(Some(key.kind())).map_err(reference_error)?;
+    let key = listed_key(&query.key).map_err(reference_error)?;
     let limit = query.limit.unwrap_or(MAX_MASTER_VERSIONS_PAGE);
     if limit == 0 || limit > MAX_MASTER_VERSIONS_PAGE {
         return Err(invalid("a history page holds 1 to 100 versions"));

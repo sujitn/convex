@@ -165,13 +165,18 @@ impl ApprovalRule {
         if !self.admits(identity) {
             return Some(ApprovalRefusal::NotHuman);
         }
-        // An approval at the proposal's own instant, or read from a clock that stepped back,
-        // is in time.
-        self.max_open_seconds
-            .filter(|seconds| {
-                at > proposed_at && !lasts_at_most(proposed_at, at, i64::from(*seconds))
-            })
-            .map(|_| ApprovalRefusal::Expired)
+        self.has_lapsed(proposed_at, at)
+            .then_some(ApprovalRefusal::Expired)
+    }
+
+    /// Whether a proposal opened at `proposed_at` has been open longer than the rule allows
+    /// by `at`. An approval at the proposal's own instant, or read from a clock that stepped
+    /// back, is in time.
+    #[must_use]
+    pub fn has_lapsed(&self, proposed_at: UtcTimestamp, at: UtcTimestamp) -> bool {
+        self.max_open_seconds.is_some_and(|seconds| {
+            at > proposed_at && !lasts_at_most(proposed_at, at, i64::from(seconds))
+        })
     }
 }
 

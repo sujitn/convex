@@ -764,6 +764,7 @@ dependencies = [
  "convex",
  "criterion 0.8.1",
  "proptest",
+ "reqwest",
  "rmcp",
  "rust_decimal",
  "rust_decimal_macros",
@@ -776,6 +777,7 @@ dependencies = [
  "tower-http",
  "tracing",
  "tracing-subscriber",
+ "uuid",
 ]
 
 [[package]]
@@ -846,6 +848,7 @@ dependencies = [
  "convex-ext-file",
  "convex-ext-redb",
  "convex-math",
+ "convex-mcp",
  "convex-portfolio",
  "convex-ports",
  "criterion 0.8.1",
@@ -856,6 +859,7 @@ dependencies = [
  "metrics",
  "metrics-exporter-prometheus",
  "reqwest",
+ "rmcp",
  "rust_decimal",
  "rust_decimal_macros",
  "serde",

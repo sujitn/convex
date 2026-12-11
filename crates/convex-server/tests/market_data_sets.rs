@@ -6,10 +6,13 @@ mod live_server;
 #[path = "../../convex-engine/tests/support/runtime_setup.rs"]
 mod support;
 
+use convex_mcp::server::ConvexMcpServer;
+use convex_mcp::server_tools::{CurveDefinitionParams, MarketDataSetParams, ServerClient};
 use live_server::{
     images, level_live_setup_from, master_change as change, LevelKeys, Running, OVERRIDE_SET,
 };
 use reqwest::{Method, StatusCode};
+use rmcp::handler::server::wrapper::Parameters;
 use serde_json::{json, Value};
 use std::time::Duration;
 
@@ -630,4 +633,101 @@ async fn close_time_with_a_frozen_set() {
         serde_json::to_vec(&set["values"]).unwrap().len() / 1024,
     );
     desk.server.stop().await;
+}
+
+/// What an agent reads through the MCP server tools: a curve's definition and its group, a
+/// set's definition, and a frozen set's counts with the values it asks for, as frozen.
+#[tokio::test]
+async fn an_agent_reads_definitions_and_a_frozen_set_through_the_mcp_tools() {
+    let desk = desk().await;
+    let close = desk.freeze("close", json!({"set_id": OVERRIDE_SET})).await;
+    let agent =
+        ConvexMcpServer::with_server_client(ServerClient::new(&desk.server.base, None).unwrap());
+
+    let read = |curve_id: Option<&str>, curve_group_id: Option<&str>| CurveDefinitionParams {
+        curve_id: curve_id.map(Into::into),
+        curve_group_id: curve_group_id.map(Into::into),
+        version: None,
+    };
+    let curve = agent
+        .curve_definition(Parameters(read(Some("D.GOV"), None)))
+        .await
+        .unwrap()
+        .into_typed::<Value>()
+        .unwrap();
+    assert_eq!(
+        curve["key"],
+        json!({"kind": "curve_definition", "id": "D.GOV"})
+    );
+    assert_eq!(
+        curve["definition"]["definition"]["nodes"]
+            .as_array()
+            .unwrap()
+            .len(),
+        3
+    );
+    let group = agent
+        .curve_definition(Parameters(read(None, Some("USD-GOV"))))
+        .await
+        .unwrap()
+        .into_typed::<Value>()
+        .unwrap();
+    assert_eq!(
+        group["definition"]["definition"]["curves"],
+        json!(["D.GOV"])
+    );
+    for (curve_id, curve_group_id) in [(None, None), (Some("D.GOV"), Some("USD-GOV"))] {
+        let refused = agent
+            .curve_definition(Parameters(read(curve_id, curve_group_id)))
+            .await
+            .unwrap_err();
+        assert_eq!(refused.code, rmcp::model::ErrorCode::INVALID_PARAMS);
+    }
+    let missing = agent
+        .curve_definition(Parameters(read(Some("D.NONE"), None)))
+        .await
+        .unwrap_err();
+    assert_eq!(missing.data.unwrap()["status"], 404);
+
+    let set_definition = MarketDataSetParams {
+        set_id: OVERRIDE_SET.into(),
+        business_date: None,
+        version: None,
+        market_data_keys: vec![],
+        instrument_ids: vec![],
+    };
+    let definition = agent
+        .market_data_set(Parameters(set_definition.clone()))
+        .await
+        .unwrap()
+        .into_typed::<Value>()
+        .unwrap();
+    assert_eq!(
+        definition["definition"]["definition"]["purpose"],
+        "desk_close"
+    );
+
+    let pinned = pin(&close);
+    let frozen_set = MarketDataSetParams {
+        business_date: Some(pinned["business_date"].as_str().unwrap().into()),
+        version: close["version"].as_u64(),
+        market_data_keys: vec![TWO_YEAR.into(), TEN_YEAR.into()],
+        instrument_ids: vec![BOND.into()],
+        ..set_definition
+    };
+    let summary = agent
+        .market_data_set(Parameters(frozen_set))
+        .await
+        .unwrap()
+        .into_typed::<Value>()
+        .unwrap();
+    let frozen = desk.set(&pinned).await;
+    assert_eq!(summary["record"], frozen["record"]);
+    let observations = frozen["values"]["observations"].as_object().unwrap();
+    assert_eq!(summary["counts"]["observations"], observations.len());
+    assert_eq!(summary["observations"][TWO_YEAR], observations[TWO_YEAR]);
+    assert_eq!(summary["levels"][BOND], frozen["values"]["levels"][BOND]);
+    // The ten-year rate was never observed, so the set holds no value for it.
+    assert_eq!(summary["not_in_image"], json!([TEN_YEAR]));
+    assert_eq!(summary["missing_keys"], frozen["values"]["missing"]);
 }

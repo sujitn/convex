@@ -1,0 +1,49 @@
+{
+  "values": {
+    "levels": {
+      "BOND-001": {
+        "source": "desk",
+        "quote": { "field": "mid_spread", "market_override": { "set_id": "DESK-CLOSE", "version": 1 } }
+      },
+      "UST-2Y": { "source": "feed-a", "quote": { "field": "mid_price" } },
+      "UST-5Y": { "source": "feed-a", "quote": { "field": "mid_price" } },
+      "UST-10Y": { "source": "DESK", "quote": { "field": "mid_price" } }
+    },
+    "observations": {
+      "curve_value:D.GOV/zero_rate:t2": { "source": "rates-feed", "quality": "Valid" },
+      "curve_value:D.GOV/zero_rate:t5": { "source": "backup-feed", "quality": "Stale" },
+      "ois:USD.SOFR:5Y": { "source": "rates-feed", "quality": "Valid" }
+    },
+    "missing": ["curve_value:D.GOV/zero_rate:t10", "swap:USD.SOFR:10Y"],
+    "groups_not_in_force": ["USD-ALT"],
+    "overrides": [{ "version": 1, "definition": {} }]
+  },
+  "counts": {
+    "levels": 4,
+    "overridden_levels": 1,
+    "observations": 3,
+    "missing": 2,
+    "overrides": 1,
+    "observations_by_kind": [
+      { "name": "curve_value", "count": 2 },
+      { "name": "ois", "count": 1 }
+    ],
+    "observations_by_quality": [
+      { "name": "Stale", "count": 1 },
+      { "name": "Valid", "count": 2 }
+    ],
+    "observations_by_source": [
+      { "name": "backup-feed", "count": 1 },
+      { "name": "rates-feed", "count": 2 }
+    ],
+    "missing_by_kind": [
+      { "name": "curve_value", "count": 1 },
+      { "name": "swap", "count": 1 }
+    ],
+    "levels_by_source": [
+      { "name": "DESK", "count": 1 },
+      { "name": "desk", "count": 1 },
+      { "name": "feed-a", "count": 2 }
+    ]
+  }
+}

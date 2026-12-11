@@ -26,6 +26,12 @@ struct Args {
     #[arg(long = "allow-origin")]
     allowed_origins: Vec<String>,
 
+    /// Convex server whose market data the server tools read and to which they propose
+    /// overrides: https, or http to a loopback address. Over stdio only. The bearer token is
+    /// read from CONVEX_SERVER_TOKEN; without one, or with an empty one, none is sent.
+    #[arg(long)]
+    server_url: Option<String>,
+
     /// Enable verbose logging.
     #[arg(short, long)]
     verbose: bool,
@@ -55,10 +61,39 @@ async fn main() -> anyhow::Result<()> {
 
     tracing::info!("Starting Convex MCP Server");
     if args.http {
+        // The HTTP transport authenticates no one, so whoever reached it would act as the
+        // server token.
+        anyhow::ensure!(
+            args.server_url.is_none(),
+            "--server-url is served over stdio only"
+        );
         run_http_server(&args.host, args.port, &args.allowed_origins).await
     } else {
-        run_stdio_server(ConvexMcpServer::new()).await
+        run_stdio_server(stdio_server(args.server_url.as_deref())?).await
     }
+}
+
+/// The server over stdio, with the server tools where a Convex server is named.
+#[cfg(feature = "server-tools")]
+fn stdio_server(server_url: Option<&str>) -> anyhow::Result<ConvexMcpServer> {
+    let Some(server_url) = server_url else {
+        return Ok(ConvexMcpServer::new());
+    };
+    let token = std::env::var("CONVEX_SERVER_TOKEN")
+        .ok()
+        .filter(|token| !token.is_empty());
+    let client = convex_mcp::server_tools::ServerClient::new(server_url, token.as_deref())?;
+    tracing::info!("Server tools read from and propose to the Convex server named");
+    Ok(ConvexMcpServer::with_server_client(client))
+}
+
+#[cfg(not(feature = "server-tools"))]
+fn stdio_server(server_url: Option<&str>) -> anyhow::Result<ConvexMcpServer> {
+    anyhow::ensure!(
+        server_url.is_none(),
+        "server tools not available. Rebuild with: cargo build --features server-tools"
+    );
+    Ok(ConvexMcpServer::new())
 }
 
 /// Run the server with stdio transport (for Claude Desktop)
