@@ -32,7 +32,7 @@ use convex_engine::ports::snapshot::QuoteRequirement;
 use serde::{Deserialize, Serialize};
 
 use crate::access::AccessContext;
-use crate::approvals::{is_open_proposal, submit, Replacement};
+use crate::approvals::{is_open_proposal, submit, Replacement, Submission};
 use crate::book_close::next_due;
 use crate::error::ApiError;
 use crate::handlers::AppState;
@@ -256,7 +256,7 @@ async fn save_marks(
         from.datetime().timestamp_micros()
     );
     let key = RequestId::new(key).map_err(|_| reference_error(ReferenceError::Unavailable))?;
-    let records = submit(state, ctx, &mut writes, key, changes).await?;
+    let records = submit(state, ctx, &mut writes, key, changes, Submission::ByRule).await?;
     let first = records
         .first()
         .ok_or_else(|| reference_error(ReferenceError::Unavailable))?;

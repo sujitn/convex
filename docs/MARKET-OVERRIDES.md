@@ -97,7 +97,8 @@ If-Match: 3
  "expires_at": "2026-12-04T21:00:00Z"}
 ```
 
-`If-Match` names the version being replaced, and is absent for a target's first override.
+`If-Match` names the version being replaced. It is absent for a target's first override, and
+where the target's override has expired, since no read returns an expired override.
 `reason` is `stale_source`, `source_error`, `unquoted` or `price_verification`.
 
 | Reply | Meaning |
@@ -113,6 +114,23 @@ If-Match: 3
 - **Read:** `GET /api/v1/market/overrides?set_id=DESK-CLOSE` lists the overrides in force and
   the open proposals.
 
+A target has at most one open proposal, and a later `PUT` that proposes replaces it.
+
+## Proposing without committing
+
+`POST /api/v1/market/overrides/propose` takes `PUT`'s body and headers and always opens a
+proposal, answering 202: under local development too, and under a policy that would commit the
+change at once.
+
+- It refuses a target whose open proposal could still be approved (`PROPOSAL_OPEN`), so it never
+  replaces anyone's proposal. One that has been open longer than its policy allows, whose
+  override would already have expired, or made against a version since replaced, no longer
+  stands in the way.
+- It refuses an idempotency key a commit was made under, so its reply is always a proposal.
+
+The [MCP server's `propose_override`](../crates/convex-mcp/README.md#server-tools) calls only
+this route.
+
 ## Approval policies
 
 With no policy in force, each kind of change takes its default:
@@ -127,7 +145,8 @@ With no policy in force, each kind of change takes its default:
 | A [calendar](#calendars) | reference writer | reference writer | Yes |
 | An approval policy | operator | operator | Yes |
 
-Except for desk marks, the approver must be a person. A service may propose.
+Except for desk marks, the approver must be a person. A service may propose. A policy may say
+`approver_identity: any` to let a service approve.
 
 `PUT /api/v1/approval-policies` proposes another rule for one scope, and a second operator
 approves it through `POST /api/v1/approval-policies/approve`. This one makes desk marks wait
@@ -191,14 +210,16 @@ server serves it, under the operator's authority, and is outside approval.
 | `APPROVER_NOT_HUMAN` | 403 | The policy needs a person |
 | `APPROVAL_ROLE` | 403 | The policy names another role |
 | `APPROVAL_ROUTE_REQUIRED` | 403 | A generic reference write named an override, a frozen set, a policy or a proposal, or a calendar its rule does not commit at once |
-| `VERSION_CONFLICT` | 409 | `If-Match` is not the current version |
+| `VERSION_CONFLICT` | 409 | `If-Match` is not the current version, or names an override that has expired |
+| `PROPOSAL_OPEN` | 409 | The route that only proposes found an open proposal for the target that could still be approved |
 | `PROPOSAL_CLOSED` | 409 | Already approved or withdrawn |
 | `PROPOSAL_EXPIRED` | 409 | Open longer than its policy allows |
 | `PROPOSAL_OUTDATED` | 409 | What it replaces has changed since |
 | `OVERRIDE_EXPIRED` | 409 | The override would already have expired |
 | `SET_OVERRIDES_EXCEEDED` | 409 | The set holds its most overrides |
 
-Under `local_development` requests carry no identity, so every change commits at once.
+Under `local_development` requests carry no identity. Every change commits at once, except one
+sent to the route that only proposes, and any caller may approve or withdraw a proposal.
 
 ## Bounds
 

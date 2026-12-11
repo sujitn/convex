@@ -20,10 +20,18 @@ use convex_engine::ports::quote_event::QuoteField;
 use convex_engine::ports::reference_master::MasterChange;
 use convex_engine::ports::reference_repository::ReferenceCommand;
 use convex_engine::PricingEngineBuilder;
+use convex_mcp::server::ConvexMcpServer;
+use convex_mcp::server_tools::{
+    ActiveOverridesParams, OverrideReason, OverrideTarget, OverrideValue, ProposeOverrideParams,
+    ServerClient,
+};
 use convex_server::access::*;
 use convex_server::desk_levels::DeskLevels;
 use convex_server::market::QuoteIngress;
 use fixture::*;
+use rmcp::handler::server::wrapper::Parameters;
+use rmcp::model::CallToolRequestParams;
+use rmcp::ServiceExt;
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -34,7 +42,8 @@ const OVERRIDES: &str = "/api/v1/market/overrides";
 const POLICIES: &str = "/api/v1/approval-policies";
 
 struct Server {
-    _issuer: IssuerFixture,
+    /// The token issuer under required access; none under local development.
+    _issuer: Option<IssuerFixture>,
     setup: support::Setup,
     router: Router,
     /// A Live runtime's subscription, so the desk's marks are taken.
@@ -70,7 +79,15 @@ async fn server() -> Server {
     let data = [DataScope::Market, DataScope::Configuration];
     document.grants = approval_routes::grants(&issuer, subjects, &data, &resources);
     let access = AccessControl::new(issuer.verifier.clone(), document).unwrap();
+    serve(Some(issuer), access).await
+}
 
+/// The same server under local development, where requests carry no identity.
+async fn local_server() -> Server {
+    serve(None, AccessControl::local_development()).await
+}
+
+async fn serve(issuer: Option<IssuerFixture>, access: Arc<AccessControl>) -> Server {
     let setup = support::setup().await;
     let set = |id: &str, purpose: &str| -> MasterChange {
         serde_json::from_value(json!({
@@ -456,4 +473,472 @@ async fn a_frozen_set_needs_a_second_signature() {
     assert_eq!(signed.0, StatusCode::OK, "{}", signed.1);
     let held = &signed.1["definition"]["definition"];
     assert_ne!(held["signed_off_by"], held["frozen_by"], "{held}");
+}
+
+const PROPOSE: &str = "/api/v1/market/overrides/propose";
+const APPROVE: &str = "/api/v1/market/overrides/approve";
+
+impl Server {
+    /// Make the desk-close set's overrides commit at once for any trader, a service included,
+    /// as two operators agree.
+    async fn commit_desk_overrides_at_once(&self) {
+        let governs =
+            json!({"governed_kind": "market_override", "scope": {"purpose": "desk_close"}});
+        let rule = json!({
+            "proposer_role": "trader", "approver_role": "trader",
+            "needs_second_subject": false, "approver_identity": "any",
+        });
+        let policy = json!({"governs": governs, "rule": rule});
+        let (status, body) = self
+            .call("operator-a", ("PUT", POLICIES), "one-step", None, policy)
+            .await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+        let approve = ("POST", "/api/v1/approval-policies/approve");
+        let (status, body) = self
+            .call("operator-b", approve, "one-step-approved", Some(1), governs)
+            .await;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+    }
+
+    /// The version of the one open proposal in `set_id`.
+    async fn proposal_version(&self, set_id: &str) -> u64 {
+        let held = self.overrides(set_id).await;
+        assert_eq!(held["proposals"].as_array().unwrap().len(), 1, "{held}");
+        held["proposals"][0]["version"].as_u64().unwrap()
+    }
+
+    /// The router served on a loopback socket, for a client that speaks HTTP, until the test
+    /// ends.
+    async fn listen(&self) -> String {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let router = self.router.clone();
+        tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        base
+    }
+}
+
+/// The route that only proposes opens a proposal under a rule that would commit at once, never
+/// in place of an open proposal that could still be approved, and never replays a commit.
+#[tokio::test]
+async fn the_propose_route_waits_for_a_person_under_any_rule() {
+    let server = server().await;
+    server.commit_desk_overrides_at_once().await;
+    let hour = chrono::Duration::hours(1);
+    let propose = ("POST", PROPOSE);
+
+    // Through PUT the service's override commits at once; its key is not replayed as a
+    // proposal.
+    let first = level("DESK", "0.05", hour);
+    let (status, body) = server
+        .call(
+            "trading-bot",
+            ("PUT", OVERRIDES),
+            "bot-put",
+            None,
+            first.clone(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let (status, body) = server
+        .call("trading-bot", propose, "bot-put", None, first)
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+
+    // Through the propose route it waits, and a retry answers with the same proposal.
+    let second = level("DESK", "0.06", hour);
+    let proposed = server
+        .call(
+            "trading-bot",
+            propose,
+            "bot-propose",
+            Some(1),
+            second.clone(),
+        )
+        .await;
+    assert_eq!(proposed.0, StatusCode::ACCEPTED, "{}", proposed.1);
+    assert_eq!(proposed.1["definition"]["kind"], "proposal");
+    let retried = server
+        .call("trading-bot", propose, "bot-propose", Some(1), second)
+        .await;
+    assert_eq!(retried, proposed);
+
+    // Another proposal for the target waits for it to be decided, and a desk mark is refused.
+    let third = level("DESK", "0.07", hour);
+    let (status, body) = server
+        .call("trader-a", propose, "trader-propose", Some(1), third)
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["code"], "PROPOSAL_OPEN");
+    let mut mark = level("DESK", "0.07", hour);
+    mark["reason"] = json!("desk_mark");
+    let (status, body) = server.call("trader-a", propose, "mark", None, mark).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+
+    // A person approves it.
+    let version = server.proposal_version("DESK").await;
+    let (status, body) = server
+        .call(
+            "trader-a",
+            ("POST", APPROVE),
+            "approve",
+            Some(version),
+            target("DESK"),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let held = server.overrides("DESK").await;
+    let record = &held["overrides"][0]["definition"]["definition"];
+    assert_eq!(record["value"]["value"], "0.06", "{held}");
+    assert_eq!(held["proposals"], json!([]), "{held}");
+}
+
+/// An override that has expired is named by no version, and a proposal that has expired no
+/// longer stands in the way of the route that only proposes.
+#[tokio::test]
+async fn an_expired_override_or_proposal_is_replaced_without_naming_it() {
+    let server = server().await;
+    let brief = chrono::Duration::seconds(2);
+    let hour = chrono::Duration::hours(1);
+    let put = ("PUT", OVERRIDES);
+    let propose = ("POST", PROPOSE);
+    let approve = ("POST", APPROVE);
+    let (status, body) = server
+        .call("trader-a", put, "brief", None, level("DESK", "0.05", brief))
+        .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    let (status, body) = server
+        .call(
+            "trader-b",
+            approve,
+            "brief-approved",
+            Some(1),
+            target("DESK"),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let (status, body) = server
+        .call(
+            "controller-a",
+            propose,
+            "lapsing",
+            None,
+            level("IPV", "98.5", brief),
+        )
+        .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+
+    let held = server.overrides("DESK").await;
+    assert_eq!(held["overrides"], json!([]), "{held}");
+    let again = level("DESK", "0.06", hour);
+    let (status, body) = server
+        .call("trader-a", put, "named", Some(1), again.clone())
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["code"], "VERSION_CONFLICT");
+    let (status, body) = server.call("trader-a", put, "unnamed", None, again).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    let version = server.proposal_version("DESK").await;
+    let (status, body) = server
+        .call(
+            "trader-b",
+            approve,
+            "unnamed-approved",
+            Some(version),
+            target("DESK"),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    let (status, body) = server
+        .call(
+            "controller-b",
+            propose,
+            "relaid",
+            None,
+            level("IPV", "98.6", hour),
+        )
+        .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    let held = server.overrides("IPV").await;
+    let proposed = &held["proposals"][0]["definition"]["definition"]["change"]["definition"];
+    assert_eq!(proposed["value"]["value"], "98.6", "{held}");
+}
+
+/// Under local development requests carry no identity: a change through PUT commits at once,
+/// one through the route that only proposes waits, and any caller approves it.
+#[tokio::test]
+async fn under_local_development_a_proposal_waits_and_any_caller_approves_it() {
+    let server = local_server().await;
+    let hour = chrono::Duration::hours(1);
+    let (status, body) = server
+        .call(
+            "anyone",
+            ("PUT", OVERRIDES),
+            "put",
+            None,
+            level("DESK", "0.05", hour),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let (status, body) = server
+        .call(
+            "anyone",
+            ("POST", PROPOSE),
+            "propose",
+            Some(1),
+            level("DESK", "0.06", hour),
+        )
+        .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    // A change committed at once leaves the proposal behind what it replaces, so it no
+    // longer stands in the way of another.
+    let (status, body) = server
+        .call(
+            "anyone",
+            ("PUT", OVERRIDES),
+            "put-again",
+            Some(1),
+            level("DESK", "0.055", hour),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, body) = server
+        .call(
+            "anyone",
+            ("POST", PROPOSE),
+            "propose-again",
+            Some(2),
+            level("DESK", "0.07", hour),
+        )
+        .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    let version = server.proposal_version("DESK").await;
+    let (status, body) = server
+        .call(
+            "anyone",
+            ("POST", APPROVE),
+            "approve",
+            Some(version),
+            target("DESK"),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let held = server.overrides("DESK").await;
+    let record = &held["overrides"][0]["definition"]["definition"];
+    assert_eq!(record["value"]["value"], "0.07", "{held}");
+    assert_eq!(record["proposed_by"], record["approved_by"]);
+}
+
+/// What an agent does through the MCP server tools as a service holding a trader's roles: it
+/// proposes and lists what is open, and only a person's approval applies its proposal.
+#[tokio::test]
+async fn an_agent_proposes_through_the_mcp_tools_and_a_person_approves() {
+    let server = server().await;
+    let client = ServerClient::new(&server.listen().await, Some("trading-bot")).unwrap();
+    let agent = ConvexMcpServer::with_server_client(client);
+    let request = level("DESK", "0.05", chrono::Duration::hours(1));
+    let propose = ProposeOverrideParams {
+        set_id: "DESK".into(),
+        target: OverrideTarget::BondLevel {
+            instrument_id: BOND.into(),
+        },
+        value: OverrideValue {
+            value: "0.05".into(),
+            unit: "yield_decimal".into(),
+        },
+        reason: OverrideReason::StaleSource,
+        note: "The feed has not updated since the open.".into(),
+        expires_at: request["expires_at"].as_str().unwrap().into(),
+        replaces_version: None,
+        idempotency_key: Some("agent-propose".into()),
+    };
+    let proposed = agent
+        .propose_override(Parameters(propose.clone()))
+        .await
+        .unwrap()
+        .into_typed::<Value>()
+        .unwrap();
+    assert_eq!(proposed["definition"]["kind"], "proposal", "{proposed}");
+    let retried = agent
+        .propose_override(Parameters(propose.clone()))
+        .await
+        .unwrap()
+        .into_typed::<Value>()
+        .unwrap();
+    assert_eq!(retried, proposed);
+
+    // Another proposal for the bond waits for this one, and the refusal names its key.
+    let mut another = propose.clone();
+    another.idempotency_key = None;
+    another.value.value = "0.06".into();
+    let refused = agent
+        .propose_override(Parameters(another))
+        .await
+        .unwrap_err();
+    let data = refused.data.unwrap();
+    assert_eq!(data["code"], "PROPOSAL_OPEN", "{data}");
+    assert!(data["idempotency_key"]
+        .as_str()
+        .unwrap()
+        .starts_with("mcp-"));
+
+    let listing = |instrument_id: &str| ActiveOverridesParams {
+        set_id: "DESK".into(),
+        curve_id: None,
+        instrument_id: Some(instrument_id.into()),
+        market_data_key: None,
+    };
+    let open = agent
+        .active_overrides(Parameters(listing(BOND)))
+        .await
+        .unwrap()
+        .into_typed::<Value>()
+        .unwrap();
+    assert_eq!(open["override_count"], 0, "{open}");
+    assert_eq!(open["proposal_count"], 1, "{open}");
+    assert_eq!(open["proposals"][0], proposed);
+    let other = agent
+        .active_overrides(Parameters(listing("OTHER")))
+        .await
+        .unwrap()
+        .into_typed::<Value>()
+        .unwrap();
+    assert_eq!(other["proposal_count"], 0, "{other}");
+
+    // No tool approves, and the server refuses the service its own proposal; a person
+    // approves it.
+    let approve = ("POST", APPROVE);
+    let (status, body) = server
+        .call(
+            "trading-bot",
+            approve,
+            "bot-approve",
+            Some(1),
+            target("DESK"),
+        )
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert_eq!(body["code"], "SELF_APPROVAL");
+    let (status, body) = server
+        .call("trader-a", approve, "approve", Some(1), target("DESK"))
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let applied = agent
+        .active_overrides(Parameters(listing(BOND)))
+        .await
+        .unwrap()
+        .into_typed::<Value>()
+        .unwrap();
+    assert_eq!(applied["override_count"], 1, "{applied}");
+    assert_eq!(applied["proposal_count"], 0, "{applied}");
+    assert_eq!(applied["overrides"][0]["version"], 1, "{applied}");
+}
+
+/// The four server tools are listed, and called, over the protocol only where a server client
+/// is configured.
+#[tokio::test]
+async fn the_mcp_server_lists_and_calls_its_server_tools_over_the_protocol() {
+    const SERVER_TOOLS: [&str; 4] = [
+        "active_overrides",
+        "curve_definition",
+        "market_data_set",
+        "propose_override",
+    ];
+    async fn connect(
+        agent: ConvexMcpServer,
+    ) -> rmcp::service::RunningService<rmcp::RoleClient, ()> {
+        let (server_io, client_io) = tokio::io::duplex(1 << 20);
+        tokio::spawn(async move { agent.serve(server_io).await.unwrap().waiting().await });
+        ().serve(client_io).await.unwrap()
+    }
+    async fn listed(client: &rmcp::service::RunningService<rmcp::RoleClient, ()>) -> Vec<String> {
+        let tools = client.list_all_tools().await.unwrap();
+        tools
+            .into_iter()
+            .map(|tool| tool.name.into_owned())
+            .collect()
+    }
+
+    let analytics = connect(ConvexMcpServer::new()).await;
+    let names = listed(&analytics).await;
+    assert!(names.contains(&"price_bond".to_owned()), "{names:?}");
+    assert!(SERVER_TOOLS
+        .iter()
+        .all(|tool| !names.contains(&(*tool).to_owned())));
+
+    let server = server().await;
+    let client = ServerClient::new(&server.listen().await, Some("trading-bot")).unwrap();
+    let agent = connect(ConvexMcpServer::with_server_client(client)).await;
+    let names = listed(&agent).await;
+    assert!(SERVER_TOOLS
+        .iter()
+        .all(|tool| names.contains(&(*tool).to_owned())));
+    let arguments = json!({"set_id": "DESK"}).as_object().unwrap().clone();
+    let open = agent
+        .call_tool(CallToolRequestParams::new("active_overrides").with_arguments(arguments))
+        .await
+        .unwrap()
+        .into_typed::<Value>()
+        .unwrap();
+    assert_eq!(open["override_count"], 0, "{open}");
+    let refused = agent
+        .call_tool(
+            CallToolRequestParams::new("curve_definition").with_arguments(serde_json::Map::new()),
+        )
+        .await
+        .unwrap_err();
+    let rmcp::service::ServiceError::McpError(error) = refused else {
+        panic!("{refused:?}");
+    };
+    assert_eq!(error.code, rmcp::model::ErrorCode::INVALID_PARAMS);
+}
+
+/// The MCP tools' override inputs decode as the override route's own types.
+#[test]
+fn the_mcp_override_inputs_decode_as_the_routes_types() {
+    use convex_engine::ports::market_override::{
+        OverrideReason as RouteReason, OverrideTarget as RouteTarget,
+    };
+    use convex_engine::ports::quote_event::QuoteValue;
+    fn round_trips<
+        Input: serde::Serialize,
+        Route: serde::de::DeserializeOwned + serde::Serialize,
+    >(
+        input: &Input,
+    ) {
+        let written = serde_json::to_value(input).unwrap();
+        let decoded: Route = serde_json::from_value(written.clone()).unwrap();
+        assert_eq!(serde_json::to_value(decoded).unwrap(), written);
+    }
+    for target in [
+        OverrideTarget::Observation {
+            market_data_key: "ois:USD.SOFR:5Y".into(),
+        },
+        OverrideTarget::CurveNode {
+            curve_id: "D.OIS".into(),
+            label: "5Y".into(),
+        },
+        OverrideTarget::CurveShift {
+            curve_id: "D.OIS".into(),
+        },
+        OverrideTarget::BondLevel {
+            instrument_id: BOND.into(),
+        },
+    ] {
+        round_trips::<_, RouteTarget>(&target);
+    }
+    for reason in [
+        OverrideReason::StaleSource,
+        OverrideReason::SourceError,
+        OverrideReason::Unquoted,
+        OverrideReason::PriceVerification,
+    ] {
+        round_trips::<_, RouteReason>(&reason);
+    }
+    round_trips::<_, QuoteValue>(&OverrideValue {
+        value: "99.875".into(),
+        unit: "price_per100".into(),
+    });
 }

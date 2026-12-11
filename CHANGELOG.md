@@ -117,6 +117,8 @@ the changes that matter when you upgrade.
 - **The Reference screen revises a calendar through `PUT /api/v1/reference/calendars`,**
   which commits it or proposes it under the calendar's rule. It replaces "Edit as
   transaction" for a calendar, which the transaction route refuses under a two-subject policy.
+- **The Sets screen orders each tally by code unit,** as the MCP server's set summary does; one
+  fixture checks both.
 - **`api-client`:** a call may send `PUT`, and its reply carries the HTTP status. Listed
   masters carry their `key`, and there are types for a resource's versions and a calendar's
   year.
@@ -468,8 +470,37 @@ the changes that matter when you upgrade.
 - New C export `convex_changes_since(cursor)`: the names and handles whose
   resolution changed after a registry generation, from a 4,096-entry log.
 
+### convex-mcp
+
+- **Server tools, behind the `server-tools` feature.** Started with `--server-url`, the server
+  also reads market data from a Convex server and proposes overrides to it:
+  `curve_definition`, `market_data_set`, `active_overrides` and `propose_override`.
+  - The token comes from `CONVEX_SERVER_TOKEN`. The URL is https, or http to a loopback
+    address, and no redirect is followed.
+  - They run over stdio only; `--http` with `--server-url` is refused.
+  - `propose_override` only proposes, through the route that never commits, and no tool
+    approves.
+  - Records come back as the server wrote them. A list holds at most 256 entries beside its
+    total, and a frozen set returns its counts and the values asked for.
+  - A refusal carries the server's code, status and `retryable`; a failed proposal names its
+    idempotency key.
+
+  See [Server tools](crates/convex-mcp/README.md#server-tools).
+
 ### convex-server
 
+- **`POST /api/v1/market/overrides/propose`** takes the override `PUT`'s body and headers and
+  always opens a proposal, answering 202: under local development too, and under a policy that
+  would commit at once. It refuses a target whose open proposal could still be approved
+  (`PROPOSAL_OPEN`), and an idempotency key a commit was made under.
+- **An expired override is named by no `If-Match`.** A new override of its target, through
+  `PUT` or the propose route, sends none, as for a first. **Upgrade:** a client naming the
+  expired version gets 409 `VERSION_CONFLICT`.
+- **Under local development any caller approves or withdraws a proposal,** since requests carry
+  no identity there. Only the proposal's age is checked.
+- **`GET /api/v1/reference/masters/record?key=&version=`** reads one listed resource's current
+  record, or the version named, with its `key`, under the listing's access. A missing resource
+  or version answers 404.
 - **`GET /api/v1/reference/masters/versions?key=&from=&limit=`** reads one listed resource's
   versions, oldest first, at most 100 a page, 16 MiB and 524,288 JSON values; `next_from`
   resumes.
@@ -1321,6 +1352,8 @@ the changes that matter when you upgrade.
 
 ### convex-ports
 
+- **`ApprovalRule::has_lapsed`** says whether a proposal has been open longer than the rule
+  allows; `refusal` reads it.
 - **`ReferenceRepository::list_master_versions`** reads one master resource's versions from
   a version, ascending, at most a page. A version missing in between is refused as
   unavailable, never skipped. Both adapters implement it; others refuse it.

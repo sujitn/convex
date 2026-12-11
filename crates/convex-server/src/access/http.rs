@@ -34,6 +34,7 @@ fn book_transport(path: &str) -> bool {
             | "/api/v1/reference/import"
             | "/api/v1/reference/masters/:kind"
             | "/api/v1/reference/masters/versions"
+            | "/api/v1/reference/masters/record"
             | "/api/v1/reference/commits/:key"
             | "/api/v1/analytics/snapshots/:snapshot_id"
             | "/api/v1/analytics/results/:result_id"
@@ -294,9 +295,12 @@ fn requirement(
             req.inspect_output_resources = false;
             req.resources.push(Resource::new(R::Instrument, "*"));
         }
-        // Books keep their own listing and scope. A resource's history is read as its listing
-        // is, and the reply scan checks what each version names, a calendar's source included.
-        "/api/v1/reference/masters/:kind" | "/api/v1/reference/masters/versions" => {
+        // Books keep their own listing and scope. A resource's history and its record are read
+        // as its listing is, and the reply scan checks what each version names, a calendar's
+        // source included.
+        "/api/v1/reference/masters/:kind"
+        | "/api/v1/reference/masters/versions"
+        | "/api/v1/reference/masters/record" => {
             req.action = ReferenceRead;
             req.data = vec![D::Reference];
             req.resources.push(Resource::new(R::Instrument, "*"));
@@ -412,6 +416,7 @@ fn requirement(
         // names; the approval policy names the role. A read lists a whole set, so it needs
         // wildcard grants. Replies name nothing the request did not.
         "/api/v1/market/overrides"
+        | "/api/v1/market/overrides/propose"
         | "/api/v1/market/overrides/approve"
         | "/api/v1/market/overrides/withdraw" => {
             req.data = vec![D::Market];

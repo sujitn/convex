@@ -798,6 +798,19 @@ holiday tables and names calendars by id.
   own write 128.1 MiB, and one table of 4,096 holidays that every note reads is written
   once.
 
+**The MCP tools, where they differ from the proposal.** Phase 6's fifth PR builds them (§5.3).
+
+- They are served over stdio only, under the identity of the token the process starts with.
+- `curve_definition` reads through a new route, `GET /api/v1/reference/masters/record`, which
+  returns one master record by key, current or at a version.
+- `propose_override` calls a new route that only proposes. It refuses a target whose open
+  proposal could still be approved: one not lapsed, whose override has not expired, and made
+  against the version in force.
+- `If-Match` names the override in force, so it is absent for one that has expired.
+- Under local development, any caller approves a proposal; only its age is checked.
+- The default rule refuses a service approving its own proposal as self-approval before it is
+  refused as not human.
+
 **Golden test (Phase 2).** The fixtures are every stored-recipe fixture: the six
 showcase curves (taken from `tools/core_snapshot_workflow.py`), the recipes in
 `crates/convex-engine/tests/curve_recipe_replay.rs`, and the `curve_snapshot_replay`
@@ -847,21 +860,27 @@ Phase 4 wires the set in.
 | 6. Calendars and admin | `CalendarDefinition`: `rules: CalendarRules::{Compiled{code, rule_version}, Holidays{weekend_days, holidays}}` (no `fallback`; see "Calendars as data" in §5.2). `optional_valuation.rs` and `floating_valuation.rs`: `holiday_table` builds a `CalendarInput` from either. Admin: `CurvesPage` and `ReferencePage`. | Admin pages: definition editor, pillar view, diffs, overrides, quarantine, sets, approvals. | — |
 | 7. Library | `SpreadType` (in `convex-core`), `spreads/asw/*`, the curve roles | Each item has its own design note | — |
 
-**MCP.** `convex-mcp` gains an optional `server` feature, an HTTP client to the existing
-`/api/v1` routes, with these tools:
+**MCP.** `convex-mcp` gains an optional `server-tools` feature, an HTTP client to the
+server's `/api/v1` routes, over stdio only, with these tools:
 
-- `curve_definition`
+- `curve_definition`, through `GET /api/v1/reference/masters/record`, a read by key added
+  with it
 - `active_overrides`
 - `market_data_set`
 - `propose_override`
 
 There is no approve tool, and the server enforces the rule even without one:
 
-- **Approval needs a human.** Override and set policies require a `Human` approver, and
-  an MCP token is a `Service` identity, so the server refuses its approval whatever the
-  tool surface.
-- **No one-step commit.** `propose_override` always opens a proposal, even under local
-  development (decisions 7 and 8).
+- **No one-step commit.** `propose_override` calls `POST /api/v1/market/overrides/propose`,
+  added with it, which always opens a proposal, even under local development and under a
+  policy that would commit at once (decisions 7 and 8). `PUT /market/overrides` commits at
+  once in both.
+- **Approval needs a human by default.** The default override and set rules need a `Human`
+  approver, and the server refuses a `Service` grant's approval under them. Whether the MCP's
+  subject is a service is the operator's grant, not its token, and a stored policy may say
+  `any`.
+- **Under local development any caller approves,** since requests carry no identity there; a
+  proposal opened there could otherwise never be approved.
 
 ### 5.4 Adapter record kinds: JSON schemas
 
@@ -1232,11 +1251,12 @@ review. That review amended five of them and made one definite. Each change is m
      `CurveRecipe` and re-serializes it before comparing. The fixtures spell the same
      pillar as `0` and as `0.0`, so their raw text is not canonical.
 6. **Curves per group are capped at 64.**
-7. **MCP gets an HTTP client.** It is an optional `server` feature on `convex-mcp`,
+7. **MCP gets an HTTP client.** It is an optional `server-tools` feature on `convex-mcp`,
    using `reqwest` with rustls, which is already in `Cargo.lock`.
    - **Amended: an MCP proposal is never committed in one step.**
      - `propose_override` calls the propose route, which always opens a proposal, even
-       under local development.
+       under local development. Phase 6 built that route; until then the override route
+       committed under local development.
      - One-step commits stay on the direct routes humans use (`POST /market/levels` and
        the override write with four-eyes off), which the MCP client never calls.
 8. **`Role` moves to `convex-ports`, and `Controller` is added.** A grant may not hold

@@ -23,7 +23,7 @@ use convex_engine::ports::reference_repository::{ReferenceError, ReferenceReposi
 use serde::{Deserialize, Serialize};
 
 use crate::access::{AccessContext, Action};
-use crate::approvals::{authorize_calendar_sources, open_proposals, put};
+use crate::approvals::{authorize_calendar_sources, open_proposals, put, Submission};
 use crate::handlers::AppState;
 use crate::limits::read_master;
 use crate::reference::reference_error;
@@ -53,7 +53,7 @@ pub(crate) async fn put_calendar(
         return reference_error(ReferenceError::InvalidInput("invalid calendar JSON"));
     };
     let change = MasterDefinition::Calendar(std::sync::Arc::new(calendar));
-    put(&state, &ctx, &headers, change)
+    put(&state, &ctx, &headers, change, Submission::ByRule)
         .await
         .unwrap_or_else(|response| response)
 }

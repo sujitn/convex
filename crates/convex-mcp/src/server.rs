@@ -73,6 +73,9 @@ impl StoredBond {
 pub struct ConvexMcpServer {
     pub bonds: Arc<RwLock<HashMap<String, StoredBond>>>,
     pub curves: Arc<RwLock<HashMap<String, StoredCurve>>>,
+    /// The Convex server the server tools read and propose through, where one is configured.
+    #[cfg(feature = "server-tools")]
+    pub(crate) server_client: Option<Arc<crate::server_tools::ServerClient>>,
     tool_router: ToolRouter<Self>,
 }
 
@@ -82,7 +85,20 @@ impl ConvexMcpServer {
         Self {
             bonds: Arc::new(RwLock::new(HashMap::new())),
             curves: Arc::new(RwLock::new(HashMap::new())),
+            #[cfg(feature = "server-tools")]
+            server_client: None,
             tool_router: Self::tool_router(),
+        }
+    }
+
+    /// A server whose tools also read market data definitions and sets, and propose
+    /// overrides, through the Convex server `client` reaches.
+    #[cfg(feature = "server-tools")]
+    pub fn with_server_client(client: crate::server_tools::ServerClient) -> Self {
+        Self {
+            server_client: Some(Arc::new(client)),
+            tool_router: Self::tool_router() + Self::server_tool_router(),
+            ..Self::new()
         }
     }
 
@@ -1530,9 +1546,24 @@ impl ConvexMcpServer {
     }
 }
 
-#[tool_handler]
+// The router is the server's own, so the tools a server client adds are listed and called.
+#[tool_handler(router = self.tool_router)]
 impl ServerHandler for ConvexMcpServer {
     fn get_info(&self) -> ServerInfo {
+        const ANALYTICS: &str = "Convex MCP Server — fixed income analytics. Create bonds and \
+             curves, then call price_bond or compute_spread.";
+        #[cfg(feature = "server-tools")]
+        let instructions = if self.server_client.is_some() {
+            format!(
+                "{ANALYTICS} A Convex server is configured: curve_definition, market_data_set \
+                 and active_overrides read its market data, and propose_override proposes an \
+                 override, which applies only once a person approves it."
+            )
+        } else {
+            ANALYTICS.to_owned()
+        };
+        #[cfg(not(feature = "server-tools"))]
+        let instructions = ANALYTICS;
         ServerInfo::new(ServerCapabilities::builder().enable_tools().build())
             .with_protocol_version(ProtocolVersion::LATEST)
             .with_server_info(
@@ -1540,10 +1571,7 @@ impl ServerHandler for ConvexMcpServer {
                     .with_title("Convex Fixed Income Analytics")
                     .with_website_url("https://github.com/sujitn/convex"),
             )
-            .with_instructions(
-                "Convex MCP Server — fixed income analytics. Create bonds and curves, \
-                 then call price_bond or compute_spread.",
-            )
+            .with_instructions(instructions)
     }
 }
 

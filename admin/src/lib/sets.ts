@@ -48,7 +48,7 @@ export function observableKind(marketDataKey: string): string {
   return marketDataKey.split(':', 1)[0] ?? marketDataKey
 }
 
-/** Counts of `values`, each tally in name order. */
+/** Counts of `values`, each tally in name order by code unit, as the MCP server's set summary orders it. */
 export function setCounts(values: SetValues): SetCounts {
   const levels = Object.values(values.levels)
   const observations = Object.values(values.observations)
@@ -71,7 +71,7 @@ function tally(names: string[]): Tally[] {
   for (const name of names) counts.set(name, (counts.get(name) ?? 0) + 1)
   return [...counts]
     .map(([name, count]) => ({ name, count }))
-    .sort((a, b) => a.name.localeCompare(b.name))
+    .sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0))
 }
 
 /** What `GET /api/v1/market/sets/curves` returns: native recipes, and a calibrated group's capture. */
