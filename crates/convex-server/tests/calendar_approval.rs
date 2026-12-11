@@ -489,7 +489,7 @@ async fn a_calendar_reads_its_versions_and_its_holidays_as_pricing_reads_them() 
     let mut wider = calendar("USNY");
     wider["coverage_until"] = json!("2100-12-31");
     server.commit_offline("usny-2", revision(1, &wider)).await;
-    wider["coverage_from"] = json!("1999-01-01");
+    wider["coverage_from"] = json!("1960-01-01");
     server.commit_offline("usny-3", revision(2, &wider)).await;
 
     // A listed calendar's key names it to its history, which pages oldest first.
@@ -511,12 +511,8 @@ async fn a_calendar_reads_its_versions_and_its_holidays_as_pricing_reads_them() 
             .collect()
     };
     assert_eq!(
-        (
-            versions(&first),
-            &first["current_version"],
-            &first["next_from"]
-        ),
-        (vec![1, 2], &json!(3), &json!(3))
+        (versions(&first), &first["next_from"]),
+        (vec![1, 2], &json!(3))
     );
     assert_eq!(first["key"], *key);
     let (_, last) = server.read("reader", &history(3, 2)).await;
@@ -546,6 +542,9 @@ async fn a_calendar_reads_its_versions_and_its_holidays_as_pricing_reads_them() 
     }
     let (status, body) = server.read("reader", &history(1, 101)).await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    // A page from past the last version answers as a missing resource does.
+    let (status, body) = server.read("reader", &history(4, 2)).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
 
     // A compiled calendar and a stored table of the same holidays read the same, inside
     // the table's coverage, which starts mid-2025.
@@ -591,6 +590,9 @@ async fn a_calendar_reads_its_versions_and_its_holidays_as_pricing_reads_them() 
     assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
     let (status, body) = server.holidays("reader", "USNY", 9, 2026).await;
     assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    // Version 3 covers 1965, but the compiled holiday data starts in 1970.
+    let (status, body) = server.holidays("reader", "USNY", 3, 1965).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
 
     // Both need the source the calendar names, and an identity.
     for subject in ["reader-fixture", "reader-public", "nobody"] {

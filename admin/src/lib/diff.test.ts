@@ -30,6 +30,12 @@ describe('definitionChanges', () => {
       { path: 'nodes[1]', change: 'added', after: { label: '5Y' } },
     ])
   })
+  it('compares members holding line breaks as members, and a field named as a prototype member as a field', () => {
+    const broken = definitionChanges({ inputs: ['a', 'a\na'] }, { inputs: ['a\na', 'a'] })
+    expect(broken).toEqual([{ path: 'inputs', change: 'changed', before: ['a', 'a\na'], after: ['a\na', 'a'] }])
+    expect(definitionChanges({}, { constructor: 1 })).toEqual([{ path: 'constructor', change: 'added', after: 1 }])
+    expect(definitionChanges({ toString: 1 }, {})).toEqual([{ path: 'toString', change: 'removed', before: 1 }])
+  })
   it('reports fields added and removed, and nothing for equal versions', () => {
     expect(definitionChanges({ a: 1, b: null }, { a: 1, c: true })).toEqual([
       { path: 'b', change: 'removed', before: null },

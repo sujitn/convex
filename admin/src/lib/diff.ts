@@ -29,8 +29,8 @@ export function definitionChanges(before: unknown, after: unknown, path = ''): D
     const names = [...new Set([...Object.keys(before), ...Object.keys(after)])].sort()
     return names.flatMap((name): DefinitionChange[] => {
       const at = path ? `${path}.${name}` : name
-      if (!(name in after)) return [{ path: at, change: 'removed', before: before[name] }]
-      if (!(name in before)) return [{ path: at, change: 'added', after: after[name] }]
+      if (!Object.hasOwn(after, name)) return [{ path: at, change: 'removed', before: before[name] }]
+      if (!Object.hasOwn(before, name)) return [{ path: at, change: 'added', after: after[name] }]
       return definitionChanges(before[name], after[name], at)
     })
   }
@@ -51,7 +51,7 @@ function elementChanges(before: unknown[], after: unknown[], path: string): Defi
 function memberChanges(before: string[], after: string[], path: string): DefinitionChange[] {
   const [had, has] = [new Set(before), new Set(after)]
   // The members both hold, in another order or repeated another number of times.
-  const shared = (values: string[], other: Set<string>) => values.filter((member) => other.has(member)).join('\n')
+  const shared = (values: string[], other: Set<string>) => JSON.stringify(values.filter((member) => other.has(member)))
   if (shared(before, has) !== shared(after, had)) return [{ path, change: 'changed', before, after }]
   return [
     ...before.filter((member) => !has.has(member)).map((member) => ({ path, change: 'removed' as const, before: member })),

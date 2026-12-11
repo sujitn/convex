@@ -11,17 +11,12 @@ import {
   masterLabel,
   newIdempotencyKey,
 } from '../lib/admin'
+import { type CalendarDraft, calendarDraft } from '../lib/calendars'
 import { useMasterPage } from '../lib/queries'
 
 const PAGE = 50
 // Books keep their own screen and routes.
 const KINDS = ['bond', ...LISTED_KINDS] as const
-
-/** A calendar's definition as exact text, and the version a revision replaces. */
-interface CalendarDraft {
-  definition: string
-  version: number
-}
 
 export function ReferencePage() {
   const [kind, setKind] = useState<(typeof KINDS)[number]>('bond')
@@ -58,9 +53,8 @@ export function ReferencePage() {
       {draft !== null && <TransactionEditor key={draft} initial={draft} onClose={() => setDraft(null)} />}
       {calendar !== null && (
         <CalendarRevision
-          key={calendar.definition}
-          initial={calendar.definition}
-          version={calendar.version}
+          key={`${calendar.calendarId}/${calendar.version}`}
+          draft={calendar}
           onClose={() => setCalendar(null)}
         />
       )}
@@ -172,7 +166,7 @@ function Masters({
                 const exact = exactChosen()
                 if (!exact) return
                 if (kind === 'calendar') {
-                  onRevise({ definition: writeExact(exact.definition.definition), version: chosen.version })
+                  onRevise(calendarDraft(exact, chosen.version))
                 } else {
                   onEdit(writeExact(masterEditCommand(exact, newIdempotencyKey(kind))))
                 }

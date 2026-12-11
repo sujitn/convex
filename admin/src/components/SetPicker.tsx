@@ -28,6 +28,7 @@ export function SetPicker({
             <option value="" disabled>
               Choose a set
             </option>
+            {setId !== null && !items.some((item) => setIdOf(item) === setId) && <option value={setId}>{setId}</option>}
             {items.map((item) => (
               <option key={setIdOf(item)} value={setIdOf(item)}>
                 {setIdOf(item)} ({String(item.definition.definition.purpose)})

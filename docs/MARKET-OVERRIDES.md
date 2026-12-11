@@ -164,7 +164,8 @@ override:
   `GET /api/v1/reference/masters/calendar` lists the calendars, and
   `GET /api/v1/reference/calendars/holidays?calendar_id=&version=&year=` reads one version's
   weekend days and holidays in a year, as pricing reads them. A compiled calendar and a stored
-  table of the same holidays read the same.
+  table of the same weekend days and holidays read the same. A year a compiled calendar's
+  holiday data does not reach is refused, not read as having no holidays.
 
 The admin app's Calendars, Overrides and Approvals screens list open proposals, and approve or
 withdraw each through its own route. The admin app holds one token, so approving under a

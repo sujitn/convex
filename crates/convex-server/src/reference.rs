@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use axum::extract::rejection::{JsonRejection, QueryRejection};
 use axum::extract::{Path, Query, State};
-use axum::http::{header::ETAG, HeaderMap, HeaderValue, StatusCode};
+use axum::http::{header, header::ETAG, HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::{Extension, Json};
 use convex_core::contracts::{RequestId, UtcTimestamp, Version};
@@ -19,9 +19,10 @@ use convex_engine::ports::storage::{BondFilter, Pagination};
 use convex_ext_file::{parse_reference_import, preflight_reference_import, ReferenceImportError};
 use serde::{Deserialize, Serialize};
 
+use crate::access::http::{MAX_BOOK_RESPONSE, MAX_BOOK_RESPONSE_VALUES};
 use crate::access::AccessContext;
 use crate::handlers::AppState;
-use crate::limits::read_master;
+use crate::limits::json_values;
 
 pub(crate) fn reference_error(error: ReferenceError) -> Response {
     crate::error::ApiError::from(error).into_response()
@@ -272,18 +273,17 @@ pub(crate) struct MasterVersionsQuery {
     limit: Option<usize>,
 }
 
-/// One page of a resource's versions, ascending, and where the next page starts.
-#[derive(Serialize)]
-struct MasterVersions {
-    key: MasterKey,
-    versions: Vec<MasterRecord>,
-    current_version: Version,
-    next_from: Option<Version>,
-}
+/// The most bytes and JSON values of versions one history page holds: half of what the
+/// response scan reads of a book reply, so it always reads a page of large calculations
+/// whole. A page always holds its first version.
+const MAX_MASTER_VERSIONS_PAGE_BYTES: usize = MAX_BOOK_RESPONSE / 2;
+const MAX_MASTER_VERSIONS_PAGE_VALUES: usize = MAX_BOOK_RESPONSE_VALUES / 2;
 
 /// `GET /api/v1/reference/masters/versions?key=&from=&limit=`: one listed resource's
-/// versions, oldest first. Listed kinds are never pruned, so a missing version is
-/// unavailable.
+/// versions, oldest first, as `{key, versions, next_from}`. A page ends early rather than pass
+/// [`MAX_MASTER_VERSIONS_PAGE_BYTES`] or [`MAX_MASTER_VERSIONS_PAGE_VALUES`]. Listed kinds are
+/// never pruned, so a missing version is unavailable. A page from past the last version answers as a missing resource does,
+/// so the reply never names a resource whose versions the reply scan has not seen.
 pub(crate) async fn list_master_versions(
     State(state): State<Arc<AppState>>,
     query: Result<Query<MasterVersionsQuery>, QueryRejection>,
@@ -312,25 +312,41 @@ async fn master_versions(
         return Err(invalid("a history page holds 1 to 100 versions"));
     }
     let from = query.from.unwrap_or(Version::FIRST);
-    let versions = state
+    // One version past the page says whether another page follows.
+    let listed = state
         .engine
         .reference_repository()
-        .list_master_versions(&key, from, limit)
+        .list_master_versions(&key, from, limit + 1)
         .await
         .map_err(reference_error)?;
-    // Read after the page, so the current version is never older than one it lists.
-    let current = read_master(state, &key, None).await?;
-    let next_from = versions
-        .last()
-        .filter(|last| versions.len() == limit && last.version < current.version)
-        .and_then(|last| Version::new(last.version.get() + 1).ok());
-    Ok(Json(MasterVersions {
-        key,
-        versions,
-        current_version: current.version,
-        next_from,
-    })
-    .into_response())
+    if listed.is_empty() {
+        return Err(reference_error(ReferenceError::NotFound));
+    }
+    let unavailable = |_| reference_error(ReferenceError::Unavailable);
+    // Each version is written once, measured as written, and joined into the reply.
+    let (mut page, mut bytes, mut values) = (Vec::new(), 0usize, 0usize);
+    for record in listed.iter().take(limit) {
+        let value = serde_json::to_value(record).map_err(unavailable)?;
+        let cost = json_values(&value);
+        let text = value.to_string();
+        if !page.is_empty()
+            && (bytes + text.len() > MAX_MASTER_VERSIONS_PAGE_BYTES
+                || values + cost > MAX_MASTER_VERSIONS_PAGE_VALUES)
+        {
+            break;
+        }
+        bytes += text.len();
+        values += cost;
+        page.push(text);
+    }
+    let next_from = listed.get(page.len()).map(|record| record.version);
+    let key = serde_json::to_string(&key).map_err(unavailable)?;
+    let next_from = serde_json::to_string(&next_from).map_err(unavailable)?;
+    let body = format!(
+        "{{\"key\":{key},\"versions\":[{}],\"next_from\":{next_from}}}",
+        page.join(",")
+    );
+    Ok(([(header::CONTENT_TYPE, "application/json")], body).into_response())
 }
 
 #[derive(Deserialize)]

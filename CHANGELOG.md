@@ -471,15 +471,18 @@ the changes that matter when you upgrade.
 ### convex-server
 
 - **`GET /api/v1/reference/masters/versions?key=&from=&limit=`** reads one listed resource's
-  versions, oldest first, at most 100 a page; `next_from` resumes. `key` is the resource's
-  key in JSON, as its listing names it. A kind with routes of its own is refused with 400, a
-  missing version answers 503, and access is the listing's.
+  versions, oldest first, at most 100 a page, 16 MiB and 524,288 JSON values; `next_from`
+  resumes.
+  `key` is the resource's key in JSON, as its listing names it. A kind with routes of its own
+  is refused with 400, a page from past the last version answers 404 as a missing resource
+  does, a missing version answers 503, and access is the listing's.
 - **`GET /api/v1/reference/masters/:kind` items carry their `key`** beside each record. A
   reader that ignores unknown fields needs no change.
 - **`GET /api/v1/reference/calendars/holidays?calendar_id=&version=&year=`** reads one
   calendar version's weekend days and holidays in a year, as pricing reads them, compiled or a
   stored table. `from` and `until` are the dates of the year it covers. A year it does not
-  cover is refused, and the caller needs the source the calendar names.
+  cover, or a compiled calendar's holiday data does not reach, is refused, and the caller
+  needs the source the calendar names.
 - **Calendar changes are approved.** A calendar is written through
   `PUT /api/v1/reference/calendars`. With no policy in force, one reference writer proposes it
   and a second, who must be a person, approves it through `.../calendars/approve`; `.../withdraw`

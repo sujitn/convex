@@ -1,7 +1,8 @@
 import { useMutation, useQueryClient } from '@tanstack/react-query'
-import { useState } from 'react'
+import { useRef, useState } from 'react'
 import { type MasterRecord, useSession } from '@convex/api-client'
 import { newIdempotencyKey, writeHeaders } from '../lib/admin'
+import type { CalendarDraft } from '../lib/calendars'
 import { CALENDAR_READS } from '../lib/proposals'
 import { Button, ErrorNotice, Field, JsonBlock, JsonEditor, Panel, parseJson } from './ui'
 
@@ -10,26 +11,19 @@ import { Button, ErrorNotice, Field, JsonBlock, JsonEditor, Panel, parseJson } f
  * replaces. The route commits it where the calendar's rule needs no second writer, and
  * otherwise proposes it for another writer to approve.
  */
-export function CalendarRevision({
-  initial,
-  version,
-  onClose,
-}: {
-  /** The calendar's definition as exact JSON text. */
-  initial: string
-  /** The version it replaces. */
-  version: number
-  onClose: () => void
-}) {
+export function CalendarRevision({ draft, onClose }: { draft: CalendarDraft; onClose: () => void }) {
+  const { version } = draft
   const { call } = useSession()
   const client = useQueryClient()
-  const [text, setText] = useState(initial)
-  const [key] = useState(() => newIdempotencyKey('calendar'))
+  const [text, setText] = useState(draft.definition)
+  // A retry of the same definition reuses its key; a changed definition is a new request.
+  const submitted = useRef<{ text: string; key: string } | null>(null)
   const submit = useMutation({
     mutationFn: async () => {
       const parsed = parseJson(text)
       if (parsed.error) throw parsed.error
-      const headers = writeHeaders(key, version)
+      if (submitted.current?.text !== text) submitted.current = { text, key: newIdempotencyKey('calendar') }
+      const headers = writeHeaders(submitted.current.key, version)
       const reply = await call<MasterRecord>('/api/v1/reference/calendars', { method: 'PUT', raw: text, headers })
       // A write the calendar's rule leaves to a second writer answers 202 with the proposal.
       return { record: reply.data, isProposed: reply.status === 202 }

@@ -139,9 +139,12 @@ async fn holidays(
     let unsupported = |reason| reference_error(ReferenceError::Unsupported(reason));
     // Resolved apart from the calendars pricing holds, which an operator's read of an old
     // version would otherwise displace.
-    let days = ResolvedCalendar::of(&record)
-        .and_then(|calendar| calendar.holidays_in(query.year))
-        .map_err(unsupported)?
+    let calendar = ResolvedCalendar::of(&record).map_err(unsupported)?;
+    // A year past what the calendar's rules read is the caller's to change, as one past
+    // its coverage is.
+    let days = calendar
+        .holidays_in(query.year)
+        .map_err(invalid)?
         .ok_or_else(|| invalid("the calendar does not cover the year"))?;
     Ok(Json(CalendarYear {
         calendar_id: query.calendar_id,

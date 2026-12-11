@@ -77,6 +77,12 @@ export function proposalTarget(proposal: MasterRecord): string {
   return GOVERNED[change.kind]?.target(change.definition) ?? change.kind
 }
 
+/** A proposal's identity: its kind, the resource its route names, and its version. */
+export function proposalIdentity(proposal: MasterRecord): string {
+  const change = proposedChange(proposal)
+  return JSON.stringify([change.kind, GOVERNED[change.kind]?.key(change.definition) ?? null, proposal.version])
+}
+
 /** The screens' reads a decision on `proposal` makes stale. */
 export function readsChangedBy(proposal: MasterRecord): QueryKey[] {
   const change = proposedChange(proposal)

@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import type { MasterRecord } from '@convex/api-client'
-import { CALENDAR_READS, decisionRequest, proposalTarget, readsChangedBy } from './proposals'
+import { CALENDAR_READS, decisionRequest, proposalIdentity, proposalTarget, readsChangedBy } from './proposals'
 
 const proposal = (kind: string, definition: Record<string, unknown>): MasterRecord => ({
   version: 3,
@@ -50,6 +50,10 @@ describe('proposals', () => {
     expect(proposalTarget(calendar)).toBe('USNY')
     expect(proposalTarget(override)).toBe('DESK-CLOSE · curve_node D.GOV 5Y')
     expect(proposalTarget(policy)).toBe('market_override · purpose control')
+  })
+  it('are told apart by kind, resource and version', () => {
+    expect(proposalIdentity(override)).not.toBe(proposalIdentity({ ...override, version: 4 }))
+    expect(proposalIdentity(calendar)).not.toBe(proposalIdentity(policy))
   })
   it('make stale only the reads of the resource decided', () => {
     expect(readsChangedBy(calendar)).toEqual(CALENDAR_READS)

@@ -1,8 +1,15 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
-import { useState } from 'react'
 import { type MasterRecord, useSession } from '@convex/api-client'
 import { newIdempotencyKey } from '../lib/admin'
-import { type Decision, decisionRequest, proposalTarget, proposedChange, readsChangedBy } from '../lib/proposals'
+import { useSelectionBy } from '../lib/selection'
+import {
+  type Decision,
+  decisionRequest,
+  proposalIdentity,
+  proposalTarget,
+  proposedChange,
+  readsChangedBy,
+} from '../lib/proposals'
 import { Button, ErrorNotice, JsonBlock, Panel, Table } from './ui'
 
 /** Open proposals to change a calendar, for a caller granted each one's source. */
@@ -30,25 +37,24 @@ export function CalendarProposals() {
 export function ProposalTable({ proposals }: { proposals: MasterRecord[] }) {
   const { call } = useSession()
   const client = useQueryClient()
-  const [selected, setSelected] = useState<number | null>(null)
+  const { selected, chosen, select, clear } = useSelectionBy(proposals, proposalIdentity)
   const decide = useMutation({
     mutationFn: async ({ proposal, decision }: { proposal: MasterRecord; decision: Decision }) => {
       const request = decisionRequest(proposal, decision, newIdempotencyKey(decision))
       await call<MasterRecord>(request.path, { method: 'POST', body: request.body, headers: request.headers })
     },
     onSuccess: (_, { proposal }) => {
-      setSelected(null)
+      clear()
       return Promise.all(readsChangedBy(proposal).map((queryKey) => client.invalidateQueries({ queryKey })))
     },
   })
-  const chosen = selected === null ? undefined : proposals[selected]
   const proposer = (proposal: MasterRecord) => String(proposal.definition.definition.proposed_by)
   return (
     <div className="flex flex-col gap-3">
       <Table
         columns={['Changes', 'Kind', 'Proposed by', 'Replaces version', 'Proposal version', 'Recorded']}
         selected={selected}
-        onSelect={setSelected}
+        onSelect={select}
         rows={proposals.map((proposal) => [
           proposalTarget(proposal),
           proposedChange(proposal).kind,

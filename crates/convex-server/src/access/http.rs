@@ -21,6 +21,10 @@ const MAX_BODY: usize = 2 * 1024 * 1024;
 /// A configuration document (at most 2 MiB) with its fixtures and operator metadata.
 pub(crate) const MAX_CONFIGURATION_REQUEST: usize = 4 * 1024 * 1024;
 pub(crate) const MAX_RESPONSE: usize = 4 * 1024 * 1024;
+/// The most bytes of a book transport reply the response scan reads.
+pub(crate) const MAX_BOOK_RESPONSE: usize = 32 * 1024 * 1024;
+/// The most JSON values the response scan reads in a book transport reply.
+pub(crate) const MAX_BOOK_RESPONSE_VALUES: usize = 1_048_576;
 // Existing book/reference ports carry a whole captured definition. Other routes
 // keep their original transport bounds; authorization still scans every value.
 fn book_transport(path: &str) -> bool {
@@ -700,7 +704,11 @@ fn resources_bounded(value: &serde_json::Value, book: bool) -> Result<Vec<Resour
         }
         put(result, seen, Resource::new(kind, id), book)
     }
-    let maximum = if book { 1_048_576 } else { 65536 };
+    let maximum = if book {
+        MAX_BOOK_RESPONSE_VALUES
+    } else {
+        65536
+    };
     let mut seen = BTreeSet::new();
     let mut frontier = vec![value];
     let mut count = 0usize;
@@ -828,7 +836,14 @@ pub(crate) async fn enforce(
                     let body = std::mem::replace(result.body_mut(), Body::empty());
                     let bytes = match tokio::time::timeout(
                         Duration::from_secs(3),
-                        to_bytes(body, if book { 32 * 1024 * 1024 } else { MAX_RESPONSE }),
+                        to_bytes(
+                            body,
+                            if book {
+                                MAX_BOOK_RESPONSE
+                            } else {
+                                MAX_RESPONSE
+                            },
+                        ),
                     )
                     .await
                     {

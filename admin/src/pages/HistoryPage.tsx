@@ -9,6 +9,18 @@ import { useMasterPage } from '../lib/queries'
 const PAGE = 50
 const VERSIONS_PAGE = 100
 
+/** Each page of versions read with `readExact` once, kept while the page is. */
+const exactPages = new WeakMap<{ text: string }, MasterVersionsPage>()
+
+function exactPage(page: { text: string }): MasterVersionsPage {
+  let exact = exactPages.get(page)
+  if (!exact) {
+    exact = readExact(page.text) as MasterVersionsPage
+    exactPages.set(page, exact)
+  }
+  return exact
+}
+
 /** One resource's versions, oldest first, and the difference between any two of them. */
 export function HistoryPage() {
   const [kind, setKind] = useState<ListedKind>('calendar')
@@ -70,11 +82,16 @@ function Versions({ resource }: { resource: ListedMaster }) {
   const changes = useMemo(() => {
     const pages = history.data?.pages
     if (!pages || before === null || after === null) return undefined
-    // Every page but the last holds a whole page of versions.
+    // A page ends early where its versions are large, so each is found by counting.
     const definitionAt = (index: number) => {
-      const page = pages[Math.floor(index / VERSIONS_PAGE)]
-      if (!page) return undefined
-      return (readExact(page.text) as MasterVersionsPage).versions[index % VERSIONS_PAGE]?.definition.definition
+      let offset = index
+      for (const page of pages) {
+        if (offset < page.page.versions.length) {
+          return exactPage(page).versions[offset]?.definition.definition
+        }
+        offset -= page.page.versions.length
+      }
+      return undefined
     }
     return definitionChanges(definitionAt(before), definitionAt(after))
   }, [history.data, before, after])
@@ -89,7 +106,7 @@ function Versions({ resource }: { resource: ListedMaster }) {
       {history.hasNextPage && (
         <div>
           <Button tone="plain" disabled={history.isFetchingNextPage} onClick={() => history.fetchNextPage()}>
-            Older versions read; read the next {VERSIONS_PAGE}
+            Read later versions
           </Button>
         </div>
       )}

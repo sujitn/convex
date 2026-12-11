@@ -1,10 +1,10 @@
 import { useQuery } from '@tanstack/react-query'
 import { useState } from 'react'
-import { type CalendarYear, type MasterRecord, useSession, writeExact } from '@convex/api-client'
+import { type CalendarYear, type MasterRecord, useSession } from '@convex/api-client'
 import { CalendarRevision } from '../components/CalendarRevision'
 import { CalendarProposals } from '../components/Proposals'
 import { Button, ErrorNotice, Field, JsonBlock, Pager, Panel, Table, inputClass } from '../components/ui'
-import { calendarRules, holidaysByMonth } from '../lib/calendars'
+import { type CalendarDraft, calendarDraft, calendarRules, holidaysByMonth } from '../lib/calendars'
 import { useMasterPage } from '../lib/queries'
 
 const PAGE = 50
@@ -21,12 +21,11 @@ export function CalendarsPage() {
 
 function Calendars() {
   const { page, items, selected, setSelected, chosen, exactChosen, first, next } = useMasterPage('calendar', PAGE)
-  /** The chosen calendar's definition as exact text, while it is being revised. */
-  const [draft, setDraft] = useState<string | null>(null)
+  const [draft, setDraft] = useState<CalendarDraft | null>(null)
   const definitionOf = (record: MasterRecord) => record.definition.definition
   const revise = () => {
     const exact = exactChosen()
-    if (exact) setDraft(writeExact(exact.definition.definition))
+    if (exact && chosen) setDraft(calendarDraft(exact, chosen.version))
   }
   return (
     <>
@@ -67,13 +66,8 @@ function Calendars() {
           )}
         </div>
       </Panel>
-      {chosen && draft !== null && (
-        <CalendarRevision
-          key={`${String(definitionOf(chosen).calendar_id)}/${chosen.version}`}
-          initial={draft}
-          version={chosen.version}
-          onClose={() => setDraft(null)}
-        />
+      {draft && (
+        <CalendarRevision key={`${draft.calendarId}/${draft.version}`} draft={draft} onClose={() => setDraft(null)} />
       )}
     </>
   )

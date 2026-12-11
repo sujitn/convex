@@ -1,12 +1,18 @@
 import { useQuery } from '@tanstack/react-query'
 import { useState } from 'react'
-import { type QuoteValue, useSession } from '@convex/api-client'
+import { type MasterRecord, type QuoteValue, useSession } from '@convex/api-client'
 import { ProposalTable } from '../components/Proposals'
 import { SetPicker } from '../components/SetPicker'
 import { ErrorNotice, JsonBlock, Panel, Table } from '../components/ui'
 import { formatMeasure } from '../lib/admin'
 import { overrideTarget } from '../lib/proposals'
 import { overrideListQuery } from '../lib/queries'
+import { useSelectionBy } from '../lib/selection'
+
+/** An override's identity in its set: its target. */
+function overrideIdentity(record: MasterRecord): string {
+  return JSON.stringify(record.definition.definition.target)
+}
 
 /**
  * One set's overrides in force and its open proposals. The token pasted above is the one
@@ -16,10 +22,9 @@ import { overrideListQuery } from '../lib/queries'
 export function OverridesPage() {
   const { call } = useSession()
   const [setId, setSetId] = useState<string | null>(null)
-  const [selected, setSelected] = useState<number | null>(null)
   const list = useQuery({ ...overrideListQuery(call, setId ?? ''), enabled: setId !== null })
   const overrides = list.data?.overrides ?? []
-  const chosen = selected === null ? undefined : overrides[selected]
+  const { selected, chosen, select, clear } = useSelectionBy(overrides, overrideIdentity)
   return (
     <div className="flex flex-col gap-4">
       <Panel title="Overrides">
@@ -28,7 +33,7 @@ export function OverridesPage() {
             setId={setId}
             onChange={(id) => {
               setSetId(id)
-              setSelected(null)
+              clear()
             }}
           />
           <ErrorNotice error={list.error} />
@@ -36,7 +41,7 @@ export function OverridesPage() {
             <Table
               columns={['Target', 'Value', 'Reason', 'Until', 'Approved by', 'Version']}
               selected={selected}
-              onSelect={setSelected}
+              onSelect={select}
               rows={overrides.map((record) => {
                 const held = record.definition.definition as {
                   target: Record<string, unknown>
@@ -61,7 +66,7 @@ export function OverridesPage() {
       </Panel>
       {list.data && (
         <Panel title="Override proposals">
-          <ProposalTable proposals={list.data.proposals} />
+          <ProposalTable key={setId} proposals={list.data.proposals} />
         </Panel>
       )}
     </div>

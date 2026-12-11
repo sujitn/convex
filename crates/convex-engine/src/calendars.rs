@@ -128,7 +128,8 @@ impl ResolvedCalendar {
 
     /// Its weekend days and its holidays in `year`, over the dates of the year it covers: a
     /// stored table's holidays as listed and a compiled calendar's read day by day. `None`
-    /// when it covers no date of the year.
+    /// when it covers no date of the year. A compiled calendar whose holiday data does not
+    /// reach the year is refused, never read as having none.
     pub fn holidays_in(&self, year: i32) -> Result<Option<YearHolidays>, &'static str> {
         let Ok(year_start) = Date::from_ymd(year, 1, 1) else {
             return Ok(None);
@@ -137,6 +138,10 @@ impl ResolvedCalendar {
         let until = year_start.end_of_year().min(self.coverage_until);
         if from > until {
             return Ok(None);
+        }
+        for day in [from, until] {
+            self.validate_date(day)
+                .map_err(|_| "a calendar's holiday data does not reach the year")?;
         }
         let business_date = |day: Date| {
             BusinessDate::try_from(day).map_err(|_| "a calendar covers years 1 to 9999")
@@ -430,4 +435,21 @@ pub(crate) fn fixture_sifma() -> Arc<ResolvedCalendar> {
     CALENDAR
         .get_or_init(|| Arc::new(compiled_for_test("fixture-calendar", BondCalendar::Sifma)))
         .clone()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_compiled_calendar_reads_a_year_its_holiday_data_reaches_and_refuses_one_it_does_not() {
+        let sifma = compiled_for_test("SIFMA-TEST", BondCalendar::Sifma);
+        let year = sifma.holidays_in(2026).unwrap().expect("covered");
+        let independence_day = BusinessDate::parse("2026-07-03").unwrap();
+        assert!(year.holidays.contains(&independence_day));
+        assert_eq!(year.weekend_days, [Weekday::Saturday, Weekday::Sunday]);
+        // Covered by the definition, but before the compiled holiday data begins.
+        assert!(sifma.holidays_in(1950).is_err());
+        assert_eq!(sifma.holidays_in(2101).unwrap(), None);
+    }
 }

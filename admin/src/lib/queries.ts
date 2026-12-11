@@ -8,6 +8,7 @@ import {
   type RuntimeResultsPage,
   useSession,
 } from '@convex/api-client'
+import { useSelectionBy } from './selection'
 import type { HistoryPage, RuntimeHealth } from './types'
 
 const RECENT_ACTIVATIONS = 20
@@ -61,13 +62,12 @@ export function useRecentActivations(configurationId: string | null) {
 }
 
 /**
- * One page of a master kind's listing, its exact reply text, and the selected item. Moving
- * to the first or next page clears the selection.
+ * One page of a master kind's listing, its exact reply text, and the selected item, held by
+ * its key. Moving to the first or next page clears the selection.
  */
 export function useMasterPage(kind: string, limit: number) {
   const { call } = useSession()
   const [after, setAfter] = useState<string | null>(null)
-  const [selected, setSelected] = useState<number | null>(null)
   const page = useQuery({
     queryKey: ['reference', kind, limit, after],
     queryFn: async () => {
@@ -77,22 +77,23 @@ export function useMasterPage(kind: string, limit: number) {
     },
   })
   const items = page.data?.items ?? []
+  const { selected, chosen, select, clear } = useSelectionBy(items, (item) => JSON.stringify(item.key))
   return {
     page,
     items,
     selected,
-    setSelected,
-    chosen: selected === null ? undefined : items[selected],
+    setSelected: select,
+    chosen,
     /** The selected item read again with `readExact`, its numbers as written. */
     exactChosen: () =>
-      selected === null ? undefined : (readExact(page.data?.text ?? '') as MasterPage).items[selected],
+      selected < 0 ? undefined : (readExact(page.data?.text ?? '') as MasterPage).items[selected],
     first: () => {
       setAfter(null)
-      setSelected(null)
+      clear()
     },
     next: () => {
       setAfter(page.data?.next ?? null)
-      setSelected(null)
+      clear()
     },
   }
 }
