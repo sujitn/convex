@@ -70,6 +70,7 @@ export function ErrorNotice({ error }: { error: unknown }) {
       </p>
       {failure.status === 401 && <p className="mt-1">Paste a bearer token above.</p>}
       {failure.status === 403 && <p className="mt-1">The token's identity lacks the role or grant for this.</p>}
+      {failure.status === 429 && <p className="mt-1">The server is busy; retry shortly.</p>}
       {failure.diagnostics.length > 0 && (
         <Table
           className="mt-2"

@@ -37,6 +37,30 @@ export function restartState(health: RuntimeSelection, active: number | null): R
 }
 
 
+/** The master kinds `GET /api/v1/reference/masters/:kind` lists; the others have screens of their own. */
+export const LISTED_KINDS = [
+  'entity',
+  'calendar',
+  'convention',
+  'rate_index',
+  'identifier',
+  'issuer_scope',
+  'calculation',
+  'futures',
+  'basket',
+  'cash_universe',
+  'pricing_rule',
+  'benchmark_set',
+  'observable',
+  'source_binding',
+  'curve_definition',
+  'curve_group',
+  'market_data_set',
+  'market_data_rule',
+] as const
+
+export type ListedKind = (typeof LISTED_KINDS)[number]
+
 /** A complete replacement of one master resource at its current version. */
 export function masterEditCommand(record: MasterRecord, key: string): Json {
   return {
@@ -69,10 +93,10 @@ export function masterLabel(record: MasterRecord): string {
   return field ? String(definition[field]) : record.definition.kind
 }
 
-/** Headers for a configuration write: always a key, and If-Match where the route needs it. */
-export function configurationWriteHeaders(key: string, expectedRevision?: number): Record<string, string> {
+/** Headers for a write: always a key, and If-Match where the route names the version it replaces. */
+export function writeHeaders(key: string, expectedVersion?: number): Record<string, string> {
   const headers: Record<string, string> = { 'Idempotency-Key': key }
-  if (expectedRevision !== undefined) headers['If-Match'] = String(expectedRevision)
+  if (expectedVersion !== undefined) headers['If-Match'] = String(expectedVersion)
   return headers
 }
 

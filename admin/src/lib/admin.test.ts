@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest'
 import { readExact, writeExact, type MasterRecord } from '@convex/api-client'
 import {
   bondEditCommand,
-  configurationWriteHeaders,
+  writeHeaders,
   etagVersion,
   formatMeasure,
   masterEditCommand,
@@ -83,8 +83,8 @@ describe('exact JSON', () => {
 
 describe('headers and keys', () => {
   it('send If-Match only when the write names an expected revision', () => {
-    expect(configurationWriteHeaders('k')).toEqual({ 'Idempotency-Key': 'k' })
-    expect(configurationWriteHeaders('k', 0)).toEqual({ 'Idempotency-Key': 'k', 'If-Match': '0' })
+    expect(writeHeaders('k')).toEqual({ 'Idempotency-Key': 'k' })
+    expect(writeHeaders('k', 0)).toEqual({ 'Idempotency-Key': 'k', 'If-Match': '0' })
   })
   it('make keys the server accepts', () => {
     const key = newIdempotencyKey('stage')

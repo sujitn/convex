@@ -8,11 +8,11 @@ use convex::library::CalendarInput;
 use convex::rates::ReferencePin;
 use convex_bonds::types::CalendarId;
 use convex_core::calendars::Calendar;
-use convex_core::contracts::{ReferenceDataId, Version};
+use convex_core::contracts::{BusinessDate, ReferenceDataId, Version};
 use convex_core::{ConvexError, ConvexResult, Date};
 
 use crate::ports::reference_master::{
-    BondCalendar, CalendarDefinition, CalendarRules, MasterDefinition, MasterRecord,
+    BondCalendar, CalendarDefinition, CalendarRules, MasterDefinition, MasterRecord, Weekday,
 };
 
 /// How a calendar decides its business days.
@@ -28,8 +28,22 @@ enum BusinessDays {
 pub struct ResolvedCalendar {
     pin: ReferencePin,
     business_days: BusinessDays,
+    weekend_days: Vec<Weekday>,
     coverage_from: Date,
     coverage_until: Date,
+}
+
+/// One calendar version's days off in one year, over the dates of the year it covers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct YearHolidays {
+    /// The first date of the year it covers.
+    pub from: BusinessDate,
+    /// The last date of the year it covers.
+    pub until: BusinessDate,
+    /// The days of the week it closes.
+    pub weekend_days: Vec<Weekday>,
+    /// Its holidays from `from` to `until`, in date order.
+    pub holidays: Vec<BusinessDate>,
 }
 
 /// Why a calendar version compiled to rules other than this build's is not taken.
@@ -51,27 +65,34 @@ impl ResolvedCalendar {
             id: definition.calendar_id.clone(),
             version,
         };
-        let business_days = match &definition.rules {
-            CalendarRules::Compiled { code, .. } => BusinessDays::Compiled(
-                compiled_calendar(*code)
-                    .try_to_calendar()
-                    .map_err(|_| "a calendar is one this build implements")?,
+        let (business_days, weekend_days) = match &definition.rules {
+            CalendarRules::Compiled { code, .. } => (
+                BusinessDays::Compiled(
+                    compiled_calendar(*code)
+                        .try_to_calendar()
+                        .map_err(|_| "a calendar is one this build implements")?,
+                ),
+                vec![Weekday::Saturday, Weekday::Sunday],
             ),
             CalendarRules::Holidays {
                 weekend_days,
                 holidays,
-            } => BusinessDays::Table(CalendarInput {
-                pin: pin.clone(),
-                holidays: holidays.iter().map(|day| day.date()).collect(),
-                weekend_days: weekend_days
-                    .iter()
-                    .map(|day| day.days_from_monday())
-                    .collect(),
-            }),
+            } => (
+                BusinessDays::Table(CalendarInput {
+                    pin: pin.clone(),
+                    holidays: holidays.iter().map(|day| day.date()).collect(),
+                    weekend_days: weekend_days
+                        .iter()
+                        .map(|day| day.days_from_monday())
+                        .collect(),
+                }),
+                weekend_days.clone(),
+            ),
         };
         Ok(Self {
             pin,
             business_days,
+            weekend_days,
             coverage_from: definition.coverage_from.date(),
             coverage_until: definition.coverage_until.date(),
         })
@@ -103,6 +124,36 @@ impl ResolvedCalendar {
     /// Whether it covers every date from `start` to `end`.
     pub fn covers(&self, start: Date, end: Date) -> bool {
         self.coverage_from <= start && end <= self.coverage_until
+    }
+
+    /// Its weekend days and its holidays in `year`, over the dates of the year it covers: a
+    /// stored table's holidays as listed and a compiled calendar's read day by day. `None`
+    /// when it covers no date of the year.
+    pub fn holidays_in(&self, year: i32) -> Result<Option<YearHolidays>, &'static str> {
+        let Ok(year_start) = Date::from_ymd(year, 1, 1) else {
+            return Ok(None);
+        };
+        let from = year_start.max(self.coverage_from);
+        let until = year_start.end_of_year().min(self.coverage_until);
+        if from > until {
+            return Ok(None);
+        }
+        let business_date = |day: Date| {
+            BusinessDate::try_from(day).map_err(|_| "a calendar covers years 1 to 9999")
+        };
+        let holidays = self
+            .holiday_table(from, until)?
+            .holidays
+            .into_iter()
+            .filter(|day| (from..=until).contains(day))
+            .map(business_date)
+            .collect::<Result<_, _>>()?;
+        Ok(Some(YearHolidays {
+            from: business_date(from)?,
+            until: business_date(until)?,
+            weekend_days: self.weekend_days.clone(),
+            holidays,
+        }))
     }
 
     /// The library's holiday table for dates from `start` to `end`, both inclusive, a window

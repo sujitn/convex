@@ -1,10 +1,12 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { useState } from 'react'
-import { type BondPage, type MasterPage, readExact, useSession, writeExact } from '@convex/api-client'
+import { type BondPage, readExact, useSession, writeExact } from '@convex/api-client'
+import { CalendarRevision } from '../components/CalendarRevision'
 import { Button, ErrorNotice, Field, JsonBlock, JsonEditor, Pager, Panel, Table, inputClass, parseJson } from '../components/ui'
 import {
   bondEditCommand,
   etagVersion,
+  LISTED_KINDS,
   masterEditCommand,
   masterLabel,
   newIdempotencyKey,
@@ -13,31 +15,18 @@ import { useMasterPage } from '../lib/queries'
 
 const PAGE = 50
 // Books keep their own screen and routes.
-const KINDS = [
-  'bond',
-  'entity',
-  'calendar',
-  'convention',
-  'rate_index',
-  'identifier',
-  'issuer_scope',
-  'calculation',
-  'futures',
-  'basket',
-  'cash_universe',
-  'pricing_rule',
-  'benchmark_set',
-  'observable',
-  'source_binding',
-  'curve_definition',
-  'curve_group',
-  'market_data_set',
-  'market_data_rule',
-] as const
+const KINDS = ['bond', ...LISTED_KINDS] as const
+
+/** A calendar's definition as exact text, and the version a revision replaces. */
+interface CalendarDraft {
+  definition: string
+  version: number
+}
 
 export function ReferencePage() {
   const [kind, setKind] = useState<(typeof KINDS)[number]>('bond')
   const [draft, setDraft] = useState<string | null>(null)
+  const [calendar, setCalendar] = useState<CalendarDraft | null>(null)
   return (
     <div className="flex flex-col gap-4">
       <Panel
@@ -48,6 +37,7 @@ export function ReferencePage() {
             onChange={(event) => {
               setKind(event.target.value as (typeof KINDS)[number])
               setDraft(null)
+              setCalendar(null)
             }}
             className={inputClass}
           >
@@ -59,9 +49,21 @@ export function ReferencePage() {
           </select>
         }
       >
-        {kind === 'bond' ? <Bonds onEdit={setDraft} /> : <Masters key={kind} kind={kind} onEdit={setDraft} />}
+        {kind === 'bond' ? (
+          <Bonds onEdit={setDraft} />
+        ) : (
+          <Masters key={kind} kind={kind} onEdit={setDraft} onRevise={setCalendar} />
+        )}
       </Panel>
       {draft !== null && <TransactionEditor key={draft} initial={draft} onClose={() => setDraft(null)} />}
+      {calendar !== null && (
+        <CalendarRevision
+          key={calendar.definition}
+          initial={calendar.definition}
+          version={calendar.version}
+          onClose={() => setCalendar(null)}
+        />
+      )}
     </div>
   )
 }
@@ -137,8 +139,20 @@ function Bonds({ onEdit }: { onEdit: (draft: string) => void }) {
   )
 }
 
-function Masters({ kind, onEdit }: { kind: string; onEdit: (draft: string) => void }) {
-  const { page, items, selected, setSelected, chosen, first, next } = useMasterPage(kind, PAGE)
+/**
+ * One kind's resources. A calendar is revised through its own route, which commits or
+ * proposes it under its approval rule; any other kind is edited as a reference transaction.
+ */
+function Masters({
+  kind,
+  onEdit,
+  onRevise,
+}: {
+  kind: string
+  onEdit: (draft: string) => void
+  onRevise: (calendar: CalendarDraft) => void
+}) {
+  const { page, items, selected, setSelected, chosen, exactChosen, first, next } = useMasterPage(kind, PAGE)
   return (
     <div className="flex flex-col gap-3">
       <ErrorNotice error={page.error} />
@@ -155,11 +169,16 @@ function Masters({ kind, onEdit }: { kind: string; onEdit: (draft: string) => vo
             <Button
               tone="plain"
               onClick={() => {
-                const exact = (readExact(page.data?.text ?? '') as MasterPage).items[selected ?? 0]
-                if (exact) onEdit(writeExact(masterEditCommand(exact, newIdempotencyKey(kind))))
+                const exact = exactChosen()
+                if (!exact) return
+                if (kind === 'calendar') {
+                  onRevise({ definition: writeExact(exact.definition.definition), version: chosen.version })
+                } else {
+                  onEdit(writeExact(masterEditCommand(exact, newIdempotencyKey(kind))))
+                }
               }}
             >
-              Edit as transaction
+              {kind === 'calendar' ? 'Revise calendar' : 'Edit as transaction'}
             </Button>
           </div>
           <JsonBlock value={chosen} />

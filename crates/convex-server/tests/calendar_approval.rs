@@ -434,3 +434,174 @@ async fn the_generic_routes_take_a_calendar_only_where_its_rule_commits_it_at_on
         (StatusCode::FORBIDDEN, &json!("APPROVAL_ROUTE_REQUIRED"))
     );
 }
+
+/// The path reading the versions of the resource `key` names, with `pairs` after it.
+fn versions_path(key: &Value, pairs: &[(&str, u64)]) -> String {
+    let mut url = reqwest::Url::parse("http://server/api/v1/reference/masters/versions").unwrap();
+    let mut query = url.query_pairs_mut();
+    query.append_pair("key", &key.to_string());
+    for (name, value) in pairs {
+        query.append_pair(name, &value.to_string());
+    }
+    drop(query);
+    format!("{}?{}", url.path(), url.query().unwrap())
+}
+
+impl Server {
+    /// Write `master_changes` outside approval, as an operator's offline import does.
+    async fn commit_offline(&self, key: &str, master_changes: Value) {
+        let command = ReferenceCommand {
+            idempotency_key: RequestId::new(key).unwrap(),
+            changes: vec![],
+            master_changes: serde_json::from_value(master_changes).unwrap(),
+        };
+        let at = support::fixture::time("2025-06-01T00:00:00Z");
+        self.setup.storage.bonds.commit(&command, at).await.unwrap();
+    }
+
+    async fn read(&self, subject: &str, path: &str) -> (StatusCode, Value) {
+        self.call(subject, ("GET", path), "read", None, Value::Null)
+            .await
+    }
+
+    async fn holidays(
+        &self,
+        subject: &str,
+        calendar_id: &str,
+        version: u64,
+        year: i32,
+    ) -> (StatusCode, Value) {
+        let path = format!(
+            "/api/v1/reference/calendars/holidays?calendar_id={calendar_id}&version={version}&year={year}"
+        );
+        self.read(subject, &path).await
+    }
+}
+
+#[tokio::test]
+async fn a_calendar_reads_its_versions_and_its_holidays_as_pricing_reads_them() {
+    let server = server().await;
+    server
+        .commit_offline("usny-1", calendar_change("USNY"))
+        .await;
+    // Each revision covers more dates, as a calendar revision must.
+    let revision = |expected: u64, definition: &Value| json!([{"expected_version": expected, "definition": {"kind": "calendar", "definition": definition}}]);
+    let mut wider = calendar("USNY");
+    wider["coverage_until"] = json!("2100-12-31");
+    server.commit_offline("usny-2", revision(1, &wider)).await;
+    wider["coverage_from"] = json!("1999-01-01");
+    server.commit_offline("usny-3", revision(2, &wider)).await;
+
+    // A listed calendar's key names it to its history, which pages oldest first.
+    let (status, listed) = server
+        .read("reader", "/api/v1/reference/masters/calendar")
+        .await;
+    assert_eq!(status, StatusCode::OK, "{listed}");
+    let key = &listed["items"][0]["key"];
+    assert_eq!(key, &json!({"kind": "calendar", "id": "USNY"}));
+    let history = |from: u64, limit: u64| versions_path(key, &[("from", from), ("limit", limit)]);
+    let (status, first) = server.read("reader", &history(1, 2)).await;
+    assert_eq!(status, StatusCode::OK, "{first}");
+    let versions = |page: &Value| -> Vec<u64> {
+        page["versions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v["version"].as_u64().unwrap())
+            .collect()
+    };
+    assert_eq!(
+        (
+            versions(&first),
+            &first["current_version"],
+            &first["next_from"]
+        ),
+        (vec![1, 2], &json!(3), &json!(3))
+    );
+    assert_eq!(first["key"], *key);
+    let (_, last) = server.read("reader", &history(3, 2)).await;
+    assert_eq!(
+        (versions(&last), &last["next_from"]),
+        (vec![3], &Value::Null)
+    );
+    assert_eq!(
+        last["versions"][0]["definition"],
+        listed["items"][0]["definition"]
+    );
+
+    // A key names a listed kind and a resource that exists, and a page holds at most 100.
+    for (key, status) in [
+        (
+            json!({"kind": "book", "id": "BOOK-1"}),
+            StatusCode::BAD_REQUEST,
+        ),
+        (json!({"kind": "calendar"}), StatusCode::BAD_REQUEST),
+        (
+            json!({"kind": "calendar", "id": "NONE"}),
+            StatusCode::NOT_FOUND,
+        ),
+    ] {
+        let (refused, body) = server.read("reader", &versions_path(&key, &[])).await;
+        assert_eq!(refused, status, "{key}: {body}");
+    }
+    let (status, body) = server.read("reader", &history(1, 101)).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+
+    // A compiled calendar and a stored table of the same holidays read the same, inside
+    // the table's coverage, which starts mid-2025.
+    let (status, compiled) = server.holidays("reader", "USNY", 1, 2026).await;
+    assert_eq!(status, StatusCode::OK, "{compiled}");
+    let days = |reply: &Value| reply["holidays"].as_array().unwrap().clone();
+    for day in ["2026-07-03", "2026-11-26", "2026-12-25"] {
+        assert!(days(&compiled).contains(&json!(day)), "{day}: {compiled}");
+    }
+    let (_, compiled_2025) = server.holidays("reader", "USNY", 1, 2025).await;
+    let second_half: Vec<Value> = days(&compiled_2025)
+        .into_iter()
+        .filter(|day| day.as_str().unwrap() >= "2025-07-01")
+        .collect();
+    let mut table = calendar("USNY-TABLE");
+    let object = table.as_object_mut().unwrap();
+    object.remove("code");
+    object.remove("rule_version");
+    object.insert("weekend_days".into(), json!(["saturday", "sunday"]));
+    object.insert(
+        "holidays".into(),
+        json!([second_half.clone(), days(&compiled)].concat()),
+    );
+    object.insert("coverage_from".into(), json!("2025-07-01"));
+    object.insert("coverage_until".into(), json!("2026-12-31"));
+    let change = json!([{"expected_version": null, "definition": {"kind": "calendar", "definition": table}}]);
+    server.commit_offline("table", change).await;
+    let (status, stored) = server.holidays("reader", "USNY-TABLE", 1, 2026).await;
+    assert_eq!(status, StatusCode::OK, "{stored}");
+    for field in ["year", "from", "until", "weekend_days", "holidays"] {
+        assert_eq!(stored[field], compiled[field], "{field}");
+    }
+    assert_eq!(compiled["weekend_days"], json!(["saturday", "sunday"]));
+    // The year its coverage starts in is read from that date; a year it does not cover is
+    // refused, as is a version that does not exist.
+    let (_, partial) = server.holidays("reader", "USNY-TABLE", 1, 2025).await;
+    assert_eq!(
+        (&partial["from"], &partial["until"]),
+        (&json!("2025-07-01"), &json!("2025-12-31"))
+    );
+    assert_eq!(days(&partial), second_half);
+    let (status, body) = server.holidays("reader", "USNY-TABLE", 1, 2027).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    let (status, body) = server.holidays("reader", "USNY", 9, 2026).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+
+    // Both need the source the calendar names, and an identity.
+    for subject in ["reader-fixture", "reader-public", "nobody"] {
+        let expected = match subject {
+            "reader-fixture" => StatusCode::OK,
+            "reader-public" => StatusCode::FORBIDDEN,
+            _ => StatusCode::UNAUTHORIZED,
+        };
+        let (status, body) = server.read(subject, &history(1, 2)).await;
+        assert_eq!(status, expected, "{subject} history: {body}");
+        let (status, body) = server.holidays(subject, "USNY", 1, 2026).await;
+        assert_eq!(status, expected, "{subject} holidays: {body}");
+    }
+}

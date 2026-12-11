@@ -2,18 +2,28 @@ import { useState } from 'react'
 import { NavLink, Navigate, Route, Routes } from 'react-router-dom'
 import { useSession } from '@convex/api-client'
 import { Button, inputClass } from './components/ui'
+import { ApprovalsPage } from './pages/ApprovalsPage'
 import { BooksPage } from './pages/BooksPage'
+import { CalendarsPage } from './pages/CalendarsPage'
 import { ConfigurationPage } from './pages/ConfigurationPage'
 import { CurvesPage } from './pages/CurvesPage'
+import { HistoryPage } from './pages/HistoryPage'
 import { ImportPage } from './pages/ImportPage'
+import { OverridesPage } from './pages/OverridesPage'
 import { ReferencePage } from './pages/ReferencePage'
 import { RuntimePage } from './pages/RuntimePage'
+import { SetsPage } from './pages/SetsPage'
 
 const PAGES = [
   { path: 'runtime', label: 'Runtime', element: <RuntimePage /> },
   { path: 'reference', label: 'Reference', element: <ReferencePage /> },
+  { path: 'calendars', label: 'Calendars', element: <CalendarsPage /> },
   { path: 'import', label: 'Import', element: <ImportPage /> },
   { path: 'curves', label: 'Curves', element: <CurvesPage /> },
+  { path: 'overrides', label: 'Overrides', element: <OverridesPage /> },
+  { path: 'sets', label: 'Sets', element: <SetsPage /> },
+  { path: 'approvals', label: 'Approvals', element: <ApprovalsPage /> },
+  { path: 'history', label: 'History', element: <HistoryPage /> },
   { path: 'books', label: 'Books', element: <BooksPage /> },
   { path: 'configuration', label: 'Configuration', element: <ConfigurationPage /> },
 ]
@@ -25,7 +35,7 @@ export function App() {
         <div className="mx-auto flex max-w-7xl flex-wrap items-center justify-between gap-3 px-4 py-3">
           <div className="flex items-center gap-6">
             <span className="font-semibold">Convex admin</span>
-            <nav className="flex gap-1">
+            <nav className="flex flex-wrap gap-1">
               {PAGES.map((page) => (
                 <NavLink
                   key={page.path}

@@ -11,14 +11,17 @@ use convex_core::contracts::{RequestId, UtcTimestamp, Version};
 use convex_core::ids::InstrumentId;
 use convex_core::Currency;
 use convex_engine::ports::reference_data::{BondReferenceData, BondType, IssuerType};
-use convex_engine::ports::reference_master::{ExternalIdentifier, MasterKind, ReferenceLookup};
+use convex_engine::ports::reference_master::{
+    ExternalIdentifier, MasterKey, MasterKind, MasterRecord, ReferenceLookup,
+};
 use convex_engine::ports::reference_repository::*;
 use convex_engine::ports::storage::{BondFilter, Pagination};
 use convex_ext_file::{parse_reference_import, preflight_reference_import, ReferenceImportError};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 use crate::access::AccessContext;
 use crate::handlers::AppState;
+use crate::limits::read_master;
 
 pub(crate) fn reference_error(error: ReferenceError) -> Response {
     crate::error::ApiError::from(error).into_response()
@@ -193,8 +196,26 @@ pub(crate) struct MasterPage {
     limit: Option<usize>,
 }
 
-/// Current master resources of one kind in identity order. Books and their limits have
-/// their own routes.
+/// The kind `list_masters` lists, or a refusal naming the kinds read through routes of their
+/// own.
+fn listed_kind(kind: Option<MasterKind>) -> Result<MasterKind, ReferenceError> {
+    kind.filter(|kind| OwnRoute::of(*kind).is_none())
+        .ok_or(ReferenceError::InvalidInput(
+            "unknown master kind; books, limits, closes, overrides, dated sets, approval \
+             policies and proposals are read through their own routes",
+        ))
+}
+
+/// A listed master resource and its key, which names it to the version history.
+#[derive(Serialize)]
+struct ListedMaster {
+    key: MasterKey,
+    #[serde(flatten)]
+    record: MasterRecord,
+}
+
+/// Current master resources of one kind in identity order, each with its key. Books and
+/// their limits have their own routes.
 pub(crate) async fn list_masters(
     State(state): State<Arc<AppState>>,
     Path(kind): Path<String>,
@@ -203,13 +224,9 @@ pub(crate) async fn list_masters(
     let Ok(Query(page)) = page else {
         return reference_error(ReferenceError::InvalidInput("invalid master page query"));
     };
-    let kind = match serde_json::from_value::<MasterKind>(serde_json::Value::String(kind)) {
-        Ok(kind) if OwnRoute::of(kind).is_none() => kind,
-        _ => {
-            return reference_error(ReferenceError::InvalidInput(
-                "unknown master kind; books, limits and closes are read under /api/v1/books",
-            ))
-        }
+    let kind = match listed_kind(serde_json::from_value(serde_json::Value::String(kind)).ok()) {
+        Ok(kind) => kind,
+        Err(error) => return reference_error(error),
     };
     if page.after.as_ref().map_or(0, String::len) > MAX_MASTER_CURSOR_BYTES {
         return reference_error(ReferenceError::InvalidInput("invalid master cursor"));
@@ -221,15 +238,99 @@ pub(crate) async fn list_masters(
         .list_masters(kind, page.after.as_deref(), limit)
         .await
     {
-        Ok(items) => {
-            let next = (items.len() == limit)
-                .then(|| items.last())
+        Ok(records) => {
+            let next = (records.len() == limit)
+                .then(|| records.last())
                 .flatten()
                 .and_then(|record| record.definition.key().page_cursor());
+            let items: Vec<ListedMaster> = records
+                .into_iter()
+                .map(|record| ListedMaster {
+                    key: record.definition.key(),
+                    record,
+                })
+                .collect();
             Json(serde_json::json!({"kind": kind, "items": items, "next": next})).into_response()
         }
         Err(error) => reference_error(error),
     }
+}
+
+/// The longest key of a listed resource in JSON: a source binding's or a market data rule's,
+/// two 128-byte identities, with their field names.
+const MAX_MASTER_KEY_BYTES: usize = 1_024;
+/// The most versions one page of a resource's history holds.
+const MAX_MASTER_VERSIONS_PAGE: usize = 100;
+
+/// History page: the resource's key in JSON, as its listing names it, and versions from
+/// `from` (default 1), at most `limit` (default and most 100).
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct MasterVersionsQuery {
+    key: String,
+    from: Option<Version>,
+    limit: Option<usize>,
+}
+
+/// One page of a resource's versions, ascending, and where the next page starts.
+#[derive(Serialize)]
+struct MasterVersions {
+    key: MasterKey,
+    versions: Vec<MasterRecord>,
+    current_version: Version,
+    next_from: Option<Version>,
+}
+
+/// `GET /api/v1/reference/masters/versions?key=&from=&limit=`: one listed resource's
+/// versions, oldest first. Listed kinds are never pruned, so a missing version is
+/// unavailable.
+pub(crate) async fn list_master_versions(
+    State(state): State<Arc<AppState>>,
+    query: Result<Query<MasterVersionsQuery>, QueryRejection>,
+) -> Response {
+    master_versions(&state, query)
+        .await
+        .unwrap_or_else(|response| response)
+}
+
+async fn master_versions(
+    state: &AppState,
+    query: Result<Query<MasterVersionsQuery>, QueryRejection>,
+) -> Result<Response, Response> {
+    let invalid = |reason| reference_error(ReferenceError::InvalidInput(reason));
+    let Ok(Query(query)) = query else {
+        return Err(invalid("invalid master history query"));
+    };
+    if query.key.len() > MAX_MASTER_KEY_BYTES {
+        return Err(invalid("invalid master key"));
+    }
+    let key: MasterKey =
+        serde_json::from_str(&query.key).map_err(|_| invalid("invalid master key"))?;
+    listed_kind(Some(key.kind())).map_err(reference_error)?;
+    let limit = query.limit.unwrap_or(MAX_MASTER_VERSIONS_PAGE);
+    if limit == 0 || limit > MAX_MASTER_VERSIONS_PAGE {
+        return Err(invalid("a history page holds 1 to 100 versions"));
+    }
+    let from = query.from.unwrap_or(Version::FIRST);
+    let versions = state
+        .engine
+        .reference_repository()
+        .list_master_versions(&key, from, limit)
+        .await
+        .map_err(reference_error)?;
+    // Read after the page, so the current version is never older than one it lists.
+    let current = read_master(state, &key, None).await?;
+    let next_from = versions
+        .last()
+        .filter(|last| versions.len() == limit && last.version < current.version)
+        .and_then(|last| Version::new(last.version.get() + 1).ok());
+    Ok(Json(MasterVersions {
+        key,
+        versions,
+        current_version: current.version,
+        next_from,
+    })
+    .into_response())
 }
 
 #[derive(Deserialize)]

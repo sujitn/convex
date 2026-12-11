@@ -525,6 +525,29 @@ impl ReferenceRepository for RedbReferenceRepository {
             })
             .collect()
     }
+    async fn list_master_versions(
+        &self,
+        key: &MasterKey,
+        from: Version,
+        limit: usize,
+    ) -> Result<Vec<MasterRecord>, ReferenceError> {
+        let read = self
+            .db
+            .begin_read()
+            .map_err(|_| ReferenceError::Unavailable)?;
+        let table = read
+            .open_table(MASTER_HISTORY)
+            .map_err(|_| ReferenceError::Unavailable)?;
+        let key = key.storage_key();
+        let versions = table
+            .range((key.as_str(), from.get())..=(key.as_str(), u64::MAX))
+            .map_err(|_| ReferenceError::Unavailable)?
+            .map(|entry| {
+                let (_, value) = entry.map_err(|_| ReferenceError::Unavailable)?;
+                decode(value.value())
+            });
+        master_version_page(versions, from, limit)
+    }
     async fn get_master_version(
         &self,
         key: &MasterKey,

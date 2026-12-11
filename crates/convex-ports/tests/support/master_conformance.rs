@@ -2455,6 +2455,17 @@ pub async fn market_overrides_expire_and_prune(repository: Arc<dyn ReferenceRepo
         let record = repository.get_master_version(&key, version(superseded));
         assert_eq!(record.await.unwrap().is_some(), is_kept, "{superseded}");
     }
+    // A listing from a pruned version is refused, never started at the next one kept.
+    let listed = repository.list_master_versions(&key, version(1), 10).await;
+    assert_eq!(listed, Err(ReferenceError::Unavailable));
+    let kept_versions = repository.list_master_versions(&key, version(3), 10);
+    let kept_versions: Vec<_> = kept_versions
+        .await
+        .unwrap()
+        .iter()
+        .map(|r| r.version)
+        .collect();
+    assert_eq!(kept_versions, [version(3), version(4)]);
     // The marks' receipts go, and the other overrides' and the set's stay.
     for (key, is_kept) in [
         ("first", false),
@@ -2953,6 +2964,60 @@ pub async fn calendars_are_revised_open_ended_and_named_by_id(
         read.calendar.definition,
         MasterDefinition::Calendar(std::sync::Arc::new(table))
     );
+}
+
+/// One resource's versions list in order from any version, a page at a time, bounded as a
+/// kind's listing is.
+pub async fn a_resources_versions_list_in_order_from_any_version(
+    repository: Arc<dyn ReferenceRepository>,
+) {
+    let at = time("2026-12-01T00:00:00Z");
+    let all = rates_resources(EffectiveInterval {
+        from: time("2026-01-01T00:00:00Z"),
+        until: None,
+    });
+    repository
+        .commit(&command("versions-first", vec![], all[..3].to_vec()), at)
+        .await
+        .unwrap();
+    let MasterDefinition::Calendar(first) = &all[0].definition else {
+        panic!("not a calendar: {:?}", all[0].definition);
+    };
+    let key = all[0].definition.key();
+    // Each revision covers more dates, as a calendar revision must.
+    for (expected, coverage_from) in [(1, "1850-01-01"), (2, "1849-01-01")] {
+        let mut wider = first.as_ref().clone();
+        wider.coverage_from = BusinessDate::parse(coverage_from).unwrap();
+        let change = MasterChange {
+            expected_version: Some(version(expected)),
+            definition: MasterDefinition::Calendar(Arc::new(wider)),
+        };
+        let key = format!("versions-{expected}");
+        repository
+            .commit(&command(&key, vec![], vec![change]), at)
+            .await
+            .unwrap();
+    }
+    let listed =
+        |from: u64, limit: usize| repository.list_master_versions(&key, version(from), limit);
+    let versions = |page: &[MasterRecord]| page.iter().map(|r| r.version.get()).collect::<Vec<_>>();
+    let all_versions = listed(1, 10).await.unwrap();
+    assert_eq!(versions(&all_versions), [1, 2, 3]);
+    for record in all_versions {
+        let exact = repository.get_master_version(&key, record.version).await;
+        assert_eq!(exact.unwrap(), Some(record));
+    }
+    assert_eq!(versions(&listed(2, 1).await.unwrap()), [2]);
+    assert!(listed(4, 10).await.unwrap().is_empty());
+    let unknown = MasterKey::Calendar(ReferenceDataId::new("no-such-calendar").unwrap());
+    let unknown_versions = repository.list_master_versions(&unknown, version(1), 10);
+    assert!(unknown_versions.await.unwrap().is_empty());
+    for limit in [0, MAX_REFERENCE_PAGE + 1] {
+        assert_eq!(
+            listed(1, limit).await,
+            Err(ReferenceError::InvalidInput("invalid master page size"))
+        );
+    }
 }
 
 fn proposal_provenance() -> ReferenceProvenance {

@@ -1,4 +1,4 @@
-import { parse as parseExact, stringify as stringifyExact } from 'lossless-json'
+import { isLosslessNumber, parse as parseExact, stringify as stringifyExact } from 'lossless-json'
 
 // The server compares numbers with their written scale, so `1.0` and `1` differ.
 // JSON.parse/JSON.stringify would rewrite one as the other: anything sent back is
@@ -22,4 +22,9 @@ export function rawObject(members: Record<string, string>): string {
   return `{${Object.entries(members)
     .map(([name, text]) => `${JSON.stringify(name)}:${text}`)
     .join(',')}}`
+}
+
+/** The written text of a number read with `readExact`, or undefined for any other value. */
+export function exactNumberText(value: unknown): string | undefined {
+  return isLosslessNumber(value) ? value.value : undefined
 }

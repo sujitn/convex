@@ -101,6 +101,26 @@ the changes that matter when you upgrade.
 
 ### Web apps
 
+- **Five admin screens: Calendars, Overrides, Sets, Approvals and History.**
+  - **Calendars:** each calendar's rules, coverage and holidays for a chosen year, its open
+    proposals, and "Revise calendar".
+  - **Overrides:** one set's overrides in force and its open proposals.
+  - **Sets:** one business date of one set, with its state, sign-off and values counted by
+    observable kind, quality and source. Each curve group shows whether it is in force, and
+    builds its curves on demand; a busy server's 429 says to retry.
+  - **Approvals:** every open calendar, override and policy proposal the token may read. A
+    kind the token may not read shows its refusal and hides nothing else.
+  - **History:** one resource's versions, and the difference between any two. Numbers compare
+    as written, and a calendar's holidays as dates added and removed.
+
+  Each proposal is approved or withdrawn through its own kind's route.
+- **The Reference screen revises a calendar through `PUT /api/v1/reference/calendars`,**
+  which commits it or proposes it under the calendar's rule. It replaces "Edit as
+  transaction" for a calendar, which the transaction route refuses under a two-subject policy.
+- **`api-client`:** a call may send `PUT`, and its reply carries the HTTP status. Listed
+  masters carry their `key`, and there are types for a resource's versions and a calendar's
+  year.
+
 - **The desk app takes the par asset swap method,** and says when a mark awaits a second
   trader. The admin reference screen lists market data sets.
 - **The admin reference screen lists observables and source bindings,** and the pricing
@@ -450,6 +470,16 @@ the changes that matter when you upgrade.
 
 ### convex-server
 
+- **`GET /api/v1/reference/masters/versions?key=&from=&limit=`** reads one listed resource's
+  versions, oldest first, at most 100 a page; `next_from` resumes. `key` is the resource's
+  key in JSON, as its listing names it. A kind with routes of its own is refused with 400, a
+  missing version answers 503, and access is the listing's.
+- **`GET /api/v1/reference/masters/:kind` items carry their `key`** beside each record. A
+  reader that ignores unknown fields needs no change.
+- **`GET /api/v1/reference/calendars/holidays?calendar_id=&version=&year=`** reads one
+  calendar version's weekend days and holidays in a year, as pricing reads them, compiled or a
+  stored table. `from` and `until` are the dates of the year it covers. A year it does not
+  cover is refused, and the caller needs the source the calendar names.
 - **Calendar changes are approved.** A calendar is written through
   `PUT /api/v1/reference/calendars`. With no policy in force, one reference writer proposes it
   and a second, who must be a person, approves it through `.../calendars/approve`; `.../withdraw`
@@ -978,6 +1008,8 @@ the changes that matter when you upgrade.
 
 ### convex-engine
 
+- **`ResolvedCalendar::holidays_in`** reads one calendar version's weekend days and holidays
+  in a year, over the dates of the year it covers, as pricing reads them.
 - **`PricingEngineBuilder::with_runtime_clock`** sets the `RuntimeClock` a runtime reads
   in place of the wall clock (`WallClock`): a Live runtime's cutoffs, deadlines and the
   times it stamps results calculated at follow it. Request-time valuations still read the
@@ -1286,6 +1318,9 @@ the changes that matter when you upgrade.
 
 ### convex-ports
 
+- **`ReferenceRepository::list_master_versions`** reads one master resource's versions from
+  a version, ascending, at most a page. A version missing in between is refused as
+  unavailable, never skipped. Both adapters implement it; others refuse it.
 - **Breaking:** `SnapshotAssembly` names the `settlement_date` its snapshot is valued
   for: a floating rate note's fixings are pinned for the coupons owed then. Assembly
   refuses a request that names none; a configuration document's or runtime plan's

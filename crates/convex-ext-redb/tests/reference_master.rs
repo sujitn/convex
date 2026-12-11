@@ -301,6 +301,12 @@ async fn calendars_are_revised_open_ended_and_named_by_id() {
 }
 
 #[tokio::test]
+async fn a_resources_versions_list_in_order_from_any_version() {
+    let (_dir, repo) = repository();
+    conformance::a_resources_versions_list_in_order_from_any_version(repo).await;
+}
+
+#[tokio::test]
 async fn a_floating_note_reads_its_index_calendar_at_the_cutoff() {
     let (_dir, repo) = repository();
     conformance::a_floating_note_reads_its_index_calendar_at_the_cutoff(repo).await;

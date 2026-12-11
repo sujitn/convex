@@ -7,9 +7,14 @@ setting; no Pages workflow does.
 | Screen | Reads | Writes |
 |---|---|---|
 | Runtime | `/api/v1/runtime`, `/api/v1/dependencies`, `/api/v1/runtime/results` | none |
-| Reference | `/api/v1/bonds`, `/api/v1/reference/masters/:kind` | `POST /api/v1/reference/transactions` |
+| Reference | `/api/v1/bonds`, `/api/v1/reference/masters/:kind` | `POST /api/v1/reference/transactions`; `PUT /api/v1/reference/calendars` for a calendar |
+| Calendars | `/api/v1/reference/masters/calendar`, `.../calendars/holidays`, `.../calendars/proposals` | `PUT /api/v1/reference/calendars`, approve and withdraw |
 | Import | none | `POST /api/v1/reference/import` |
 | Curves | `/api/v1/curves` | none |
+| Overrides | `/api/v1/reference/masters/market_data_set`, `/api/v1/market/overrides?set_id=` | approve and withdraw |
+| Sets | `/api/v1/market/sets`, `/api/v1/market/sets/curves` on demand | none |
+| Approvals | `/api/v1/approval-policies`, `.../calendars/proposals`, each set's `/api/v1/market/overrides` | approve and withdraw |
+| History | `/api/v1/reference/masters/:kind`, `.../masters/versions` | none |
 | Books | `/api/v1/books`, its versions and history | none |
 | Configuration | history, versions, version diff | validate, stage, activate, rollback |
 
@@ -20,6 +25,12 @@ setting; no Pages workflow does.
 - **Edits:** an edit opens the current record as a complete reference transaction,
   with its expected version and a fresh idempotency key filled in. The server's
   strict decoder is the only validator, and the page adds no defaults.
+- **Calendars and proposals:** a calendar is revised whole through its own route, which
+  commits it or proposes it under its rule. A proposal is approved or withdrawn through its
+  own kind's route, at its version. The page holds one token: approving under a
+  controller's policy takes the controller's token.
+- **History:** two versions of one resource diff in the page. Numbers compare as written,
+  and a calendar's holidays diff as dates added and removed.
 - **Access:** the page calls only its own origin. In required access mode, paste a
   bearer token into the header bar. It stays in page memory: never in storage, the
   URL or a cookie. Reloading the tab forgets it.

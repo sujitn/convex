@@ -361,6 +361,17 @@ pub trait ReferenceRepository: Send + Sync {
     ) -> Result<Vec<MasterRecord>, ReferenceError> {
         Err(ReferenceError::Unsupported("master listing"))
     }
+    /// One master resource's versions from `from`, ascending, at most `limit`. A version
+    /// missing between `from` and the last returned is refused as unavailable, never skipped.
+    /// Backends without version listing refuse.
+    async fn list_master_versions(
+        &self,
+        _key: &MasterKey,
+        _from: Version,
+        _limit: usize,
+    ) -> Result<Vec<MasterRecord>, ReferenceError> {
+        Err(ReferenceError::Unsupported("master version listing"))
+    }
     /// Resolve historical mapping assertions from one read snapshot. Ambiguity is never selected away.
     async fn resolve_at(
         &self,
@@ -773,6 +784,31 @@ pub fn reference_page(
         offset: pagination.offset,
         limit: pagination.limit,
     })
+}
+
+/// A page of one master resource's versions, as adapters answer
+/// [`ReferenceRepository::list_master_versions`]. `versions` are the resource's versions in
+/// ascending order from `from`, read lazily; at most `limit` are taken. Each follows the one
+/// before it from `from`: a missing version is unavailable, never skipped.
+pub fn master_version_page(
+    versions: impl IntoIterator<Item = Result<MasterRecord, ReferenceError>>,
+    from: Version,
+    limit: usize,
+) -> Result<Vec<MasterRecord>, ReferenceError> {
+    if limit == 0 || limit > MAX_REFERENCE_PAGE {
+        return Err(ReferenceError::InvalidInput("invalid master page size"));
+    }
+    let mut expected = Some(from.get());
+    let mut page = Vec::new();
+    for record in versions.into_iter().take(limit) {
+        let record = record?;
+        if Some(record.version.get()) != expected {
+            return Err(ReferenceError::Unavailable);
+        }
+        expected = expected.and_then(|version| version.checked_add(1));
+        page.push(record);
+    }
+    Ok(page)
 }
 
 /// Resolve against one consistent read snapshot. Never select an arbitrary supplier mapping.

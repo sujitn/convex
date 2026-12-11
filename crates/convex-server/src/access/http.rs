@@ -29,6 +29,7 @@ fn book_transport(path: &str) -> bool {
         "/api/v1/reference/transactions"
             | "/api/v1/reference/import"
             | "/api/v1/reference/masters/:kind"
+            | "/api/v1/reference/masters/versions"
             | "/api/v1/reference/commits/:key"
             | "/api/v1/analytics/snapshots/:snapshot_id"
             | "/api/v1/analytics/results/:result_id"
@@ -282,14 +283,16 @@ fn requirement(
         "/api/v1/reference/calendars"
         | "/api/v1/reference/calendars/approve"
         | "/api/v1/reference/calendars/withdraw"
-        | "/api/v1/reference/calendars/proposals" => {
+        | "/api/v1/reference/calendars/proposals"
+        | "/api/v1/reference/calendars/holidays" => {
             req.action = if read { ReferenceRead } else { ReferenceWrite };
             req.data = vec![D::Reference];
             req.inspect_output_resources = false;
             req.resources.push(Resource::new(R::Instrument, "*"));
         }
-        // Books keep their own listing and scope.
-        "/api/v1/reference/masters/:kind" => {
+        // Books keep their own listing and scope. A resource's history is read as its listing
+        // is, and the reply scan checks what each version names, a calendar's source included.
+        "/api/v1/reference/masters/:kind" | "/api/v1/reference/masters/versions" => {
             req.action = ReferenceRead;
             req.data = vec![D::Reference];
             req.resources.push(Resource::new(R::Instrument, "*"));
