@@ -275,7 +275,7 @@ source pages were read on 5 October 2026, and branch pages can change.
 ## Snapshots and what is not covered
 
 The engine stores and rebuilds the recipes through
-[schema-2 snapshot replay](CURVE-SNAPSHOT-REPLAY.md), including source, model,
+[recipe snapshot replay](CURVE-SNAPSHOT-REPLAY.md), including source, model,
 date, unit, role, time, method, tail and exact dependency versions. Full
 product-calibration snapshots and quote-risk graphs are in
 [CALIBRATION-SNAPSHOT-REPLAY.md](CALIBRATION-SNAPSHOT-REPLAY.md).

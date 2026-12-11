@@ -170,6 +170,6 @@ certification are still open.
 
 Capture of a full product graph, comparison of fitted outputs, solver and helper
 diagnostics, and replay of quote risk are described in
-[the schema-3 replay contract](CALIBRATION-SNAPSHOT-REPLAY.md). The calculations
-do not depend on a provider, storage, message queue or clock. Schema 1 and 2
-identities and the existing numerical controls are unchanged.
+[the calibration replay contract](CALIBRATION-SNAPSHOT-REPLAY.md). The calculations
+do not depend on a provider, storage, message queue or clock. The existing numerical
+controls are unchanged.

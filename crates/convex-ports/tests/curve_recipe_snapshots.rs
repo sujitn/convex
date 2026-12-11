@@ -20,26 +20,17 @@ fn record() -> SnapshotCurveRecipe {
 }
 fn content(records: Vec<SnapshotCurveRecipe>) -> SnapshotContent {
     let mut c = fixture::content();
-    c.schema_version = 2;
     c.curves.clear();
     c.required_curves = records.iter().map(|r| r.curve_id.clone()).collect();
     c.curve_recipes = records;
     c
 }
 
-/// A schema-2 identity is SHA-256 over the content's plain serialization.
+/// A snapshot holds recipes in its frame, and its wire form verifies.
 #[test]
-fn recipe_identity_is_the_hash_of_the_plain_content_bytes() {
-    fixture::assert_plain_identity(&MarketSnapshot::new(content(vec![record()])).unwrap());
-}
-
-/// Schema 4 holds recipes under the sectioned identity, and its wire form verifies.
-#[test]
-fn schema_four_holds_recipes() {
-    let mut c = content(vec![record()]);
-    c.schema_version = SNAPSHOT_SCHEMA;
-    let snapshot = MarketSnapshot::new(c).unwrap();
-    fixture::assert_sectioned_identity(&snapshot);
+fn a_snapshot_holds_recipes() {
+    let snapshot = MarketSnapshot::new(content(vec![record()])).unwrap();
+    fixture::assert_identity(&snapshot);
     let wire = snapshot.canonical_bytes().unwrap();
     assert_eq!(
         serde_json::from_slice::<MarketSnapshot>(&wire).unwrap(),
@@ -89,27 +80,14 @@ fn record_and_aggregate_bounds_are_shared_with_original_zero_records() {
     assert!(matches!(long.validate(), Err(TraitError::CapacityExceeded)));
 }
 
+/// Content without recipes leaves them out of its wire form, and a recipe record's own
+/// schema is checked.
 #[test]
-fn schema_domain_identity_and_unchanged_legacy_content_are_explicit() {
-    let legacy = MarketSnapshot::new(fixture::content()).unwrap();
+fn content_without_recipes_leaves_them_out_and_a_record_schema_is_checked() {
+    let zero_curve = fixture::snapshot();
     let wire: serde_json::Value =
-        serde_json::from_slice(&legacy.canonical_bytes().unwrap()).unwrap();
+        serde_json::from_slice(&zero_curve.canonical_bytes().unwrap()).unwrap();
     assert!(wire["content"].get("curve_recipes").is_none());
-    let v2 = MarketSnapshot::new(content(vec![record()])).unwrap();
-    let encoded = serde_json::to_vec(v2.content()).unwrap();
-    assert_eq!(
-        v2.id().as_str(),
-        format!(
-            "sha256:{}",
-            content_digest(b"convex.snapshot.v2\0", &encoded)
-        )
-    );
-    let mut wire = serde_json::to_value(v2).unwrap();
-    wire["content"]["schema_version"] = 1.into();
-    assert!(serde_json::from_value::<MarketSnapshot>(wire).is_err());
-    let mut invalid = fixture::content();
-    invalid.schema_version = 2;
-    assert!(MarketSnapshot::new(invalid).is_err());
     let mut invalid = content(vec![record()]);
     invalid.curve_recipes[0].schema_version = 0;
     assert!(MarketSnapshot::new(invalid).is_err());

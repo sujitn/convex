@@ -368,9 +368,9 @@ as an approved new policy. Export/reconcile it offline before any explicit new
 staging decision. Model-price overrides, market corrections and their risk/P&L
 economics remain separate work. No retained old table is silently deleted.
 
-Older snapshots/checkpoints omit the new optional capture and retain their
-existing serialization/content hashes. New captured records require this
-application version; older writers cannot safely process them. Recovery
+A snapshot that claims no activation omits the optional capture. New captured
+records require this application version; older writers cannot safely process
+them. Recovery
 verifies retained activation/content, restores accepted pending work and its
 outbox before selecting a newer activation, and preserves original last-good
 lineage. Footprint changes that alter a plan digest require an intentional new

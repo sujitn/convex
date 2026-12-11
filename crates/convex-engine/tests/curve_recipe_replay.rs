@@ -10,14 +10,29 @@ use convex_ports::{snapshot::*, TraitError};
 use std::sync::Arc;
 use support::*;
 
+/// The fixture contents build to the pinned snapshots, one zero curve and one direct
+/// recipe, whose bytes read back to the same snapshots and replay.
 #[test]
-fn original_schema_one_identity_and_canonical_bytes_survive() {
-    let snapshot = MarketSnapshot::new(fixture::content()).unwrap();
-    let before =
-        include_str!("../../../tests/fixtures/library/curve-replay-schema-one.json").trim_end();
-    assert_eq!(snapshot.canonical_bytes().unwrap(), before.as_bytes());
-    assert_eq!(snapshot.content().schema_version, 1);
-    assert!(snapshot.content().curve_recipes.is_empty());
+fn fixture_contents_build_to_the_pinned_snapshots_which_replay() {
+    for (built, pinned) in [
+        (
+            fixture::content(),
+            include_str!("../../../tests/fixtures/library/curve-replay-snapshot-zero-curve.json"),
+        ),
+        (
+            content(vec![record(recipe())]),
+            include_str!("../../../tests/fixtures/library/curve-replay-snapshot-recipe.json"),
+        ),
+    ] {
+        let snapshot = MarketSnapshot::new(built).unwrap();
+        assert_eq!(
+            snapshot.canonical_bytes().unwrap(),
+            pinned.trim_end().as_bytes()
+        );
+        let reopened: MarketSnapshot = serde_json::from_str(pinned).unwrap();
+        assert_eq!(reopened, snapshot);
+        replay_snapshot_curves(&reopened).unwrap();
+    }
 }
 
 #[test]

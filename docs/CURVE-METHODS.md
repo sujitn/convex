@@ -94,7 +94,7 @@ The older engine `CurveBuilder` cache has been removed; curves are stored as
 complete recipes in `CurveStore`. `BuiltCurve::from_snapshot` rejects
 `ZeroExtrapolation::FlatForward` rather than relabeling the policy. Flat-forward
 recipes are available through the shared library and
-[schema-2 snapshot replay](CURVE-SNAPSHOT-REPLAY.md). Existing flat-zero
+[recipe snapshot replay](CURVE-SNAPSHOT-REPLAY.md). Existing flat-zero
 snapshots keep their policy.
 
 A zero-node move, or the joint zero move of a note's discount and projection

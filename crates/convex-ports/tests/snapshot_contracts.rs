@@ -146,40 +146,6 @@ fn unknown_later_known_resources_and_invalid_curves_are_rejected_before_publicat
     }
 }
 
-/// The identity equals SHA-256 over the content's plain serialization, one quote
-/// field changes it, and a change to a section whose JSON was written drops that JSON.
-#[test]
-fn identity_is_the_hash_of_the_plain_content_bytes() {
-    let mut content = fixture::content();
-    fixture::add_bond(&mut content, "BOND-002", 0);
-    let first = MarketSnapshot::new(content.clone()).unwrap();
-    fixture::assert_plain_identity(&first);
-    let id = first.id().clone();
-
-    let mut quote = content.clone();
-    for field in quote.quotes[0]
-        .make_mut()
-        .image
-        .as_mut()
-        .unwrap()
-        .fields
-        .values_mut()
-    {
-        field.source_time_ms -= 1;
-    }
-    let quote = MarketSnapshot::new(quote).unwrap();
-    fixture::assert_plain_identity(&quote);
-    assert_ne!(quote.id(), &id);
-    assert_eq!(quote.content().references, first.content().references);
-
-    // The section is no longer shared and its JSON is written: a change made in place.
-    drop((first, quote));
-    fixture::add_bond(&mut content, "BOND-003", 0);
-    let grown = MarketSnapshot::new(content).unwrap();
-    fixture::assert_plain_identity(&grown);
-    assert_ne!(grown.id(), &id);
-}
-
 /// A shared section's checks that read no cutoff run once, each snapshot still
 /// checks it at its own cutoff, and a change drops the checks.
 #[test]
@@ -471,24 +437,21 @@ fn an_instrument_reads_the_same_inputs_until_its_own_change() {
     assert!(!same(configuration, &[]).0);
 }
 
-/// The sectioned schema's id is its layout, written independently; a change
-/// to the frame, a quote or the references changes it, and so does the schema. A section
-/// changed in place after its digest was computed is hashed again.
+/// The id is the sectioned layout, written independently; a change to the frame, a quote
+/// or the references changes it. A section changed in place after its digest was
+/// computed is hashed again.
 #[test]
-fn schema_four_identity_is_the_sectioned_layout() {
+fn identity_is_the_sectioned_layout() {
     let mut content = fixture::content();
     fixture::add_bond(&mut content, "BOND-002", 0);
-    let whole = MarketSnapshot::new(content.clone()).unwrap();
-    content.schema_version = SNAPSHOT_SCHEMA;
     let first = MarketSnapshot::new(content.clone()).unwrap();
-    fixture::assert_sectioned_identity(&first);
-    assert_ne!(first.id(), whole.id());
+    fixture::assert_identity(&first);
     let id = first.id().clone();
 
     let mut frame = content.clone();
     frame.max_source_skew_ms += 1;
     let frame = MarketSnapshot::new(frame).unwrap();
-    fixture::assert_sectioned_identity(&frame);
+    fixture::assert_identity(&frame);
     assert_ne!(frame.id(), &id);
 
     let mut quote = content.clone();
@@ -503,7 +466,7 @@ fn schema_four_identity_is_the_sectioned_layout() {
         field.source_time_ms -= 1;
     }
     let quote = MarketSnapshot::new(quote).unwrap();
-    fixture::assert_sectioned_identity(&quote);
+    fixture::assert_identity(&quote);
     assert_ne!(quote.id(), &id);
     assert!(quote
         .content()
@@ -511,54 +474,31 @@ fn schema_four_identity_is_the_sectioned_layout() {
         .ptr_eq(&first.content().references));
 
     // Only `content` holds the section now, so the change is made in place.
-    drop((whole, first, frame, quote));
+    drop((first, frame, quote));
     fixture::add_bond(&mut content, "BOND-003", 0);
     let grown = MarketSnapshot::new(content).unwrap();
-    fixture::assert_sectioned_identity(&grown);
+    fixture::assert_identity(&grown);
     assert_ne!(grown.id(), &id);
 }
 
-/// The sectioned schema round-trips through its wire form, which verifies it, and a
-/// changed byte is refused. Schema 4 still verifies under its own id, and schemas outside
-/// 1–6 are refused.
+/// Content and wire forms under any other schema are refused.
 #[test]
-fn the_sectioned_schema_round_trips_and_other_schemas_are_refused() {
-    let snapshot = fixture::sectioned_snapshot();
-    let wire = snapshot.canonical_bytes().unwrap();
-    assert_eq!(
-        serde_json::from_slice::<MarketSnapshot>(&wire).unwrap(),
-        snapshot
-    );
-    let tampered = String::from_utf8(wire).unwrap().replace("99.25", "99.26");
-    assert!(serde_json::from_str::<MarketSnapshot>(&tampered).is_err());
-    let four = snapshot.with_schema(4).unwrap();
-    fixture::assert_sectioned_identity(&four);
-    assert_ne!(four.id(), snapshot.id());
-    let wire = four.canonical_bytes().unwrap();
-    assert_eq!(
-        serde_json::from_slice::<MarketSnapshot>(&wire).unwrap(),
-        four
-    );
-    for schema in [0, SNAPSHOT_SCHEMA + 1, u32::MAX] {
+fn other_schemas_are_refused() {
+    let wire = fixture::snapshot().canonical_bytes().unwrap();
+    let value: serde_json::Value = serde_json::from_slice(&wire).unwrap();
+    for schema in [5, SNAPSHOT_SCHEMA + 1] {
         let mut content = fixture::content();
         content.schema_version = schema;
         assert!(matches!(
             MarketSnapshot::new(content),
-            Err(convex_ports::TraitError::InvalidInput(_))
+            Err(convex_ports::TraitError::InvalidInput(
+                "unsupported snapshot schema"
+            ))
         ));
+        let mut stored = value.clone();
+        stored["content"]["schema_version"] = schema.into();
+        assert!(serde_json::from_value::<MarketSnapshot>(stored).is_err());
     }
-}
-
-/// Restore's re-derivation: `with_schema` equals building the content under that schema,
-/// and refuses a schema whose rules the content breaks.
-#[test]
-fn with_schema_builds_the_same_content_under_another_schema() {
-    let one = fixture::snapshot();
-    let four = fixture::sectioned_snapshot();
-    assert_eq!(four.with_schema(1).unwrap(), one);
-    assert_eq!(one.with_schema(SNAPSHOT_SCHEMA).unwrap(), four);
-    // Schema 2 requires recipes, which the fixture does not hold.
-    assert!(four.with_schema(2).is_err());
 }
 
 /// Snapshots of one content share its quote entries, and so the entries' digests
@@ -571,7 +511,6 @@ fn with_schema_builds_the_same_content_under_another_schema() {
 fn quote_entries_are_shared_and_a_changed_entry_is_checked_and_hashed_again() {
     let mut content = fixture::content();
     fixture::add_bond(&mut content, "BOND-002", 0);
-    content.schema_version = SNAPSHOT_SCHEMA;
     let first = MarketSnapshot::new(content.clone()).unwrap();
     let second = MarketSnapshot::new(content.clone()).unwrap();
     assert_eq!(second.id(), first.id());
@@ -594,7 +533,7 @@ fn quote_entries_are_shared_and_a_changed_entry_is_checked_and_hashed_again() {
         field.source_time_ms -= 1;
     }
     let changed = MarketSnapshot::new(content.clone()).unwrap();
-    fixture::assert_sectioned_identity(&changed);
+    fixture::assert_identity(&changed);
     assert_ne!(changed.id(), &id);
 
     let mut unsorted = changed.content().clone();
@@ -605,7 +544,7 @@ fn quote_entries_are_shared_and_a_changed_entry_is_checked_and_hashed_again() {
     let sorted = MarketSnapshot::new(unsorted).unwrap();
     assert!(sorted.content().quotes[0].requirement.fields.is_sorted());
     assert_eq!(shared(&sorted, &changed), [false, true]);
-    fixture::assert_sectioned_identity(&sorted);
+    fixture::assert_identity(&sorted);
 
     let copied = MarketSnapshot::new(SnapshotContent {
         quotes: changed
@@ -760,17 +699,15 @@ fn changed_quotes_names_the_unshared_entries_only_while_nothing_else_differs() {
         Some(vec!["BOND-001".to_owned(), "BOND-003".to_owned()])
     );
 
-    // Anything else: the frame (the next day, the skew policy, the configuration, the
-    // schema), the reference section copied, a fixing, a curve, a required curve, or
-    // another quote key.
-    let changes: [&dyn Fn(&mut SnapshotContent); 9] = [
+    // Anything else: the frame (the next day, the skew policy, the configuration), the
+    // reference section copied, a fixing, a curve, a required curve, or another quote key.
+    let changes: [&dyn Fn(&mut SnapshotContent); 8] = [
         &|content| {
             content.as_of = fixture::time("2026-10-03T00:00:00Z");
             content.known_at = content.as_of;
         },
         &|content| content.max_source_skew_ms = 2_000,
         &|content| content.configuration.version += 1,
-        &|content| content.schema_version = SNAPSHOT_SCHEMA,
         &|content| content.references = SnapshotReferences::new(content.references.to_vec()),
         &|content| {
             content.fixings.push(SnapshotFixing {
@@ -958,17 +895,16 @@ fn a_quotes_own_quoting_method_is_only_an_oas_for_a_callable() {
     assert!(!String::from_utf8(bytes).unwrap().contains("quoted_by"));
 }
 
-/// Schema 6 writes each calendar its bonds read once, sorted by id and version, and each
+/// A snapshot writes each calendar its bonds read once, sorted by id and version, and each
 /// bond names its calendars by pin. Its wire form reads back to the same snapshot, and a
 /// section that lists a calendar twice, out of order or unread, or names one it does not
-/// list, is refused. A stored snapshot's references are written as its schema writes them.
+/// list, is refused, as is a section of bonds with their calendars in full.
 #[test]
-fn schema_six_writes_each_calendar_once() {
+fn a_snapshot_writes_each_calendar_once() {
     let mut content = fixture::content();
     fixture::add_bond(&mut content, "BOND-002", 0);
-    content.schema_version = 6;
     let snapshot = MarketSnapshot::new(content).unwrap();
-    fixture::assert_sectioned_identity(&snapshot);
+    fixture::assert_identity(&snapshot);
     let wire = snapshot.canonical_bytes().unwrap();
     let value: serde_json::Value = serde_json::from_slice(&wire).unwrap();
     let references = &value["content"]["references"];
@@ -1042,41 +978,11 @@ fn schema_six_writes_each_calendar_once() {
         },
         "a snapshot holds at most 4,096 bonds",
     );
-    // Schema 5's array under schema 6, and schema 6's object under schema 5.
-    let five = snapshot.with_schema(5).unwrap();
-    let five_wire: serde_json::Value =
-        serde_json::from_slice(&five.canonical_bytes().unwrap()).unwrap();
-    assert!(five_wire["content"]["references"].is_array());
-    let mut swapped = value.clone();
-    swapped["content"]["references"] = five_wire["content"]["references"].clone();
-    assert!(serde_json::from_value::<MarketSnapshot>(swapped).is_err());
-    let mut swapped = five_wire.clone();
-    swapped["content"]["references"] = value["content"]["references"].clone();
-    assert!(serde_json::from_value::<MarketSnapshot>(swapped).is_err());
-}
-
-/// Restore retries an earlier schema on the snapshot it built, so one shared section is
-/// hashed in both layouts, in either order, each to the id its schema gives alone.
-#[test]
-fn one_section_is_identified_under_schemas_five_and_six_in_either_order() {
-    let under = |schema: u32| {
-        let mut content = fixture::content();
-        content.schema_version = schema;
-        MarketSnapshot::new(content).unwrap()
-    };
-    let (five, six) = (under(5), under(6));
-    assert_ne!(five.id(), six.id());
-    let six_then_five = under(6).with_schema(5).unwrap();
-    assert_eq!(six_then_five.id(), five.id());
-    let five_then_six = under(5).with_schema(6).unwrap();
-    assert_eq!(five_then_six.id(), six.id());
-    // The retry shares the section it retried.
-    let built = under(6);
-    let retried = built.with_schema(5).unwrap();
-    assert!(retried
-        .content()
-        .references
-        .ptr_eq(&built.content().references));
-    assert_eq!(retried.id(), five.id());
-    assert_eq!(built.with_schema(6).unwrap().id(), six.id());
+    // Each bond with its calendars in full: a list of records is not calendars and bonds.
+    refused_for(
+        &|references| {
+            *references = serde_json::to_value(&*snapshot.content().references).unwrap();
+        },
+        "invalid type: map, expected a sequence",
+    );
 }

@@ -253,11 +253,8 @@ impl SnapshotAssembler {
         Ok(snapshot)
     }
     /// Rebuild a committed checkpoint's snapshot `id` from its trace and publish it, as
-    /// `assemble` does: an exact retry when it is stored, stored again when it is not. A
-    /// snapshot is built under the current schema. A checkpoint written by an earlier build
-    /// names the schema that build chose, so when the current id differs, the rebuild under
-    /// an earlier schema whose rules the content meets must have `id` exactly. `None` when
-    /// none does.
+    /// `assemble` does: an exact retry when it is stored, stored again when it is not.
+    /// `None`, and nothing published, when the rebuild has another id.
     pub async fn restore(
         &self,
         request: &SnapshotAssembly,
@@ -265,19 +262,11 @@ impl SnapshotAssembler {
         id: &SnapshotId,
     ) -> Result<Option<MarketSnapshot>, TraitError> {
         let snapshot = self.resolve(request, events).await?;
-        if snapshot.id() == id {
-            self.snapshots.publish(&snapshot).await?;
-            return Ok(Some(snapshot));
+        if snapshot.id() != id {
+            return Ok(None);
         }
-        let current = snapshot.content().schema_version;
-        let rebuilt = (1..current)
-            .rev()
-            .filter_map(|schema| snapshot.with_schema(schema).ok())
-            .find(|rebuilt| rebuilt.id() == id);
-        if let Some(rebuilt) = &rebuilt {
-            self.snapshots.publish(rebuilt).await?;
-        }
-        Ok(rebuilt)
+        self.snapshots.publish(&snapshot).await?;
+        Ok(Some(snapshot))
     }
     /// Resolve without publishing, within [`SnapshotBounds::Standard`].
     pub async fn resolve(
@@ -600,7 +589,6 @@ impl SnapshotAssembler {
             .await?;
         fixings.extend(carried);
         Ok(SnapshotContent {
-            // The sectioned identity, whatever the curves.
             schema_version: SNAPSHOT_SCHEMA,
             as_of: request.as_of,
             known_at: request.known_at,
@@ -2926,7 +2914,6 @@ mod tests {
         let instruments = ["BOND-C", "BOND-A", "BOND-E", "BOND-B", "BOND-D"];
         let mut requirements: Vec<_> = instruments.iter().map(|i| requirement(i)).collect();
         let mut frame = super::snapshot_fixture::content();
-        frame.schema_version = SNAPSHOT_SCHEMA;
         (frame.required_curves, frame.curves) = (Vec::new(), Vec::new());
         let reference = frame.references[0].clone();
         frame.references = SnapshotReferences::new(

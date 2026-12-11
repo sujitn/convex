@@ -9,7 +9,7 @@ calculation.
 
 [Product-price parametric fitting](PRODUCT-PARAMETRIC-CALIBRATION.md) adds an
 NS/Svensson mode to the same helper code, with exact parameters, residuals in
-source order, quote-risk rebuilding and schema-3 replay.
+source order, quote-risk rebuilding and calibration replay.
 
 `convex::rate_calibration::reprice_rate_helpers` is a separate diagnostic. It
 reprices a recipe on curves you pass in, without fitting or changing them. It
@@ -219,12 +219,12 @@ production and latency certification are still open.
 
 Product graph capture, comparison of fitted output, solver and helper
 diagnostics, and quote-risk replay are documented in
-[the schema-3 replay contract](CALIBRATION-SNAPSHOT-REPLAY.md). The Rust
-calculations stay neutral to providers, storage, MQ and clocks. Existing schema-1
-and schema-2 identities and numerical controls are unchanged.
+[the calibration replay contract](CALIBRATION-SNAPSHOT-REPLAY.md). The Rust
+calculations stay neutral to providers, storage, MQ and clocks. Existing numerical
+controls are unchanged.
 
 Exponential UFR/speed fitting over exact immutable analytic bases, required
-one-sided joined forwards, quote-risk and schema-3 replay are covered by
+one-sided joined forwards, quote-risk and calibration replay are covered by
 [the UFR product contract](PRODUCT-UFR-CALIBRATION.md). Helpers recipes and
 mixed-unit parameters and diagnostics are kept. No sampled objective,
 regulatory procedure or unsupported base is substituted.

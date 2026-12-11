@@ -378,10 +378,9 @@ fn large_reference(n: usize) -> ResolvedBondReference {
     reference
 }
 
-/// Schema-4 content of `instruments` large instruments, each quoted.
+/// Content of `instruments` large instruments, each quoted.
 fn content(instruments: usize) -> SnapshotContent {
     let mut content = fixture::content();
-    content.schema_version = SNAPSHOT_SCHEMA;
     let at_ms = content.as_of.datetime().timestamp_millis();
     content.references = SnapshotReferences::new((0..instruments).map(large_reference).collect());
     content.quotes = (0..instruments)
@@ -432,7 +431,6 @@ fn a_live_snapshot_holds_4096_instruments_and_its_next_keeps_the_live_bounds() {
 
     let small = |instruments| {
         let mut content = fixture::content();
-        content.schema_version = SNAPSHOT_SCHEMA;
         for n in 1..instruments {
             fixture::add_bond(&mut content, &id('b', n), 0);
         }
@@ -475,9 +473,8 @@ fn note_on_table(calendar: &MasterRecord) -> ResolvedBondReference {
     reference
 }
 
-/// 4,096 floating rate notes whose index reads one stored table of 4,096 holidays.
-/// Schema 6 writes the table once, so a Live snapshot of them is made; schema 5 writes it
-/// with every note, past the Live bound.
+/// 4,096 floating rate notes whose index reads one stored table of 4,096 holidays. The
+/// table is written once, so a Live snapshot of them is made.
 #[test]
 fn a_holiday_table_that_4096_notes_read_is_written_once() {
     let mut content = fixture::content();
@@ -508,13 +505,8 @@ fn a_holiday_table_that_4096_notes_read_is_written_once() {
     for n in 1..MAX_LIVE_SNAPSHOT_INSTRUMENTS {
         fixture::add_bond(&mut content, &id('f', n), 0);
     }
-    content.schema_version = 6;
     let live = MarketSnapshot::bounded(content, SnapshotBounds::Live).unwrap();
     let written: serde_json::Value = serde_json::to_value(&live.content().references).unwrap();
     assert_eq!(written["calendars"].as_array().unwrap().len(), 2);
     assert_eq!(written["bonds"].as_array().unwrap().len(), 4096);
-    assert!(matches!(
-        live.with_schema(5),
-        Err(TraitError::CapacityExceeded)
-    ));
 }

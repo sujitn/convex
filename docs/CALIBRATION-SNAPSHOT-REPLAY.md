@@ -52,33 +52,26 @@ New captures need the real inputs and explicit metadata. `capture_calibration`
 only seals an empty `expected` object, and it cannot replace an existing
 capture.
 
-## Schema versions
+## Schema
 
-| Content | Schema | Hash domain |
-|---|---|---|
-| Zero records | 1 | `convex.snapshot.v1\0` |
-| Direct recipes | 2 | `convex.snapshot.v2\0` |
-| Product-calibration capture | 3 | `convex.snapshot.v3\0` |
-| Any of these | 4 | `convex.snapshot.v4\0`, by section ([identity](../crates/convex-engine/SNAPSHOTS.md#identity-quality-and-bounds)) |
-| Any of these | 5 | `convex.snapshot.v5\0`, by section, the capture among them |
-| Any of these, as assembly writes every new snapshot | 6 | `convex.snapshot.v6\0`, as schema 5, each calendar written once |
+A snapshot holds zero records, direct recipes, a product-calibration capture, or any of
+them together, under schema 6. Its identity hashes the capture by its digest, under
+`convex.snapshot.v5.calibration\0`
+([identity](../crates/convex-engine/SNAPSHOTS.md#identity-quality-and-bounds)). Content
+under any other schema fails, and `calibration` is omitted when there is none.
 
-Leaving out `calibration` keeps both older canonical identities. Schema 3
-requires a capture, schemas 1 and 2 reject one, and schemas 4 to 6 hold one or none.
-
-Migration creates a new content-addressed snapshot with the full graph.
-Historical snapshots are never overwritten, relabelled or completed from
-current providers. Separate direct-recipe graphs can coexist only with disjoint
+A new capture creates a new content-addressed snapshot with the full graph.
+Stored snapshots are never overwritten, relabelled or completed from current
+providers. Separate direct-recipe graphs can coexist only with disjoint
 identities. They cannot supply inputs that the embedded calibration graph
-omitted. Its dependencies stay inside its own inputs, and older zero records
-cannot supply missing calibration dependencies.
+omitted. Its dependencies stay inside its own inputs, and zero records cannot
+supply missing calibration dependencies.
 
-A standalone product and risk snapshot (schema 3, or schema 4 or 5 with a
-calibration) can omit unrelated bond references and market marks. The schema 1
-and 2 reference requirements are unchanged. The fixed-bullet pricing use case
-in the runtime still needs its instrument references and quotes. A risk graph
-built from node values you supply keeps its complete curves and product action
-even when no product fit is needed.
+A standalone product and risk snapshot, one with a calibration, can omit unrelated bond
+references and market marks. A snapshot without one needs its references. The
+fixed-bullet pricing use case in the runtime still needs its instrument references and
+quotes. A risk graph built from node values you supply keeps its complete curves and
+product action even when no product fit is needed.
 
 ## Time and validation rules
 
@@ -182,7 +175,7 @@ Windows, Excel, wasm32 and browsers. Replay shows reproducibility only: it is no
 a cross-platform bitwise, independent financial or latency certification. This work is partial and has not been certified for production use.
 
 Exponential UFR and speed fitting over exact analytic bases, required one-sided
-joined forwards, quote risk and schema 3 replay are described in
+joined forwards, quote risk and calibration replay are described in
 [the UFR product contract](PRODUCT-UFR-CALIBRATION.md). Complete `Helpers`
 recipes and mixed-unit parameters and diagnostics are kept. No sampled
 objective, regulatory procedure or unsupported base is substituted.

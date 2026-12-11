@@ -27,47 +27,31 @@ fn record() -> SnapshotCalibration {
 fn content(capture: SnapshotCalibration) -> SnapshotContent {
     let mut content = fixture::content();
     content.curves.clear();
-    content.schema_version = 3;
     content.calibration = Some(capture.into());
     content
 }
-/// A schema-3 identity is SHA-256 over the content's plain serialization.
+/// A snapshot holds a calibration capture hashed by its digest, and its wire form
+/// verifies.
 #[test]
-fn calibration_identity_is_the_hash_of_the_plain_content_bytes() {
-    fixture::assert_plain_identity(&MarketSnapshot::new(content(record())).unwrap());
-}
-
-/// Schemas 4–6 hold a calibration under the sectioned identity, schemas 5 and 6 hashing it
-/// by its digest, and the wire form of each verifies.
-#[test]
-fn the_sectioned_schemas_hold_a_calibration() {
-    for schema in [4, 5, SNAPSHOT_SCHEMA] {
-        let mut c = content(record());
-        c.schema_version = schema;
-        let snapshot = MarketSnapshot::new(c).unwrap();
-        fixture::assert_sectioned_identity(&snapshot);
-        let wire = snapshot.canonical_bytes().unwrap();
-        assert_eq!(
-            serde_json::from_slice::<MarketSnapshot>(&wire).unwrap(),
-            snapshot
-        );
-    }
-}
-
-/// Schema 5 leaves schema 4's identity as it was: these schema 4 contents keep their ids.
-#[test]
-fn schema_four_ids_are_unchanged_by_schema_five() {
-    let mut plain = fixture::content();
-    plain.schema_version = 4;
+fn a_snapshot_holds_a_calibration_hashed_by_its_digest() {
+    let snapshot = MarketSnapshot::new(content(record())).unwrap();
+    fixture::assert_identity(&snapshot);
+    let wire = snapshot.canonical_bytes().unwrap();
     assert_eq!(
-        MarketSnapshot::new(plain).unwrap().id().as_str(),
-        "sha256:99dea9658c55cf504db007e95367d8b98b2bf81efb42ee17f6c913432b974fbf"
+        serde_json::from_slice::<MarketSnapshot>(&wire).unwrap(),
+        snapshot
     );
-    let mut captured = content(record());
-    captured.schema_version = 4;
+}
+
+/// A snapshot with a capture keeps its id.
+#[test]
+fn a_captured_snapshot_keeps_its_id() {
     assert_eq!(
-        MarketSnapshot::new(captured).unwrap().id().as_str(),
-        "sha256:a279cb5c0689fd1ec089a9e4ef645ab341bc521c4bb10dfe10822cf3b8b2a56e"
+        MarketSnapshot::new(content(record()))
+            .unwrap()
+            .id()
+            .as_str(),
+        "sha256:6be34011c603609785d06ecb4022a4583e5f207db8dd8e71d77fd3f5dc575eb4"
     );
 }
 
@@ -75,8 +59,7 @@ fn schema_four_ids_are_unchanged_by_schema_five() {
 /// are computed once; changing the capture drops both.
 #[test]
 fn a_shared_capture_keeps_its_digest_and_built_value_until_it_changes() {
-    let mut c = content(record());
-    c.schema_version = SNAPSHOT_SCHEMA;
+    let c = content(record());
     let section = c.calibration.clone().unwrap();
     assert_eq!(*section.keep_built(std::sync::Arc::new(7_u8)), 7);
     let snapshot = MarketSnapshot::new(c).unwrap();
@@ -117,7 +100,6 @@ fn a_snapshot_requires_each_curve_its_capture_pins() {
         version: fixture::version(7),
     });
     let mut c = content(capture);
-    c.schema_version = SNAPSHOT_SCHEMA;
     assert!(MarketSnapshot::new(c.clone()).is_err());
     c.required_curves.push(CurveId::new("P.FITTED").unwrap());
     assert!(MarketSnapshot::new(c).is_ok());
@@ -126,8 +108,6 @@ fn a_snapshot_requires_each_curve_its_capture_pins() {
 #[test]
 fn original_bounds_and_identity_pins_apply_to_the_whole_calibration() {
     let original = record();
-    let snapshot = MarketSnapshot::new(content(original.clone())).unwrap();
-    assert_eq!(snapshot.content().schema_version, 3);
     let mut c = original.clone();
     c.curves.push(c.curves[0].clone());
     assert!(c.validate().is_err());
@@ -159,9 +139,6 @@ fn original_bounds_and_identity_pins_apply_to_the_whole_calibration() {
 #[test]
 fn schema_metadata_time_resource_and_unknown_field_failures_stay_explicit() {
     let original = record();
-    let mut c = content(original.clone());
-    c.schema_version = 2;
-    assert!(MarketSnapshot::new(c).is_err());
     let mut c = original.clone();
     c.schema_version = 2;
     assert!(c.validate().is_err());

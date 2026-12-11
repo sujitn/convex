@@ -15,22 +15,7 @@ use serde_json::{json, Value};
 use support::*;
 
 #[test]
-fn original_schema_one_and_two_identity_and_bytes_remain_exact() {
-    for bytes in [
-        include_str!("../../../tests/fixtures/library/curve-replay-schema-one.json"),
-        include_str!("../../../tests/fixtures/library/curve-replay-schema-two.json"),
-    ] {
-        let snapshot: MarketSnapshot = serde_json::from_str(bytes).unwrap();
-        assert_eq!(
-            snapshot.canonical_bytes().unwrap(),
-            bytes.trim_end().as_bytes()
-        );
-        replay_snapshot_curves(&snapshot).unwrap();
-        assert!(snapshot.content().calibration.is_none());
-    }
-}
-#[test]
-fn schema_three_rebuilds_full_helpers_against_independent_dated_deposits() {
+fn a_capture_rebuilds_full_helpers_against_independent_dated_deposits() {
     let capture = runtime_capture();
     let snapshot = MarketSnapshot::new(content(fixture::content(), capture.clone())).unwrap();
     let wire = snapshot.canonical_bytes().unwrap();
@@ -43,16 +28,7 @@ fn schema_three_rebuilds_full_helpers_against_independent_dated_deposits() {
     let curve = built.curves.get(&key).unwrap();
     assert!(matches!(curve.recipe().source, CurveSource::Helpers(_)));
     assert_eq!(reopened.content().calibration.as_ref().unwrap(), &capture);
-    assert_eq!(
-        snapshot.id().as_str(),
-        format!(
-            "sha256:{}",
-            content_digest(
-                b"convex.snapshot.v3\0",
-                &serde_json::to_vec(snapshot.content()).unwrap()
-            )
-        )
-    );
+    fixture::assert_identity(&snapshot);
     let controls: Value = serde_json::from_str(include_str!(
         "../../../tests/fixtures/library/calibration-replay-reference.json"
     ))
@@ -405,9 +381,6 @@ fn later_known_history_wrong_economic_date_and_quality_deadlines_stay_explicit()
     let mut bad = snapshot.content().clone();
     bad.curves = fixture::content().curves;
     assert!(MarketSnapshot::new(bad).is_err());
-    let mut bad = snapshot.content().clone();
-    bad.schema_version = 2;
-    assert!(MarketSnapshot::new(bad).is_err());
 }
 /// A snapshot may price on a capture fitted earlier on its own UTC date, never on one fitted
 /// later or on another date; it shares the capture's section, so nothing fits it again. A
@@ -422,7 +395,6 @@ fn a_snapshot_reads_a_capture_fitted_earlier_that_day_and_risk_keeps_the_fit_ins
         assert!(replay_calibration(&capture, at, at).is_err(), "{refused}");
     }
     let mut later_content = content(fixture::content(), capture.clone());
-    later_content.schema_version = SNAPSHOT_SCHEMA;
     later_content.as_of = later;
     later_content.known_at = later;
     let snapshot = MarketSnapshot::new(later_content).unwrap();

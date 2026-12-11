@@ -88,7 +88,7 @@ overrides and sampled-node substitutes are rejected.
 
 The MonotoneConvex source and [recipe snapshot replay](CURVE-SNAPSHOT-REPLAY.md)
 are implemented. Fitting a UFR tail to rate, Government and Repo product prices,
-quote risk, and schema-3 capture and replay are described in the
+quote risk, and calibration capture and replay are described in the
 [product UFR calibration contract](PRODUCT-UFR-CALIBRATION.md). Calibration of
 native zero or forward curves and regulatory calibration are not covered. See
 [route migration](internal/ROUTE-MIGRATION.md).

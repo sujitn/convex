@@ -539,8 +539,8 @@ price and an unavailable checkout conversion.
 
 Complete original product graph capture, fitted-output/solver/helper diagnostic
 comparison and original quote-risk replay are documented in
-[the schema-3 replay contract](../CALIBRATION-SNAPSHOT-REPLAY.md). Pure native calculations remain provider/storage/MQ/clock neutral.
-Existing schema1/2 identities and original numerical controls remain; CVX-063
+[the calibration replay contract](../CALIBRATION-SNAPSHOT-REPLAY.md). Pure native calculations remain provider/storage/MQ/clock neutral.
+Original numerical controls remain; CVX-063
 and all mandatory library/market/model/host/production/latency certificates stay open.
 
 

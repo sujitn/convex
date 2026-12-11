@@ -1,4 +1,4 @@
-"""Preserve exact original requests, schema-2 identity and Decimal controls."""
+"""Preserve exact original requests, the pinned recipe snapshot and Decimal controls."""
 import argparse
 import datetime
 from decimal import Decimal, localcontext
@@ -17,8 +17,8 @@ def check():
     actual = json.loads((ROOT / 'tests/fixtures/library/calibration-replay.json').read_bytes())
     assert actual['cases'] == rows and actual['certified'] is False
     assert (len(rows), sum(row['expected_error'] is None for row in rows)) == (32, 18)
-    original = json.loads((ROOT / 'tests/fixtures/library/curve-replay-schema-two.json').read_bytes())
-    assert original['snapshot_id'] == 'sha256:816dcde1013fc9bbf3ca2e3e0eb673246ff2d5a183cf9072fb1683704c99f734'
+    pinned = json.loads((ROOT / 'tests/fixtures/library/curve-replay-snapshot-recipe.json').read_bytes())
+    assert pinned['snapshot_id'] == 'sha256:90cd68801d3c53f3d1ffd4a4438e9b3c3c3df77c37a8dd17aa708d9d1e73ba50'
     reference = json.loads((ROOT / 'tests/fixtures/library/calibration-replay-reference.json').read_bytes())
     assert reference['absolute_tolerance'] == 1e-12 and reference['certified'] is False
     with localcontext() as context:

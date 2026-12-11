@@ -95,7 +95,6 @@ fn entry(
 /// start and another's calendar 250 s after it; one calendar is recorded 1 s after it.
 fn content() -> SnapshotContent {
     let mut content = fixture::content();
-    content.schema_version = SNAPSHOT_SCHEMA;
     content.max_source_skew_ms = 5_000;
     let reference = content.references[0].clone();
     let mut references = Vec::new();
@@ -414,16 +413,14 @@ fn a_section_lists_its_floating_records_in_order_and_again_after_a_change() {
     assert_eq!(listed(&section).len(), 2);
 }
 
-/// A derived snapshot reuses its last one's quote digests only under schema 4.
-/// Content under another schema that follows it is identified from its whole JSON, as
-/// `new` identifies it.
+/// Content that follows a snapshot but names another schema is refused, as `new`
+/// refuses it.
 #[test]
-fn a_derived_snapshot_under_another_schema_is_identified_as_new_identifies_it() {
+fn a_derived_snapshot_under_another_schema_is_refused() {
     let mut base = content();
     (base.as_of, base.known_at) = (at(start_ms() + 2_000, 0), at(start_ms() + 2_000, 0));
     let first = MarketSnapshot::new(base.clone()).unwrap();
-    let mut accepted = 0;
-    for schema in [1, 2, 3] {
+    for schema in [5, SNAPSHOT_SCHEMA + 1] {
         let mut next = base.clone();
         next.schema_version = schema;
         // One rebuilt entry: the same requirement, a later observation.
@@ -436,22 +433,14 @@ fn a_derived_snapshot_under_another_schema_is_identified_as_new_identifies_it() 
             start_ms() - 400,
         );
         assert!(first.follows(&next));
-        let expected = MarketSnapshot::new(next.clone());
-        let derived = first.next(next);
-        match (derived, expected) {
-            (Ok(derived), Ok(expected)) => {
-                assert_eq!(derived.id(), expected.id(), "schema {schema}");
-                assert_eq!(derived, expected);
-                accepted += 1;
-            }
-            (derived, expected) => assert_eq!(
-                format!("{:?}", derived.map(|s| s.id().clone())),
-                format!("{:?}", expected.map(|s| s.id().clone())),
-                "schema {schema}"
+        assert!(
+            matches!(
+                first.next(next),
+                Err(TraitError::InvalidInput("unsupported snapshot schema"))
             ),
-        }
+            "schema {schema}"
+        );
     }
-    assert!(accepted > 0, "some earlier schema admits this content");
 }
 
 /// Benchmark set `id`, recorded `recorded_ms` after the start.

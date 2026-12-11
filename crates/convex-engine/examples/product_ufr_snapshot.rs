@@ -46,7 +46,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let result = replay_calibration_operation(&reopened, &operation)?;
     println!(
         "{}",
-        json!({"case_id":id,"snapshot_id":snapshot.id(),"schema_version":3,
+        json!({"case_id":id,"snapshot_id":snapshot.id(),"schema_version":snapshot.content().schema_version,
         "native_curves":native.curves.len(),"action":action,"result":result,"certified":false})
     );
     Ok(())

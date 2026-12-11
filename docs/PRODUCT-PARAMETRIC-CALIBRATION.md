@@ -117,14 +117,13 @@ native WASM exports share one strict decoder and one dispatch. Schema validation
 checks the payload shape. The financial code still checks the economics and the
 numerical postconditions.
 
-[Schema3 capture and replay](CALIBRATION-SNAPSHOT-REPLAY.md) keeps the parametric
+[Calibration capture and replay](CALIBRATION-SNAPSHOT-REPLAY.md) keeps the parametric
 product input, the numeric capture revisions you supply, the model, and the
 fitted, helper and solver diagnostics. Reopening a file and a runtime or recovery
 rebuild both rebuild through the same code and compare the full output before
 use. Quote risk rebuilds the full product graph for each of the five PVs, with
 the half-step stability rules. Tampered parameters, helper outputs, quote
-revisions or capture identity are rejected as a whole. Schema1, schema2 and
-nonparametric schema3 identities are unchanged.
+revisions or capture identity are rejected as a whole.
 
 ## Running the checks
 

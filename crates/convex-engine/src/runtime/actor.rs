@@ -607,33 +607,28 @@ impl Actor {
         Ok(())
     }
     async fn restore_dependencies(&mut self) -> Result<(), RuntimeError> {
-        let snapshot = match self.checkpoint.snapshot_id.clone() {
-            // A committed checkpoint keeps the schema its snapshot was stored under.
-            Some(id) if !self.checkpoint.pending => {
-                let request = self.request()?;
-                bounded(
-                    self.assembler
-                        .restore(&request, &self.checkpoint.events, &id),
-                )
-                .await?
-                .map(Arc::new)
-                .ok_or(RuntimeError::RecoveryConflict)?
-            }
-            _ => self.snapshot().await?,
-        };
-        if !self.checkpoint.pending && self.checkpoint.snapshot_id.as_ref() != Some(snapshot.id()) {
-            return Err(RuntimeError::RecoveryConflict);
-        }
-        if !self.checkpoint.pending {
+        let snapshot = if self.checkpoint.pending {
+            self.snapshot().await?
+        } else {
+            // A committed checkpoint's snapshot is rebuilt to its id exactly, and the store
+            // holds that snapshot.
             let id = self
                 .checkpoint
                 .snapshot_id
-                .as_ref()
+                .clone()
                 .ok_or(RuntimeError::RecoveryConflict)?;
-            if bounded(self.services.snapshots.get(id)).await?.as_ref() != Some(snapshot.as_ref()) {
+            let request = self.request()?;
+            let snapshot = bounded(
+                self.assembler
+                    .restore(&request, &self.checkpoint.events, &id),
+            )
+            .await?
+            .ok_or(RuntimeError::RecoveryConflict)?;
+            if bounded(self.services.snapshots.get(&id)).await?.as_ref() != Some(&snapshot) {
                 return Err(RuntimeError::RecoveryConflict);
             }
-        }
+            Arc::new(snapshot)
+        };
         let mut retained = std::collections::BTreeMap::new();
         for record in self.checkpoint.results.iter() {
             if let Some(good) = &record.last_good {

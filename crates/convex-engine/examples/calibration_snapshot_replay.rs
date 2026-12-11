@@ -70,7 +70,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!(
         "{}",
         serde_json::to_string(
-            &serde_json::json!({"snapshot_id":snapshot.id(),"schema_version":3,"native_curves":native.curves.len(),"risk_action":action,"risk":result,"certified":false})
+            &serde_json::json!({"snapshot_id":snapshot.id(),"schema_version":snapshot.content().schema_version,"native_curves":native.curves.len(),"risk_action":action,"risk":result,"certified":false})
         )?
     );
     Ok(())

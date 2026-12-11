@@ -792,9 +792,11 @@ holiday tables and names calendars by id.
 - A curve's lineage records each calendar its build read. A build reads one revision of
   each, and its overrides and calendars together are at most 253.
 - Snapshot schema 6 writes each calendar once, by id and version, and each bond names its
-  calendars by pin. A stored schema-5 snapshot still restores to its id. A Live snapshot's
-  identity bound rises to 130 MiB: 4,096 notes with two calendars each of their own write
-  128.1 MiB, and one table of 4,096 holidays that every note reads is written once.
+  calendars by pin. Schemas 1–5 were later removed: a snapshot under any other schema is
+  refused, and restore rebuilds a checkpoint's snapshot to its id or not at all. A Live
+  snapshot's identity bound rises to 130 MiB: 4,096 notes with two calendars each of their
+  own write 128.1 MiB, and one table of 4,096 holidays that every note reads is written
+  once.
 
 **Golden test (Phase 2).** The fixtures are every stored-recipe fixture: the six
 showcase curves (taken from `tools/core_snapshot_workflow.py`), the recipes in

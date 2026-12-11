@@ -1,6 +1,6 @@
-//! How a snapshot writes its references: each bond with its calendars in full, as schemas
-//! 1–5 do, or each calendar once with every bond naming its calendars by pin, as schema 6
-//! does. A stored holiday table can run to thousands of dates, and many bonds read one.
+//! How a snapshot writes its references: each calendar once, with every bond naming its
+//! calendars by pin. A stored holiday table can run to thousands of dates, and many bonds
+//! read one.
 
 use std::collections::BTreeMap;
 
@@ -16,16 +16,7 @@ use crate::TraitError;
 
 use super::MAX_LIVE_SNAPSHOT_INSTRUMENTS;
 
-/// How a snapshot's references are written.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum ReferenceLayout {
-    /// Each bond with its calendars in full: schemas 1–5.
-    Embedded,
-    /// Each calendar once, and each bond naming its calendars by pin: schema 6.
-    CalendarsOnce,
-}
-
-/// Schema 6's references as written: every calendar a bond reads, once, sorted by id and
+/// A snapshot's references as written: every calendar a bond reads, once, sorted by id and
 /// version, then the bonds in their order.
 #[derive(Serialize)]
 pub(super) struct CalendarsOnce<'a> {
@@ -33,7 +24,7 @@ pub(super) struct CalendarsOnce<'a> {
     bonds: Vec<BondNamingCalendars<'a>>,
 }
 
-/// One bond as schema 6 writes it: its fields in their order, its calendars by pin.
+/// One bond as a snapshot writes it: its fields in their order, its calendars by pin.
 #[derive(Serialize)]
 struct BondNamingCalendars<'a> {
     record: &'a ReferenceRecord,
@@ -99,7 +90,7 @@ impl<'a> CalendarsOnce<'a> {
     }
 }
 
-/// Schema 6's references as read.
+/// A snapshot's references as read.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct CalendarsOnceWire {

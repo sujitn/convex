@@ -51,7 +51,6 @@ pub fn recipe() -> serde_json::Value {
 
 pub fn content(records: Vec<SnapshotCurveRecipe>) -> SnapshotContent {
     let mut content = fixture::content();
-    content.schema_version = 2;
     content.curves.clear();
     content.required_curves = records.iter().map(|r| r.curve_id.clone()).collect();
     content.curve_recipes = records;
