@@ -14,8 +14,9 @@ server publishes it, from its `desk_ui_dir` setting, at `/desk`.
 ## The pricing sheet
 
 - **Rows.** One a bond with a pricing rule, in instrument id order: its description,
-  CUSIP, coupon, maturity and method (`Price`, `Yield`, `Sprd 10Y`, `Z`, `DM`, `OAS`),
-  then its level and its Live clean price, yield, Z-spread, G-spread and DV01.
+  CUSIP, coupon, maturity and method (`Price`, `Yield`, `Sprd 10Y`, `Z`, `ASW`,
+  `ASW proc`, `DM`, `OAS`), then its level and its Live clean price, yield, Z-spread,
+  G-spread and DV01.
 - **Numbers.** Right-aligned in tabular figures. Prices per 100 at three decimals, and
   US Treasury notes and bonds (a fixed bullet whose CUSIP, or US ISIN, is the Treasury's,
   `912…`) in 32nds (`99-16+` is 99 16.5/32, `99-162` is 99 16 2/8/32). Yields in
@@ -127,9 +128,9 @@ server publishes it, from its `desk_ui_dir` setting, at `/desk`.
 ## The calculator
 
 One level of a stored bond, by any method (price, yield, benchmark spread to a tenor,
-Z-spread, discount margin, OAS), at a settlement date, returns the bond's other
-measures, the benchmark a spread was quoted over, and each workout with the worst. The
-level is sent as typed, in the method's unit.
+Z-spread, par or proceeds asset swap spread, discount margin, OAS), at a settlement date,
+returns the bond's other measures, the benchmark a spread was quoted over, and each workout
+with the worst. The level is sent as typed, in the method's unit.
 
 ## Access
 

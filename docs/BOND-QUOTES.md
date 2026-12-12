@@ -64,7 +64,7 @@ normalized by the actual face.
 | Z-spread | Continuous ACT/365F spread, basis points |
 | I-spread | Bond yield less the declared swap par benchmark, aligned compounding; rounded to basis points |
 | G-spread | Bond yield less the yields of the government securities you pass in; rounded to basis points |
-| Par-par ASW | The existing par-par calculator, using the swap curve you pass in, in rounded basis points; full floating-leg and stub conventions are not yet validated |
+| Par ASW | [Par asset swap spread](#asset-swap-spreads) over the swap curve you pass in, to 0.0001 bp |
 | `zero_pv01_signed` | Signed price per 100 for +1bp continuous-zero shift |
 | `z_pv01_signed` | Signed price per 100 for +1bp continuous ACT/365F Z shift |
 | `pv01`, `cs01` | Compatibility positive losses: minus the corresponding signed zero/Z sensitivity; `cs01` is **not** a CDS hazard or calibrated credit-quote sensitivity |
@@ -111,12 +111,61 @@ These fail:
 The API does not implement every bill's discount-rate quote or money-market
 convention yet.
 
+## Asset swap spreads
+
+`ParParAssetSwap` and `ProceedsAssetSwap` swap a fixed-coupon bond's cash for a floating
+rate plus a spread. One swap curve projects the floating leg and discounts both.
+
+| Spread | Swap notional | Settled up front |
+|---|---|---|
+| Par | The face outstanding | Par less the dirty price |
+| Proceeds (market) | The dirty price, exchanged for the face at maturity | Nothing |
+
+With V the bond's cash valued on the swap curve at settlement, P its dirty price, F the face
+outstanding (100 for a bullet) and A the annuity of the floating leg, all per 100 of original
+face:
+
+```text
+par      = (V - P) / A
+proceeds = par x F / P
+P        = V - par x A
+         = V / (1 + proceeds x A / F)
+```
+
+- **The floating leg** accrues as the bond does (`Bond::accrual_periods`): to its coupon
+  dates, and to a sink between them, on its day count, paid when the bond pays. Its first
+  period accrues from settlement, so the spread does not jump over a coupon date. A floating
+  leg on its own dates, frequency or day count is not modeled.
+- **A coupon or sink already paid** by settlement is not swapped, such as a Saturday one paid
+  on the Friday the buyer settles.
+- **A coupon gone ex-dividend** is not swapped, since the buyer does not receive it.
+- **A sinking-fund bond's notional** falls with its sinks.
+- **A callable** is swapped to maturity.
+- Both spreads are to 0.0001 bp, as the Z-spread is, so a price taken from one gives it back.
+
+`tests/scripts/asset_swap_reference.py` evaluates 52 cases from their terms in 60-digit
+`Decimal`, without the library. QuantLib 1.40's `AssetSwap` agrees on the 35 it can
+represent, to 0.000001 bp; all 35 pay on their unadjusted coupon dates. The other 17 rest on
+the hand evaluation: sinkers, as QuantLib's swap has one notional; ex-dividend bonds, whose
+lost coupon it counts; and payments moved off a weekend. There the two differ by choice: the
+library takes the floating leg without its spread to be worth par, and QuantLib projects the
+index over the unadjusted dates and pays it later, 0.07 bp higher on one bullet. The mechanics
+are D. O'Kane's *Introduction to Asset Swaps* (Lehman Brothers, January 2000).
+
+```sh
+python3 tests/scripts/asset_swap_reference.py check
+cargo test --locked -p convex-analytics --test asset_swaps
+```
+
+`check` needs no QuantLib. To evaluate it again, run the script's `quantlib` mode where
+`QuantLib==1.40` is installed.
+
 ## Input roles and failure behavior
 
 | Input | Used for | If absent or invalid |
 |---|---|---|
 | Discount curve | Z price/spread and diagnostic curve risk | Required marks fail; optional measures carry errors |
-| Swap benchmark curve | I-spread and par-par ASW | No substitution from the discount curve |
+| Swap benchmark curve | I-spread and par ASW | No substitution from the discount curve |
 | Government securities and yields | G-spread and G-spread mark price | No inferred Treasury securities or zero-rate proxy |
 | Fixing history and projection curve | Floating coupons/DM | The service and C ABI refuse until a fixing-aware request exists |
 | Option model and volatility | Callable/putable model price/OAS | The service refuses embedded optional terms and volatility inputs |

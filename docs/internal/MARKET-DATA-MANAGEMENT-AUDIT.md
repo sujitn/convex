@@ -103,7 +103,7 @@ Against those decisions:
 | Import preflight | There is no importer binary. Import is a library (`convex-ext-file`), a route and an example. Preflight checks `expected_version` only, with no pin checks. | `crates/convex-ext-file/src/reference_import.rs:154-297`; `crates/convex-ext-redb/src/bin/convex-redb.rs:1-30` |
 | Limits proposal has a lifecycle to generalise, including maximum open time | Proposals have no expiry and no maximum open time. They end on approve, withdraw or replacement. Replacement records no closure. | `crates/convex-ports/src/limits.rs:423-442`; `crates/convex-server/src/limits.rs:638-652` |
 | `SpreadType` in `convex-analytics` | It is in `convex-core`, with `AssetSwapPar` and `AssetSwapProceeds` and no serde rename. | `crates/convex-core/src/types/spread.rs:15-33` |
-| ASW levels "can be used as marks and overrides now" | No pricing method prices from an ASW level: `PricingMethod` has Price, Yield, BenchmarkSpread, ZSpread, DiscountMargin and Oas. The library has the par inverse (`implied_price`), but proceeds has none. A desk mark accepts only `MidYield` or `MidSpread`. | `crates/convex-ports/src/level_pricing.rs:57-108`; `crates/convex-analytics/src/spreads/asw/par_par.rs:244`; `crates/convex-server/src/desk_levels.rs:68-76` |
+| ASW levels "can be used as marks and overrides now" | No pricing method prices from an ASW level: `PricingMethod` has Price, Yield, BenchmarkSpread, ZSpread, DiscountMargin and Oas. The library has the par inverse (`implied_price`), but proceeds has none. A desk mark accepts only `MidYield` or `MidSpread`. **Since done:** a rule, a desk level and the calculator take par (Phase 3) and proceeds (Phase 7). | `crates/convex-ports/src/level_pricing.rs:57-108`; `crates/convex-analytics/src/spreads/asw/par_par.rs:244`; `crates/convex-server/src/desk_levels.rs:68-76` |
 | Live quote provenance (#233) "gains the override id" | `QuoteInput` has a field and observation, with no source, quality, session or entitlement, so source and quality have to be added first. `MeasureResult.source_observation_id` is always `None`. | `crates/convex-ports/src/quote_event.rs:332-339`; `crates/convex-server/README.md:285`; `crates/convex-engine/src/snapshot.rs:1401` |
 | Existing ECB, Eurex and FRED fixtures | None is read by any tested path. `demo/data/*.json` names FRED, but no code reads it, and `swap-rates.json` mixes a vendor and "estimated" values within one curve, which breaks the one-source rule. The desk demo and the showcase use synthetic curves. | `grep` over `crates`, `tools`, `deploy`, `desk`, `demo/frontend` |
 | Calendars are compiled `BondCalendar` codes | Also true. But a calendar master kind already exists (`CalendarDefinition { code, rule_version, coverage }`), and the library already takes versioned holiday tables (`CalendarInput { pin, holidays, weekend_days }`). | `crates/convex-ports/src/reference_master.rs:381-396`; `crates/convex/src/library/inputs.rs:9-46` |
@@ -493,8 +493,11 @@ wire form the library variant will later take (decision 2):
 - **When Phase 7 adds the library variant,** its pending twin is deleted and stored bytes
   do not change. No pure crate changes before then.
 - **Foreign-collateral discount curves need nothing pending.** One is
-  `Discount { collateral_currency }` with a different currency, so it decodes, and it
-  is refused at build (`crates/convex-curves/src/contracts/grid.rs:51-55`).
+  `Discount { collateral_currency }` with a different currency, so it decodes.
+  **Amended (Phase 7):** only the monotone and method-grid routes refuse it
+  (`crates/convex-curves/src/contracts/grid.rs:51-55`). One of supplied values, linear or
+  log-linear, builds today. No bond or swap discounts on it, since each discount reader
+  checks that the collateral is the cash's currency.
 
 **Where an ASW value records its curves and convention.**
 
@@ -1272,11 +1275,14 @@ review. That review amended five of them and made one definite. Each change is m
 10. **Amended, now definite: ASW marks price in Phase 3.**
     - `PricingMethod::AssetSwapPar` lands in Phase 3 on the existing
       `ParParAssetSwap::implied_price`. Its only market input is a swap curve
-      (`crates/convex-analytics/src/spreads/asw/par_par.rs:17-26,244`), which comes from
+      (`crates/convex-analytics/src/spreads/asw/par_par.rs`), which comes from
       the configured `analytics_curves.swap_curve` through the existing rate-curve
       bridge.
     - It applies to fixed-coupon bonds only.
-    - Proceeds ASW has no inverse and waits for Phase 7.
+    - Proceeds ASW has no inverse and waits for Phase 7. **Done in Phase 7**
+      (`PricingMethod::AssetSwapProceeds`), which also corrected both spreads: the
+      proceeds one left out the bond's coupon, and both counted the whole first coupon
+      period.
 11. **Intraday Live results stay out of exact replay.** Exact replay is guaranteed for
     frozen sets and captured runs.
 12. **Rebuild triggers reuse `UpdateFrequency`, tightened in Phase 5.** Phase 5 adds

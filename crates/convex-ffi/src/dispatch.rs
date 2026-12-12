@@ -545,16 +545,15 @@ fn spread_fixed<B: Bond + FixedCouponBond>(
         SpreadType::AssetSwapPar => {
             let s = ParParAssetSwap::new(curve).calculate(
                 bond,
-                Price::from_decimal(clean, bond.currency())?,
+                Price::new(clean, bond.currency()),
                 req.settlement,
             )?;
             Ok(bps_only(dec_to_f64(s.as_bps()), None))
         }
         SpreadType::AssetSwapProceeds => {
-            let zero_curve = clone_typed_curve(req.curve)?;
-            let s = ProceedsAssetSwap::new(&zero_curve).calculate(
+            let s = ProceedsAssetSwap::new(curve).calculate(
                 bond,
-                Price::from_decimal(clean, bond.currency())?,
+                Price::new(clean, bond.currency()),
                 req.settlement,
             )?;
             Ok(bps_only(dec_to_f64(s.as_bps()), None))

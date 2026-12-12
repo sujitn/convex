@@ -1006,6 +1006,7 @@ def inventory_paths(root: Path) -> set[str]:
     paths.add('crates/convex-analytics/src/risk/var/historical.rs')
     paths.add('crates/convex-analytics/src/risk/var/mod.rs')
     paths.add('crates/convex-analytics/src/risk/var/parametric.rs')
+    paths.add('crates/convex-analytics/src/spreads/asw/mod.rs')
     paths.add('crates/convex-analytics/src/spreads/asw/proceeds.rs')
     paths.add('crates/convex-analytics/src/spreads/gspread.rs')
     paths.add('crates/convex-analytics/src/spreads/ispread.rs')

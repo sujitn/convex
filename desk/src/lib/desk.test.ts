@@ -118,6 +118,8 @@ describe('nudges', () => {
   it('label each method', () => {
     expect(methodLabel({ kind: 'benchmark_spread', tenor: '10Y' })).toBe('Sprd 10Y')
     expect(methodLabel({ kind: 'discount_margin' })).toBe('DM')
+    expect(methodLabel({ kind: 'asset_swap_par' })).toBe('ASW')
+    expect(methodLabel({ kind: 'asset_swap_proceeds' })).toBe('ASW proc')
   })
 })
 

@@ -347,7 +347,7 @@ def build_spreads(wb: Workbook) -> None:
 
     ws.cell(row=12, column=1, value="ASW (par)")
     ws.cell(row=12, column=2, value='=CX.SPREAD(B4,B5,B6,B7,"ASW")')
-    ws.cell(row=12, column=4, value="Par-par asset swap spread.")
+    ws.cell(row=12, column=4, value="Par asset swap spread.")
 
     ws.cell(row=13, column=1, value="ASW (proceeds)")
     ws.cell(row=13, column=2, value='=CX.SPREAD(B4,B5,B6,B7,"ASW_PROC")')

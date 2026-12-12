@@ -492,6 +492,8 @@ formula binds no complete swap role and does not qualify as asset-swap valuation
 the retained legacy native diagnostics remain unqualified. Use complete supplied-
 term ASW and optional-model/OAS library operations with actual curve/model roles.
 These native requirements remain required; retirement does not waive them.
+The native `YASResult::asw_spread` has since left that formula for the
+[par asset swap spread](../BOND-QUOTES.md#asset-swap-spreads).
 
 The browser risk panel displays supplied native measures, without substituting
 zero before calculation. DV01 loss per100face scales to the explicitly supplied

@@ -361,43 +361,53 @@ fn the_calculator_prices_any_method_mid_only() {
     }
 }
 
-/// A par asset swap spread prices over the swap curve, and the price publishes back as the
-/// same spread. It quotes only a fixed-coupon bond with no sinks, and needs the curve.
+/// An asset swap spread prices over the swap curve, and the price quotes back as the same
+/// spread: the par one as published, the proceeds one on the dirty price. Each needs the
+/// curve.
 #[test]
 fn an_asset_swap_spread_prices_over_the_swap_curve() {
     let settlement = Date::parse(SETTLEMENT).unwrap();
     let swap = curve(settlement);
     let corporate = corporate("CORP", "2030-01-15", "0.05375");
-    let note = government_note("SOV-10Y", "2035-01-15", "0.04125", "91282CBB6");
-    let rule = rule_in_force(json!({"kind": "asset_swap_par"}), &[(note, "10Y")]);
     let yields = BenchmarkYieldCache::default();
-    let price = |level, swap| {
-        let level = QuotedInput::Level(level);
-        price_under_rule(
-            &corporate,
-            &fixture_sifma(),
-            Some(&rule),
-            level,
-            settlement,
-            swap,
-            &yields,
-        )
-    };
-    let clean_price_mid = price(dec!(125), Some(&swap)).unwrap().clean_price_mid;
-    let quote = PricingRouter::new()
-        .price(&PricingInput::with_mid_price(
-            corporate.clone(),
-            fixture_sifma(),
-            settlement,
-            Some(clean_price_mid),
-            None,
-            Some(swap.clone()),
-            None,
-            None,
-        ))
-        .unwrap();
-    assert_eq!(quote.asw_mid, Some(dec!(125)));
-    assert!(price(dec!(126), Some(&swap)).unwrap().clean_price_mid < clean_price_mid);
-    let refused = price(dec!(125), None).err().unwrap();
-    assert!(refused.to_string().contains("swap curve"), "{refused}");
+    for kind in ["asset_swap_par", "asset_swap_proceeds"] {
+        let note = government_note("SOV-10Y", "2035-01-15", "0.04125", "91282CBB6");
+        let rule = rule_in_force(json!({"kind": kind}), &[(note, "10Y")]);
+        let price = |level, swap| {
+            let level = QuotedInput::Level(level);
+            price_under_rule(
+                &corporate,
+                &fixture_sifma(),
+                Some(&rule),
+                level,
+                settlement,
+                swap,
+                &yields,
+            )
+        };
+        let clean_price_mid = price(dec!(125), Some(&swap)).unwrap().clean_price_mid;
+        let quote = PricingRouter::new()
+            .price(&PricingInput::with_mid_price(
+                corporate.clone(),
+                fixture_sifma(),
+                settlement,
+                Some(clean_price_mid),
+                None,
+                Some(swap.clone()),
+                None,
+                None,
+            ))
+            .unwrap();
+        let par = quote.asw_mid.unwrap();
+        let quoted = if kind == "asset_swap_par" {
+            par
+        } else {
+            let dirty = clean_price_mid + quote.accrued_interest.unwrap();
+            (par * dec!(100) / dirty).round_dp(3)
+        };
+        assert_eq!(quoted, dec!(125), "{kind}");
+        assert!(price(dec!(126), Some(&swap)).unwrap().clean_price_mid < clean_price_mid);
+        let refused = price(dec!(125), None).err().unwrap();
+        assert!(refused.to_string().contains("swap curve"), "{refused}");
+    }
 }
