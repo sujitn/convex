@@ -20,7 +20,7 @@ pub enum SpreadType {
     GSpread,
     /// Interpolated spread between two benchmark points (I-Spread).
     ISpread,
-    /// Par-par asset swap spread.
+    /// Par asset swap spread.
     AssetSwapPar,
     /// Proceeds asset swap spread.
     AssetSwapProceeds,

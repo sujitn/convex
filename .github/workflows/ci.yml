@@ -1390,6 +1390,9 @@ jobs:
       - name: Check independent full cash signed risk references
         run: python3 tests/scripts/quote_risk_reference.py check
 
+      - name: Check independent asset swap spread reference
+        run: python3 tests/scripts/asset_swap_reference.py check
+
       - name: Check full native signed quote risk and dependent rebuilding
         run: cargo test --locked -p convex-analytics --test quote_risk
 

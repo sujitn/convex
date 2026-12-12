@@ -1,0 +1,1062 @@
+{
+  "schema_version": 1,
+  "provenance": "Evaluated by tests/scripts/asset_swap_reference.py from the stated terms; no library import or output.",
+  "issue_date": "2020-01-15",
+  "maturity_date": "2030-01-15",
+  "frequency": 2,
+  "curve": {
+    "reference_date": "2025-01-10",
+    "continuous_rate": "0.04",
+    "day_count": "ACT/365F"
+  },
+  "cases": [
+    {
+      "id": "bullet-2025-01-15-0.02-90",
+      "settlement": "2025-01-15",
+      "coupon_rate": "0.02",
+      "clean_price": "90",
+      "day_count": "30/360 US",
+      "redemption": "100",
+      "is_ex_dividend": false,
+      "is_paid_on_weekdays": false,
+      "sinks": [],
+      "accrued": "0.000000000000000",
+      "bond_value": "90.837608268742",
+      "annuity": "4.486752430569385",
+      "par_bp": "18.6684752882",
+      "proceeds_bp": "20.7427503202"
+    },
+    {
+      "id": "bullet-2025-01-15-0.02-100",
+      "settlement": "2025-01-15",
+      "coupon_rate": "0.02",
+      "clean_price": "100",
+      "day_count": "30/360 US",
+      "redemption": "100",
+      "is_ex_dividend": false,
+      "is_paid_on_weekdays": false,
+      "sinks": [],
+      "accrued": "0.000000000000000",
+      "bond_value": "90.837608268742",
+      "annuity": "4.486752430569385",
+      "par_bp": "-204.2098794850",
+      "proceeds_bp": "-204.2098794850"
+    },
+    {
+      "id": "bullet-2025-01-15-0.02-110",
+      "settlement": "2025-01-15",
+      "coupon_rate": "0.02",
+      "clean_price": "110",
+      "day_count": "30/360 US",
+      "redemption": "100",
+      "is_ex_dividend": false,
+      "is_paid_on_weekdays": false,
+      "sinks": [],
+      "accrued": "0.000000000000000",
+      "bond_value": "90.837608268742",
+      "annuity": "4.486752430569385",
+      "par_bp": "-427.0882342582",
+      "proceeds_bp": "-388.2620311439"
+    },
+    {
+      "id": "bullet-2025-01-15-0.04-90",
+      "settlement": "2025-01-15",
+      "coupon_rate": "0.04",
+      "clean_price": "90",
+      "day_count": "30/360 US",
+      "redemption": "100",
+      "is_ex_dividend": false,
+      "is_paid_on_weekdays": false,
+      "sinks": [],
+      "accrued": "0.000000000000000",
+      "bond_value": "99.811113129881",
+      "annuity": "4.486752430569385",
+      "par_bp": "218.6684752882",
+      "proceeds_bp": "242.9649725424"
+    },
+    {
+      "id": "bullet-2025-01-15-0.04-100",
+      "settlement": "2025-01-15",
+      "coupon_rate": "0.04",
+      "clean_price": "100",
+      "day_count": "30/360 US",
+      "redemption": "100",
+      "is_ex_dividend": false,
+      "is_paid_on_weekdays": false,
+      "sinks": [],
+      "accrued": "0.000000000000000",
+      "bond_value": "99.811113129881",
+      "annuity": "4.486752430569385",
+      "par_bp": "-4.2098794850",
+      "proceeds_bp": "-4.2098794850"
+    },
+    {
+      "id": "bullet-2025-01-15-0.04-110",
+      "settlement": "2025-01-15",
+      "coupon_rate": "0.04",
+      "clean_price": "110",
+      "day_count": "30/360 US",
+      "redemption": "100",
+      "is_ex_dividend": false,
+      "is_paid_on_weekdays": false,
+      "sinks": [],
+      "accrued": "0.000000000000000",
+      "bond_value": "99.811113129881",
+      "annuity": "4.486752430569385",
+      "par_bp": "-227.0882342582",
+      "proceeds_bp": "-206.4438493257"
+    },
+    {
+      "id": "bullet-2025-01-15-0.08-90",
+      "settlement": "2025-01-15",
+      "coupon_rate": "0.08",
+      "clean_price": "90",
+      "day_count": "30/360 US",
+      "redemption": "100",
+      "is_ex_dividend": false,
+      "is_paid_on_weekdays": false,
+      "sinks": [],
+      "accrued": "0.000000000000000",
+      "bond_value": "117.758122852159",
+      "annuity": "4.486752430569385",
+      "par_bp": "618.6684752882",
+      "proceeds_bp": "687.4094169869"
+    },
+    {
+      "id": "bullet-2025-01-15-0.08-100",
+      "settlement": "2025-01-15",
+      "coupon_rate": "0.08",
+      "clean_price": "100",
+      "day_count": "30/360 US",
+      "redemption": "100",
+      "is_ex_dividend": false,
+      "is_paid_on_weekdays": false,
+      "sinks": [],
+      "accrued": "0.000000000000000",
+      "bond_value": "117.758122852159",
+      "annuity": "4.486752430569385",
+      "par_bp": "395.7901205150",
+      "proceeds_bp": "395.7901205150"
+    },
+    {
+      "id": "bullet-2025-01-15-0.08-110",
+      "settlement": "2025-01-15",
+      "coupon_rate": "0.08",
+      "clean_price": "110",
+      "day_count": "30/360 US",
+      "redemption": "100",
+      "is_ex_dividend": false,
+      "is_paid_on_weekdays": false,
+      "sinks": [],
+      "accrued": "0.000000000000000",
+      "bond_value": "117.758122852159",
+      "annuity": "4.486752430569385",
+      "par_bp": "172.9117657418",
+      "proceeds_bp": "157.1925143107"
+    },
+    {
+      "id": "bullet-2025-01-15-ACT/360",
+      "settlement": "2025-01-15",
+      "coupon_rate": "0.05",
+      "clean_price": "97.5",
+      "day_count": "ACT/360",
+      "redemption": "100",
+      "is_ex_dividend": false,
+      "is_paid_on_weekdays": false,
+      "sinks": [],
+      "accrued": "0.000000000000000",
+      "bond_value": "104.619635890010",
+      "annuity": "4.551106496481312",
+      "par_bp": "156.4374706572",
+      "proceeds_bp": "160.4486878535"
+    },
+    {
+      "id": "bullet-2025-01-15-ACT/ACT ICMA",
+      "settlement": "2025-01-15",
+      "coupon_rate": "0.05",
+      "clean_price": "97.5",
+      "day_count": "ACT/ACT ICMA",
+      "redemption": "100",
+      "is_ex_dividend": false,
+      "is_paid_on_weekdays": false,
+      "sinks": [],
+      "accrued": "0.000000000000000",
+      "bond_value": "104.297865560451",
+      "annuity": "4.486752430569385",
+      "par_bp": "151.5097092083",
+      "proceeds_bp": "155.3945735469"
+    },
+    {
+      "id": "sinker-annual-2025-01-15",
+      "settlement": "2025-01-15",
+      "coupon_rate": "0.08",
+      "clean_price": "85",
+      "day_count": "30/360 US",
+      "redemption": "100",
+      "is_ex_dividend": false,
+      "is_paid_on_weekdays": false,
+      "sinks": [
+        {
+          "date": "2026-01-15",
+          "face": "25",
+          "price": "100"
+        },
+        {
+          "date": "2027-01-15",
+          "face": "25",
+          "price": "100"
+        },
+        {
+          "date": "2028-01-15",
+          "face": "25",
+          "price": "100"
+        }
+      ],
+      "accrued": "0.000000000000000",
+      "bond_value": "110.055612046184",
+      "annuity": "2.539866329735017",
+      "par_bp": "986.4933344267",
+      "proceeds_bp": "1160.5803934432"
+    },
+    {
+      "id": "sinker-uneven-2025-01-15",
+      "settlement": "2025-01-15",
+      "coupon_rate": "0.08",
+      "clean_price": "85",
+      "day_count": "30/360 US",
+      "redemption": "100",
+      "is_ex_dividend": false,
+      "is_paid_on_weekdays": false,
+      "sinks": [
+        {
+          "date": "2025-01-15",
+          "face": "10",
+          "price": "100"
+        },
+        {
+          "date": "2026-03-20",
+          "face": "20",
+          "price": "101.5"
+        },
+        {
+          "date": "2027-07-15",
+          "face": "30",
+          "price": "100"
+        }
+      ],
+      "accrued": "0.000000000000000",
+      "bond_value": "101.098977912535",
+      "annuity": "2.731480504239901",
+      "par_bp": "589.3865208829",
+      "proceeds_bp": "624.0563162290"
+    },
+    {
+      "id": "bullet-2025-04-15-0.02-90",
+      "settlement": "2025-04-15",
+      "coupon_rate": "0.02",
+      "clean_price": "90",
+      "day_count": "30/360 US",
+      "redemption": "100",
+      "is_ex_dividend": false,
+      "is_paid_on_weekdays": false,
+      "sinks": [],
+      "accrued": "0.500000000000000",
+      "bond_value": "91.737973702875",
+      "annuity": "4.283705044296420",
+      "par_bp": "28.8996018650",
+      "proceeds_bp": "31.9332617293"
+    },
+    {
+      "id": "bullet-2025-04-15-0.02-100",
+      "settlement": "2025-04-15",
+      "coupon_rate": "0.02",
+      "clean_price": "100",
+      "day_count": "30/360 US",
+      "redemption": "100",
+      "is_ex_dividend": false,
+      "is_paid_on_weekdays": false,
+      "sinks": [],
+      "accrued": "0.500000000000000",
+      "bond_value": "91.737973702875",
+      "annuity": "4.283705044296420",
+      "par_bp": "-204.5431748106",
+      "proceeds_bp": "-203.5255470752"
+    },
+    {
+      "id": "bullet-2025-04-15-0.02-110",
+      "settlement": "2025-04-15",
+      "coupon_rate": "0.02",
+      "clean_price": "110",
+      "day_count": "30/360 US",
+      "redemption": "100",
+      "is_ex_dividend": false,
+      "is_paid_on_weekdays": false,
+      "sinks": [],
+      "accrued": "0.500000000000000",
+      "bond_value": "91.737973702875",
+      "annuity": "4.283705044296420",
+      "par_bp": "-437.9859514862",
+      "proceeds_bp": "-396.3673769106"
+    },
+    {
+      "id": "bullet-2025-04-15-0.04-90",
+      "settlement": "2025-04-15",
+      "coupon_rate": "0.04",
+      "clean_price": "90",
+      "day_count": "30/360 US",
+      "redemption": "100",
+      "is_ex_dividend": false,
+      "is_paid_on_weekdays": false,
+      "sinks": [],
+      "accrued": "1.000000000000000",
+      "bond_value": "100.800422270854",
+      "annuity": "4.283705044296420",
+      "par_bp": "228.7837787502",
+      "proceeds_bp": "251.4107458793"
+    },
+    {
+      "id": "bullet-2025-04-15-0.04-100",
+      "settlement": "2025-04-15",
+      "coupon_rate": "0.04",
+      "clean_price": "100",
+      "day_count": "30/360 US",
+      "redemption": "100",
+      "is_ex_dividend": false,
+      "is_paid_on_weekdays": false,
+      "sinks": [],
+      "accrued": "1.000000000000000",
+      "bond_value": "100.800422270854",
+      "annuity": "4.283705044296420",
+      "par_bp": "-4.6589979254",
+      "proceeds_bp": "-4.6128692331"
+    },
+    {
+      "id": "bullet-2025-04-15-0.04-110",
+      "settlement": "2025-04-15",
+      "coupon_rate": "0.04",
+      "clean_price": "110",
+      "day_count": "30/360 US",
+      "redemption": "100",
+      "is_ex_dividend": false,
+      "is_paid_on_weekdays": false,
+      "sinks": [],
+      "accrued": "1.000000000000000",
+      "bond_value": "100.800422270854",
+      "annuity": "4.283705044296420",
+      "par_bp": "-238.1017746011",
+      "proceeds_bp": "-214.5061032442"
+    },
+    {
+      "id": "bullet-2025-04-15-0.08-90",
+      "settlement": "2025-04-15",
+      "coupon_rate": "0.08",
+      "clean_price": "90",
+      "day_count": "30/360 US",
+      "redemption": "100",
+      "is_ex_dividend": false,
+      "is_paid_on_weekdays": false,
+      "sinks": [],
+      "accrued": "2.000000000000000",
+      "bond_value": "118.925319406814",
+      "annuity": "4.283705044296420",
+      "par_bp": "628.5521325205",
+      "proceeds_bp": "683.2088396962"
+    },
+    {
+      "id": "bullet-2025-04-15-0.08-100",
+      "settlement": "2025-04-15",
+      "coupon_rate": "0.08",
+      "clean_price": "100",
+      "day_count": "30/360 US",
+      "redemption": "100",
+      "is_ex_dividend": false,
+      "is_paid_on_weekdays": false,
+      "sinks": [],
+      "accrued": "2.000000000000000",
+      "bond_value": "118.925319406814",
+      "annuity": "4.283705044296420",
+      "par_bp": "395.1093558449",
+      "proceeds_bp": "387.3621135734"
+    },
+    {
+      "id": "bullet-2025-04-15-0.08-110",
+      "settlement": "2025-04-15",
+      "coupon_rate": "0.08",
+      "clean_price": "110",
+      "day_count": "30/360 US",
+      "redemption": "100",
+      "is_ex_dividend": false,
+      "is_paid_on_weekdays": false,
+      "sinks": [],
+      "accrued": "2.000000000000000",
+      "bond_value": "118.925319406814",
+      "annuity": "4.283705044296420",
+      "par_bp": "161.6665791692",
+      "proceeds_bp": "144.3451599725"
+    },
+    {
+      "id": "bullet-2025-04-15-ACT/360",
+      "settlement": "2025-04-15",
+      "coupon_rate": "0.05",
+      "clean_price": "97.5",
+      "day_count": "ACT/360",
+      "redemption": "100",
+      "is_ex_dividend": false,
+      "is_paid_on_weekdays": false,
+      "sinks": [],
+      "accrued": "1.250000000000000",
+      "bond_value": "105.656606211908",
+      "annuity": "4.348696975709182",
+      "par_bp": "158.8201305009",
+      "proceeds_bp": "160.8305118996"
+    },
+    {
+      "id": "bullet-2025-04-15-ACT/ACT ICMA",
+      "settlement": "2025-04-15",
+      "coupon_rate": "0.05",
+      "clean_price": "97.5",
+      "day_count": "ACT/ACT ICMA",
+      "redemption": "100",
+      "is_ex_dividend": false,
+      "is_paid_on_weekdays": false,
+      "sinks": [],
+      "accrued": "1.243093922651934",
+      "bond_value": "105.331646554844",
+      "annuity": "4.285072553907986",
+      "par_bp": "153.7559177658",
+      "proceeds_bp": "155.7130849943"
+    },
+    {
+      "id": "sinker-annual-2025-04-15",
+      "settlement": "2025-04-15",
+      "coupon_rate": "0.08",
+      "clean_price": "85",
+      "day_count": "30/360 US",
+      "redemption": "100",
+      "is_ex_dividend": false,
+      "is_paid_on_weekdays": false,
+      "sinks": [
+        {
+          "date": "2026-01-15",
+          "face": "25",
+          "price": "100"
+        },
+        {
+          "date": "2027-01-15",
+          "face": "25",
+          "price": "100"
+        },
+        {
+          "date": "2028-01-15",
+          "face": "25",
+          "price": "100"
+        }
+      ],
+      "accrued": "2.000000000000000",
+      "bond_value": "111.146462750063",
+      "annuity": "2.317521771477981",
+      "par_bp": "1041.9087771790",
+      "proceeds_bp": "1197.5962956080"
+    },
+    {
+      "id": "sinker-uneven-2025-04-15",
+      "settlement": "2025-04-15",
+      "coupon_rate": "0.08",
+      "clean_price": "85",
+      "day_count": "30/360 US",
+      "redemption": "100",
+      "is_ex_dividend": false,
+      "is_paid_on_weekdays": false,
+      "sinks": [
+        {
+          "date": "2025-01-15",
+          "face": "10",
+          "price": "100"
+        },
+        {
+          "date": "2026-03-20",
+          "face": "20",
+          "price": "101.5"
+        },
+        {
+          "date": "2027-07-15",
+          "face": "30",
+          "price": "100"
+        }
+      ],
+      "accrued": "1.800000000000000",
+      "bond_value": "102.101052129078",
+      "annuity": "2.535787113918469",
+      "par_bp": "603.4044437363",
+      "proceeds_bp": "625.6497688510"
+    },
+    {
+      "id": "bullet-2025-07-14-0.02-90",
+      "settlement": "2025-07-14",
+      "coupon_rate": "0.02",
+      "clean_price": "90",
+      "day_count": "30/360 US",
+      "redemption": "100",
+      "is_ex_dividend": false,
+      "is_paid_on_weekdays": false,
+      "sinks": [],
+      "accrued": "0.994444444444444",
+      "bond_value": "92.647263391293",
+      "annuity": "4.078969199027163",
+      "par_bp": "40.5205057014",
+      "proceeds_bp": "44.5307468481"
+    },
+    {
+      "id": "bullet-2025-07-14-0.02-100",
+      "settlement": "2025-07-14",
+      "coupon_rate": "0.02",
+      "clean_price": "100",
+      "day_count": "30/360 US",
+      "redemption": "100",
+      "is_ex_dividend": false,
+      "is_paid_on_weekdays": false,
+      "sinks": [],
+      "accrued": "0.994444444444444",
+      "bond_value": "92.647263391293",
+      "annuity": "4.078969199027163",
+      "par_bp": "-204.6394725202",
+      "proceeds_bp": "-202.6244845901"
+    },
+    {
+      "id": "bullet-2025-07-14-0.02-110",
+      "settlement": "2025-07-14",
+      "coupon_rate": "0.02",
+      "clean_price": "110",
+      "day_count": "30/360 US",
+      "redemption": "100",
+      "is_ex_dividend": false,
+      "is_paid_on_weekdays": false,
+      "sinks": [],
+      "accrued": "0.994444444444444",
+      "bond_value": "92.647263391293",
+      "annuity": "4.078969199027163",
+      "par_bp": "-449.7994507418",
+      "proceeds_bp": "-405.2450129312"
+    },
+    {
+      "id": "bullet-2025-07-14-0.04-90",
+      "settlement": "2025-07-14",
+      "coupon_rate": "0.04",
+      "clean_price": "90",
+      "day_count": "30/360 US",
+      "redemption": "100",
+      "is_ex_dividend": false,
+      "is_paid_on_weekdays": false,
+      "sinks": [],
+      "accrued": "1.988888888888889",
+      "bond_value": "101.799537259550",
+      "annuity": "4.078969199027163",
+      "par_bp": "240.5178340891",
+      "proceeds_bp": "261.4640061362"
+    },
+    {
+      "id": "bullet-2025-07-14-0.04-100",
+      "settlement": "2025-07-14",
+      "coupon_rate": "0.04",
+      "clean_price": "100",
+      "day_count": "30/360 US",
+      "redemption": "100",
+      "is_ex_dividend": false,
+      "is_paid_on_weekdays": false,
+      "sinks": [],
+      "accrued": "1.988888888888889",
+      "bond_value": "101.799537259550",
+      "annuity": "4.078969199027163",
+      "par_bp": "-4.6421441325",
+      "proceeds_bp": "-4.5516175174"
+    },
+    {
+      "id": "bullet-2025-07-14-0.04-110",
+      "settlement": "2025-07-14",
+      "coupon_rate": "0.04",
+      "clean_price": "110",
+      "day_count": "30/360 US",
+      "redemption": "100",
+      "is_ex_dividend": false,
+      "is_paid_on_weekdays": false,
+      "sinks": [],
+      "accrued": "1.988888888888889",
+      "bond_value": "101.799537259550",
+      "annuity": "4.078969199027163",
+      "par_bp": "-249.8021223541",
+      "proceeds_bp": "-223.0597381870"
+    },
+    {
+      "id": "bullet-2025-07-14-0.08-90",
+      "settlement": "2025-07-14",
+      "coupon_rate": "0.08",
+      "clean_price": "90",
+      "day_count": "30/360 US",
+      "redemption": "100",
+      "is_ex_dividend": false,
+      "is_paid_on_weekdays": false,
+      "sinks": [],
+      "accrued": "3.977777777777778",
+      "bond_value": "120.104084996064",
+      "annuity": "4.078969199027163",
+      "par_bp": "640.5124908645",
+      "proceeds_bp": "681.5573915560"
+    },
+    {
+      "id": "bullet-2025-07-14-0.08-100",
+      "settlement": "2025-07-14",
+      "coupon_rate": "0.08",
+      "clean_price": "100",
+      "day_count": "30/360 US",
+      "redemption": "100",
+      "is_ex_dividend": false,
+      "is_paid_on_weekdays": false,
+      "sinks": [],
+      "accrued": "3.977777777777778",
+      "bond_value": "120.104084996064",
+      "annuity": "4.078969199027163",
+      "par_bp": "395.3525126430",
+      "proceeds_bp": "380.2278920482"
+    },
+    {
+      "id": "bullet-2025-07-14-0.08-110",
+      "settlement": "2025-07-14",
+      "coupon_rate": "0.08",
+      "clean_price": "110",
+      "day_count": "30/360 US",
+      "redemption": "100",
+      "is_ex_dividend": false,
+      "is_paid_on_weekdays": false,
+      "sinks": [],
+      "accrued": "3.977777777777778",
+      "bond_value": "120.104084996064",
+      "annuity": "4.078969199027163",
+      "par_bp": "150.1925344214",
+      "proceeds_bp": "131.7735240585"
+    },
+    {
+      "id": "bullet-2025-07-14-ACT/360",
+      "settlement": "2025-07-14",
+      "coupon_rate": "0.05",
+      "clean_price": "97.5",
+      "day_count": "ACT/360",
+      "redemption": "100",
+      "is_ex_dividend": false,
+      "is_paid_on_weekdays": false,
+      "sinks": [],
+      "accrued": "2.500000000000000",
+      "bond_value": "106.703854790266",
+      "annuity": "4.141827844964203",
+      "par_bp": "161.8573982600",
+      "proceeds_bp": "161.8573982600"
+    },
+    {
+      "id": "bullet-2025-07-14-ACT/ACT ICMA",
+      "settlement": "2025-07-14",
+      "coupon_rate": "0.05",
+      "clean_price": "97.5",
+      "day_count": "ACT/ACT ICMA",
+      "redemption": "100",
+      "is_ex_dividend": false,
+      "is_paid_on_weekdays": false,
+      "sinks": [],
+      "accrued": "2.486187845303867",
+      "bond_value": "106.375674193679",
+      "annuity": "4.078953853870365",
+      "par_bp": "156.6452227037",
+      "proceeds_bp": "156.6668617730"
+    },
+    {
+      "id": "sinker-annual-2025-07-14",
+      "settlement": "2025-07-14",
+      "coupon_rate": "0.08",
+      "clean_price": "85",
+      "day_count": "30/360 US",
+      "redemption": "100",
+      "is_ex_dividend": false,
+      "is_paid_on_weekdays": false,
+      "sinks": [
+        {
+          "date": "2026-01-15",
+          "face": "25",
+          "price": "100"
+        },
+        {
+          "date": "2027-01-15",
+          "face": "25",
+          "price": "100"
+        },
+        {
+          "date": "2028-01-15",
+          "face": "25",
+          "price": "100"
+        }
+      ],
+      "accrued": "3.977777777777778",
+      "bond_value": "112.248125762701",
+      "annuity": "2.093297484254403",
+      "par_bp": "1111.6598648764",
+      "proceeds_bp": "1249.3679800059"
+    },
+    {
+      "id": "sinker-uneven-2025-07-14",
+      "settlement": "2025-07-14",
+      "coupon_rate": "0.08",
+      "clean_price": "85",
+      "day_count": "30/360 US",
+      "redemption": "100",
+      "is_ex_dividend": false,
+      "is_paid_on_weekdays": false,
+      "sinks": [
+        {
+          "date": "2025-01-15",
+          "face": "10",
+          "price": "100"
+        },
+        {
+          "date": "2026-03-20",
+          "face": "20",
+          "price": "101.5"
+        },
+        {
+          "date": "2027-07-15",
+          "face": "30",
+          "price": "100"
+        }
+      ],
+      "accrued": "3.580000000000000",
+      "bond_value": "103.113058718392",
+      "annuity": "2.338445745153972",
+      "par_bp": "621.4836819930",
+      "proceeds_bp": "631.4465046215"
+    },
+    {
+      "id": "bullet-redeemed-at-102",
+      "settlement": "2025-04-15",
+      "coupon_rate": "0.05",
+      "clean_price": "97.5",
+      "day_count": "30/360 US",
+      "redemption": "102",
+      "is_ex_dividend": false,
+      "is_paid_on_weekdays": false,
+      "sinks": [],
+      "accrued": "1.250000000000000",
+      "bond_value": "106.985157057542",
+      "annuity": "4.283705044296420",
+      "par_bp": "192.2437929873",
+      "proceeds_bp": "194.6772587213"
+    },
+    {
+      "id": "bullet-last-period",
+      "settlement": "2029-10-15",
+      "coupon_rate": "0.05",
+      "clean_price": "99",
+      "day_count": "30/360 US",
+      "redemption": "100",
+      "is_ex_dividend": false,
+      "is_paid_on_weekdays": false,
+      "sinks": [],
+      "accrued": "1.250000000000000",
+      "bond_value": "101.471767471263",
+      "annuity": "0.247492115783568",
+      "par_bp": "493.6591484520",
+      "proceeds_bp": "492.4280782564"
+    },
+    {
+      "id": "ex-dividend-first-day",
+      "settlement": "2025-07-04",
+      "coupon_rate": "0.04",
+      "clean_price": "100",
+      "day_count": "30/360 US",
+      "redemption": "100",
+      "is_ex_dividend": true,
+      "is_paid_on_weekdays": false,
+      "sinks": [],
+      "accrued": "-0.122222222222222",
+      "bond_value": "99.690446736200",
+      "annuity": "4.102245856684884",
+      "par_bp": "-4.5665483767",
+      "proceeds_bp": "-4.5721365436"
+    },
+    {
+      "id": "ex-dividend-last-day",
+      "settlement": "2025-07-14",
+      "coupon_rate": "0.04",
+      "clean_price": "100",
+      "day_count": "30/360 US",
+      "redemption": "100",
+      "is_ex_dividend": true,
+      "is_paid_on_weekdays": false,
+      "sinks": [],
+      "accrued": "-0.011111111111111",
+      "bond_value": "99.799756425623",
+      "annuity": "4.078969199027163",
+      "par_bp": "-4.6367710575",
+      "proceeds_bp": "-4.6372863116"
+    },
+    {
+      "id": "ex-dividend-sinker",
+      "settlement": "2025-07-07",
+      "coupon_rate": "0.08",
+      "clean_price": "85",
+      "day_count": "30/360 US",
+      "redemption": "100",
+      "is_ex_dividend": true,
+      "is_paid_on_weekdays": false,
+      "sinks": [
+        {
+          "date": "2025-01-15",
+          "face": "10",
+          "price": "100"
+        },
+        {
+          "date": "2026-03-20",
+          "face": "20",
+          "price": "101.5"
+        },
+        {
+          "date": "2027-07-15",
+          "face": "30",
+          "price": "100"
+        }
+      ],
+      "accrued": "-0.160000000000000",
+      "bond_value": "99.437143403184",
+      "annuity": "2.354137221109845",
+      "par_bp": "620.0634046431",
+      "proceeds_bp": "657.7758889424"
+    },
+    {
+      "id": "weekend-bullet",
+      "settlement": "2027-10-15",
+      "coupon_rate": "0.08",
+      "clean_price": "95",
+      "day_count": "30/360 US",
+      "redemption": "100",
+      "is_ex_dividend": false,
+      "is_paid_on_weekdays": true,
+      "sinks": [],
+      "accrued": "2.000000000000000",
+      "bond_value": "110.403700072892",
+      "annuity": "2.131075537188375",
+      "par_bp": "628.9641000044",
+      "proceeds_bp": "648.4165979427"
+    },
+    {
+      "id": "weekend-bullet-unpaid-coupon",
+      "settlement": "2028-01-16",
+      "coupon_rate": "0.08",
+      "clean_price": "95",
+      "day_count": "30/360 US",
+      "redemption": "100",
+      "is_ex_dividend": false,
+      "is_paid_on_weekdays": true,
+      "sinks": [],
+      "accrued": "4.022222222222222",
+      "bond_value": "111.534663863858",
+      "annuity": "1.900210819763991",
+      "par_bp": "658.4764970020",
+      "proceeds_bp": "664.9785090909"
+    },
+    {
+      "id": "weekend-sinker",
+      "settlement": "2027-10-15",
+      "coupon_rate": "0.08",
+      "clean_price": "95",
+      "day_count": "30/360 US",
+      "redemption": "100",
+      "is_ex_dividend": false,
+      "is_paid_on_weekdays": true,
+      "sinks": [
+        {
+          "date": "2027-11-20",
+          "face": "20",
+          "price": "101.5"
+        },
+        {
+          "date": "2028-01-15",
+          "face": "25",
+          "price": "100"
+        }
+      ],
+      "accrued": "2.000000000000000",
+      "bond_value": "107.221074976113",
+      "annuity": "1.253788535313925",
+      "par_bp": "815.2152207672",
+      "proceeds_bp": "840.4280626466"
+    },
+    {
+      "id": "weekend-ex-dividend-sinker",
+      "settlement": "2028-01-10",
+      "coupon_rate": "0.08",
+      "clean_price": "95",
+      "day_count": "30/360 US",
+      "redemption": "100",
+      "is_ex_dividend": true,
+      "is_paid_on_weekdays": true,
+      "sinks": [
+        {
+          "date": "2027-11-20",
+          "face": "20",
+          "price": "101.5"
+        },
+        {
+          "date": "2028-01-15",
+          "face": "25",
+          "price": "100"
+        }
+      ],
+      "accrued": "-0.088888888888889",
+      "bond_value": "84.086258855641",
+      "annuity": "1.057028027407525",
+      "par_bp": "-1024.0837494176",
+      "proceeds_bp": "-863.1939821829"
+    }
+  ],
+  "quantlib": {
+    "version": "1.40",
+    "bound_bp": "0.000001",
+    "spreads": {
+      "bullet-2025-01-15-0.02-90": {
+        "par_bp": "18.668475288",
+        "proceeds_bp": "20.742750320"
+      },
+      "bullet-2025-01-15-0.02-100": {
+        "par_bp": "-204.209879485",
+        "proceeds_bp": "-204.209879485"
+      },
+      "bullet-2025-01-15-0.02-110": {
+        "par_bp": "-427.088234258",
+        "proceeds_bp": "-388.262031144"
+      },
+      "bullet-2025-01-15-0.04-90": {
+        "par_bp": "218.668475288",
+        "proceeds_bp": "242.964972542"
+      },
+      "bullet-2025-01-15-0.04-100": {
+        "par_bp": "-4.209879485",
+        "proceeds_bp": "-4.209879485"
+      },
+      "bullet-2025-01-15-0.04-110": {
+        "par_bp": "-227.088234258",
+        "proceeds_bp": "-206.443849326"
+      },
+      "bullet-2025-01-15-0.08-90": {
+        "par_bp": "618.668475288",
+        "proceeds_bp": "687.409416987"
+      },
+      "bullet-2025-01-15-0.08-100": {
+        "par_bp": "395.790120515",
+        "proceeds_bp": "395.790120515"
+      },
+      "bullet-2025-01-15-0.08-110": {
+        "par_bp": "172.911765742",
+        "proceeds_bp": "157.192514311"
+      },
+      "bullet-2025-01-15-ACT/360": {
+        "par_bp": "156.437470657",
+        "proceeds_bp": "160.448687854"
+      },
+      "bullet-2025-01-15-ACT/ACT ICMA": {
+        "par_bp": "151.509709208",
+        "proceeds_bp": "155.394573547"
+      },
+      "bullet-2025-04-15-0.02-90": {
+        "par_bp": "28.899601865",
+        "proceeds_bp": "31.933261729"
+      },
+      "bullet-2025-04-15-0.02-100": {
+        "par_bp": "-204.543174811",
+        "proceeds_bp": "-203.525547075"
+      },
+      "bullet-2025-04-15-0.02-110": {
+        "par_bp": "-437.985951486",
+        "proceeds_bp": "-396.367376911"
+      },
+      "bullet-2025-04-15-0.04-90": {
+        "par_bp": "228.783778750",
+        "proceeds_bp": "251.410745879"
+      },
+      "bullet-2025-04-15-0.04-100": {
+        "par_bp": "-4.658997925",
+        "proceeds_bp": "-4.612869233"
+      },
+      "bullet-2025-04-15-0.04-110": {
+        "par_bp": "-238.101774601",
+        "proceeds_bp": "-214.506103244"
+      },
+      "bullet-2025-04-15-0.08-90": {
+        "par_bp": "628.552132521",
+        "proceeds_bp": "683.208839696"
+      },
+      "bullet-2025-04-15-0.08-100": {
+        "par_bp": "395.109355845",
+        "proceeds_bp": "387.362113573"
+      },
+      "bullet-2025-04-15-0.08-110": {
+        "par_bp": "161.666579169",
+        "proceeds_bp": "144.345159973"
+      },
+      "bullet-2025-04-15-ACT/360": {
+        "par_bp": "158.820130501",
+        "proceeds_bp": "160.830511900"
+      },
+      "bullet-2025-04-15-ACT/ACT ICMA": {
+        "par_bp": "153.755917766",
+        "proceeds_bp": "155.713084994"
+      },
+      "bullet-2025-07-14-0.02-90": {
+        "par_bp": "40.520505701",
+        "proceeds_bp": "44.530746848"
+      },
+      "bullet-2025-07-14-0.02-100": {
+        "par_bp": "-204.639472520",
+        "proceeds_bp": "-202.624484590"
+      },
+      "bullet-2025-07-14-0.02-110": {
+        "par_bp": "-449.799450742",
+        "proceeds_bp": "-405.245012931"
+      },
+      "bullet-2025-07-14-0.04-90": {
+        "par_bp": "240.517834089",
+        "proceeds_bp": "261.464006136"
+      },
+      "bullet-2025-07-14-0.04-100": {
+        "par_bp": "-4.642144132",
+        "proceeds_bp": "-4.551617517"
+      },
+      "bullet-2025-07-14-0.04-110": {
+        "par_bp": "-249.802122354",
+        "proceeds_bp": "-223.059738187"
+      },
+      "bullet-2025-07-14-0.08-90": {
+        "par_bp": "640.512490865",
+        "proceeds_bp": "681.557391556"
+      },
+      "bullet-2025-07-14-0.08-100": {
+        "par_bp": "395.352512643",
+        "proceeds_bp": "380.227892048"
+      },
+      "bullet-2025-07-14-0.08-110": {
+        "par_bp": "150.192534421",
+        "proceeds_bp": "131.773524059"
+      },
+      "bullet-2025-07-14-ACT/360": {
+        "par_bp": "161.857398260",
+        "proceeds_bp": "161.857398260"
+      },
+      "bullet-2025-07-14-ACT/ACT ICMA": {
+        "par_bp": "156.645222704",
+        "proceeds_bp": "156.666861773"
+      },
+      "bullet-redeemed-at-102": {
+        "par_bp": "192.243792987",
+        "proceeds_bp": "194.677258721"
+      },
+      "bullet-last-period": {
+        "par_bp": "493.659148452",
+        "proceeds_bp": "492.428078256"
+      }
+    }
+  }
+}

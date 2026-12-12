@@ -123,6 +123,8 @@ the changes that matter when you upgrade.
   masters carry their `key`, and there are types for a resource's versions and a calendar's
   year.
 
+- **The desk calculator and pricing sheet take the proceeds asset swap method.** The sheet
+  labels it `ASW proc`, beside `ASW` for par.
 - **The desk app takes the par asset swap method,** and says when a mark awaits a second
   trader. The admin reference screen lists market data sets.
 - **The admin reference screen lists observables and source bindings,** and the pricing
@@ -231,6 +233,10 @@ the changes that matter when you upgrade.
 
 ### convex-bonds
 
+- **`Bond::accrual_periods`** gives a fixed-coupon bond's accrual left after a settlement
+  date, each `AccrualPeriod` with its dates, payment date, year fraction and face
+  outstanding, cut at each sink. A long stub under ACT/ACT ICMA is split at its regular
+  periods, and a month-end roll is kept.
 - **`BondCoupon::index_id`** gives the index a floating coupon resets on, and none for
   a fixed coupon.
 
@@ -268,17 +274,10 @@ the changes that matter when you upgrade.
   `with_double_up`, `with_acceleration`, `as_optional`, `has_delivery_option`,
   `is_mandatory` and `acceleration`). No model valued them and the contract refused them;
   every sink is mandatory.
-- **A sinking-fund bond's coupon flows carry the base bond's `year_fraction`,** so the
-  asset swap times an ACT/360 or stub coupon by its days rather than 1/f.
 - **`IrregularPeriodHandler` is removed**, from `convex-bonds` and its re-exports in
   `convex-analytics`. Nothing called it, and its ICMA reference period lost a month-end
   roll and never split a long stub; `CouponPeriod::year_fraction` is the checked
   calculation.
-- `BondCashFlow` carries each coupon period's `year_fraction` under the bond's day count,
-  set by `FixedRateBond` (and so callables) for every period, an ex-coupon one included;
-  `with_year_fraction` sets it. It is the
-  fraction the bond's schedule counts its coupon with: under ACT/ACT ICMA a long stub is
-  split at its regular notional periods and a month-end roll is kept.
 - `CalendarId::try_to_calendar` copies the memoised SIFMA, TARGET2, UK and Japan holiday
   tables instead of rebuilding them from 1970 to 2100 on every call, about 32 µs each.
   Building a stored bond's contract looks its calendar up several times. Valuing a
@@ -324,6 +323,28 @@ the changes that matter when you upgrade.
 
 ### convex-analytics
 
+- **Asset swap spreads are corrected, and their numbers change.** Both types now share one
+  formula, checked against an independent evaluation of 48 cases and against QuantLib 1.40.
+  See [Asset swap spreads](docs/BOND-QUOTES.md#asset-swap-spreads).
+  - **Proceeds counts the bond's coupon.** It did not depend on the coupon: an 8% bond at par
+    over a flat 4% curve read 0 bp, and reads 396.
+  - **The floating leg accrues from settlement.** It accrued the whole first coupon period,
+    so the spread was too near zero between coupon dates and jumped over each one: that bond
+    read 352 bp the day before a coupon, where it reads 395.
+  - **A coupon gone ex-dividend is not swapped,** and **a sinking-fund bond's notional falls
+    with its sinks.** A sinker was swapped as a bullet, hundreds of basis points out.
+  - **Both are to 0.0001 bp,** as the Z-spread is. They were whole basis points, so a price
+    taken from a spread did not give it back.
+- **`ProceedsAssetSwap::implied_price`** prices a bond from a proceeds asset swap spread.
+- **`YASResult::asw_spread` is the par asset swap spread,** over the swap curve when one is
+  set. It left out the coupon.
+- **Breaking:** `ProceedsAssetSwap::new` takes a `&dyn RateCurveDyn`, as `ParParAssetSwap`
+  does. An asset swap refuses a settlement before the bond's issue, as the Z-spread does.
+- **Breaking: removed, as wrong or uncalled:** `ISpreadCalculator::implied_yield` (it divided
+  the spread by 10,000 twice) and `swap_rate_at_maturity`;
+  `ProceedsAssetSwap::market_value_spread` and `z_spread_equivalent`;
+  `ParParAssetSwap::net_spread`, `gross_spread` and `annuity`; `reference_date` on both
+  asset swaps; and `ASWType`.
 - **`quote_risk::joint_zero_curves`** moves the discount and projection curves a joint
   zero key names together in continuous zeros, every other curve unchanged: the move
   graph scenarios already made, now public for a bond's quote risk. A projection curve
@@ -346,12 +367,10 @@ the changes that matter when you upgrade.
   references' prices in 80-digit `Decimal`.
 - **The proceeds asset swap reads a bond's checked cash flows and accrued,** so a bond
   whose terms cannot be built is refused rather than panicking.
-- **The asset swap spread times each coupon by the fraction its bond carries.** Under
+- **The asset swap spread times each coupon as the bond's schedule counts it.** Under
   ACT/ACT ICMA it used the bare day count, which fell back to ACT/ACT ISDA and logged a
   warning per coupon, so a regular semiannual period counted 181/365 or 184/365 rather
-  than a half year. The par-par and proceeds swaps now take each coupon's
-  `BondCashFlow::year_fraction`, as the bond's schedule counts it, or 1/f where a bond
-  records none. A regular ICMA coupon is exactly 1/f, a month-end coupon (Aug 31 to
+  than a half year. A regular ICMA coupon is now exactly 1/f, a month-end coupon (Aug 31 to
   Feb 28) a half year rather than 181/368, and a long first coupon split at its regular
   periods; other day counts are unchanged.
 - **Perpetual quotes.** `workflow::quote_perpetual_worst` solves each call date
@@ -463,6 +482,10 @@ the changes that matter when you upgrade.
 
 ### convex-ffi
 
+- **`AssetSwapPar` and `AssetSwapProceeds` return corrected numbers** from `convex_spread`,
+  and `ASW` and `ASW_PROC` from `CX.SPREAD`. Both read the clean price as 100 times itself:
+  a ten-year 5% bond at 90 over a flat 4% curve gave -107,918 bp par and -1,212 bp proceeds,
+  and gives 220.5 and 241.7. The formulas changed too (see convex-analytics).
 - **A sinking-fund bond its contract cannot build is refused at `convex_bond_from_json`,**
   such as sinks out of date order or a sink of nothing, with the contract's reason.
 - **The cash flow route refuses where the bond's checked cash flows do,** such as a
@@ -489,6 +512,11 @@ the changes that matter when you upgrade.
 
 ### convex-server
 
+- **The `asw_*` measures, and prices taken from an `asset_swap_par` level, are corrected.**
+  **Upgrade:** between coupon dates a bullet's move by tens of basis points, and a
+  sinking-fund bond's by up to hundreds (see convex-analytics).
+- **A rule, a desk level and the calculator take `asset_swap_proceeds`,** a proceeds asset
+  swap spread over the configuration's swap curve, for a fixed bullet.
 - **`POST /api/v1/market/overrides/propose`** takes the override `PUT`'s body and headers and
   always opens a proposal, answering 202: under local development too, and under a policy that
   would commit at once. It refuses a target whose open proposal could still be approved
@@ -1352,6 +1380,7 @@ the changes that matter when you upgrade.
 
 ### convex-ports
 
+- **Breaking:** `PricingMethod` gains `AssetSwapProceeds`.
 - **`ApprovalRule::has_lapsed`** says whether a proposal has been open longer than the rule
   allows; `refusal` reads it.
 - **`ReferenceRepository::list_master_versions`** reads one master resource's versions from

@@ -7,7 +7,7 @@
 //! - **I-Spread**: Spread over swap curve (interpolated)
 //! - **OAS**: Option-adjusted spread for callable bonds
 //! - **Discount Margin**: Spread for floating rate notes
-//! - **ASW**: Asset swap spreads (par-par and proceeds)
+//! - **ASW**: Asset swap spreads (par and proceeds)
 //!
 //! # Overview
 //!
@@ -44,4 +44,4 @@ pub use sovereign::{Sovereign, SupranationalIssuer};
 pub use zspread::{z_spread, z_spread_from_curve, ZSpreadCalculator};
 
 // Re-export ASW types
-pub use asw::{ASWType, ParParAssetSwap, ProceedsAssetSwap};
+pub use asw::{ParParAssetSwap, ProceedsAssetSwap};

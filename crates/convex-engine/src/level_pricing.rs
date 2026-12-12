@@ -24,7 +24,10 @@ use convex_analytics::{
         government_curve, price_from_level, BenchmarkTenor, BondCurves, GSpreadBenchmark,
     },
     dto::GovernmentCurveSpec,
-    spreads::{GovernmentBenchmark, GovernmentCurve, ParParAssetSwap, SecurityId, Sovereign},
+    spreads::{
+        GovernmentBenchmark, GovernmentCurve, ParParAssetSwap, ProceedsAssetSwap, SecurityId,
+        Sovereign,
+    },
 };
 use convex_bonds::prelude::{Bond, FixedRateBond};
 use convex_bonds::types::Tenor;
@@ -908,7 +911,7 @@ fn level_to_clean_price(
                 None,
             )
         }
-        PricingMethod::AssetSwapPar {} => {
+        PricingMethod::AssetSwapPar {} | PricingMethod::AssetSwapProceeds {} => {
             if !is_plain_bullet(bond) {
                 return Err(refused(
                     "an asset swap spread quotes only a fixed-coupon bond with no sinks",
@@ -917,8 +920,13 @@ fn level_to_clean_price(
             let swap = level_curve.ok_or_else(|| {
                 refused("an asset swap spread needs the configuration's swap curve")
             })?;
+            let spread_type = if matches!(method, PricingMethod::AssetSwapPar {}) {
+                SpreadType::AssetSwapPar
+            } else {
+                SpreadType::AssetSwapProceeds
+            };
             (
-                spread(SpreadType::AssetSwapPar),
+                spread(spread_type),
                 BondCurves {
                     swap: Some(swap),
                     ..Default::default()
@@ -970,14 +978,20 @@ fn level_to_clean_price(
         }
     };
     let clean_price = |mark: &Mark| {
-        // The library's level route prices no asset swap spread; its own inverse does.
-        if let (Mark::Spread { value, .. }, Some(swap), PricingMethod::AssetSwapPar {}) =
-            (mark, curves.swap, method)
-        {
-            let priced = with_fixed_cash!(&fixed, bond => {
-                ParParAssetSwap::new(swap).implied_price(bond, *value, settlement)
+        // The library's level route prices no asset swap spread; its own inverses do.
+        if let (Mark::Spread { value, .. }, Some(swap)) = (mark, curves.swap) {
+            let priced = with_fixed_cash!(&fixed, bond => match value.spread_type() {
+                SpreadType::AssetSwapPar => {
+                    Some(ParParAssetSwap::new(swap).implied_price(bond, *value, settlement))
+                }
+                SpreadType::AssetSwapProceeds => {
+                    Some(ProceedsAssetSwap::new(swap).implied_price(bond, *value, settlement))
+                }
+                _ => None,
             });
-            return Ok(priced.map_err(analytics_error)?.as_percentage());
+            if let Some(priced) = priced {
+                return Ok(priced.map_err(analytics_error)?.as_percentage());
+            }
         }
         let priced = with_fixed_cash!(&fixed, bond => price_from_level(
             bond, settlement, mark, frequency, &curves,
@@ -1001,6 +1015,7 @@ pub fn check_level(method: &PricingMethod, level: Decimal) -> Result<(), LevelEr
         PricingMethod::Yield {} => (YIELD_LEVEL_RANGE, "a decimal yield"),
         PricingMethod::ZSpread {}
         | PricingMethod::AssetSwapPar {}
+        | PricingMethod::AssetSwapProceeds {}
         | PricingMethod::BenchmarkSpread { .. } => {
             (SPREAD_LEVEL_RANGE_BPS, "basis points of spread")
         }

@@ -630,31 +630,33 @@ async fn a_callable_quoted_by_its_oas_reads_its_oas() {
 /// A bond quoted by an asset swap spread compiles only over a configured swap curve.
 #[tokio::test]
 async fn an_asset_swap_spread_needs_the_configured_swap_curve() {
-    let dir = tempfile::tempdir().unwrap();
-    let (storage, instrument) = storage(&dir).await;
-    let rule = products::pricing_rule(&instrument, json!({"kind": "asset_swap_par"}));
-    let command = ReferenceCommand {
-        idempotency_key: RequestId::new("asset-swap-rule").unwrap(),
-        changes: vec![],
-        master_changes: vec![rule],
-    };
-    storage
-        .bonds
-        .commit(&command, at("2026-10-07T12:30:00Z"))
-        .await
-        .unwrap();
-    let document = compile(&storage, &selection(), "showcase-feed").await;
-    assert_eq!(quote_reads(&document.unwrap())[0].2, ["mid_spread"]);
+    for kind in ["asset_swap_par", "asset_swap_proceeds"] {
+        let dir = tempfile::tempdir().unwrap();
+        let (storage, instrument) = storage(&dir).await;
+        let rule = products::pricing_rule(&instrument, json!({"kind": kind}));
+        let command = ReferenceCommand {
+            idempotency_key: RequestId::new("asset-swap-rule").unwrap(),
+            changes: vec![],
+            master_changes: vec![rule],
+        };
+        storage
+            .bonds
+            .commit(&command, at("2026-10-07T12:30:00Z"))
+            .await
+            .unwrap();
+        let document = compile(&storage, &selection(), "showcase-feed").await;
+        assert_eq!(quote_reads(&document.unwrap())[0].2, ["mid_spread"]);
 
-    let mut pricing: BondPricingConfig =
-        serde_json::from_value(seed()["pricing_configs"][0].clone()).unwrap();
-    pricing.analytics_curves.swap_curve = None;
-    pricing.version += 1;
-    storage.configs.save(&pricing).await.unwrap();
-    assert_eq!(
-        invalid(compile(&storage, &selection(), "showcase-feed").await),
-        "a bond quoted by an asset swap spread needs the configuration's swap curve"
-    );
+        let mut pricing: BondPricingConfig =
+            serde_json::from_value(seed()["pricing_configs"][0].clone()).unwrap();
+        pricing.analytics_curves.swap_curve = None;
+        pricing.version += 1;
+        storage.configs.save(&pricing).await.unwrap();
+        assert_eq!(
+            invalid(compile(&storage, &selection(), "showcase-feed").await),
+            "a bond quoted by an asset swap spread needs the configuration's swap curve"
+        );
+    }
 }
 
 /// Benchmarks are quoted by price, at the versions their set pins, from a composed

@@ -38,9 +38,6 @@ pub struct BondCashFlow {
     pub accrual_end: Option<Date>,
     /// Reference rate for floating rate instruments (projected or actual)
     pub reference_rate: Option<Decimal>,
-    /// The coupon period's year fraction under the bond's day count; `None` where the
-    /// bond records none.
-    pub year_fraction: Option<Decimal>,
 }
 
 impl BondCashFlow {
@@ -54,7 +51,6 @@ impl BondCashFlow {
             accrual_start: None,
             accrual_end: None,
             reference_rate: None,
-            year_fraction: None,
         }
     }
 
@@ -68,7 +64,6 @@ impl BondCashFlow {
             accrual_start: None,
             accrual_end: None,
             reference_rate: None,
-            year_fraction: None,
         }
     }
 
@@ -82,7 +77,6 @@ impl BondCashFlow {
             accrual_start: None,
             accrual_end: None,
             reference_rate: None,
-            year_fraction: None,
         }
     }
 
@@ -91,13 +85,6 @@ impl BondCashFlow {
     pub fn with_accrual(mut self, start: Date, end: Date) -> Self {
         self.accrual_start = Some(start);
         self.accrual_end = Some(end);
-        self
-    }
-
-    /// Sets the coupon period's year fraction under the bond's day count.
-    #[must_use]
-    pub fn with_year_fraction(mut self, fraction: Decimal) -> Self {
-        self.year_fraction = Some(fraction);
         self
     }
 
@@ -125,6 +112,21 @@ impl BondCashFlow {
             CashFlowType::Principal | CashFlowType::CouponAndPrincipal
         )
     }
+}
+
+/// Part or all of a coupon period, over which the face outstanding does not change.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AccrualPeriod {
+    /// First day of accrual.
+    pub start: Date,
+    /// Last day of accrual: the coupon period's end, or a sink's date.
+    pub end: Date,
+    /// When the coupon or the sink at `end` is paid.
+    pub payment_date: Date,
+    /// The year fraction from `start` to `end` under the bond's day count.
+    pub year_fraction: Decimal,
+    /// The face outstanding over the period, in the bond's own units.
+    pub outstanding_face: Decimal,
 }
 
 /// Core bond trait.
@@ -260,6 +262,19 @@ pub trait Bond {
 
     /// Returns the day count convention for accrual calculations.
     fn day_count_convention(&self) -> &str;
+
+    /// The coupon accrual left after `settlement`, in date order: the rest of the period
+    /// that holds it, then each whole one, cut at each sink between coupon dates. A period
+    /// whose coupon has gone ex-dividend is listed, as it still accrues.
+    ///
+    /// # Errors
+    ///
+    /// When the bond pays no fixed coupon, or its schedule cannot be built.
+    fn accrual_periods(&self, _settlement: Date) -> crate::BondResult<Vec<AccrualPeriod>> {
+        Err(crate::BondError::invalid_spec(
+            "this bond has no fixed coupon periods",
+        ))
+    }
 
     // ==================== Calendar ====================
 
