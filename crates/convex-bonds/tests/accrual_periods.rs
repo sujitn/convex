@@ -142,20 +142,76 @@ fn a_sink_cuts_its_period_and_lowers_the_face_outstanding_from_its_date() {
         .all(|period| period.outstanding_face == dec!(100)));
 }
 
-/// Accrual stops on the coupon's or the sink's own date, and the cash waits for the Monday.
-#[test]
-fn a_weekend_coupon_or_sink_accrues_to_its_date_and_is_paid_on_the_monday() {
+/// Sinks on two Saturdays: 20 November 2027, between coupons, and 15 January 2028, on one.
+fn weekend_sinker(business_day_convention: BusinessDayConvention) -> SinkingFundBond {
     let base = terms("2021-01-15", "2031-01-15")
         .us_corporate()
         .day_count(DayCountConvention::Act360)
         .calendar(CalendarId::weekend_only())
-        .business_day_convention(BusinessDayConvention::Following)
+        .business_day_convention(business_day_convention)
         .build()
         .unwrap();
     let schedule = SinkingFundSchedule::new()
         .with_payment(SinkingFundPayment::new(date("2027-11-20"), 20.0))
         .with_payment(SinkingFundPayment::new(date("2028-01-15"), 25.0));
-    let sinker = SinkingFundBond::new(base, schedule).unwrap();
+    SinkingFundBond::new(base, schedule).unwrap()
+}
+
+/// A buyer settling on the Friday a Saturday coupon or sink is paid holds neither.
+#[test]
+fn a_weekend_coupon_or_sink_paid_by_settlement_on_the_friday_is_left_out() {
+    let sinker = weekend_sinker(BusinessDayConvention::Preceding);
+    // Settlement, then the first period: its dates, when it pays and the face outstanding.
+    let rows = [
+        (
+            "2027-11-18",
+            "2027-11-18",
+            "2027-11-20",
+            "2027-11-19",
+            dec!(100),
+        ),
+        (
+            "2027-11-19",
+            "2027-11-19",
+            "2028-01-15",
+            "2028-01-14",
+            dec!(80),
+        ),
+        (
+            "2028-01-13",
+            "2028-01-13",
+            "2028-01-15",
+            "2028-01-14",
+            dec!(80),
+        ),
+        (
+            "2028-01-14",
+            "2028-01-15",
+            "2028-07-15",
+            "2028-07-14",
+            dec!(55),
+        ),
+    ];
+    for (settlement, start, end, payment_date, outstanding_face) in rows {
+        let (start, end) = (date(start), date(end));
+        assert_eq!(
+            sinker.accrual_periods(date(settlement)).unwrap()[0],
+            AccrualPeriod {
+                start,
+                end,
+                payment_date: date(payment_date),
+                year_fraction: days(start.days_between(&end)),
+                outstanding_face,
+            },
+            "{settlement}"
+        );
+    }
+}
+
+/// Accrual stops on the coupon's or the sink's own date, and the cash waits for the Monday.
+#[test]
+fn a_weekend_coupon_or_sink_accrues_to_its_date_and_is_paid_on_the_monday() {
+    let sinker = weekend_sinker(BusinessDayConvention::Following);
     let dates = |settlement| {
         let periods = sinker.accrual_periods(date(settlement)).unwrap();
         periods[..2]

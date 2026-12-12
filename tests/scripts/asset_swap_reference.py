@@ -3,8 +3,9 @@
 
 The bonds are semiannual, dated 15 January 2020 and mature on 15 January 2030 at 100 unless
 a case says otherwise, with coupons on 15 January and 15 July. Interest accrues to those dates
-and is paid on them, or on the Monday after a weekend where a case says so. The swap curve is
-flat at 4% continuously compounded, ACT/365F from 10 January 2025, before every settlement.
+and is paid on them, or where a case says so on the Monday after a weekend (Following) or the
+Friday before it (Preceding). The swap curve is flat at 4% continuously compounded, ACT/365F
+from 10 January 2025, before every settlement.
 
 For each case, from the stated terms alone:
 - the bond's cash is what a holder settling on the date is owed, so a coupon gone
@@ -13,7 +14,8 @@ For each case, from the stated terms alone:
   negative, the accrual from settlement to the coupon it does not pay;
 - the swap's floating leg accrues to the bond's coupon dates, and to a sink between them, on
   the bond's own day count and the face then outstanding, and pays when the bond pays. Its
-  first period accrues from settlement;
+  first period accrues from settlement. A coupon or sink the bond has paid by settlement is
+  not the buyer's: that period is left out, and that face is gone;
 - the annuity is the sum of face/100 x year fraction x discount factor over that leg;
 - the par spread is (value of the bond's cash - dirty) / annuity;
 - the proceeds spread scales the floating notional by the dirty price over the face
@@ -65,7 +67,7 @@ def case(name, settlement, coupon, clean, **terms):
             'day_count': terms.get('day_count', '30/360 US'),
             'redemption': terms.get('redemption', '100'),
             'is_ex_dividend': terms.get('is_ex_dividend', False),
-            'is_paid_on_weekdays': terms.get('is_paid_on_weekdays', False),
+            'business_day_convention': terms.get('business_day_convention', 'Unadjusted'),
             'sinks': [dict(zip(('date', 'face', 'price'), sink))
                       for sink in terms.get('sinks', [])]}
 
@@ -96,8 +98,16 @@ def cases():
             ('sinker', '2027-10-15', {'sinks': WEEKEND_SINKS}),
             ('ex-dividend-sinker', '2028-01-10',
              {'sinks': WEEKEND_SINKS, 'is_ex_dividend': True})):
-        out.append(case(f'weekend-{name}', settlement, '0.08', '95', is_paid_on_weekdays=True,
-                        **terms))
+        out.append(case(f'weekend-{name}', settlement, '0.08', '95',
+                        business_day_convention='Following', **terms))
+    # Paid on the Friday before instead. A buyer settling on that Friday is owed neither the
+    # coupon of Saturday 15 January 2028 nor a sink due that day, or on 20 November 2027.
+    for name, settlement, clean, sinks in (
+            ('bullet', '2027-10-15', '95', []), ('bullet-paid-coupon', '2028-01-14', '95', []),
+            ('sinker-paid-sink', '2027-11-19', '75', WEEKEND_SINKS),
+            ('sinker-paid-coupon', '2028-01-14', '50', WEEKEND_SINKS)):
+        out.append(case(f'preceding-{name}', settlement, '0.08', clean, sinks=sinks,
+                        business_day_convention='Preceding'))
     return out
 
 
@@ -126,17 +136,23 @@ def evaluate(row):
 
     def paid(day):
         """When cash falling due on `day` is paid."""
-        days_to_monday = 7 - day.weekday() if day.weekday() >= 5 else 0
-        return day + timedelta(days_to_monday if row['is_paid_on_weekdays'] else 0)
+        days_past_friday = max(day.weekday() - 4, 0)
+        shift = {'Unadjusted': 0, 'Following': (3 - days_past_friday) % 3,
+                 'Preceding': -days_past_friday}
+        return day + timedelta(shift[row['business_day_convention']])
 
-    def outstanding(day):
+    # The swap's sinks: one the bond has paid by settlement is off its face from settlement.
+    swap_sinks = [(settlement if paid(when) <= settlement else when, face, price)
+                  for when, face, price in sinks]
+
+    def outstanding(day, sinks=sinks):
         """Face outstanding just after `day`."""
         return 100 - sum((face for when, face, _ in sinks if when <= day), D(0))
 
-    def accrual(start, end, period):
+    def accrual(start, end, period, sinks=sinks):
         """Face/100 x year fraction from `start` to `end`, cut at each sink between."""
         cuts = [start, *(when for when, _, _ in sinks if start < when < end), end]
-        return [(outstanding(a) / 100 * year_fraction(row['day_count'], a, b, period), b)
+        return [(outstanding(a, sinks) / 100 * year_fraction(row['day_count'], a, b, period), b)
                 for a, b in zip(cuts, cuts[1:])]
 
     dates = coupon_dates()
@@ -154,7 +170,7 @@ def evaluate(row):
                     f for f, _ in accrual(start, min(settlement, end), period))
         if settlement < end:
             annuity += sum(f * discount(paid(to))
-                           for f, to in accrual(max(start, settlement), end, period))
+                           for f, to in accrual(max(start, settlement), end, period, swap_sinks))
     bond_value += sum((face * price / 100 * discount(paid(when))
                        for when, face, price in sinks if paid(when) > settlement), D(0))
     bond_value += outstanding(MATURITY) * D(row['redemption']) / 100 * discount(paid(MATURITY))
@@ -162,12 +178,13 @@ def evaluate(row):
     par = (bond_value - dirty) / annuity * 100
     return {**row, 'accrued': f'{accrued:.15f}', 'bond_value': f'{bond_value:.12f}',
             'annuity': f'{annuity:.15f}', 'par_bp': f'{par:.10f}',
-            'proceeds_bp': f'{par * outstanding(settlement) / dirty:.10f}'}
+            'proceeds_bp': f'{par * outstanding(settlement, swap_sinks) / dirty:.10f}'}
 
 
 def is_quantlib_case(row):
     """QuantLib's asset swap has one notional, and counts an ex-dividend coupon."""
-    return not (row['sinks'] or row['is_ex_dividend'] or row['is_paid_on_weekdays'])
+    return not (row['sinks'] or row['is_ex_dividend']
+                or row['business_day_convention'] != 'Unadjusted')
 
 
 def quantlib(row):

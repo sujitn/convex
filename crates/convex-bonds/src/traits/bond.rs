@@ -125,7 +125,8 @@ pub struct AccrualPeriod {
     pub payment_date: Date,
     /// The year fraction from `start` to `end` under the bond's day count.
     pub year_fraction: Decimal,
-    /// The face outstanding over the period, in the bond's own units.
+    /// The face a buyer at settlement holds over the period, in the bond's own units. A sink
+    /// paid before its date is off it, though the bond's coupon accrues on it to that date.
     pub outstanding_face: Decimal,
 }
 
@@ -266,6 +267,10 @@ pub trait Bond {
     /// The coupon accrual left after `settlement`, in date order: the rest of the period
     /// that holds it, then each whole one, cut at each sink between coupon dates. A period
     /// whose coupon has gone ex-dividend is listed, as it still accrues.
+    ///
+    /// A period is left out once its coupon has been paid, and a sink is off the face
+    /// outstanding once it has been paid. A weekend payment made on the Friday is paid before
+    /// its period or its sink date is reached.
     ///
     /// # Errors
     ///

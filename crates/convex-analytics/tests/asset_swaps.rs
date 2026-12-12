@@ -7,7 +7,6 @@ use convex_bonds::instruments::{
 };
 use convex_bonds::traits::{Bond, FixedCouponBond};
 use convex_bonds::types::CalendarId;
-use convex_core::calendars::BusinessDayConvention;
 use convex_core::daycounts::DayCountConvention;
 use convex_core::types::{Currency, Date, Price, Spread, SpreadType};
 use convex_curves::curves::DiscountCurveBuilder;
@@ -63,11 +62,9 @@ fn bullet(pack: &Value, case: &Value, face: Decimal) -> FixedRateBond {
         .us_corporate()
         .day_count(day_count)
         .calendar(CalendarId::weekend_only())
-        .business_day_convention(if case["is_paid_on_weekdays"].as_bool().unwrap() {
-            BusinessDayConvention::Following
-        } else {
-            BusinessDayConvention::Unadjusted
-        })
+        .business_day_convention(
+            serde_json::from_value(case["business_day_convention"].clone()).unwrap(),
+        )
         .face_value(face)
         .redemption_value(decimal(case, "redemption") * face / Decimal::ONE_HUNDRED);
     if case["is_ex_dividend"].as_bool().unwrap() {
@@ -150,7 +147,7 @@ fn both_spreads_match_the_reference_and_price_back() {
             );
         }
     }
-    assert_eq!(cases.len(), 48);
+    assert_eq!(cases.len(), 52);
 }
 
 /// The reference's bullet of 5% on ACT/360, half way through a coupon period.

@@ -324,7 +324,7 @@ the changes that matter when you upgrade.
 ### convex-analytics
 
 - **Asset swap spreads are corrected, and their numbers change.** Both types now share one
-  formula, checked against an independent evaluation of 48 cases and against QuantLib 1.40.
+  formula, checked against an independent evaluation of 52 cases and against QuantLib 1.40.
   See [Asset swap spreads](docs/BOND-QUOTES.md#asset-swap-spreads).
   - **Proceeds counts the bond's coupon.** It did not depend on the coupon: an 8% bond at par
     over a flat 4% curve read 0 bp, and reads 396.

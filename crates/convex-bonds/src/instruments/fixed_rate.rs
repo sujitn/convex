@@ -437,11 +437,17 @@ impl FixedRateBond {
         }
         let mut accrual_periods = Vec::new();
         for period in self.try_schedule()?.coupon_periods() {
+            // Already paid, so not the buyer's: a weekend coupon can be paid on the Friday,
+            // before its period ends.
+            if period.payment_date() <= settlement {
+                continue;
+            }
             let (period_start, period_end) = period.accrual_dates();
             let mut start = period_start.max(settlement);
             while start < period_end {
-                let (repaid, left) =
-                    sinks.split_at(sinks.partition_point(|sink| sink.effective_date <= start));
+                let (repaid, left) = sinks.split_at(sinks.partition_point(|sink| {
+                    sink.effective_date <= start || sink.payment_date <= settlement
+                }));
                 let (end, payment_date) = match left.first() {
                     Some(sink) if sink.effective_date < period_end => {
                         (sink.effective_date, sink.payment_date)
