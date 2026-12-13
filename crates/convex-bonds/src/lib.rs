@@ -64,8 +64,8 @@ pub mod prelude {
     pub use crate::options::{BinomialTree, HullWhite, ModelError, ShortRateModel};
     pub use crate::pricing::{current_yield, current_yield_from_bond, YieldResult, YieldSolver};
     pub use crate::traits::{
-        AmortizingBond, Bond, BondAnalytics, BondCashFlow, CashFlowType, EmbeddedOptionBond,
-        FixedCouponBond, FloatingCouponBond, InflationLinkedBond,
+        Bond, BondAnalytics, BondCashFlow, CashFlowType, EmbeddedOptionBond, FixedCouponBond,
+        FloatingCouponBond, InflationLinkedBond,
     };
     pub use crate::types::{
         AccruedConvention, AmortizationEntry, AmortizationSchedule, AmortizationType,

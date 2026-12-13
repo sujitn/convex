@@ -7,6 +7,7 @@ use convex_bonds::contracts::BondContractError;
 use convex_bonds::instruments::{
     FixedRateBond, SinkingFundBond, SinkingFundPayment, SinkingFundSchedule,
 };
+use convex_core::calendars::BusinessDayConvention;
 use convex_core::cashflows::CashflowError;
 use convex_core::Date;
 use rust_decimal::Decimal;
@@ -24,6 +25,7 @@ struct Case {
     face: String,
     maturity: String,
     settlement: String,
+    business_day_convention: BusinessDayConvention,
     sinks: Vec<Sink>,
     years: Option<String>,
 }
@@ -43,7 +45,8 @@ fn d(text: &str) -> Date {
     Date::parse(text).unwrap()
 }
 
-/// 6% semiannual 30/360 US corporate, issued 15 June 2019: the fixture's bond.
+/// 6% semiannual 30/360 US corporate, issued 15 June 2019, paid on the case's business-day
+/// convention: the fixture's bond.
 fn bullet(case: &Case) -> FixedRateBond {
     FixedRateBond::builder()
         .cusip_unchecked("AVERAGE-LIFE")
@@ -51,6 +54,7 @@ fn bullet(case: &Case) -> FixedRateBond {
         .issue_date(d("2019-06-15"))
         .maturity(d(&case.maturity))
         .us_corporate()
+        .business_day_convention(case.business_day_convention)
         .face_value(Decimal::from_str(&case.face).unwrap())
         .build()
         .unwrap()
@@ -87,7 +91,7 @@ fn average_life(case: &Case) -> Result<Decimal, BondContractError> {
 #[test]
 fn each_average_life_is_the_references() {
     let fixture = fixture();
-    assert_eq!(fixture.cases.len(), 9);
+    assert_eq!(fixture.cases.len(), 11);
     for case in &fixture.cases {
         let expected = Decimal::from_str(case.years.as_deref().unwrap()).unwrap();
         assert_eq!(average_life(case).unwrap(), expected, "{}", case.name);
@@ -111,7 +115,7 @@ fn a_redemption_paying_nothing_still_retires_its_face() {
 #[test]
 fn no_principal_outstanding_is_refused() {
     let fixture = fixture();
-    assert_eq!(fixture.refused.len(), 3);
+    assert_eq!(fixture.refused.len(), 5);
     for case in &fixture.refused {
         assert!(case.years.is_none());
         match average_life(case) {

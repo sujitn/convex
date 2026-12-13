@@ -147,7 +147,7 @@ fn both_spreads_match_the_reference_and_price_back() {
             );
         }
     }
-    assert_eq!(cases.len(), 52);
+    assert_eq!(cases.len(), 54);
 }
 
 /// The reference's bullet of 5% on ACT/360, half way through a coupon period.

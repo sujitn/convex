@@ -18,8 +18,10 @@ For each case, from the stated terms alone:
   not the buyer's: that period is left out, and that face is gone;
 - the annuity is the sum of face/100 x year fraction x discount factor over that leg;
 - the par spread is (value of the bond's cash - dirty) / annuity;
-- the proceeds spread scales the floating notional by the dirty price over the face
-  outstanding, so it is the par spread x face outstanding / dirty.
+- the proceeds spread scales the floating notional by the dirty price over the face it buys:
+  that of the sinks and redemption still to be paid. So it is the par spread x that face /
+  dirty. A sink past its date and not yet paid is in that face, as its cash is in the price,
+  though it has stopped accruing.
 
 The mechanics, and the proceeds equation, are D. O'Kane's "Introduction to Asset Swaps",
 Lehman Brothers, January 2000, appendix: with no upfront payment, a Libor notional equal to
@@ -96,6 +98,8 @@ def cases():
     for name, settlement, terms in (
             ('bullet', '2027-10-15', {}), ('bullet-unpaid-coupon', '2028-01-16', {}),
             ('sinker', '2027-10-15', {'sinks': WEEKEND_SINKS}),
+            ('sinker-unpaid-sink', '2027-11-21', {'sinks': WEEKEND_SINKS}),
+            ('sinker-unpaid-coupon', '2028-01-16', {'sinks': WEEKEND_SINKS}),
             ('ex-dividend-sinker', '2028-01-10',
              {'sinks': WEEKEND_SINKS, 'is_ex_dividend': True})):
         out.append(case(f'weekend-{name}', settlement, '0.08', '95',
@@ -175,10 +179,11 @@ def evaluate(row):
                        for when, face, price in sinks if paid(when) > settlement), D(0))
     bond_value += outstanding(MATURITY) * D(row['redemption']) / 100 * discount(paid(MATURITY))
     dirty = clean + accrued
+    unpaid_face = 100 - sum((face for when, face, _ in sinks if paid(when) <= settlement), D(0))
     par = (bond_value - dirty) / annuity * 100
     return {**row, 'accrued': f'{accrued:.15f}', 'bond_value': f'{bond_value:.12f}',
             'annuity': f'{annuity:.15f}', 'par_bp': f'{par:.10f}',
-            'proceeds_bp': f'{par * outstanding(settlement, swap_sinks) / dirty:.10f}'}
+            'proceeds_bp': f'{par * unpaid_face / dirty:.10f}'}
 
 
 def is_quantlib_case(row):

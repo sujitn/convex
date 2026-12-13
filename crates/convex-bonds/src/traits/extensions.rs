@@ -8,9 +8,7 @@ use rust_decimal::Decimal;
 
 use super::Bond;
 use crate::error::BondResult;
-use crate::types::{
-    AmortizationSchedule, CallSchedule, InflationIndexType, PutSchedule, RateIndex,
-};
+use crate::types::{CallSchedule, InflationIndexType, PutSchedule, RateIndex};
 
 /// Extension trait for fixed coupon bonds.
 ///
@@ -177,38 +175,6 @@ pub trait EmbeddedOptionBond: Bond {
     /// Calculates yield-to-worst (minimum of YTM, YTC, YTP).
     fn yield_to_worst(&self, _price: Decimal, _settlement: Date) -> Option<Decimal> {
         None // To be implemented by concrete types
-    }
-}
-
-/// Extension trait for amortizing bonds.
-///
-/// Provides access to amortization schedules and factor calculations.
-pub trait AmortizingBond: Bond {
-    /// Returns the amortization schedule.
-    fn amortization_schedule(&self) -> &AmortizationSchedule;
-
-    /// Returns the current factor (remaining principal / original face).
-    fn factor(&self, as_of: Date) -> f64 {
-        self.amortization_schedule().factor_as_of(as_of)
-    }
-
-    /// Returns the outstanding principal as of the given date.
-    fn outstanding_principal(&self, as_of: Date) -> Decimal {
-        let factor = Decimal::try_from(self.factor(as_of)).unwrap_or(Decimal::ONE);
-        self.face_value() * factor
-    }
-
-    /// Returns the next principal payment date.
-    fn next_principal_date(&self, after: Date) -> Option<Date> {
-        self.amortization_schedule().next_payment_date(after)
-    }
-
-    /// Returns the principal payment amount for a specific date.
-    fn principal_payment(&self, date: Date) -> Option<Decimal> {
-        self.amortization_schedule().principal_on(date).map(|pct| {
-            let pct_dec = Decimal::try_from(pct / 100.0).unwrap_or(Decimal::ZERO);
-            self.face_value() * pct_dec
-        })
     }
 }
 

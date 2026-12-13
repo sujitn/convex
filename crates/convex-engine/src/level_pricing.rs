@@ -1083,8 +1083,8 @@ fn at_factor(clean_price: Decimal, factor: Option<Decimal>) -> Result<Decimal, L
     }
 }
 
-/// A sinking-fund bond's factor at `settlement`: the fraction of its original face
-/// outstanding after any sink on that date. None for any other bond.
+/// A sinking-fund bond's factor at `settlement`: the fraction of its original face still to
+/// be paid to a buyer settling then. None for any other bond.
 fn sinking_fund_factor(
     bond: &BondReferenceData,
     calendar: &ResolvedCalendar,

@@ -95,6 +95,88 @@
       "average_life_years": "3.01361997771514714557"
     }
   ],
+  "adjusted_quotes": [
+    {
+      "business_day_convention": "Preceding",
+      "settlement": "2027-11-10",
+      "clean_price_per_current_face": "95",
+      "factor": "0.72700000000000000000",
+      "clean_price_mid": "69.06500000000000000000",
+      "accrued_interest": "0.66641666666666666667",
+      "ytm_mid": "0.08265622653359537241",
+      "average_life_years": "2.64984266360159032240"
+    },
+    {
+      "business_day_convention": "Preceding",
+      "settlement": "2027-11-12",
+      "clean_price_per_current_face": "95",
+      "factor": "0.62700000000000000000",
+      "clean_price_mid": "59.56500000000000000000",
+      "accrued_interest": "0.69065000000000000000",
+      "ytm_mid": "0.07943981948740714720",
+      "average_life_years": "3.06567477223569509078"
+    },
+    {
+      "business_day_convention": "Preceding",
+      "settlement": "2027-11-13",
+      "clean_price_per_current_face": "95",
+      "factor": "0.62700000000000000000",
+      "clean_price_mid": "59.56500000000000000000",
+      "accrued_interest": "0.70276666666666666667",
+      "ytm_mid": "0.07944581210361653070",
+      "average_life_years": "3.06293504620829783050"
+    },
+    {
+      "business_day_convention": "Preceding",
+      "settlement": "2027-11-15",
+      "clean_price_per_current_face": "95",
+      "factor": "0.62700000000000000000",
+      "clean_price_mid": "59.56500000000000000000",
+      "accrued_interest": "0.72366666666666666667",
+      "ytm_mid": "0.07947954279683301226",
+      "average_life_years": "3.05745559415350330996"
+    },
+    {
+      "business_day_convention": "Following",
+      "settlement": "2027-11-12",
+      "clean_price_per_current_face": "95",
+      "factor": "0.72700000000000000000",
+      "clean_price_mid": "69.06500000000000000000",
+      "accrued_interest": "0.69065000000000000000",
+      "ytm_mid": "0.08264514195709819620",
+      "average_life_years": "2.64436321154679580185"
+    },
+    {
+      "business_day_convention": "Following",
+      "settlement": "2027-11-13",
+      "clean_price_per_current_face": "95",
+      "factor": "0.72700000000000000000",
+      "clean_price_mid": "69.06500000000000000000",
+      "accrued_interest": "0.70276666666666666667",
+      "ytm_mid": "0.08266865576002004892",
+      "average_life_years": "2.64162348551939854158"
+    },
+    {
+      "business_day_convention": "Following",
+      "settlement": "2027-11-14",
+      "clean_price_per_current_face": "95",
+      "factor": "0.72700000000000000000",
+      "clean_price_mid": "69.06500000000000000000",
+      "accrued_interest": "0.71321666666666666667",
+      "ytm_mid": "0.08270321150381790929",
+      "average_life_years": "2.63926061314088673664"
+    },
+    {
+      "business_day_convention": "Following",
+      "settlement": "2027-11-15",
+      "clean_price_per_current_face": "95",
+      "factor": "0.62700000000000000000",
+      "clean_price_mid": "59.56500000000000000000",
+      "accrued_interest": "0.72366666666666666667",
+      "ytm_mid": "0.07946635342734667677",
+      "average_life_years": "3.05745559415350330996"
+    }
+  ],
   "entitled_cash": [
     {
       "from": "2026-03-01",

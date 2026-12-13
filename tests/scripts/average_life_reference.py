@@ -4,13 +4,16 @@
 Each case states a bond's face, maturity and sinks (date, percent of original face,
 price), and a settlement date. The average life is the face each principal change after
 settlement retires, times its calendar days from settlement, summed and divided by 365
-times the face outstanding. A change is timed at its contractual date, not a business-day
-adjusted payment date, and weighted by face, not by the cash its price pays. The exact
-ratio is rounded once, nearest/even, to the finest scale of at most 28 places whose
-coefficient fits 96 bits: the Decimal the library returns.
+times the face those changes retire. A change is after settlement when it is paid after it:
+a weekend date pays on the Friday before (Preceding) or the Monday after (Following), and
+no date here is a holiday. It is timed at its contractual date, not its payment date, and
+at zero days when that date has passed; and weighted by face, not by the cash its price
+pays. Nothing is left from maturity on. The exact ratio is rounded once, nearest/even, to
+the finest scale of at most 28 places whose coefficient fits 96 bits: the Decimal the
+library returns.
 """
 import argparse
-from datetime import date
+from datetime import date, timedelta
 from fractions import Fraction
 import json
 from pathlib import Path
@@ -40,7 +43,15 @@ def decimal_string(value):
     raise ValueError('beyond a Decimal')
 
 
-def average_life(face, maturity, sinks, settlement):
+def payment_date(day, convention):
+    """`day`, or the weekday a weekend date is paid on."""
+    step = timedelta(days={'Preceding': -1, 'Following': 1}[convention])
+    while day.weekday() >= 5:
+        day += step
+    return day
+
+
+def average_life(face, maturity, sinks, settlement, convention):
     face = Fraction(face)
     maturity = date.fromisoformat(maturity)
     settlement = date.fromisoformat(settlement)
@@ -52,21 +63,23 @@ def average_life(face, maturity, sinks, settlement):
         remaining -= retired
     if remaining:
         changes.append((maturity, remaining))
-    later = [(when, retired) for when, retired in changes if when > settlement]
-    outstanding = sum(retired for _, retired in later)
-    if not later or outstanding == 0:
+    unpaid = [(when, retired) for when, retired in changes
+              if payment_date(when, convention) > settlement]
+    if not unpaid or settlement >= maturity:
         return None
-    weighted = sum((when - settlement).days * retired for when, retired in later)
-    return decimal_string(weighted / (365 * outstanding))
+    weighted = sum(max((when - settlement).days, 0) * retired for when, retired in unpaid)
+    return decimal_string(weighted / (365 * sum(retired for _, retired in unpaid)))
 
 
-def case(name, settlement, sinks=(), face='100', maturity='2029-06-15', note=''):
+def case(name, settlement, sinks=(), face='100', maturity='2029-06-15',
+         convention='Following', note=''):
     sinks = [(when, percent, price) for when, percent, *rest in sinks
              for price in [rest[0] if rest else '100']]
     return dict(name=name, note=note, face=face, maturity=maturity, settlement=settlement,
+                business_day_convention=convention,
                 sinks=[dict(date=when, percent=percent, price=price)
                        for when, percent, price in sinks],
-                years=average_life(face, maturity, sinks, settlement))
+                years=average_life(face, maturity, sinks, settlement, convention))
 
 
 def build():
@@ -89,6 +102,12 @@ def build():
         case('weekend_sink', '2024-01-01',
              [('2025-11-15', '25'), ('2027-06-15', '25')],
              note='15 November 2025 is a Saturday: the change is timed at its date, not the Monday it pays.'),
+        case('weekend_sink_paid_on_the_friday', '2025-11-14',
+             [('2025-11-15', '25'), ('2027-06-15', '25')], convention='Preceding',
+             note='Settling on the Friday the Saturday sink is paid: 75 of 100 is left.'),
+        case('weekend_sink_unpaid_on_the_sunday', '2025-11-16',
+             [('2025-11-15', '25'), ('2027-06-15', '25')],
+             note='The Saturday sink is paid on the Monday: its 25 counts, at zero days.'),
         case('uneven_sinks', '2024-02-29',
              [('2024-12-15', '12.5'), ('2026-06-15', '7.25'), ('2028-12-15', '30')],
              face='250000',
@@ -100,6 +119,11 @@ def build():
         case('after_maturity', '2029-07-01'),
         case('before_issue', '2019-06-01',
              note='Nothing is outstanding before issue.'),
+        case('redeemed_on_the_friday', '2030-06-14', maturity='2030-06-15',
+             convention='Preceding',
+             note='A Saturday maturity paid on the Friday leaves nothing.'),
+        case('on_a_weekend_maturity', '2030-06-15', maturity='2030-06-15',
+             note='A bond is refused from its maturity, though it redeems on the Monday.'),
     ]
     for refusal in refused:
         refusal['years'] = None
@@ -107,9 +131,10 @@ def build():
     return dict(
         schema_version=1,
         convention='Average life in years of 365 days from settlement: the face each '
-                   'principal change after settlement retires, times its calendar days '
-                   'from settlement, over 365 times the face outstanding. Changes are '
-                   'timed at their contractual dates and weighted by face, not cash.',
+                   'principal change paid after settlement retires, times its calendar days '
+                   'from settlement, over 365 times the face they retire. Changes are '
+                   'timed at their contractual dates, at zero days once past, and weighted '
+                   'by face, not cash.',
         bond='6% semiannual 30/360 US corporate, issued 2019-06-15, coupons 15 June and '
              '15 December, maturing as stated; sinks per 100 of original face.',
         rounding='Exact rational, rounded once nearest/even to the finest scale <= 28 '

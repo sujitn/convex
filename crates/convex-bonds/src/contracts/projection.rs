@@ -106,7 +106,8 @@ pub struct BondProjection {
     /// Absolute coupon accrual/rebate sum.
     #[serde(serialize_with = "rust_decimal::serde::str::serialize")]
     pub accrued: Decimal,
-    /// Principal after settlement-date effective changes.
+    /// Principal after changes dated by settlement, paid or not. The principal `principal`
+    /// repays is [`BondContract::unpaid_principal`].
     #[serde(serialize_with = "rust_decimal::serde::str::serialize")]
     pub outstanding_principal: Decimal,
     /// Conditional straight cash when early exercise is contracted.

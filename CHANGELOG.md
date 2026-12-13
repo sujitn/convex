@@ -237,6 +237,16 @@ the changes that matter when you upgrade.
   date, each `AccrualPeriod` with its dates, payment date, year fraction and face
   outstanding, cut at each sink. A long stub under ACT/ACT ICMA is split at its regular
   periods, and a month-end roll is kept.
+- **A sinking-fund bond's factor counts a sink as repaid once it is paid,** as its cash
+  flows do. It went by the sink's date, so a price per current face was read on the wrong
+  face while a weekend or holiday sink's date and its payment were apart.
+  - `Bond::unpaid_principal(settlement)` and `BondContract::unpaid_principal` give the
+    principal still to be paid to a buyer. `BondContract::outstanding_principal` stays by
+    contractual date.
+  - **Breaking:** `SinkingFundBond::current_factor` is a `Decimal`, and zero from maturity,
+    where it kept the residual. `unpaid_principal` replaces `remaining_principal`.
+- **Breaking: removed, as a second factor by contractual date that nothing called:** the
+  `AmortizingBond` trait, and `SinkingFundSchedule::factor` and `remaining_principal_pct`.
 - **`BondCoupon::index_id`** gives the index a floating coupon resets on, and none for
   a fixed coupon.
 
@@ -295,11 +305,12 @@ the changes that matter when you upgrade.
 - `CallableBond` refuses through `try_cash_flows` and `try_accrued_interest`, as
   its bond does, instead of panicking.
 - **Average life.** `BondContract::average_life(settlement)` gives an
-  `AverageLife` in years of 365 days. Each later change in outstanding principal
-  is weighted by the face it retires and timed at its contractual date. The
-  exact sum is rounded once to a `Decimal`. A sink priced above par retires the
-  same face as one at par. Settling before issue, even after accrual starts, or
-  with no principal outstanding after the final redemption is refused.
+  `AverageLife` in years of 365 days. Each change in principal not yet paid at
+  settlement is weighted by the face it retires and timed at its contractual date,
+  at zero days once that has passed. The exact sum is rounded once to a `Decimal`.
+  A sink priced above par retires the same face as one at par. Settling before
+  issue, even after accrual starts, from maturity, or once the final redemption is
+  paid is refused.
 - **Breaking:** the `f64` average life is removed, with no compatibility layer:
   `SinkingFundSchedule::average_life`, `AmortizingBond::weighted_average_life`
   and `SinkingFundBond::yield_to_average_life`. That yield retired the bond at a
@@ -324,7 +335,7 @@ the changes that matter when you upgrade.
 ### convex-analytics
 
 - **Asset swap spreads are corrected, and their numbers change.** Both types now share one
-  formula, checked against an independent evaluation of 52 cases and against QuantLib 1.40.
+  formula, checked against an independent evaluation of 54 cases and against QuantLib 1.40.
   See [Asset swap spreads](docs/BOND-QUOTES.md#asset-swap-spreads).
   - **Proceeds counts the bond's coupon.** It did not depend on the coupon: an 8% bond at par
     over a flat 4% curve read 0 bp, and reads 396.
@@ -333,6 +344,7 @@ the changes that matter when you upgrade.
     read 352 bp the day before a coupon, where it reads 395.
   - **A coupon gone ex-dividend is not swapped,** and **a sinking-fund bond's notional falls
     with its sinks.** A sinker was swapped as a bullet, hundreds of basis points out.
+    Proceeds reads the face still to be repaid, as the price does, until a sink is paid.
   - **Both are to 0.0001 bp,** as the Z-spread is. They were whole basis points, so a price
     taken from a spread did not give it back.
 - **`ProceedsAssetSwap::implied_price`** prices a bond from a proceeds asset swap spread.
@@ -515,6 +527,10 @@ the changes that matter when you upgrade.
 - **The `asw_*` measures, and prices taken from an `asset_swap_par` level, are corrected.**
   **Upgrade:** between coupon dates a bullet's move by tens of basis points, and a
   sinking-fund bond's by up to hundreds (see convex-analytics).
+- **A sinking-fund bond's `factor`, and all that is read from its price, are corrected**
+  when settlement falls between a sink's date and the date it is paid (see convex-bonds).
+  **Upgrade:** with 10 of 72.7 sinking on a Saturday and paid on the Friday, a price of 95
+  settled that Friday yielded 2.49%, and yields 7.94%. Other settlements do not change.
 - **A rule, a desk level and the calculator take `asset_swap_proceeds`,** a proceeds asset
   swap spread over the configuration's swap curve, for a fixed bullet.
 - **`POST /api/v1/market/overrides/propose`** takes the override `PUT`'s body and headers and
@@ -1206,7 +1222,7 @@ the changes that matter when you upgrade.
 - **Sinking-fund bonds** are valued by the router on their mandatory sinking cash,
   under the new model `convex-sinking-fund-router-v1`.
   - It publishes the router's 26 measures and `factor`: the fraction of original
-    face outstanding after any sink on settlement.
+    face still to be paid at settlement.
   - `level_pricing::per_original_face` turns a price per 100 current face into one
     per 100 original face at the factor. `RulePricing::factor` carries the factor
     the stage applied, and `RulePricing::per_current_face` converts back.

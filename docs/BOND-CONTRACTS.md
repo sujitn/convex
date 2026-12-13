@@ -98,14 +98,23 @@ averaged redemption price. The sinking schedule's percentages are
 converted against original face, with dates, totals and prices validated;
 delivery, acceleration and optional sinks fail this deterministic cash route.
 
-`BondContract::average_life(settlement)` reads the outstanding principal, not
-its cash. Each later change retires face; that face, times the calendar days
-from settlement to the change's contractual date (not the business day it
-pays), is summed and divided by 365 times the face outstanding. The exact
-ratio is rounded once, nearest/even, to a `Decimal`. A sink priced above par
-retires the same face as one at par, and a bullet's average life is its time
-to maturity. Settling before issue or at or after the final redemption leaves
-no principal and is refused. Calls and puts are not exercised. The fixtures
+`BondContract::unpaid_principal(settlement)` is the principal still to be paid to
+a buyer: the face the cash flows from that settlement retire. A sink counts as
+repaid once it is paid: for one due on a Saturday, the Friday before or the Monday
+after, as the bond's business-day convention says. `outstanding_principal` goes by
+the contractual date instead, for exercise and lifecycle dates. A sinking-fund
+bond's factor is its unpaid principal over its original face, so a price per 100
+current face times the factor is the price of the cash the buyer receives.
+
+`BondContract::average_life(settlement)` reads the unpaid principal, not its
+cash. Each repayment still to come retires face; that face, times the calendar
+days from settlement to its contractual date (not the business day it pays, and
+zero days once that date has passed), is summed and divided by 365 times the
+unpaid principal. The exact ratio is rounded once, nearest/even, to a
+`Decimal`. A sink priced above par retires the same face as one at par, and a
+bullet's average life is its time to maturity. Settling before issue, from
+maturity, or once the final redemption is paid leaves no principal and is
+refused. Calls and puts are not exercised. The fixtures
 come from `tests/scripts/average_life_reference.py`, exact rationals worked
 from the stated dates and amounts.
 

@@ -7,7 +7,6 @@
 //! - [`FixedCouponBond`]: Extension for fixed rate bonds
 //! - [`FloatingCouponBond`]: Extension for floating rate bonds
 //! - [`EmbeddedOptionBond`]: Extension for callable/puttable bonds
-//! - [`AmortizingBond`]: Extension for amortizing bonds
 //! - [`InflationLinkedBond`]: Extension for inflation-linked bonds
 
 mod analytics;
@@ -17,5 +16,5 @@ mod extensions;
 pub use analytics::BondAnalytics;
 pub use bond::{AccrualPeriod, Bond, BondCashFlow, CashFlowType};
 pub use extensions::{
-    AmortizingBond, EmbeddedOptionBond, FixedCouponBond, FloatingCouponBond, InflationLinkedBond,
+    EmbeddedOptionBond, FixedCouponBond, FloatingCouponBond, InflationLinkedBond,
 };

@@ -31,7 +31,7 @@ pub use workout::{PreparedFloatingWorkout, WorkoutExercise, WorkoutProjection};
 use convex_core::{
     cashflows::{
         CashflowError, CouponPeriod, CouponProfiles, CouponSchedule, DateRules, OvernightSchedule,
-        PrincipalCashflow, MAX_SCHEDULE_PERIODS,
+        PaymentDateEntitlement, PrincipalCashflow, MAX_SCHEDULE_PERIODS,
     },
     Date,
 };
@@ -418,8 +418,28 @@ impl BondContract {
     pub fn principal_cashflows(&self) -> &[PrincipalCashflow] {
         &self.principal
     }
-    /// Boundary outstanding principal in absolute units. At maturity After is
-    /// zero, even when the contractual payment is delayed. Outside life is zero.
+    /// The principal still to be paid to a buyer settling on `settlement`, in absolute units:
+    /// the face its cash flows retire. A sink counts as repaid once it is paid: for one due on
+    /// a Saturday, the Friday before or the Monday after. [`Self::outstanding_principal`]
+    /// goes by the Saturday. Zero from maturity, even when the redemption is paid later.
+    #[must_use]
+    pub fn unpaid_principal(&self, settlement: Date) -> Decimal {
+        if settlement >= self.profiles.notional().coverage().1 {
+            return Decimal::ZERO;
+        }
+        self.last_paid_principal(settlement)
+            .map_or(self.terms.face_value, |paid| paid.principal.after)
+    }
+    /// The last principal change paid by `settlement`. Changes are paid in date order, so
+    /// every earlier one has been paid too.
+    fn last_paid_principal(&self, settlement: Date) -> Option<&PrincipalCashflow> {
+        self.principal
+            .iter()
+            .take_while(|change| !change.is_entitled(settlement, PaymentDateEntitlement::Exclude))
+            .last()
+    }
+    /// Boundary outstanding principal in absolute units, by contractual date. At maturity
+    /// After is zero, even when the contractual payment is delayed. Outside life is zero.
     pub fn outstanding_principal(
         &self,
         date: Date,

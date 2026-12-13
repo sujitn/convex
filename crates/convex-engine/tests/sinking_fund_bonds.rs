@@ -43,6 +43,24 @@ fn sinker() -> BondReferenceData {
     products::sinker(corporate("SINKER", "2032-03-15", "0.06"))
 }
 
+/// The reference's quotes: the bond's, then those with its payments adjusted for weekends.
+fn quotes(reference: &Value) -> impl Iterator<Item = &Value> {
+    ["quotes", "adjusted_quotes"]
+        .into_iter()
+        .flat_map(|key| reference[key].as_array().unwrap())
+}
+
+/// The reference's bond with its payments adjusted as `case` states, if it does.
+fn sinker_in(case: &Value) -> BondReferenceData {
+    let mut bond = sinker();
+    if let Some(convention) = case.get("business_day_convention") {
+        let terms = bond.contractual_terms.as_mut().unwrap();
+        terms.settings.business_day_convention =
+            serde_json::from_value(convention.clone()).unwrap();
+    }
+    bond
+}
+
 fn sinks(bond: &mut BondReferenceData) -> &mut Vec<ScheduledSink> {
     &mut bond.contractual_terms.as_mut().unwrap().sinking_schedule
 }
@@ -74,12 +92,14 @@ fn router_quote(
 /// Each price per 100 current face is valued per 100 original face at the reference's
 /// factor, mid only, and the router's accrued, yield and factor are the reference's: before
 /// any sink, the day before a sink and on it, after a sink above par, and after one
-/// between coupon dates, with accrued cut at it.
+/// between coupon dates, with accrued cut at it. A weekend sink leaves the factor when it is
+/// paid, on the Friday before or the Monday after, so the yield at one price per current
+/// face does not jump between the sink's date and its payment.
 #[test]
 fn a_price_per_current_face_is_valued_on_the_sinking_cash() {
-    let bond = sinker();
     let yields = BenchmarkYieldCache::default();
-    for case in reference()["quotes"].as_array().unwrap() {
+    for case in quotes(&reference()) {
+        let bond = sinker_in(case);
         let settlement = date(&case["settlement"]);
         let quoted = decimal(&case["clean_price_per_current_face"]);
         let pricing = price_under_rule(
@@ -145,13 +165,12 @@ fn a_price_per_current_face_is_valued_on_the_sinking_cash() {
 /// A yield rule prices the reference's yield back to its clean price per original face.
 #[test]
 fn a_yield_prices_the_sinking_cash_back() {
-    let bond = sinker();
     let mut in_force = rule_in_force(json!({"kind": "yield"}), &[]);
     in_force.benchmark_set = None;
     in_force.rule.benchmark_set_id = None;
-    for case in reference()["quotes"].as_array().unwrap() {
+    for case in quotes(&reference()) {
         let pricing = price_under_rule(
-            &bond,
+            &sinker_in(case),
             &fixture_sifma(),
             Some(&in_force),
             QuotedInput::Level(decimal(&case["ytm_mid"])),

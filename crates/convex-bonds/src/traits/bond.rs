@@ -184,6 +184,12 @@ pub trait Bond {
     /// Returns the face/par value per unit.
     fn face_value(&self) -> Decimal;
 
+    /// The face still to be repaid to a buyer settling on `settlement`, before maturity, in
+    /// the bond's own units: all of it, unless the bond repays principal as it goes.
+    fn unpaid_principal(&self, _settlement: Date) -> Decimal {
+        self.face_value()
+    }
+
     /// Returns the coupon payment frequency.
     fn frequency(&self) -> Frequency;
 

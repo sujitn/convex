@@ -35,8 +35,8 @@ struct AssetSwapPackage {
     bond_value: f64,
     /// The value of a spread of 1% a year on the floating leg at par notional.
     annuity: f64,
-    /// The face outstanding at settlement.
-    outstanding_face: f64,
+    /// The face still to be repaid at settlement, which the dirty price pays for.
+    unpaid_face: f64,
     accrued: Decimal,
     currency: Currency,
 }
@@ -58,9 +58,9 @@ impl AssetSwapPackage {
         }
         let cash_flows = bond.try_cash_flows(settlement)?;
         let accrual_periods = bond.accrual_periods(settlement)?;
-        let Some(first) = accrual_periods.first() else {
+        if accrual_periods.is_empty() {
             return Err(invalid("the bond has no coupon left to swap"));
-        };
+        }
         if cash_flows.len().max(accrual_periods.len()) > MAX_SCHEDULE_PERIODS {
             return Err(invalid(
                 "the bond has too many cash flows for an asset swap",
@@ -96,7 +96,7 @@ impl AssetSwapPackage {
         Ok(Self {
             bond_value,
             annuity,
-            outstanding_face: float(first.outstanding_face)? * per_100,
+            unpaid_face: float(bond.unpaid_principal(settlement))? * per_100,
             accrued: bond.try_accrued_interest(settlement)?,
             currency: bond.currency(),
         })
@@ -110,8 +110,8 @@ impl AssetSwapPackage {
         )
     }
 
-    /// The proceeds asset swap spread at `clean_price`: the par spread times the face
-    /// outstanding over the dirty price, as the notional is the dirty price.
+    /// The proceeds asset swap spread at `clean_price`: the par spread times the face still
+    /// to be repaid over the dirty price, as the notional is the dirty price.
     fn proceeds_spread(&self, clean_price: Price) -> AnalyticsResult<Spread> {
         let dirty = self.dirty_price(clean_price)?;
         if dirty <= 0.0 {
@@ -120,7 +120,7 @@ impl AssetSwapPackage {
             ));
         }
         spread(
-            self.par_spread_bps(dirty) * self.outstanding_face / dirty,
+            self.par_spread_bps(dirty) * self.unpaid_face / dirty,
             SpreadType::AssetSwapProceeds,
         )
     }
@@ -133,10 +133,10 @@ impl AssetSwapPackage {
 
     /// The clean price whose proceeds asset swap spread is `spread`.
     fn price_from_proceeds_spread(&self, spread: Spread) -> AnalyticsResult<Price> {
-        // With V the bond's value, A the annuity, F the face outstanding and P the dirty
-        // price, spread_pct = (V - P) / A * F / P.
+        // With V the bond's value, A the annuity, F the face unpaid and P the dirty price,
+        // spread_pct = (V - P) / A * F / P.
         let spread_pct = float(spread.as_bps())? / 100.0;
-        let value_over_dirty = 1.0 + spread_pct * self.annuity / self.outstanding_face;
+        let value_over_dirty = 1.0 + spread_pct * self.annuity / self.unpaid_face;
         if value_over_dirty <= 0.0 {
             return Err(invalid(
                 "no positive price gives a proceeds asset swap spread this negative",
