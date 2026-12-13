@@ -245,6 +245,8 @@ the changes that matter when you upgrade.
     contractual date.
   - **Breaking:** `SinkingFundBond::current_factor` is a `Decimal`, and zero from maturity,
     where it kept the residual. `unpaid_principal` replaces `remaining_principal`.
+  - `BondContract::principal_cashflows` lists a redemption at a zero multiplier, with a zero
+    amount. It was left out, so the bond's lifecycle had no step at maturity.
 - **Breaking: removed, as a second factor by contractual date that nothing called:** the
   `AmortizingBond` trait, and `SinkingFundSchedule::factor` and `remaining_principal_pct`.
 - **`BondCoupon::index_id`** gives the index a floating coupon resets on, and none for

@@ -3,7 +3,7 @@
 
 use std::str::FromStr;
 
-use convex_bonds::contracts::BondContractError;
+use convex_bonds::contracts::{BondContract, BondContractError};
 use convex_bonds::instruments::{
     FixedRateBond, SinkingFundBond, SinkingFundPayment, SinkingFundSchedule,
 };
@@ -60,6 +60,12 @@ fn bullet(case: &Case) -> FixedRateBond {
         .unwrap()
 }
 
+fn bullet_redeemed_at_zero(case: &Case) -> BondContract {
+    let mut terms = bullet(case).contract_terms().unwrap();
+    terms.redemption_multiplier = Decimal::ZERO;
+    terms.build().unwrap()
+}
+
 fn sinker(case: &Case) -> SinkingFundBond {
     let schedule = case
         .sinks
@@ -102,14 +108,23 @@ fn each_average_life_is_the_references() {
 fn a_redemption_paying_nothing_still_retires_its_face() {
     let fixture = fixture();
     let case = fixture.cases.iter().find(|c| c.name == "bullet").unwrap();
-    let mut terms = bullet(case).contract_terms().unwrap();
-    terms.redemption_multiplier = Decimal::ZERO;
-    let life = terms
-        .build()
-        .unwrap()
+    let life = bullet_redeemed_at_zero(case)
         .average_life(d(&case.settlement))
         .unwrap();
     assert_eq!(life.years(), average_life(case).unwrap());
+}
+
+/// A Saturday maturity whose payment date is the Friday before.
+#[test]
+fn a_redemption_paying_nothing_counts_as_repaid_on_its_payment_date() {
+    let fixture = fixture();
+    let case = fixture
+        .refused
+        .iter()
+        .find(|c| c.name == "redeemed_on_the_friday")
+        .unwrap();
+    let unpaid = bullet_redeemed_at_zero(case).unpaid_principal(d(&case.settlement));
+    assert_eq!(unpaid, Decimal::ZERO);
 }
 
 #[test]

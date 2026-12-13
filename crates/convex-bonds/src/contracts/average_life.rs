@@ -1,6 +1,7 @@
 //! A bond's average life: the time to each repayment of its principal, weighted by the face
 //! each retires.
 
+use convex_core::cashflows::PaymentDateEntitlement;
 use convex_core::Date;
 use convex_math::decimal::BoundedDecimal;
 use rust_decimal::Decimal;
@@ -60,20 +61,14 @@ impl BondContract {
             ));
         }
         let overflow = |_| invalid("average_life", "exceeds what the exact sums hold");
-        let last_paid = self
-            .last_paid_principal(settlement)
-            .map(|change| change.effective_date);
-        let notional = self.profiles.notional();
         let mut weighted_days = BoundedDecimal::zero();
-        for change_date in notional
-            .entries()
+        for change in self
+            .principal
             .iter()
-            .map(|entry| entry.end)
-            .filter(|end| last_paid.is_none_or(|paid| *end > paid))
+            .filter(|change| change.is_entitled(settlement, PaymentDateEntitlement::Exclude))
         {
-            let retired =
-                BoundedDecimal::decimal(notional.principal_change(change_date)?.repayment);
-            let days = Decimal::from(settlement.days_between(&change_date).max(0));
+            let retired = BoundedDecimal::decimal(change.principal.repayment);
+            let days = Decimal::from(settlement.days_between(&change.effective_date).max(0));
             weighted_days
                 .add(&retired.multiply(days).map_err(overflow)?)
                 .map_err(overflow)?;

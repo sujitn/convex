@@ -427,16 +427,12 @@ impl BondContract {
         if settlement >= self.profiles.notional().coverage().1 {
             return Decimal::ZERO;
         }
-        self.last_paid_principal(settlement)
-            .map_or(self.terms.face_value, |paid| paid.principal.after)
-    }
-    /// The last principal change paid by `settlement`. Changes are paid in date order, so
-    /// every earlier one has been paid too.
-    fn last_paid_principal(&self, settlement: Date) -> Option<&PrincipalCashflow> {
+        // Changes are paid in date order, so the last one paid gives the principal left.
         self.principal
             .iter()
             .take_while(|change| !change.is_entitled(settlement, PaymentDateEntitlement::Exclude))
             .last()
+            .map_or(self.terms.face_value, |paid| paid.principal.after)
     }
     /// Boundary outstanding principal in absolute units, by contractual date. At maturity
     /// After is zero, even when the contractual payment is delayed. Outside life is zero.
