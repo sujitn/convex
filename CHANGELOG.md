@@ -249,6 +249,8 @@ the changes that matter when you upgrade.
     amount. It was left out, so the bond's lifecycle had no step at maturity.
 - **Breaking: removed, as a second factor by contractual date that nothing called:** the
   `AmortizingBond` trait, and `SinkingFundSchedule::factor` and `remaining_principal_pct`.
+- **A fixed-rate bond redeems at its face unless told otherwise,** as a zero-coupon bond does.
+  `FixedRateBondBuilder` redeemed at 100 whatever the face.
 - **`BondCoupon::index_id`** gives the index a floating coupon resets on, and none for
   a fixed coupon.
 
@@ -496,6 +498,11 @@ the changes that matter when you upgrade.
 
 ### convex-ffi
 
+- **A fixed, callable or sinking-fund bond with a `face_value` other than 100 redeems at that
+  face,** as does one from Excel's `CX.BOND`. It redeemed at 100: a ten-year 5% bond of face
+  1,000 at 99.5 yielded -8.18%, and yields 5.06%. Explicit `terms` already gave their own
+  `redemption_value`. **Not fixed:** a callable's make-whole price and OAS are still not scaled
+  by its face, so for a face other than 100 they are wrong, by a different amount than before.
 - **`AssetSwapPar` and `AssetSwapProceeds` return corrected numbers** from `convex_spread`,
   and `ASW` and `ASW_PROC` from `CX.SPREAD`. Both read the clean price as 100 times itself:
   a ten-year 5% bond at 90 over a flat 4% curve gave -107,918 bp par and -1,212 bp proceeds,
@@ -509,6 +516,8 @@ the changes that matter when you upgrade.
 
 ### convex-mcp
 
+- **A bond with a `face_value` other than 100 redeems at that face** (see convex-bonds). Its
+  make-whole price and OAS are still not scaled by the face (see convex-ffi).
 - **Server tools, behind the `server-tools` feature.** Started with `--server-url`, the server
   also reads market data from a Convex server and proposes overrides to it:
   `curve_definition`, `market_data_set`, `active_overrides` and `propose_override`.

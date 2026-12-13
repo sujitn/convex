@@ -889,7 +889,7 @@ impl FixedRateBondBuilder {
         self
     }
 
-    /// Sets the redemption value (default: 100).
+    /// Sets the redemption value, in the same units as the face (default: the face).
     #[must_use]
     pub fn redemption_value(mut self, value: Decimal) -> Self {
         self.redemption_value = Some(value);
@@ -1051,7 +1051,7 @@ impl FixedRateBondBuilder {
         }
 
         let face = self.face_value.unwrap_or(Decimal::ONE_HUNDRED);
-        let redemption = self.redemption_value.unwrap_or(Decimal::ONE_HUNDRED);
+        let redemption = self.redemption_value.unwrap_or(face);
         if face <= Decimal::ZERO
             || face > Decimal::from(1_000_000_000_000_000_000_i64)
             || redemption <= Decimal::ZERO
@@ -1082,8 +1082,8 @@ impl FixedRateBondBuilder {
                 .unwrap_or(BusinessDayConvention::Following),
             end_of_month: self.end_of_month.unwrap_or(true),
             currency: self.currency.unwrap_or(Currency::USD),
-            face_value: self.face_value.unwrap_or(Decimal::ONE_HUNDRED),
-            redemption_value: self.redemption_value.unwrap_or(Decimal::ONE_HUNDRED),
+            face_value: face,
+            redemption_value: redemption,
             ex_dividend_days: self.ex_dividend_days,
             ex_coupon_rule: self.ex_coupon_rule,
             bond_type: self.bond_type.unwrap_or(BondType::FixedRateCorporate),
@@ -1206,6 +1206,26 @@ mod tests {
     /// Helper to create a date.
     fn date(y: i32, m: u32, d: u32) -> Date {
         Date::from_ymd(y, m, d).unwrap()
+    }
+
+    #[test]
+    fn a_bond_redeems_at_its_face_unless_told_otherwise() {
+        let builder = FixedRateBond::builder()
+            .cusip_unchecked("REDEEMED")
+            .coupon_rate(dec!(0.05))
+            .maturity(date(2035, 1, 15))
+            .issue_date(date(2025, 1, 15))
+            .us_corporate()
+            .face_value(dec!(1000));
+        let last_payment = |builder: FixedRateBondBuilder| {
+            let flows = builder.build().unwrap().cash_flows(date(2025, 4, 15));
+            flows.last().unwrap().amount
+        };
+        assert_eq!(last_payment(builder.clone()), dec!(1025));
+        assert_eq!(
+            last_payment(builder.redemption_value(dec!(1020))),
+            dec!(1045)
+        );
     }
 
     #[test]
