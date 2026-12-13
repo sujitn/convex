@@ -87,6 +87,9 @@ Every pricing/risk/spread call accepts a single textual mark. The grammar:
 Frequency tokens: `A` (Annual), `SA` (SemiAnnual, default), `Q`, `M`, `Z`.
 Spread types: `Z`, `G`, `I`, `OAS`, `DM`, `ASW`, `ASW_PROC`, `CREDIT`.
 
+`ASW` is the par asset swap spread, and `ASW_PROC` the proceeds one, whose swap notional is
+the bond's dirty price. See [Asset swap spreads](../docs/BOND-QUOTES.md#asset-swap-spreads).
+
 ## Cell UDFs
 
 Every UDF lives behind the `CX.` prefix and routes through the JSON FFI.

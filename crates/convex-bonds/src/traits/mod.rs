@@ -15,7 +15,7 @@ mod bond;
 mod extensions;
 
 pub use analytics::BondAnalytics;
-pub use bond::{Bond, BondCashFlow, CashFlowType};
+pub use bond::{AccrualPeriod, Bond, BondCashFlow, CashFlowType};
 pub use extensions::{
     AmortizingBond, EmbeddedOptionBond, FixedCouponBond, FloatingCouponBond, InflationLinkedBond,
 };

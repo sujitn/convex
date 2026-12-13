@@ -20,6 +20,7 @@ use super::invoice::{calculate_proceeds, SettlementInvoice};
 use crate::error::{AnalyticsError, AnalyticsResult};
 use crate::functions;
 use crate::risk::{convexity::Convexity, duration::Duration, BondRiskMetrics, DV01};
+use crate::spreads::ParParAssetSwap;
 use crate::yields::{current_yield_from_amount, simple_yield};
 use convex_math::portable;
 
@@ -29,7 +30,7 @@ use rust_decimal::prelude::ToPrimitive;
 use chrono::NaiveDate;
 use convex_bonds::prelude::Bond;
 use convex_bonds::traits::BondCashFlow;
-use convex_core::types::{Date, Frequency, Spread, SpreadType};
+use convex_core::types::{Date, Frequency, Price, Spread, SpreadType};
 use convex_curves::curves::ZeroCurve;
 use rust_decimal::Decimal;
 use rust_decimal_macros::dec;
@@ -62,7 +63,7 @@ pub struct YASResult {
     /// Benchmark tenor used for benchmark spread (e.g., "5Y", "10Y")
     pub benchmark_tenor: String,
 
-    /// Asset swap spread (par-par)
+    /// Par asset swap spread over the swap curve, or over the spot curve when none is set
     pub asw_spread: Option<Spread>,
 
     /// Option-adjusted spread (for callable/putable bonds)
@@ -341,7 +342,7 @@ impl std::fmt::Display for ValidationFailure {
 pub struct YASCalculator<'a> {
     /// Government/benchmark curve for G-spread
     govt_curve: &'a ZeroCurve,
-    /// Swap curve for I-spread (optional)
+    /// Swap curve for the par asset swap spread (the spot curve when none)
     swap_curve: Option<&'a ZeroCurve>,
     /// Spot curve for Z-spread
     spot_curve: &'a ZeroCurve,
@@ -394,7 +395,7 @@ impl<'a> YASCalculator<'a> {
         }
     }
 
-    /// Sets the swap curve for I-spread calculation.
+    /// Sets the swap curve the par asset swap spread is over.
     #[must_use]
     pub fn with_swap_curve(mut self, swap_curve: &'a ZeroCurve) -> Self {
         self.swap_curve = Some(swap_curve);
@@ -632,8 +633,12 @@ impl<'a> YASCalculator<'a> {
 
         let z_spread_value = self.calculate_z_spread(&cash_flows, dirty_price, settlement_date)?;
 
-        let asw_spread_value = self
-            .calculate_asw_spread(dirty_price, settlement_date, maturity_date)
+        let asw_spread_value = ParParAssetSwap::new(self.swap_curve.unwrap_or(self.spot_curve))
+            .calculate(
+                bond,
+                Price::new(clean_price, bond_currency),
+                settlement_date,
+            )
             .ok();
 
         let macaulay = checked_decimal(functions::macaulay_duration(
@@ -758,67 +763,6 @@ impl<'a> YASCalculator<'a> {
         ))
     }
 
-    /// Calculates Par-Par Asset Swap spread.
-    fn calculate_asw_spread(
-        &self,
-        dirty_price: Decimal,
-        settlement: Date,
-        maturity: Date,
-    ) -> AnalyticsResult<Spread> {
-        if settlement >= maturity {
-            return Err(AnalyticsError::InvalidInput(
-                "settlement must be before maturity".to_string(),
-            ));
-        }
-
-        let months_between: i32 = match self.frequency {
-            1 => 12,
-            4 => 3,
-            12 => 1,
-            _ => 6,
-        };
-
-        let mut payment_dates = Vec::new();
-        let mut current_date = maturity;
-
-        while current_date > settlement {
-            payment_dates.push(current_date);
-            current_date = current_date
-                .add_months(-months_between)
-                .map_err(|e| AnalyticsError::InvalidInput(format!("date calc: {e}")))?;
-        }
-
-        if payment_dates.is_empty() {
-            return Err(AnalyticsError::InvalidInput(
-                "no payment dates after settlement".to_string(),
-            ));
-        }
-
-        let year_fraction = Decimal::ONE / Decimal::from(self.frequency);
-        let mut annuity = Decimal::ZERO;
-
-        for payment_date in &payment_dates {
-            let df_f64 = self
-                .spot_curve
-                .discount_factor(*payment_date)
-                .map_err(|e| AnalyticsError::CurveError(format!("discount factor: {e}")))?;
-            let df = Decimal::from_f64_retain(df_f64).unwrap_or(Decimal::ZERO);
-            annuity += df * year_fraction;
-        }
-
-        if annuity.is_zero() {
-            return Err(AnalyticsError::InvalidInput(
-                "annuity is zero - cannot calculate ASW".to_string(),
-            ));
-        }
-
-        let upfront = Decimal::ONE_HUNDRED - dirty_price;
-        let spread_pct = upfront / annuity;
-        let spread_bps = (spread_pct * Decimal::from(100)).round();
-
-        Ok(Spread::new(spread_bps, SpreadType::AssetSwapPar))
-    }
-
     /// Calculates accrued days from last coupon.
     fn calculate_accrued_days(&self, cash_flows: &[BondCashFlow], settlement: Date) -> i32 {
         if cash_flows.is_empty() {
@@ -930,7 +874,7 @@ impl<'a> BatchYASCalculator<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use convex_curves::curves::ZeroCurveBuilder;
+    use convex_curves::curves::{DiscountCurveBuilder, ZeroCurveBuilder};
     use convex_curves::InterpolationMethod;
     use rust_decimal_macros::dec;
 
@@ -1087,28 +1031,42 @@ mod tests {
     }
 
     #[test]
-    fn test_asw_spread_calculation() {
-        let curve = create_test_curve();
-        let calculator = YASCalculator::new(&curve);
-
+    fn the_asset_swap_spread_is_the_par_one_over_the_swap_curve() {
+        let spot = create_test_curve();
+        let swap = DiscountCurveBuilder::new(spot.reference_date())
+            .add_pillar(0.0, 1.0)
+            .add_pillar(10.0, (-0.02f64 * 10.0).exp())
+            .build()
+            .unwrap();
         let bond = create_test_bond();
         let settlement = NaiveDate::from_ymd_opt(2020, 4, 29).unwrap();
-
-        let result = calculator
+        let par = |curve| {
+            ParParAssetSwap::new(curve)
+                .calculate(
+                    &bond,
+                    Price::new(dec!(110.503), bond.currency()),
+                    settlement.into(),
+                )
+                .unwrap()
+        };
+        let asw = |calculator: YASCalculator<'_>| {
+            calculator
+                .analyze(&bond, settlement, dec!(110.503))
+                .unwrap()
+                .asw_spread
+                .unwrap()
+        };
+        assert_eq!(asw(YASCalculator::new(&spot)), par(&spot));
+        assert_eq!(
+            asw(YASCalculator::new(&spot).with_swap_curve(&swap)),
+            par(&swap)
+        );
+        // A 7.5% coupon at a premium is paid away in the swap, as the Z-spread shows.
+        let result = YASCalculator::new(&spot)
             .analyze(&bond, settlement, dec!(110.503))
             .unwrap();
-
-        assert!(
-            result.asw_spread.is_some(),
-            "ASW spread should be calculated"
-        );
-
-        let asw = result.asw_spread.unwrap();
-        assert!(
-            asw.as_bps() < Decimal::ZERO,
-            "ASW should be negative for premium bond, got {}",
-            asw.as_bps()
-        );
-        assert_eq!(asw.spread_type(), SpreadType::AssetSwapPar);
+        let z_spread = result.z_spread.as_bps();
+        let gap = par(&spot).as_bps() - z_spread;
+        assert!(gap.abs() < z_spread / dec!(10), "{gap} from {z_spread}");
     }
 }

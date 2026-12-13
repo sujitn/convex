@@ -528,7 +528,6 @@ mod tests {
                     accrual_start: None,
                     accrual_end: None,
                     reference_rate: None,
-                    year_fraction: None,
                 });
 
                 // Move to next coupon date

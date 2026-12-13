@@ -204,7 +204,7 @@ that also asks for curve measures.
 | `dv01_mid` | Finite model price per 100: the loss for +1 bp of the bond's own quoted yield, not factor risk |
 | `z_spread_mid` | Finite model basis points over the configuration's discount curve |
 | `i_spread_mid` | Finite model basis points: the yield over the configuration's swap curve |
-| `asw_mid` | Finite model basis points: par-par asset swap over the swap curve |
+| `asw_mid` | Finite model basis points: par asset swap over the swap curve |
 | `macaulay_duration_mid` | Finite model years |
 | `effective_duration_mid` | Finite model years: parallel continuous-zero shift of the discount curve at the solved, frozen Z-spread |
 | `effective_convexity_mid` | Finite model years squared, from the same shift |

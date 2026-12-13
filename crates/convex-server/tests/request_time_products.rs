@@ -1202,3 +1202,63 @@ async fn a_request_time_quote_reads_the_curve_its_projection_is_built_from() {
     assert!(curves.contains("USD-SOFR-PROJECTION@8"), "{curves}");
     assert!(curves.contains("USD-SOFR-BASE@7"), "{curves}");
 }
+
+/// The calculator prices a bullet from a par or a proceeds asset swap spread over the
+/// configuration's swap curve: each gives back the price it was read from. It is
+/// refused on a callable or a note. Quoted by a proceeds rule, the bond is priced at its
+/// level by the quote route as the calculator prices it.
+#[tokio::test]
+async fn the_calculator_prices_a_bullet_from_an_asset_swap_spread() {
+    let (setup, ..) = products_setup().await;
+    let (engine, known_at) = started(&setup).await;
+    activate_with_swap(&setup, DataQuality::Valid).await;
+    let app = router(engine.clone());
+    let calculate = |id: &str, kind: &str, level: String| {
+        let uri = format!("/api/v1/bonds/{id}/calculate");
+        let body = json!({"method": {"kind": kind}, "level": level,
+            "settlement_date": SETTLEMENT, "known_at": known_at});
+        let app = app.clone();
+        async move { call(&app, "POST", &uri, Some(body)).await }
+    };
+    let (status, _, by_price) = calculate("BOND-001", "price", "96.5".into()).await;
+    assert_eq!(status, StatusCode::OK, "{by_price}");
+    let par = number(&by_price["asw_mid"]);
+    let dirty = 96.5 + number(&by_price["accrued_interest"]);
+    let proceeds = par * 100.0 / dirty;
+    assert!((proceeds - par).abs() > 0.1, "{by_price}");
+    for (kind, level) in [("asset_swap_par", par), ("asset_swap_proceeds", proceeds)] {
+        let (status, _, back) = calculate("BOND-001", kind, format!("{level:.4}")).await;
+        assert_eq!(status, StatusCode::OK, "{back}");
+        // Half of 0.0001 bp over an annuity under five.
+        let price = number(&back["clean_price_mid"]);
+        assert!((price - 96.5).abs() < 3e-6, "{kind}: {price}");
+        assert!((number(&back["asw_mid"]) - par).abs() < 2e-4, "{back}");
+        for id in ["CALL-001", "FRN-001"] {
+            let (status, _, refused) = calculate(id, kind, "125".into()).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{id} {kind}: {refused}");
+        }
+    }
+
+    let method = json!({"kind": "asset_swap_proceeds"});
+    let rule = ReferenceCommand {
+        idempotency_key: RequestId::new("bullet-rule-proceeds").unwrap(),
+        changes: vec![],
+        master_changes: vec![products::pricing_rule("BOND-001", method.clone())],
+    };
+    let bonds = &setup.storage.bonds;
+    bonds.commit(&rule, fixture::time(&known_at)).await.unwrap();
+    let level = format!("{proceeds:.4}");
+    let uri = format!(
+        "/api/v1/quotes/BOND-001?level={level}&known_at={known_at}&settlement_date={SETTLEMENT}"
+    );
+    let (status, _, quoted) = call(&app, "GET", &uri, None).await;
+    assert_eq!(status, StatusCode::OK, "{quoted}");
+    assert_eq!(quoted["pricing_rule"]["method"], method);
+    let (status, _, calculated) = calculate("BOND-001", "asset_swap_proceeds", level).await;
+    assert_eq!(status, StatusCode::OK, "{calculated}");
+    for measure in ["clean_price_mid", "asw_mid", "ytm_mid"] {
+        assert!(quoted[measure].is_number(), "{measure}: {quoted}");
+        assert_eq!(quoted[measure], calculated[measure], "{measure}");
+    }
+    engine.shutdown().await.unwrap();
+}

@@ -335,23 +335,30 @@ fn g_spread_requires_separate_gov_curve() {
 }
 
 #[test]
-fn asw_par_returns_a_finite_spread() {
+fn a_proceeds_asset_swap_spread_is_the_par_one_on_the_dirty_price() {
     unsafe {
         let bond = build_handle(fixed_rate_5pct());
         let curve = build_curve(flat_curve(0.04));
-        let resp = rpc(
-            convex_ffi::convex_spread,
-            &json!({
-                "bond": bond,
-                "curve": curve,
-                "settlement": "2025-04-15",
-                "mark": "99.5C",
-                "spread_type": "AssetSwapPar",
-            })
-            .to_string(),
+        let mark = json!({"bond": bond, "settlement": "2025-04-15", "mark": "90C"});
+        let dirty = rpc(convex_ffi::convex_price, &mark.to_string())["result"]["dirty_price"]
+            .as_f64()
+            .unwrap();
+        let spread = |spread_type: &str| {
+            let mut request = mark.clone();
+            request["curve"] = json!(curve);
+            request["spread_type"] = json!(spread_type);
+            let resp = rpc(convex_ffi::convex_spread, &request.to_string());
+            assert_eq!(resp["ok"], "true", "response: {resp}");
+            resp["result"]["spread_bps"].as_f64().unwrap()
+        };
+        let par = spread("AssetSwapPar");
+        // By hand: the cash on its SIFMA payment dates at 4%, less 91.25, over the annuity.
+        assert!((par - 220.5072).abs() < 1e-3, "{par}");
+        let proceeds = spread("AssetSwapProceeds");
+        assert!(
+            (proceeds - par * 100.0 / dirty).abs() < 1e-4,
+            "{proceeds} against {par} at {dirty}"
         );
-        assert_eq!(resp["ok"], "true", "response: {resp}");
-        assert!(resp["result"]["spread_bps"].as_f64().unwrap().is_finite());
     }
 }
 

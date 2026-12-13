@@ -108,43 +108,6 @@ impl<'a> ISpreadCalculator<'a> {
             SpreadType::ISpread,
         ))
     }
-
-    /// Returns the par swap rate at the bond's maturity (semi-annual default).
-    ///
-    /// Useful for debugging or displaying the benchmark rate.
-    pub fn swap_rate_at_maturity(&self, maturity: Date) -> AnalyticsResult<f64> {
-        self.swap_curve
-            .par_swap_rate(
-                self.swap_curve
-                    .date_to_tenor(maturity)
-                    .map_err(|error| AnalyticsError::CurveError(error.to_string()))?,
-                2,
-            )
-            .map_err(|e| AnalyticsError::CurveError(e.to_string()))
-    }
-
-    /// Calculates implied yield from I-spread.
-    ///
-    /// Given an I-spread, returns what the bond's yield would be.
-    ///
-    /// # Arguments
-    ///
-    /// * `i_spread` - I-spread in basis points
-    /// * `maturity` - Bond maturity date
-    ///
-    /// # Returns
-    ///
-    /// Implied bond yield.
-    pub fn implied_yield(&self, i_spread: Spread, maturity: Date) -> AnalyticsResult<Yield> {
-        let swap_rate = self.swap_rate_at_maturity(maturity)?;
-        let spread_decimal = i_spread.as_decimal_f64()? / 10_000.0;
-
-        let implied = swap_rate + spread_decimal;
-        Ok(Yield::new(
-            Decimal::from_f64_retain(implied).unwrap_or_default(),
-            convex_core::types::Compounding::SemiAnnual,
-        ))
-    }
 }
 
 /// Convenience function to calculate I-spread.
@@ -341,41 +304,6 @@ mod tests {
             spread.as_bps() < Decimal::ZERO,
             "Expected negative spread, got {}",
             spread.as_bps()
-        );
-    }
-
-    #[test]
-    fn test_swap_rate_at_maturity() {
-        let swap_curve = create_swap_curve(0.05);
-        let calc = ISpreadCalculator::new(&swap_curve);
-
-        let maturity = date(2029, 1, 15);
-        let swap_rate = calc.swap_rate_at_maturity(maturity).unwrap();
-
-        // Should be around 5%
-        assert!(
-            (swap_rate - 0.05).abs() < 0.01,
-            "Expected ~5%, got {:.4}%",
-            swap_rate * 100.0
-        );
-    }
-
-    #[test]
-    fn test_implied_yield() {
-        let swap_curve = create_swap_curve(0.04);
-        let calc = ISpreadCalculator::new(&swap_curve);
-
-        let maturity = date(2029, 1, 15);
-        let i_spread = Spread::new(dec!(100), SpreadType::ISpread); // 100 bps
-
-        let implied = calc.implied_yield(i_spread, maturity).unwrap();
-
-        // Should be swap rate + 100 bps ≈ 5%
-        let implied_f64 = implied.value().to_f64().unwrap();
-        assert!(
-            (implied_f64 - 0.05).abs() < 0.01,
-            "Expected ~5%, got {:.4}%",
-            implied_f64 * 100.0
         );
     }
 

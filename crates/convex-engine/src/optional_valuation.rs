@@ -252,6 +252,7 @@ impl CallableQuote {
             PricingMethod::Yield {}
             | PricingMethod::ZSpread {}
             | PricingMethod::AssetSwapPar {}
+            | PricingMethod::AssetSwapProceeds {}
             | PricingMethod::BenchmarkSpread { .. }
             | PricingMethod::DiscountMargin {} => Err(LevelError::Refused(format!(
                 "a callable is valued on HW1F trees from a price or an OAS, not a {}",

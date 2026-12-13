@@ -69,9 +69,13 @@ pub enum PricingMethod {
     },
     /// A constant spread, in basis points, over the configuration's discount curve.
     ZSpread {},
-    /// A par-par asset swap spread, in basis points, over the configuration's swap curve, for
+    /// A par asset swap spread, in basis points, over the configuration's swap curve, for
     /// a fixed-coupon bond with no sinks.
     AssetSwapPar {},
+    /// A proceeds (market) asset swap spread, in basis points, over the configuration's swap
+    /// curve, for a fixed-coupon bond with no sinks: the swap's notional is the bond's dirty
+    /// price.
+    AssetSwapProceeds {},
     /// A floating rate note's discount margin, in basis points: the constant spread over
     /// the frozen projection of its index (the configuration's `frn_reference_curve`),
     /// discounted on the configuration's discount curve.
@@ -95,6 +99,7 @@ impl PricingMethod {
             Self::BenchmarkSpread { .. } => "benchmark_spread",
             Self::ZSpread {} => "z_spread",
             Self::AssetSwapPar {} => "asset_swap_par",
+            Self::AssetSwapProceeds {} => "asset_swap_proceeds",
             Self::DiscountMargin {} => "discount_margin",
             Self::Oas {} => "oas",
         }
@@ -108,6 +113,7 @@ impl PricingMethod {
             Self::BenchmarkSpread { .. }
             | Self::ZSpread {}
             | Self::AssetSwapPar {}
+            | Self::AssetSwapProceeds {}
             | Self::DiscountMargin {}
             | Self::Oas {} => QuoteField::MidSpread,
         }
@@ -140,7 +146,7 @@ impl PricingMethod {
                 is_quoted_against_set(bond) || (!names_benchmark_set && is_workout_callable(bond))
             }
             Self::BenchmarkSpread { .. } | Self::ZSpread {} => is_level_priced(bond),
-            Self::AssetSwapPar {} => is_plain_bullet(bond),
+            Self::AssetSwapPar {} | Self::AssetSwapProceeds {} => is_plain_bullet(bond),
             Self::DiscountMargin {} => {
                 !names_benchmark_set && bond.bond_type == BondType::FloatingRate
             }
@@ -156,6 +162,7 @@ impl PricingMethod {
             Self::BenchmarkSpread { .. }
             | Self::ZSpread {}
             | Self::AssetSwapPar {}
+            | Self::AssetSwapProceeds {}
             | Self::DiscountMargin {}
             | Self::Oas {} => QuoteBasis::Spread,
         }
@@ -165,7 +172,7 @@ impl PricingMethod {
     pub fn level_curve(&self) -> Option<LevelCurve> {
         match self {
             Self::ZSpread {} => Some(LevelCurve::Discount),
-            Self::AssetSwapPar {} => Some(LevelCurve::Swap),
+            Self::AssetSwapPar {} | Self::AssetSwapProceeds {} => Some(LevelCurve::Swap),
             _ => None,
         }
     }
@@ -184,6 +191,7 @@ impl PricingMethod {
             | Self::Yield {}
             | Self::ZSpread {}
             | Self::AssetSwapPar {}
+            | Self::AssetSwapProceeds {}
             | Self::DiscountMargin {}
             | Self::Oas {} => Ok(()),
         }

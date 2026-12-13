@@ -14,6 +14,7 @@ export type MethodKind =
   | 'benchmark_spread'
   | 'z_spread'
   | 'asset_swap_par'
+  | 'asset_swap_proceeds'
   | 'discount_margin'
   | 'oas'
 
@@ -74,7 +75,7 @@ export interface SheetRow {
   tick: Tick | null
 }
 
-/** The rule's method as a column label: `Price`, `Yield`, `Sprd 10Y`, `Z`, `ASW`, `DM`, `OAS`. */
+/** The rule's method as a column label, such as `Sprd 10Y`. */
 export function methodLabel(method: PricingMethod): string {
   switch (method.kind) {
     case 'price':
@@ -87,6 +88,8 @@ export function methodLabel(method: PricingMethod): string {
       return 'Z'
     case 'asset_swap_par':
       return 'ASW'
+    case 'asset_swap_proceeds':
+      return 'ASW proc'
     case 'discount_margin':
       return 'DM'
     case 'oas':

@@ -1,9 +1,9 @@
 {
   "benchmark.10Y.ytm_mid": "0.0437684741500343962861130365",
   "benchmark.2Y.ytm_mid": "0.0489537675685367962286065335",
-  "bullet.asset_swap_par.clean_price_mid": "100.49889965763248477219281162",
-  "bullet.asset_swap_par.g_spread_mid": "46",
-  "bullet.asset_swap_par.ytm_mid": "0.0520364944152284930600771417",
+  "bullet.asset_swap_par.clean_price_mid": "100.78001739938237911757499961",
+  "bullet.asset_swap_par.g_spread_mid": "36",
+  "bullet.asset_swap_par.ytm_mid": "0.0510974026584343904433538341",
   "bullet.benchmark_spread.benchmark_ytm": "0.04376847415003437",
   "bullet.benchmark_spread.clean_price_mid": "99.24373766953476661001332101",
   "bullet.benchmark_spread.g_spread_mid": "88",

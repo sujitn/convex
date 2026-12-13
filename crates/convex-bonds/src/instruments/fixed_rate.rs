@@ -5,13 +5,14 @@ use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 
 use convex_core::calendars::{BusinessDayConvention, Calendar};
+use convex_core::cashflows::PrincipalCashflow;
 use convex_core::daycounts::DayCountConvention;
 use convex_core::types::{Currency, Date, Frequency};
 
 use crate::cashflows::{Schedule, ScheduleConfig, StubType};
 use crate::conventions::{self, BondConventions};
 use crate::error::{BondError, BondResult, IdentifierError};
-use crate::traits::{Bond, BondCashFlow, FixedCouponBond};
+use crate::traits::{AccrualPeriod, Bond, BondCashFlow, FixedCouponBond};
 use crate::types::{BondIdentifiers, BondType, CalendarId, Cusip};
 
 /// Fixed-rate bond. Checked construction validates and caches the schedule.
@@ -395,23 +396,16 @@ impl FixedRateBond {
                 continue;
             }
             let (start, end) = period.accrual_dates();
-            // Every period's fraction, an ex-coupon one's included, times the swap leg too.
-            let fraction = if self.frequency.is_zero() {
-                None
+            let coupon = if self.frequency.is_zero() || period.is_ex_coupon(from) {
+                Decimal::ZERO
             } else {
-                Some(
-                    period
-                        .year_fraction(start, end, self.day_count)
-                        .map_err(|e| BondError::invalid_spec(e.to_string()))?,
-                )
-            };
-            let coupon = match fraction {
-                Some(fraction) if !period.is_ex_coupon(from) => self
-                    .face_value
+                let fraction = period
+                    .year_fraction(start, end, self.day_count)
+                    .map_err(|e| BondError::invalid_spec(e.to_string()))?;
+                self.face_value
                     .checked_mul(self.coupon_rate)
                     .and_then(|v| v.checked_mul(fraction))
-                    .ok_or_else(|| BondError::invalid_spec("coupon overflow"))?,
-                _ => Decimal::ZERO,
+                    .ok_or_else(|| BondError::invalid_spec("coupon overflow"))?
             };
             let principal = if i + 1 == periods.len() {
                 self.redemption_value
@@ -424,15 +418,57 @@ impl FixedRateBond {
             // Retain a zero ex-coupon entry for the yield time grid.
             let mut flow =
                 BondCashFlow::coupon(period.payment_date(), amount).with_accrual(start, end);
-            if let Some(fraction) = fraction {
-                flow = flow.with_year_fraction(fraction);
-            }
             if !principal.is_zero() {
                 flow.flow_type = crate::traits::CashFlowType::CouponAndPrincipal;
             }
             flows.push(flow);
         }
         Ok(flows)
+    }
+
+    /// The [`Bond::accrual_periods`] of this bond with `sinks`, in date order.
+    pub(crate) fn accrual_periods_between_sinks(
+        &self,
+        settlement: Date,
+        sinks: &[PrincipalCashflow],
+    ) -> BondResult<Vec<AccrualPeriod>> {
+        if self.frequency.is_zero() {
+            return Err(BondError::invalid_spec("the bond pays no coupon"));
+        }
+        let mut accrual_periods = Vec::new();
+        for period in self.try_schedule()?.coupon_periods() {
+            // Already paid, so not the buyer's: a weekend coupon can be paid on the Friday,
+            // before its period ends.
+            if period.payment_date() <= settlement {
+                continue;
+            }
+            let (period_start, period_end) = period.accrual_dates();
+            let mut start = period_start.max(settlement);
+            while start < period_end {
+                let (repaid, left) = sinks.split_at(sinks.partition_point(|sink| {
+                    sink.effective_date <= start || sink.payment_date <= settlement
+                }));
+                let (end, payment_date) = match left.first() {
+                    Some(sink) if sink.effective_date < period_end => {
+                        (sink.effective_date, sink.payment_date)
+                    }
+                    _ => (period_end, period.payment_date()),
+                };
+                accrual_periods.push(AccrualPeriod {
+                    start,
+                    end,
+                    payment_date,
+                    year_fraction: period
+                        .year_fraction(start, end, self.day_count)
+                        .map_err(|e| BondError::invalid_spec(e.to_string()))?,
+                    outstanding_face: repaid
+                        .last()
+                        .map_or(self.face_value, |sink| sink.principal.after),
+                });
+                start = end;
+            }
+        }
+        Ok(accrual_periods)
     }
 
     /// Prepare original entitled cash on this bond's coupon schedule.
@@ -623,6 +659,10 @@ impl Bond for FixedRateBond {
     fn accrued_interest(&self, settlement: Date) -> Decimal {
         self.try_accrued_interest(settlement)
             .expect("checked fixed bond accrued")
+    }
+
+    fn accrual_periods(&self, settlement: Date) -> BondResult<Vec<AccrualPeriod>> {
+        self.accrual_periods_between_sinks(settlement, &[])
     }
 
     fn day_count_convention(&self) -> &str {
@@ -1298,7 +1338,7 @@ mod tests {
     }
 
     #[test]
-    fn every_coupon_flow_carries_its_period_fraction_an_ex_coupon_one_included() {
+    fn an_ex_coupon_flow_is_kept_at_nothing_and_its_period_still_accrues() {
         let bond = FixedRateBond::builder()
             .cusip_unchecked("GILT00002")
             .coupon_percent(4.0)
@@ -1313,9 +1353,12 @@ mod tests {
             (flows[0].date, flows[0].amount),
             (date(2025, 1, 15), Decimal::ZERO)
         );
-        assert!(flows
-            .iter()
-            .all(|flow| flow.year_fraction == Some(dec!(0.5))));
+        let periods = bond.accrual_periods(date(2025, 1, 10)).unwrap();
+        assert_eq!(periods.len(), flows.len());
+        assert_eq!(
+            (periods[0].start, periods[0].payment_date),
+            (date(2025, 1, 10), flows[0].date)
+        );
     }
 
     #[test]

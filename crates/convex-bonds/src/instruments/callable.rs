@@ -15,7 +15,7 @@ use rust_decimal::Decimal;
 
 use crate::error::{BondError, BondResult};
 use crate::instruments::FixedRateBond;
-use crate::traits::{Bond, BondCashFlow, EmbeddedOptionBond, FixedCouponBond};
+use crate::traits::{AccrualPeriod, Bond, BondCashFlow, EmbeddedOptionBond, FixedCouponBond};
 use crate::types::{BondIdentifiers, BondType, CalendarId, CallSchedule, CallType, PutSchedule};
 
 /// A callable bond wrapping a fixed rate bond with call/put schedules.
@@ -582,6 +582,10 @@ impl Bond for CallableBond {
 
     fn try_accrued_interest(&self, settlement: Date) -> BondResult<Decimal> {
         self.base.try_accrued_interest(settlement)
+    }
+
+    fn accrual_periods(&self, settlement: Date) -> BondResult<Vec<AccrualPeriod>> {
+        self.base.accrual_periods(settlement)
     }
 
     fn next_coupon_date(&self, after: Date) -> Option<Date> {

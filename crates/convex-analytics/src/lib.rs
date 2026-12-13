@@ -125,7 +125,6 @@ pub mod prelude {
         z_spread,
         z_spread_from_curve,
         // Types
-        ASWType,
         BenchmarkSpec,
         DiscountMarginCalculator,
         GSpreadCalculator,

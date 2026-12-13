@@ -531,8 +531,10 @@ names the bond and its method:
   named by its tenor (`{"kind": "benchmark_spread", "tenor": "10Y"}`). Both yields are
   compounded semi-annually, so a Treasury's is its street yield;
 - `z_spread`, basis points over the configuration's discount curve;
-- `asset_swap_par`, for a fixed bullet only: a par-par asset swap spread in basis points
-  over the configuration's swap curve;
+- `asset_swap_par`, for a fixed bullet only: a par asset swap spread in basis points over
+  the configuration's swap curve;
+- `asset_swap_proceeds`, the same with the bond's dirty price as the swap's notional, as a
+  [proceeds asset swap](../../docs/BOND-QUOTES.md#asset-swap-spreads) is quoted;
 - `discount_margin`, for a floating rate note only: basis points over the frozen
   projection of its index (the configuration's `frn_reference_curve`), discounted on the
   configuration's discount curve;
@@ -572,7 +574,8 @@ refused with 400 if:
 - a rule quotes a bond other than a fixed bullet or a sinking-fund bond by `z_spread` or
   `benchmark_spread`, or against a set (a perpetual may name a set, quoted by `price` or
   `yield`);
-- a rule quotes a bond other than a fixed bullet by `asset_swap_par`;
+- a rule quotes a bond other than a fixed bullet by `asset_swap_par` or
+  `asset_swap_proceeds`;
 - a rule quotes a bond other than a floating rate note by `discount_margin`, or by `oas`
   a bond other than a callable with European or Bermudan fixed-price calls, none
   make-whole, and no other embedded terms;
@@ -971,9 +974,9 @@ others" for a stored bond. It is read-only and stores nothing.
 
 - **Any method, whatever the rule quotes.** `method` is a rule's method, and `level` is
   in its unit: a clean price per 100 for `price`, a decimal yield for `yield`, basis
-  points for `z_spread`, `asset_swap_par`, `benchmark_spread`, `discount_margin` and `oas`. A spread-quoted
-  bond can be calculated from a yield, and a bond with no rule from a yield or a
-  Z-spread.
+  points for `z_spread`, `asset_swap_par`, `asset_swap_proceeds`, `benchmark_spread`,
+  `discount_margin` and `oas`. A spread-quoted bond can be calculated from a yield, and a
+  bond with no rule from a yield or a Z-spread.
 - **The same stage and context as a quote.** The level is priced as
   `GET /api/v1/quotes/:id` prices it, under the configuration (`configuration`, or the
   runtime's) and the curves current at `known_at` (now when absent). From the rule's own

@@ -62,7 +62,7 @@ pub struct CurveRisk {
 pub struct BondCurves<'a> {
     /// Discount curve for Z-spread and diagnostic zero risk.
     pub discount: Option<&'a dyn RateCurveDyn>,
-    /// Swap benchmark for I-spread and the declared par-par ASW convention.
+    /// Swap benchmark for I-spread and the par asset swap spread.
     pub swap: Option<&'a dyn RateCurveDyn>,
     /// Actual government benchmark yields for G-spread, and the tenor it reads them at.
     pub government: Option<GSpreadBenchmark<'a>>,
@@ -199,7 +199,7 @@ pub struct BondQuote {
     pub i_spread_bps: Option<f64>,
     /// Rounded native G-spread in basis points.
     pub g_spread_bps: Option<f64>,
-    /// Native par-par ASW in basis points.
+    /// Par asset swap spread in basis points.
     pub asw_bps: Option<f64>,
     /// Diagnostic zero/Z-spread risk; never calibrated market-quote risk.
     pub curve_risk: Option<CurveRisk>,

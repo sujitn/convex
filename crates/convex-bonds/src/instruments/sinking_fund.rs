@@ -12,7 +12,7 @@ use convex_core::types::{Currency, Date, Frequency};
 use crate::contracts::{AverageLife, BondCalendars, BondContract, BondContractError, BondTerms};
 use crate::error::{BondError, BondResult};
 use crate::instruments::FixedRateBond;
-use crate::traits::{AmortizingBond, Bond, BondCashFlow, FixedCouponBond};
+use crate::traits::{AccrualPeriod, AmortizingBond, Bond, BondCashFlow, FixedCouponBond};
 use crate::types::{AmortizationSchedule, AmortizationType, BondIdentifiers, BondType, CalendarId};
 
 /// A single sinking fund payment.
@@ -404,27 +404,13 @@ impl Bond for SinkingFundBond {
     }
 
     fn try_cash_flows(&self, from: Date) -> BondResult<Vec<BondCashFlow>> {
-        let mut flows = self
-            .contract
+        self.contract
             .fixed_projection(
                 from,
                 convex_core::cashflows::PaymentDateEntitlement::Exclude,
             )
             .and_then(|cash| cash.cashflows())
-            .map_err(|e| BondError::invalid_spec(e.to_string()))?;
-        // Each coupon period's year fraction, as the base bond's schedule counts it.
-        let fractions: std::collections::BTreeMap<_, _> = self
-            .base
-            .try_cash_flows(from)?
-            .into_iter()
-            .filter_map(|cf| Some(((cf.accrual_start?, cf.accrual_end?), cf.year_fraction?)))
-            .collect();
-        for flow in flows.iter_mut().filter(|flow| flow.is_coupon()) {
-            if let (Some(start), Some(end)) = (flow.accrual_start, flow.accrual_end) {
-                flow.year_fraction = fractions.get(&(start, end)).copied();
-            }
-        }
-        Ok(flows)
+            .map_err(|e| BondError::invalid_spec(e.to_string()))
     }
 
     fn try_accrued_interest(&self, settlement: Date) -> BondResult<Decimal> {
@@ -440,6 +426,12 @@ impl Bond for SinkingFundBond {
             .and_then(|x| x.checked_mul(Decimal::ONE_HUNDRED))
             .ok_or_else(|| BondError::invalid_spec("accrued normalization overflow"))
     }
+
+    fn accrual_periods(&self, settlement: Date) -> BondResult<Vec<AccrualPeriod>> {
+        self.base
+            .accrual_periods_between_sinks(settlement, self.contract.principal_cashflows())
+    }
+
     fn identifiers(&self) -> &BondIdentifiers {
         self.base.identifiers()
     }
