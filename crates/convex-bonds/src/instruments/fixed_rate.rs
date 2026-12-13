@@ -269,7 +269,7 @@ impl FixedRateBond {
     ///
     /// Uses backward generation from maturity to ensure correct regular coupon dates
     /// regardless of the `dated_date`.
-    fn schedule(&self) -> &Schedule {
+    pub(crate) fn schedule(&self) -> &Schedule {
         // Infallible compatibility trait: checked constructors have populated
         // this cell already. Direct infallible construction requires valid terms.
         self.try_schedule().expect("Schedule generation failed")

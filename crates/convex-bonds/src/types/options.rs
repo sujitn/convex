@@ -24,10 +24,14 @@ pub enum CallType {
 }
 
 impl CallType {
-    /// Returns true if this is a continuous exercise style.
+    /// Returns true if the issuer can call on any day of an entry's period, rather than only on
+    /// the day it starts.
     #[must_use]
     pub fn is_continuous(&self) -> bool {
-        matches!(self, CallType::American)
+        matches!(
+            self,
+            CallType::American | CallType::MakeWhole | CallType::ParCall
+        )
     }
 
     /// Returns true if this call type requires a model (not just discounting).
@@ -251,44 +255,80 @@ impl CallSchedule {
         self
     }
 
-    /// Returns true if the bond is callable on the given date.
-    #[must_use]
-    pub fn is_callable_on(&self, date: Date) -> bool {
-        // Check protection period
-        if let Some(protection_end) = self.protection_end {
-            if date < protection_end {
-                return false;
-            }
-        }
-
-        // Check if any entry is active
-        self.entries.iter().any(|e| e.is_active_on(date))
-    }
-
-    /// Returns the call price on the given date, if callable.
-    #[must_use]
-    pub fn call_price_on(&self, date: Date) -> Option<f64> {
-        if !self.is_callable_on(date) {
+    /// The entry the bond is callable under on the given date: the last one started, while it is
+    /// open. A continuous style is callable any day of an entry's period, and the others only the
+    /// day it starts.
+    fn entry_on(&self, date: Date) -> Option<&CallEntry> {
+        if self.protection_end.is_some_and(|end| date < end) {
             return None;
         }
-
-        // Find the active entry (last one with start_date <= date)
         self.entries
             .iter()
-            .rfind(|e| e.start_date <= date)
+            .filter(|e| e.start_date <= date)
+            .max_by_key(|e| e.start_date)
+            .filter(|e| {
+                e.is_active_on(date) && (self.call_type.is_continuous() || e.start_date == date)
+            })
+    }
+
+    /// Returns true if the issuer can call the bond on the given date.
+    #[must_use]
+    pub fn is_callable_on(&self, date: Date) -> bool {
+        self.entry_on(date).is_some()
+    }
+
+    /// Returns the price the bond is called at on the given date, if it is callable then.
+    ///
+    /// A make-whole call has none: its entries hold the least it pays, and its price is the
+    /// remaining payments' value at a treasury rate.
+    #[must_use]
+    pub fn call_price_on(&self, date: Date) -> Option<f64> {
+        self.entry_on(date)
+            .filter(|_| self.call_type != CallType::MakeWhole)
             .map(|e| e.call_price)
     }
 
-    /// Returns the first call date.
+    /// The first day the bond is callable under each entry. Entries started before call
+    /// protection ends share the day it ends.
+    pub fn call_period_starts(&self) -> impl Iterator<Item = Date> + '_ {
+        self.entries
+            .iter()
+            .map(|e| {
+                self.protection_end
+                    .map_or(e.start_date, |end| end.max(e.start_date))
+            })
+            .filter(|date| self.is_callable_on(*date))
+    }
+
+    /// The call dates after `settlement` and before the bond is redeemed that a yield or margin
+    /// is taken to: the first day of each call period and, standing in for the other days of a
+    /// continuous style, the `coupon_dates` in it. The last coupon date is the redemption's,
+    /// which a weekend or holiday can bring forward from `maturity`.
+    pub(crate) fn workout_dates(
+        &self,
+        settlement: Date,
+        maturity: Date,
+        coupon_dates: &[Date],
+    ) -> Vec<Date> {
+        let redemption = coupon_dates
+            .last()
+            .map_or(maturity, |last| maturity.min(*last));
+        let mut dates: Vec<Date> = self
+            .call_period_starts()
+            .chain(coupon_dates.iter().copied())
+            .filter(|date| {
+                *date > settlement && *date < redemption && self.call_price_on(*date).is_some()
+            })
+            .collect();
+        dates.sort();
+        dates.dedup();
+        dates
+    }
+
+    /// Returns the first date the bond is callable.
     #[must_use]
     pub fn first_call_date(&self) -> Option<Date> {
-        // Consider protection period
-        let first_entry = self.entries.first().map(|e| e.start_date)?;
-
-        match self.protection_end {
-            Some(protection) if protection > first_entry => Some(protection),
-            _ => Some(first_entry),
-        }
+        self.call_period_starts().min()
     }
 
     /// Returns the first call price.
@@ -423,6 +463,17 @@ mod tests {
 
         // First call date should be protection end date
         assert_eq!(schedule.first_call_date(), Some(date(2024, 1, 15)));
+    }
+
+    #[test]
+    fn a_call_entry_ends_when_the_next_one_starts() {
+        let schedule = CallSchedule::new(CallType::American)
+            .with_entry(CallEntry::new(date(2027, 1, 15), 101.0).with_end_date(date(2028, 1, 14)))
+            .with_entry(CallEntry::new(date(2025, 1, 15), 102.0));
+        assert_eq!(schedule.call_price_on(date(2026, 6, 15)), Some(102.0));
+        assert_eq!(schedule.call_price_on(date(2027, 6, 15)), Some(101.0));
+        assert_eq!(schedule.call_price_on(date(2029, 1, 15)), None);
+        assert!(!schedule.is_callable_on(date(2029, 1, 15)));
     }
 
     #[test]

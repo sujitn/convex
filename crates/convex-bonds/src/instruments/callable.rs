@@ -210,21 +210,11 @@ impl CallableBond {
             ));
         }
 
-        let call_price = self
-            .call_schedule
-            .as_ref()
-            .and_then(|s| s.call_price_on(call_date))
-            .ok_or_else(|| BondError::invalid_spec("bond is not callable on the specified date"))?;
-
-        // Generate cash flows to call date
-        let call_price = Decimal::from_f64_retain(call_price).unwrap_or(Decimal::ONE_HUNDRED);
-        let flows = self.cash_per_100_to_workout(settlement, call_date, call_price);
-
-        // Solve for yield
-        self.solve_yield(&flows, clean_price, settlement)
+        let payments = self.payments_to_call(settlement, call_date)?;
+        self.yield_at_price(&payments, clean_price, settlement)
     }
 
-    /// Calculates yield to first call date.
+    /// Calculates yield to the first workout date after settlement.
     ///
     /// # Arguments
     ///
@@ -236,25 +226,15 @@ impl CallableBond {
         settlement: Date,
     ) -> BondResult<Decimal> {
         let first_call = self
-            .first_call_date()
+            .next_call_date_after(settlement)
             .ok_or_else(|| BondError::invalid_spec("bond has no call dates after settlement"))?;
-
-        if first_call <= settlement {
-            // Find next call date after settlement
-            if let Some(next_call) = self.next_call_date_after(settlement) {
-                return self.yield_to_call_date(clean_price, settlement, next_call);
-            }
-            return Err(BondError::invalid_spec("no call dates after settlement"));
-        }
-
         self.yield_to_call_date(clean_price, settlement, first_call)
     }
 
     /// Calculates yield to maturity for the base bond.
     pub fn yield_to_maturity(&self, clean_price: Decimal, settlement: Date) -> BondResult<Decimal> {
-        let maturity = self.base.maturity().unwrap();
-        let flows = self.cash_per_100_to_workout(settlement, maturity, self.redemption_per_100());
-        self.solve_yield(&flows, clean_price, settlement)
+        let payments = timed_payments(settlement, &self.cash_per_100(settlement))?;
+        self.yield_at_price(&payments, clean_price, settlement)
     }
 
     /// Calculates yield to worst - the minimum yield across all exercise dates.
@@ -270,33 +250,21 @@ impl CallableBond {
         clean_price: Decimal,
         settlement: Date,
     ) -> BondResult<(Decimal, Date)> {
-        let maturity = self.base.maturity().unwrap();
-        let mut workout_dates = self.all_workout_dates(settlement, maturity);
-        workout_dates.push(maturity);
-
-        let mut worst_yield = Decimal::new(99999, 2); // Start with large value
-        let mut worst_date = maturity;
-
-        for date in workout_dates {
-            let yield_result = if date == maturity {
-                self.yield_to_maturity(clean_price, settlement)
-            } else {
-                self.yield_to_call_date(clean_price, settlement, date)
-            };
-
-            if let Ok(y) = yield_result {
-                if y < worst_yield {
-                    worst_yield = y;
-                    worst_date = date;
-                }
+        let dirty_price = self.dirty_price(clean_price, settlement)?;
+        let payments = timed_payments(settlement, &self.cash_per_100(settlement))?;
+        let mut worst_rate = self.rate_at_price(&payments, dirty_price)?;
+        let mut worst_date = self.base.maturity().unwrap();
+        for call_date in self.all_workout_dates(settlement) {
+            // Only a call whose payments are worth less than the price at the worst rate so far
+            // is worse. The rest are not solved: a discount repaid within days is a yield too
+            // large to hold.
+            let payments = self.payments_to_call(settlement, call_date)?;
+            if price_at_rate(&payments, worst_rate) < dirty_price {
+                worst_rate = self.rate_at_price(&payments, dirty_price)?;
+                worst_date = call_date;
             }
         }
-
-        if worst_yield > Decimal::new(999, 1) {
-            return Err(BondError::YieldConvergenceFailed { iterations: 100 });
-        }
-
-        Ok((worst_yield, worst_date))
+        Ok((self.yield_at_rate(worst_rate)?, worst_date))
     }
 
     /// Calculates the make-whole call price.
@@ -322,8 +290,7 @@ impl CallableBond {
         let spread_bps = call_schedule.make_whole_spread.unwrap_or(0.0);
         let discount_rate = treasury_rate + spread_bps / 10000.0;
 
-        let maturity = self.base.maturity().unwrap();
-        let flows = self.cash_per_100_to_workout(call_date, maturity, self.redemption_per_100());
+        let flows = self.cash_per_100(call_date);
 
         let mut pv = 0.0;
         let freq = f64::from(self.base.frequency().periods_per_year());
@@ -348,173 +315,148 @@ impl CallableBond {
         Ok(Decimal::from_f64_retain(pv.max(floor)).unwrap_or(Decimal::ONE_HUNDRED))
     }
 
-    /// Returns all call dates between settlement and maturity.
-    ///
-    /// For American-style calls, returns coupon dates as potential workout dates.
-    /// For Bermudan/European, returns the specific call dates.
+    /// The call dates after `settlement` and before redemption that a yield is taken to: the
+    /// first day of each call period and, if the bond is callable on any day, the coupon dates
+    /// in it. A make-whole call has none, as its price is not fixed ahead.
     #[must_use]
-    pub fn all_workout_dates(&self, settlement: Date, maturity: Date) -> Vec<Date> {
-        let mut dates = Vec::new();
-
-        let Some(call_schedule) = self.call_schedule.as_ref() else {
-            return dates;
-        };
-
-        for entry in &call_schedule.entries {
-            // Check protection period
-            if let Some(protection_end) = call_schedule.protection_end {
-                if entry.start_date < protection_end {
-                    continue;
-                }
-            }
-
-            let start = entry.start_date.max(settlement);
-            let end = entry.end_date.unwrap_or(maturity).min(maturity);
-
-            // Skip if start is at or after end, or if entry start date is before/equal to settlement
-            if start >= end || entry.start_date <= settlement {
-                continue;
-            }
-
-            match call_schedule.call_type {
-                CallType::American | CallType::MakeWhole | CallType::ParCall => {
-                    // For continuous exercise, use coupon dates as workout points
-                    if let Some(coupon_date) = self.base.next_coupon_date(start) {
-                        let mut current = coupon_date;
-                        while current <= end {
-                            if current > settlement {
-                                dates.push(current);
-                            }
-                            if let Some(next) = self.base.next_coupon_date(current) {
-                                if next <= current {
-                                    break;
-                                }
-                                current = next;
-                            } else {
-                                break;
-                            }
-                        }
-                    }
-                }
-                CallType::European | CallType::Bermudan => {
-                    // Use the specific entry date
-                    if entry.start_date > settlement {
-                        dates.push(entry.start_date);
-                    }
-                }
-                CallType::Mandatory => {
-                    // Mandatory calls treated like single date
-                    if entry.start_date > settlement {
-                        dates.push(entry.start_date);
-                    }
-                }
-            }
-        }
-
-        dates.sort();
-        dates.dedup();
-        dates
+    pub fn all_workout_dates(&self, settlement: Date) -> Vec<Date> {
+        self.call_schedule.as_ref().map_or_else(Vec::new, |calls| {
+            let maturity = self.base.maturity().unwrap();
+            calls.workout_dates(settlement, maturity, self.base.schedule().dates())
+        })
     }
 
-    /// Returns the next call date after the given date.
+    /// Returns the next workout date after the given date. Inside a call period that is the next
+    /// coupon date, though the bond can be called sooner.
     #[must_use]
     pub fn next_call_date_after(&self, date: Date) -> Option<Date> {
-        self.all_workout_dates(date, self.base.maturity()?)
-            .into_iter()
-            .find(|&d| d > date)
+        self.all_workout_dates(date).into_iter().next()
     }
 
-    /// The base bond's redemption per 100 of face, as call prices are.
-    fn redemption_per_100(&self) -> Decimal {
-        self.base.redemption_value() * Decimal::ONE_HUNDRED / self.base.face_value()
-    }
-
-    /// The payments to `workout_date` if the bond is repaid on it at `redemption`, all per 100
-    /// of face.
-    fn cash_per_100_to_workout(
-        &self,
-        settlement: Date,
-        workout_date: Date,
-        redemption: Decimal,
-    ) -> Vec<BondCashFlow> {
+    /// The payments after `settlement` if the bond runs to maturity, per 100 of face.
+    fn cash_per_100(&self, settlement: Date) -> Vec<BondCashFlow> {
         let mut flows = self.base.cash_flows(settlement);
-
-        // Remove flows after workout date
-        flows.retain(|cf| cf.date <= workout_date);
         for flow in &mut flows {
             flow.amount = flow.amount * Decimal::ONE_HUNDRED / self.base.face_value();
         }
-
-        match flows.last_mut() {
-            Some(last) if last.date == workout_date => {
-                if last.is_principal() {
-                    last.amount -= self.redemption_per_100();
-                }
-                last.amount += redemption;
-            }
-            _ if workout_date > settlement => {
-                flows.push(BondCashFlow::principal(workout_date, redemption));
-            }
-            _ => {}
-        }
-
         flows
     }
 
-    /// Solves for yield given cash flows and target price.
-    fn solve_yield(
+    /// The payments after `settlement` if the bond is called on `call_date`.
+    fn payments_to_call(&self, settlement: Date, call_date: Date) -> BondResult<Vec<TimedPayment>> {
+        let call_price = self
+            .call_price_on(call_date)
+            .ok_or_else(|| BondError::invalid_spec("bond is not callable on the specified date"))?;
+        self.payments_to_workout(settlement, call_date, call_price)
+    }
+
+    /// The payments after `settlement` if the bond is called or put on `workout_date`. The
+    /// redemption price is paid with the interest accrued to that day, which is a whole coupon
+    /// while a weekend or holiday puts off its payment.
+    fn payments_to_workout(
         &self,
-        flows: &[BondCashFlow],
+        settlement: Date,
+        workout_date: Date,
+        redemption_price: f64,
+    ) -> BondResult<Vec<TimedPayment>> {
+        let mut flows = self.cash_per_100(settlement);
+        flows.retain(|flow| flow.date <= workout_date);
+        let is_matured = self
+            .base
+            .maturity()
+            .is_some_and(|date| workout_date >= date);
+        if is_matured || flows.iter().any(BondCashFlow::is_principal) {
+            return Err(BondError::invalid_spec(
+                "the bond is redeemed by the workout date",
+            ));
+        }
+        let redemption_price = Decimal::from_f64_retain(redemption_price)
+            .ok_or_else(|| BondError::invalid_spec("the call or put price is not a number"))?;
+        let accrued = self.base.try_accrued_interest(workout_date)?;
+        flows.push(BondCashFlow::principal(
+            workout_date,
+            redemption_price + accrued,
+        ));
+        timed_payments(settlement, &flows)
+    }
+
+    fn dirty_price(&self, clean_price: Decimal, settlement: Date) -> BondResult<f64> {
+        number(clean_price + self.base.try_accrued_interest(settlement)?)
+    }
+
+    fn yield_at_price(
+        &self,
+        payments: &[TimedPayment],
         clean_price: Decimal,
         settlement: Date,
     ) -> BondResult<Decimal> {
-        let accrued = self.base.accrued_interest(settlement);
-        let target_dirty = clean_price + accrued;
-        let target = target_dirty.to_string().parse::<f64>().unwrap_or(100.0);
-
-        let freq = f64::from(self.base.frequency().periods_per_year());
-        let coupon_rate = self
-            .base
-            .coupon_rate()
-            .to_string()
-            .parse::<f64>()
-            .unwrap_or(0.05);
-        let initial_guess = coupon_rate;
-
-        // Collect flow data for closures
-        let flow_data: Vec<(f64, f64)> = flows
-            .iter()
-            .map(|cf| {
-                let t = settlement.days_between(&cf.date) as f64 / 365.0;
-                let amount = cf.amount.to_string().parse::<f64>().unwrap_or(0.0);
-                (t, amount)
-            })
-            .collect();
-
-        let objective = |y: f64| {
-            let mut pv = 0.0;
-            for &(t, amount) in &flow_data {
-                let df = 1.0 / portable::pow(1.0 + y / freq, freq * t);
-                pv += amount * df;
-            }
-            pv - target
-        };
-
-        let derivative = |y: f64| {
-            let mut dpv = 0.0;
-            for &(t, amount) in &flow_data {
-                let df = 1.0 / portable::pow(1.0 + y / freq, freq * t);
-                dpv += amount * (-t) * df / (1.0 + y / freq);
-            }
-            dpv
-        };
-
-        let config = SolverConfig::new(1e-10, 100);
-        let result = newton_raphson(objective, derivative, initial_guess, &config)
-            .map_err(|_| BondError::YieldConvergenceFailed { iterations: 100 })?;
-
-        Ok(Decimal::from_f64_retain(result.root).unwrap_or(Decimal::ZERO))
+        let dirty_price = self.dirty_price(clean_price, settlement)?;
+        self.yield_at_rate(self.rate_at_price(payments, dirty_price)?)
     }
+
+    /// The continuous rate at a dirty price. Newton's steps on the yield itself go past -100% a
+    /// period, the lowest there is, when a premium is lost within days; this rate has no lowest.
+    fn rate_at_price(&self, payments: &[TimedPayment], dirty_price: f64) -> BondResult<f64> {
+        let slope_at_rate = |rate: f64| {
+            payments
+                .iter()
+                .map(|payment| {
+                    -payment.years * payment.amount * portable::exp(-rate * payment.years)
+                })
+                .sum()
+        };
+        newton_raphson(
+            |rate| price_at_rate(payments, rate) - dirty_price,
+            slope_at_rate,
+            number(self.base.coupon_rate())?,
+            &SolverConfig::new(1e-10, 100),
+        )
+        .map(|solved| solved.root)
+        .map_err(|_| BondError::YieldConvergenceFailed { iterations: 100 })
+    }
+
+    /// The yield, compounded at the coupon frequency, equal to a continuous rate.
+    fn yield_at_rate(&self, rate: f64) -> BondResult<Decimal> {
+        let periods_per_year = f64::from(self.base.frequency().periods_per_year());
+        Decimal::from_f64_retain(periods_per_year * portable::expm1(rate / periods_per_year))
+            .ok_or(BondError::YieldConvergenceFailed { iterations: 100 })
+    }
+}
+
+/// A payment per 100 of face, in years of 365 days from settlement.
+struct TimedPayment {
+    years: f64,
+    amount: f64,
+}
+
+fn timed_payments(settlement: Date, flows: &[BondCashFlow]) -> BondResult<Vec<TimedPayment>> {
+    if flows.is_empty() {
+        return Err(BondError::invalid_spec(
+            "the bond has no payment after settlement",
+        ));
+    }
+    flows
+        .iter()
+        .map(|flow| {
+            Ok(TimedPayment {
+                years: settlement.days_between(&flow.date) as f64 / 365.0,
+                amount: number(flow.amount)?,
+            })
+        })
+        .collect()
+}
+
+fn price_at_rate(payments: &[TimedPayment], rate: f64) -> f64 {
+    payments
+        .iter()
+        .map(|payment| payment.amount * portable::exp(-rate * payment.years))
+        .sum()
+}
+
+fn number(value: Decimal) -> BondResult<f64> {
+    value
+        .to_f64()
+        .ok_or_else(|| BondError::invalid_spec("a price, payment or yield is out of range"))
 }
 
 // Implement Bond trait by delegating to base bond
@@ -649,9 +591,9 @@ impl EmbeddedOptionBond for CallableBond {
             return None;
         }
 
-        let put_price = Decimal::from_f64_retain(put_price).unwrap_or(Decimal::ONE_HUNDRED);
-        let flows = self.cash_per_100_to_workout(settlement, first_put, put_price);
-        self.solve_yield(&flows, price, settlement).ok()
+        self.payments_to_workout(settlement, first_put, put_price)
+            .and_then(|payments| self.yield_at_price(&payments, price, settlement))
+            .ok()
     }
 
     fn yield_to_worst(&self, price: Decimal, settlement: Date) -> Option<Decimal> {
@@ -718,6 +660,7 @@ impl CallableBondBuilder {
 mod tests {
     use super::*;
     use crate::types::{CallEntry, PutEntry, PutType};
+    use convex_core::calendars::BusinessDayConvention;
     use rust_decimal_macros::dec;
 
     fn date(y: i32, m: u32, d: u32) -> Date {
@@ -844,7 +787,7 @@ mod tests {
         let callable = CallableBond::new(base, call_schedule);
         let settlement = date(2024, 1, 15);
 
-        let dates = callable.all_workout_dates(settlement, date(2030, 6, 15));
+        let dates = callable.all_workout_dates(settlement);
 
         // Should have workout dates on coupon dates after first call
         assert!(!dates.is_empty());
@@ -887,7 +830,9 @@ mod tests {
                 .unwrap();
             let callable = CallableBond::new(
                 base,
-                CallSchedule::make_whole(25.0).with_entry(CallEntry::new(date(2026, 6, 15), 102.0)),
+                CallSchedule::new(CallType::American)
+                    .with_make_whole_spread(25.0)
+                    .with_entry(CallEntry::new(date(2026, 6, 15), 102.0)),
             )
             .with_put_schedule(
                 PutSchedule::new(PutType::European)
@@ -911,6 +856,201 @@ mod tests {
         // At 9.25% the payments are worth less than the first call's price.
         assert_eq!(per_100[5], dec!(102));
         assert_eq!(quotes(dec!(1000)), per_100);
+    }
+
+    /// A 5% bond paying on 15 January and July, callable at par.
+    fn par_callable(
+        maturity: Date,
+        convention: BusinessDayConvention,
+        call_type: CallType,
+        call_start: Date,
+    ) -> CallableBond {
+        let base = FixedRateBond::builder()
+            .cusip_unchecked("097023AH7")
+            .coupon_percent(5.0)
+            .issue_date(date(2025, 1, 15))
+            .maturity(maturity)
+            .us_corporate()
+            .business_day_convention(convention)
+            .build()
+            .unwrap();
+        let calls = CallSchedule::new(call_type).with_entry(CallEntry::new(call_start, 100.0));
+        CallableBond::new(base, calls)
+    }
+
+    #[test]
+    fn a_par_bond_yields_its_coupon_to_any_workout() {
+        use BusinessDayConvention::{Following, Preceding, Unadjusted};
+        // Saturday 15 January 2028 is a coupon date, and 15 June 2028 is inside a period. The
+        // bond matures on Saturday 15 January 2033.
+        for convention in [Unadjusted, Following, Preceding] {
+            for call_date in [date(2028, 1, 15), date(2028, 6, 15)] {
+                let maturity = date(2033, 1, 15);
+                let callable = par_callable(maturity, convention, CallType::European, call_date);
+                let settlement = date(2025, 1, 15);
+                for to_workout in [
+                    callable.yield_to_first_call(dec!(100), settlement).unwrap(),
+                    callable.yield_to_maturity(dec!(100), settlement).unwrap(),
+                ] {
+                    assert!(
+                        (to_workout - dec!(0.05)).abs() < dec!(0.0001),
+                        "{convention:?}, {call_date}: {to_workout}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_worst_call_of_a_premium_bond_is_the_first_one_left() {
+        let maturity = date(2035, 1, 15);
+        let call_start = date(2028, 3, 1);
+        let worst = |call_type, settlement| {
+            par_callable(
+                maturity,
+                BusinessDayConvention::Unadjusted,
+                call_type,
+                call_start,
+            )
+            .yield_to_worst_with_date(dec!(110), settlement)
+            .unwrap()
+        };
+        // Before the call period, its first day, whatever the style.
+        let before = date(2027, 2, 1);
+        assert_eq!(worst(CallType::American, before).1, call_start);
+        assert_eq!(
+            worst(CallType::American, before),
+            worst(CallType::European, before)
+        );
+        // Inside it, the next coupon date; a single call has gone.
+        let inside = date(2029, 2, 1);
+        assert_eq!(worst(CallType::American, inside).1, date(2029, 7, 15));
+        assert_eq!(worst(CallType::European, inside).1, maturity);
+    }
+
+    #[test]
+    fn a_bond_repaid_before_a_weekend_maturity_has_a_yield_to_worst() {
+        let maturity = date(2033, 1, 15);
+        let callable = par_callable(
+            maturity,
+            BusinessDayConvention::Preceding,
+            CallType::American,
+            date(2028, 1, 15),
+        );
+        let settlement = date(2025, 4, 15);
+        let last_call = callable.all_workout_dates(settlement).pop();
+        assert_eq!(last_call, Some(date(2032, 7, 15)));
+        let (_, worst_date) = callable
+            .yield_to_worst_with_date(dec!(90), settlement)
+            .unwrap();
+        assert_eq!(worst_date, maturity);
+    }
+
+    #[test]
+    fn the_worst_yield_is_found_the_day_before_a_call() {
+        let maturity = date(2035, 1, 15);
+        let callable = par_callable(
+            maturity,
+            BusinessDayConvention::Unadjusted,
+            CallType::American,
+            date(2028, 1, 18),
+        );
+        let worst = |price| {
+            callable
+                .yield_to_worst_with_date(price, date(2028, 1, 17))
+                .unwrap()
+        };
+        // Ten points lost overnight: close to -200%, the lowest semiannual yield.
+        let (premium_yield, premium_date) = worst(dec!(110));
+        assert_eq!(premium_date, date(2028, 1, 18));
+        assert!(
+            premium_yield > dec!(-2) && premium_yield < dec!(-1.99),
+            "{premium_yield}"
+        );
+        // Forty points gained overnight is not the worst.
+        assert_eq!(worst(dec!(60)).1, maturity);
+    }
+
+    #[test]
+    fn a_bond_with_no_payment_left_has_no_yield() {
+        let maturity = date(2035, 1, 15);
+        let callable = par_callable(
+            maturity,
+            BusinessDayConvention::Unadjusted,
+            CallType::American,
+            date(2028, 1, 15),
+        );
+        assert!(callable.yield_to_maturity(dec!(100), maturity).is_err());
+        assert!(callable.yield_to_worst(dec!(100), maturity).is_none());
+    }
+
+    /// The entry's price is the least a make-whole call pays, not what it pays.
+    #[test]
+    fn a_make_whole_call_is_no_workout() {
+        let maturity = date(2035, 1, 15);
+        let callable = par_callable(
+            maturity,
+            BusinessDayConvention::Unadjusted,
+            CallType::MakeWhole,
+            date(2025, 1, 15),
+        );
+        let settlement = date(2026, 2, 1);
+        assert!(callable.is_callable_on(settlement));
+        assert_eq!(callable.call_price_on(settlement), None);
+        assert!(callable.yield_to_first_call(dec!(110), settlement).is_err());
+        let (worst, worst_date) = callable
+            .yield_to_worst_with_date(dec!(110), settlement)
+            .unwrap();
+        assert_eq!(worst_date, maturity);
+        assert_eq!(
+            worst,
+            callable.yield_to_maturity(dec!(110), settlement).unwrap()
+        );
+    }
+
+    /// Maturing on Saturday 15 January 2033, paid then or on the Monday.
+    #[test]
+    fn a_make_whole_price_keeps_the_last_coupon_of_a_bond_paid_after_a_weekend() {
+        let price = |convention| {
+            par_callable(
+                date(2033, 1, 15),
+                convention,
+                CallType::MakeWhole,
+                date(2025, 1, 15),
+            )
+            .make_whole_call_price(date(2026, 1, 15), 0.0425)
+            .unwrap()
+        };
+        let difference =
+            price(BusinessDayConvention::Following) - price(BusinessDayConvention::Unadjusted);
+        assert!(difference.abs() < dec!(0.05), "{difference}");
+    }
+
+    #[test]
+    fn the_first_call_after_protection_is_the_next_one_of_its_style() {
+        let first_call = |call_type| {
+            CallSchedule::new(call_type)
+                .with_entry(CallEntry::new(date(2026, 6, 15), 100.0))
+                .with_entry(CallEntry::new(date(2027, 6, 15), 100.0))
+                .with_protection(date(2027, 1, 15))
+                .first_call_date()
+        };
+        assert_eq!(first_call(CallType::American), Some(date(2027, 1, 15)));
+        assert_eq!(first_call(CallType::Bermudan), Some(date(2027, 6, 15)));
+    }
+
+    #[test]
+    fn a_single_call_is_not_exercised_on_a_later_day() {
+        let callable = par_callable(
+            date(2035, 1, 15),
+            BusinessDayConvention::Unadjusted,
+            CallType::European,
+            date(2028, 1, 15),
+        );
+        let settlement = date(2025, 4, 15);
+        assert!(callable
+            .yield_to_call_date(dec!(100), settlement, date(2028, 7, 15))
+            .is_err());
     }
 
     #[test]
@@ -980,7 +1120,7 @@ mod tests {
         assert_eq!(bond.make_whole_spread(), None);
 
         // Workout dates should be empty (no calls).
-        let dates = bond.all_workout_dates(date(2024, 1, 1), date(2030, 6, 15));
+        let dates = bond.all_workout_dates(date(2024, 1, 1));
         assert!(dates.is_empty());
 
         // Calling YTC paths must fail cleanly rather than silently returning
