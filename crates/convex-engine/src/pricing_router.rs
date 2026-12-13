@@ -18,9 +18,7 @@ use convex_analytics::risk::STANDARD_KEY_RATE_TENORS;
 use convex_analytics::spreads::GovernmentCurve;
 use convex_bonds::contracts::{AverageLife, BondCalendars};
 use convex_bonds::instruments::{SinkingFundBond, SinkingFundPayment, SinkingFundSchedule};
-#[cfg(test)]
-use convex_bonds::prelude::Bond;
-use convex_bonds::prelude::{FixedRateBond, FixedRateBondBuilder};
+use convex_bonds::prelude::{Bond, FixedRateBond, FixedRateBondBuilder};
 use convex_bonds::types::CalendarId;
 use convex_core::calendars::Calendar;
 use convex_core::contracts::FactorTenor;
@@ -1029,7 +1027,6 @@ mod tests {
     #[test]
     fn a_bullet_and_a_sinker_pay_on_the_calendar_they_are_given() {
         use crate::calendars::{assert_payment_dates_follow_named_sifma, naming_sifma};
-        use convex_bonds::traits::Bond;
         let fixture: BondReferenceData = serde_json::from_str(include_str!(
             "../../convex-ports/tests/fixtures/reference_bond.json"
         ))

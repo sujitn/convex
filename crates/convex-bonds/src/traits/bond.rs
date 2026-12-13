@@ -6,6 +6,7 @@ use convex_core::types::Frequency;
 use convex_core::{Currency, Date};
 use rust_decimal::Decimal;
 
+use crate::contracts::{AverageLife, BondContractError};
 use crate::types::{BondIdentifiers, BondType, CalendarId};
 
 /// Type of cash flow.
@@ -188,6 +189,21 @@ pub trait Bond {
     /// the bond's own units: all of it, unless the bond repays principal as it goes.
     fn unpaid_principal(&self, _settlement: Date) -> Decimal {
         self.face_value()
+    }
+
+    /// The average life of [`Self::unpaid_principal`] from `settlement`, in years of 365 days:
+    /// the time to maturity, unless the bond repays principal as it goes. Calls and puts are
+    /// not exercised.
+    ///
+    /// A bond maturing on a weekend may be paid on the Friday before. From then until maturity
+    /// this is still the time to maturity, where
+    /// [`BondContract::average_life`](crate::contracts::BondContract::average_life) is refused.
+    ///
+    /// # Errors
+    ///
+    /// When the bond has no maturity, or `settlement` is before issue or from maturity.
+    fn average_life(&self, settlement: Date) -> Result<AverageLife, BondContractError> {
+        AverageLife::of_bullet(self.issue_date(), self.maturity(), settlement)
     }
 
     /// Returns the coupon payment frequency.

@@ -164,7 +164,7 @@ impl<'a> ZSpreadCalculator<'a> {
     /// - Settlement is at or after maturity
     /// - The solver fails to converge
     /// - No future cash flows exist
-    pub fn calculate<B: Bond + FixedCouponBond>(
+    pub fn calculate<B: FixedCouponBond + ?Sized>(
         &self,
         bond: &B,
         dirty_price: Decimal,

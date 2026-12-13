@@ -21,6 +21,24 @@ pub struct AverageLife {
 }
 
 impl AverageLife {
+    /// The average life of a bond that repays nothing before `maturity`: the time to it.
+    pub(crate) fn of_bullet(
+        issue_date: Date,
+        maturity: Option<Date>,
+        settlement: Date,
+    ) -> Result<Self, BondContractError> {
+        let maturity =
+            maturity.ok_or_else(|| invalid("maturity", "a perpetual has no average life"))?;
+        if settlement < issue_date || settlement >= maturity {
+            return Err(invalid("settlement", "before issue or from maturity"));
+        }
+        let days = Decimal::from(settlement.days_between(&maturity));
+        Ok(Self {
+            settlement,
+            years: days / Decimal::from(DAYS_PER_YEAR),
+        })
+    }
+
     /// The settlement date it is measured from.
     #[must_use]
     pub fn settlement(&self) -> Date {

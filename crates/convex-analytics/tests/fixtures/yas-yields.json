@@ -1,0 +1,183 @@
+{
+  "schema_version": 1,
+  "provenance": "Evaluated by tests/scripts/yas_yield_reference.py from the stated terms; no library import or output.",
+  "coupon_rate": "0.06",
+  "issue_date": "2020-06-15",
+  "maturity_date": "2030-06-15",
+  "sinks": [
+    {
+      "date": "2025-06-15",
+      "face": "20"
+    },
+    {
+      "date": "2026-06-15",
+      "face": "20"
+    },
+    {
+      "date": "2027-06-15",
+      "face": "20"
+    },
+    {
+      "date": "2028-06-15",
+      "face": "20"
+    }
+  ],
+  "cases": [
+    {
+      "id": "bullet-at-a-discount",
+      "settlement": "2026-09-15",
+      "price_per_current_face": "95",
+      "is_sinking_fund": false,
+      "day_count": "30/360 US",
+      "is_ex_dividend": false,
+      "business_day_convention": "Unadjusted",
+      "unpaid_face": "100",
+      "clean_price": "95",
+      "current_yield_pct": "6.315789473684211",
+      "simple_yield_pct": "7.719041943793011"
+    },
+    {
+      "id": "bullet-at-a-premium",
+      "settlement": "2026-09-15",
+      "price_per_current_face": "110",
+      "is_sinking_fund": false,
+      "day_count": "30/360 US",
+      "is_ex_dividend": false,
+      "business_day_convention": "Unadjusted",
+      "unpaid_face": "100",
+      "clean_price": "110",
+      "current_yield_pct": "5.454545454545455",
+      "simple_yield_pct": "3.030745733448436"
+    },
+    {
+      "id": "bullet-on-act-365",
+      "settlement": "2026-09-15",
+      "price_per_current_face": "95",
+      "is_sinking_fund": false,
+      "day_count": "ACT/365F",
+      "is_ex_dividend": false,
+      "business_day_convention": "Unadjusted",
+      "unpaid_face": "100",
+      "clean_price": "95",
+      "current_yield_pct": "6.315789473684211",
+      "simple_yield_pct": "7.719041943793011"
+    },
+    {
+      "id": "bullet-in-its-last-period",
+      "settlement": "2030-01-15",
+      "price_per_current_face": "99",
+      "is_sinking_fund": false,
+      "day_count": "30/360 US",
+      "is_ex_dividend": false,
+      "business_day_convention": "Unadjusted",
+      "unpaid_face": "100",
+      "clean_price": "99",
+      "current_yield_pct": "6.060606060606061",
+      "simple_yield_pct": "8.502240952572078"
+    },
+    {
+      "id": "bullet-ex-dividend",
+      "settlement": "2029-12-12",
+      "price_per_current_face": "99",
+      "is_sinking_fund": false,
+      "day_count": "30/360 US",
+      "is_ex_dividend": true,
+      "business_day_convention": "Unadjusted",
+      "unpaid_face": "100",
+      "clean_price": "99",
+      "current_yield_pct": "6.060606060606061",
+      "simple_yield_pct": "8.053508053508054"
+    },
+    {
+      "id": "sinker-before-any-sink",
+      "settlement": "2024-09-15",
+      "price_per_current_face": "95",
+      "is_sinking_fund": true,
+      "day_count": "30/360 US",
+      "is_ex_dividend": false,
+      "business_day_convention": "Unadjusted",
+      "unpaid_face": "100",
+      "clean_price": "95",
+      "current_yield_pct": "6.315789473684211",
+      "simple_yield_pct": "8.100490915136224"
+    },
+    {
+      "id": "sinker-partly-repaid",
+      "settlement": "2026-09-15",
+      "price_per_current_face": "95",
+      "is_sinking_fund": true,
+      "day_count": "30/360 US",
+      "is_ex_dividend": false,
+      "business_day_convention": "Unadjusted",
+      "unpaid_face": "60",
+      "clean_price": "57",
+      "current_yield_pct": "6.315789473684211",
+      "simple_yield_pct": "8.842382150026535"
+    },
+    {
+      "id": "sinker-one-coupon-before-a-sink",
+      "settlement": "2027-01-15",
+      "price_per_current_face": "105",
+      "is_sinking_fund": true,
+      "day_count": "30/360 US",
+      "is_ex_dividend": false,
+      "business_day_convention": "Unadjusted",
+      "unpaid_face": "60",
+      "clean_price": "63",
+      "current_yield_pct": "5.714285714285714",
+      "simple_yield_pct": "2.991421111525550"
+    },
+    {
+      "id": "sinker-after-its-last-sink",
+      "settlement": "2028-09-15",
+      "price_per_current_face": "95",
+      "is_sinking_fund": true,
+      "day_count": "30/360 US",
+      "is_ex_dividend": false,
+      "business_day_convention": "Unadjusted",
+      "unpaid_face": "20",
+      "clean_price": "19",
+      "current_yield_pct": "6.315789473684211",
+      "simple_yield_pct": "9.326843755155915"
+    },
+    {
+      "id": "sinker-in-its-last-period",
+      "settlement": "2030-01-15",
+      "price_per_current_face": "99",
+      "is_sinking_fund": true,
+      "day_count": "30/360 US",
+      "is_ex_dividend": false,
+      "business_day_convention": "Unadjusted",
+      "unpaid_face": "20",
+      "clean_price": "19.8",
+      "current_yield_pct": "6.060606060606061",
+      "simple_yield_pct": "8.502240952572078"
+    },
+    {
+      "id": "sinker-paid-on-the-friday",
+      "settlement": "2025-06-13",
+      "price_per_current_face": "95",
+      "is_sinking_fund": true,
+      "day_count": "30/360 US",
+      "is_ex_dividend": false,
+      "business_day_convention": "Preceding",
+      "unpaid_face": "80",
+      "clean_price": "76",
+      "current_yield_pct": "6.315789473684211",
+      "simple_yield_pct": "8.224910101340307"
+    },
+    {
+      "id": "sinker-unpaid-on-its-date",
+      "settlement": "2025-06-15",
+      "price_per_current_face": "95",
+      "is_sinking_fund": true,
+      "day_count": "30/360 US",
+      "is_ex_dividend": false,
+      "business_day_convention": "Following",
+      "unpaid_face": "100",
+      "clean_price": "95",
+      "current_yield_pct": "6.315789473684211",
+      "simple_yield_pct": "8.706942861260695"
+    }
+  ]
+}
