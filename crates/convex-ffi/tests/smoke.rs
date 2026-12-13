@@ -641,6 +641,80 @@ fn make_whole_round_trip() {
 }
 
 #[test]
+fn a_callables_oas_and_make_whole_price_are_the_same_whatever_the_face() {
+    let callable = |face: f64, style: &str, maturity: &str| {
+        let spec = json!({
+            "type": "callable",
+            "name": uid("FACE"),
+            "coupon_rate": 0.05,
+            "frequency": "SemiAnnual",
+            "maturity": maturity,
+            "issue": "2025-01-15",
+            "day_count": "Thirty360US",
+            "currency": "USD",
+            "face_value": face,
+            "call_style": style,
+            "make_whole_spread_bps": 25.0,
+            "call_schedule": [{"date": "2030-01-15", "price": 100.0}]
+        });
+        unsafe { build_handle(spec) }
+    };
+    let result = |entry: unsafe extern "C" fn(*const i8) -> *mut i8, request: Value| {
+        let response = unsafe { rpc(entry, &request.to_string()) };
+        assert_eq!(response["ok"], "true", "{request}: {response}");
+        response["result"].clone()
+    };
+    let curve = unsafe { build_curve(flat_curve(0.04)) };
+    for maturity in ["2032-01-15", "2035-01-15", "2055-01-15"] {
+        let spread = |face: f64| {
+            result(
+                convex_ffi::convex_spread,
+                json!({
+                    "bond": callable(face, "american", maturity),
+                    "curve": curve,
+                    "settlement": "2025-04-15",
+                    "mark": "99.5C",
+                    "spread_type": "OAS",
+                    "params": {"volatility": 0.01}
+                }),
+            )
+        };
+        let per_100 = spread(100.0);
+        let oas = per_100["spread_bps"].as_f64().unwrap();
+        assert!(oas.abs() < 100.0, "{maturity}: {per_100}");
+        assert!(per_100["option_value"].as_f64().unwrap() > 0.0, "{per_100}");
+        let per_1000 = spread(1000.0);
+        for (field, value) in per_100.as_object().unwrap() {
+            if let Some(value) = value.as_f64() {
+                let other = per_1000[field].as_f64().unwrap();
+                // A convexity is a second difference over 1 bp, which magnifies rounding.
+                assert!(
+                    (other - value).abs() < 1e-3,
+                    "{maturity} {field}: {value} {other}"
+                );
+            }
+        }
+    }
+    let make_whole = |face: f64, treasury_rate: f64| {
+        result(
+            convex_ffi::convex_make_whole,
+            json!({
+                "bond": callable(face, "make_whole", "2035-01-15"),
+                "call_date": "2026-01-15",
+                "treasury_rate": treasury_rate
+            }),
+        )["price"]
+            .as_f64()
+            .unwrap()
+    };
+    for treasury_rate in [0.03, 0.04, 0.06] {
+        let per_100 = make_whole(100.0, treasury_rate);
+        assert!((100.0..120.0).contains(&per_100), "{per_100}");
+        assert!((make_whole(1000.0, treasury_rate) - per_100).abs() < 1e-9);
+    }
+}
+
+#[test]
 fn make_whole_rejects_non_make_whole_bond() {
     // A callable with no MW spread should error cleanly, not silently return 100.
     unsafe {

@@ -251,6 +251,13 @@ the changes that matter when you upgrade.
     amount. It was left out, so the bond's lifecycle had no step at maturity.
 - **Breaking: removed, as a second factor by contractual date that nothing called:** the
   `AmortizingBond` trait, and `SinkingFundSchedule::factor` and `remaining_principal_pct`.
+- **A callable's make-whole price and its yields to call, put, worst and maturity are per 100
+  for any face.** They discounted the bond's own cash against a price and a call price per 100.
+  **Not fixed:** the yield to worst ignores a call window already open at settlement.
+- **`TrinomialTree` takes steps of any length.** Each layer is as wide as the one before it
+  branches to; nodes outside a fixed width were dropped, or read out of range. **Breaking:**
+  `build_hull_white_on_grid` takes the discount factor to each time in place of a zero rate
+  function; `step_at_time` and every public field but `steps` are removed.
 - **A fixed-rate bond redeems at its face unless told otherwise,** as a zero-coupon bond does.
   `FixedRateBondBuilder` redeemed at 100 whatever the face.
 - **`Bond::average_life(settlement)`** gives the average life of any bond with a maturity; a
@@ -343,6 +350,23 @@ the changes that matter when you upgrade.
 
 ### convex-analytics
 
+- **`OASCalculator` is corrected, and every callable's price, OAS and effective risk changes.**
+  Prices are checked against a closed form for a bond callable once, which no library
+  evaluates, and against QuantLib 1.40.
+  - **A bond called on a coupon date pays that coupon.** The holder received the call price
+    alone, so model prices were low by up to 2.6 points on the bonds tried, and an OAS solved
+    from a price was too low: the step-down bond of the reconciliation book read 278 bp, and
+    reads 390.
+  - **Bonds of ten years and more are priced.** The tree lost the nodes beyond a fixed width, so
+    a ten-year bond could panic, and a 29-year read 61.93 where it is worth 98.10.
+  - **Discounting runs from settlement.** The tree read the curve from the curve's own date, so
+    moving that date moved the option value and not the price.
+  - **Prices are per 100 for any face.** At other faces the OAS solve failed.
+  - A redemption paid before a weekend maturity is counted once.
+  - A curve dated after settlement is refused.
+  - **Not fixed:** a call of any style is exercised on coupon dates and where a call price
+    starts, so a European call with no end date is priced as callable on every coupon date
+    after it. Puts are ignored. A solved OAS is a whole basis point.
 - **The YAS analysis is corrected, and some of its numbers change.** The two yields are
   checked against an independent evaluation of 12 cases. See
   [Yields in the YAS analysis](docs/YIELD-SCALARS.md#yields-in-the-yas-analysis).
@@ -525,8 +549,11 @@ the changes that matter when you upgrade.
 - **A fixed, callable or sinking-fund bond with a `face_value` other than 100 redeems at that
   face,** as does one from Excel's `CX.BOND`. It redeemed at 100: a ten-year 5% bond of face
   1,000 at 99.5 yielded -8.18%, and yields 5.06%. Explicit `terms` already gave their own
-  `redemption_value`. **Not fixed:** a callable's make-whole price and OAS are still not scaled
-  by its face, so for a face other than 100 they are wrong, by a different amount than before.
+  `redemption_value`.
+- **A callable's OAS, option value and effective risk are corrected, at every face** (see
+  convex-analytics).
+- **`convex_make_whole` returns a price per 100 for any face.** At face 1,000 it returned ten
+  times that, and compared it with the call price per 100.
 - **`convex_yas` returns corrected yields, Z-spreads and accrued days** (see
   convex-analytics).
 - **`AssetSwapPar` and `AssetSwapProceeds` return corrected numbers** from `convex_spread`,
@@ -542,8 +569,9 @@ the changes that matter when you upgrade.
 
 ### convex-mcp
 
-- **A bond with a `face_value` other than 100 redeems at that face** (see convex-bonds). Its
-  make-whole price and OAS are still not scaled by the face (see convex-ffi).
+- **A bond with a `face_value` other than 100 redeems at that face** (see convex-bonds).
+- **A callable priced or risked from an OAS, and `make_whole_call_price`, return corrected
+  numbers** (see convex-ffi).
 - **Server tools, behind the `server-tools` feature.** Started with `--server-url`, the server
   also reads market data from a Convex server and proposes overrides to it:
   `curve_definition`, `market_data_set`, `active_overrides` and `propose_override`.

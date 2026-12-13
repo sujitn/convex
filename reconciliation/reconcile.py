@@ -36,17 +36,17 @@ TOLERANCES: dict[str, float] = {
     "nominal_clean_price_pct": 1e-6,
     "nominal_dirty_price_pct": 1e-6,
     "nominal_accrued":         1e-8,
-    # Callable OAS (HW1F trinomial). Loose tolerances pending the
-    # event-aligned TimeGrid work in NEXT_STEPS.md §5.2.1 — uniform-Δt vs
-    # QL's event-aligned grid leaves ~$2 / 7 bp on coupon-aligned calls,
-    # and effective convexity is numerically sensitive near the call
-    # boundary at a 1bp bump.
-    "price_at_oas_25bps":          2.5,
-    "price_at_oas_50bps":          2.5,
-    "price_at_oas_100bps":         2.5,
-    "oas_bps_at_market":           10.0,
-    "effective_duration_at_oas":   1.5,
-    "effective_convexity_at_oas":  500.0,
+    # Callable OAS (HW1F trinomial). Convex exercises on coupon dates and
+    # where a call price starts, QL on every day, which is worth up to 0.01 in
+    # price and half a basis point of OAS here. Convex rounds its OAS to a
+    # whole basis point. Effective convexity is a second difference over 1 bp,
+    # so the trees' own error dominates it.
+    "price_at_oas_25bps":          0.02,
+    "price_at_oas_50bps":          0.02,
+    "price_at_oas_100bps":         0.02,
+    "oas_bps_at_market":           1.5,
+    "effective_duration_at_oas":   0.05,
+    "effective_convexity_at_oas":  100.0,
     # Tier 5.2.4 — independent calibration parity. Mean reversion is held
     # fixed on both sides at 0.03, so a-tolerance is exact. σ tolerance is
     # 1e-4 absolute: observed Rust-vs-QL σ residual is 1.6e-5 worst-case

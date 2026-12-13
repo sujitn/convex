@@ -445,11 +445,16 @@ def _build_callable_bond(inst: dict) -> ql.CallableFixedRateBond:
     record. Mirrors `build_callable_bond` on the Convex side.
 
     Convex's `CallType::American` is continuously callable from the first
-    `call_date` with a step-down price. QL's `CallabilitySchedule` is
+    `call_date` with a step-down price, which Convex's tree exercises only on
+    coupon dates and where a price starts. QL's `CallabilitySchedule` is
     Bermudan — each entry is a single-date right. To match the American
-    semantics we densify the schedule to a monthly grid from the first
+    semantics we densify the schedule to a daily grid from the first
     `call_date` through maturity, with each grid date carrying the
     prevailing step-down price.
+
+    Call dates one to seven days before a coupon are left out. QL moves them
+    to the coupon date without its coupon, which underprices the bond: at no
+    volatility by about 2 points on the step-down bond at a flat 4%.
     """
     issue = to_ql_date(inst.get("dated_date") or inst["issue_date"])
     maturity = to_ql_date(inst["maturity_date"])
@@ -471,21 +476,20 @@ def _build_callable_bond(inst: dict) -> ql.CallableFixedRateBond:
         first = to_ql_date(raw[0]["call_date"])
         # Walk a *daily* grid from the first call date to (maturity - 1d).
         # Skip past `maturity` itself — QL doesn't accept a callability on or
-        # after the bond's maturity. Daily granularity is required: any
-        # coarser grid (monthly, weekly) leaves QL exercising on fewer dates
-        # than Convex's American-callable backward induction, which checks
-        # call optionality at every tree step.
+        # after the bond's maturity.
         dt = first
         while dt < maturity:
-            applicable = [e for e in raw if to_ql_date(e["call_date"]) <= dt]
-            price = applicable[-1]["price"]
-            callability.append(
-                ql.Callability(
-                    ql.BondPrice(price, ql.BondPrice.Clean),
-                    ql.Callability.Call,
-                    dt,
+            days_to_coupon = min(d - dt for d in schedule if d >= dt)
+            if not 1 <= days_to_coupon <= 7:
+                applicable = [e for e in raw if to_ql_date(e["call_date"]) <= dt]
+                price = applicable[-1]["price"]
+                callability.append(
+                    ql.Callability(
+                        ql.BondPrice(price, ql.BondPrice.Clean),
+                        ql.Callability.Call,
+                        dt,
+                    )
                 )
-            )
             dt = dt + ql.Period(1, ql.Days)
 
     return ql.CallableFixedRateBond(

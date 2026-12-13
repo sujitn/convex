@@ -46,10 +46,12 @@ builtin `round` is banker's and picks different days at .5 boundaries).
 
 HW1F trinomial tree on the SOFR_OIS_CURVE; both sides locked to
 `a=0.03, σ=0.008, 500 steps`. QL: `ql.TreeCallableFixedRateBondEngine`
-with daily-densified `CallabilitySchedule` (matches Convex's
-`CallType::American`) and `ZeroSpreadedTermStructure` for OAS shifts.
-Convex: `OASCalculator` + `TrinomialTree::build_hull_white`. Call cap
-on the Convex side is dirty (`clean_price + accrued(tree_date)`) to
+with a daily `CallabilitySchedule` and `ZeroSpreadedTermStructure` for OAS
+shifts. The schedule leaves out the seven days before each coupon: QL moves
+those calls to the coupon date without its coupon, and underprices the bond.
+Convex: `OASCalculator` + `TrinomialTree::build_hull_white_on_grid`, exercised
+on coupon dates and where a call price starts. Call cap on the Convex side is
+dirty (`clean_price + accrued(call_date)`), beside any coupon paid that day, to
 match QL's `Callability(_, Clean, _)` semantics.
 
 Call sites: `tools/reconcile_bench/src/main.rs::callable_oas_rows` and
