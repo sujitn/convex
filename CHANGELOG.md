@@ -98,6 +98,8 @@ the changes that matter when you upgrade.
   value `HKCU\Software\Policies\Convex\Excel\UpdateCheck=0` turn it off, and
   the feed can point at an internal mirror. `CX.DIAG()` gains an "Update check"
   row at the end.
+- **A bond with a `face` other than 100 is priced correctly, and `CX.YAS` takes it.** See
+  convex-ffi.
 
 ### Web apps
 
@@ -249,6 +251,11 @@ the changes that matter when you upgrade.
     amount. It was left out, so the bond's lifecycle had no step at maturity.
 - **Breaking: removed, as a second factor by contractual date that nothing called:** the
   `AmortizingBond` trait, and `SinkingFundSchedule::factor` and `remaining_principal_pct`.
+- **A fixed-rate bond redeems at its face unless told otherwise,** as a zero-coupon bond does.
+  `FixedRateBondBuilder` redeemed at 100 whatever the face.
+- **`Bond::average_life(settlement)`** gives the average life of any bond with a maturity; a
+  bullet's is the time to it. **Breaking:** `SinkingFundBond::average_life` is now this
+  method, so a caller imports the trait.
 - **`BondCoupon::index_id`** gives the index a floating coupon resets on, and none for
   a fixed coupon.
 
@@ -336,6 +343,25 @@ the changes that matter when you upgrade.
 
 ### convex-analytics
 
+- **The YAS analysis is corrected, and some of its numbers change.** The two yields are
+  checked against an independent evaluation of 12 cases. See
+  [Yields in the YAS analysis](docs/YIELD-SCALARS.md#yields-in-the-yas-analysis).
+  - **The simple yield takes par as the face still to be repaid,** over its average life in
+    years of 365 days. It took 100, over the years of 365.25 days to the last payment: a 6%
+    sinking-fund bond with 60 of 100 left, at par, read 23.79%, and reads 6%. A bullet's moves
+    by about 0.1 bp.
+  - **The annual coupon is the coupon rate on that face.** It was the coupon after next times
+    the frequency: smaller after a sink, so that bond's current yield read 4% before one, and
+    zero for a bond gone ex-dividend with two coupons left.
+  - **The Z-spread is `ZSpreadCalculator`'s,** to 0.0001 bp. It was a whole basis point,
+    discounted from the curve's date rather than settlement (311 bp for 341 over a curve
+    three months old), and compared cash on the whole face with a price per 100.
+  - **Accrued days count from the last coupon when a sink is paid before the next one.** They
+    read 0.
+  - A curve dated after settlement is refused, where a number was returned.
+  - **Breaking:** `YASCalculator::analyze` and `BatchYASCalculator::analyze_batch` take a
+    `FixedCouponBond`, where they took any `Bond`. `YASCalculator::with_face_value`, which did
+    nothing, is removed; the face is the bond's.
 - **Asset swap spreads are corrected, and their numbers change.** Both types now share one
   formula, checked against an independent evaluation of 54 cases and against QuantLib 1.40.
   See [Asset swap spreads](docs/BOND-QUOTES.md#asset-swap-spreads).
@@ -496,6 +522,13 @@ the changes that matter when you upgrade.
 
 ### convex-ffi
 
+- **A fixed, callable or sinking-fund bond with a `face_value` other than 100 redeems at that
+  face,** as does one from Excel's `CX.BOND`. It redeemed at 100: a ten-year 5% bond of face
+  1,000 at 99.5 yielded -8.18%, and yields 5.06%. Explicit `terms` already gave their own
+  `redemption_value`. **Not fixed:** a callable's make-whole price and OAS are still not scaled
+  by its face, so for a face other than 100 they are wrong, by a different amount than before.
+- **`convex_yas` returns corrected yields, Z-spreads and accrued days** (see
+  convex-analytics).
 - **`AssetSwapPar` and `AssetSwapProceeds` return corrected numbers** from `convex_spread`,
   and `ASW` and `ASW_PROC` from `CX.SPREAD`. Both read the clean price as 100 times itself:
   a ten-year 5% bond at 90 over a flat 4% curve gave -107,918 bp par and -1,212 bp proceeds,
@@ -509,6 +542,8 @@ the changes that matter when you upgrade.
 
 ### convex-mcp
 
+- **A bond with a `face_value` other than 100 redeems at that face** (see convex-bonds). Its
+  make-whole price and OAS are still not scaled by the face (see convex-ffi).
 - **Server tools, behind the `server-tools` feature.** Started with `--server-url`, the server
   also reads market data from a Convex server and proposes overrides to it:
   `curve_definition`, `market_data_set`, `active_overrides` and `propose_override`.

@@ -1028,6 +1028,49 @@ fn yas_returns_supported_analysis_in_one_call() {
     }
 }
 
+/// The YAS analysis of the bond `spec` at a clean price per 100 of original face.
+unsafe fn yas(spec: Value, settlement: &str, clean_price: f64) -> Value {
+    let request = json!({
+        "bond": build_handle(spec),
+        "settlement": settlement,
+        "mark": format!("{clean_price}C"),
+        "curve": build_curve(flat_curve(0.04)),
+    });
+    let response = rpc(convex_ffi::convex_yas, &request.to_string());
+    assert_eq!(response["ok"], "true", "{response}");
+    response["result"].clone()
+}
+
+#[test]
+fn a_yas_analysis_per_100_does_not_depend_on_the_face() {
+    let of_face = |face: u32| {
+        let mut spec = fixed_rate_5pct();
+        spec["face_value"] = json!(face);
+        unsafe { yas(spec, "2025-04-15", 99.5) }
+    };
+    let (of_100, of_1000) = (of_face(100), of_face(1000));
+    for field in [
+        "ytm_pct",
+        "current_yield_pct",
+        "simple_yield_pct",
+        "z_spread_bps",
+        "modified_duration",
+        "dv01_per_100",
+    ] {
+        assert_eq!(of_100[field], of_1000[field], "{field}");
+    }
+}
+
+#[test]
+fn a_partly_repaid_sinking_fund_at_par_yields_its_coupon() {
+    // 20 of 100 sank in January 2031, so par is 80 per 100 of original face.
+    let result = unsafe { yas(sinking_fund_10y(), "2031-06-16", 80.0) };
+    for field in ["current_yield_pct", "simple_yield_pct"] {
+        let yield_pct = result[field].as_f64().unwrap();
+        assert!((yield_pct - 5.0).abs() < 1e-12, "{field} {yield_pct}");
+    }
+}
+
 // Ticker-style referencing: a request may name a bond by CUSIP (or a curve by
 // its name) instead of a numeric handle; dispatch resolves it via the alias
 // table. Unknown names come back as invalid_handle.

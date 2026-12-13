@@ -260,16 +260,6 @@ impl SinkingFundBond {
     pub fn current_factor(&self, settlement: Date) -> Decimal {
         self.unpaid_principal(settlement) / self.original_face
     }
-
-    /// The average life from `settlement` of its mandatory sinking cash, as
-    /// [`BondContract::average_life`] reads it.
-    ///
-    /// # Errors
-    ///
-    /// As that average life.
-    pub fn average_life(&self, settlement: Date) -> Result<AverageLife, BondContractError> {
-        self.contract.average_life(settlement)
-    }
 }
 
 /// The base bond's terms with its mandatory sinks: the complete dated sinking cash,
@@ -427,6 +417,11 @@ impl Bond for SinkingFundBond {
     /// As [`BondContract::unpaid_principal`]: a sink counts as repaid once it is paid.
     fn unpaid_principal(&self, settlement: Date) -> Decimal {
         self.contract.unpaid_principal(settlement)
+    }
+
+    /// As [`BondContract::average_life`]: its mandatory sinks and its redemption.
+    fn average_life(&self, settlement: Date) -> Result<AverageLife, BondContractError> {
+        self.contract.average_life(settlement)
     }
 
     fn frequency(&self) -> Frequency {

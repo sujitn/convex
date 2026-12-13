@@ -20,16 +20,11 @@ use super::invoice::{calculate_proceeds, SettlementInvoice};
 use crate::error::{AnalyticsError, AnalyticsResult};
 use crate::functions;
 use crate::risk::{convexity::Convexity, duration::Duration, BondRiskMetrics, DV01};
-use crate::spreads::ParParAssetSwap;
+use crate::spreads::{ParParAssetSwap, ZSpreadCalculator};
 use crate::yields::{current_yield_from_amount, simple_yield};
-use convex_math::portable;
-
-use convex_math::solvers::{brent, SolverConfig};
-use rust_decimal::prelude::ToPrimitive;
 
 use chrono::NaiveDate;
-use convex_bonds::prelude::Bond;
-use convex_bonds::traits::BondCashFlow;
+use convex_bonds::traits::{BondCashFlow, FixedCouponBond};
 use convex_core::types::{Date, Frequency, Price, Spread, SpreadType};
 use convex_curves::curves::ZeroCurve;
 use rust_decimal::Decimal;
@@ -44,17 +39,19 @@ pub struct YASResult {
     /// Street convention yield-to-maturity (standard market quote)
     pub ytm: Decimal,
 
-    /// Current yield (annual coupon / clean price)
+    /// Current yield: the annual coupon on the unpaid face over the clean price, in percent
     pub current_yield: Decimal,
 
-    /// Simple yield
+    /// Simple yield in percent: `(C + (F - P) / L) / P`, with C the annual coupon on the unpaid
+    /// face F, P the clean price and L the average life of F in years. A redemption or sink
+    /// above or below par counts as par.
     pub simple_yield: Decimal,
 
     // ===== Spread Metrics =====
     /// G-Spread (yield - interpolated government yield)
     pub g_spread: Spread,
 
-    /// Z-Spread (constant spread over spot curve)
+    /// Z-spread over the spot curve from settlement, as [`ZSpreadCalculator`] gives it
     pub z_spread: Spread,
 
     /// Benchmark spread (yield - nearest on-the-run tenor rate)
@@ -346,8 +343,6 @@ pub struct YASCalculator<'a> {
     swap_curve: Option<&'a ZeroCurve>,
     /// Spot curve for Z-spread
     spot_curve: &'a ZeroCurve,
-    /// Face value for calculations (default: 100)
-    face_value: f64,
     /// Compounding frequency (default: 2 for semi-annual)
     frequency: u32,
 }
@@ -355,7 +350,6 @@ pub struct YASCalculator<'a> {
 impl std::fmt::Debug for YASCalculator<'_> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("YASCalculator")
-            .field("face_value", &self.face_value)
             .field("frequency", &self.frequency)
             .finish_non_exhaustive()
     }
@@ -373,7 +367,6 @@ impl<'a> YASCalculator<'a> {
             govt_curve: curve,
             swap_curve: None,
             spot_curve: curve,
-            face_value: 100.0,
             frequency: 2,
         }
     }
@@ -390,7 +383,6 @@ impl<'a> YASCalculator<'a> {
             govt_curve,
             swap_curve: None,
             spot_curve,
-            face_value: 100.0,
             frequency: 2,
         }
     }
@@ -399,13 +391,6 @@ impl<'a> YASCalculator<'a> {
     #[must_use]
     pub fn with_swap_curve(mut self, swap_curve: &'a ZeroCurve) -> Self {
         self.swap_curve = Some(swap_curve);
-        self
-    }
-
-    /// Sets the face value for calculations.
-    #[must_use]
-    pub fn with_face_value(mut self, face_value: f64) -> Self {
-        self.face_value = face_value;
         self
     }
 
@@ -501,9 +486,9 @@ impl<'a> YASCalculator<'a> {
     ///
     /// # Arguments
     ///
-    /// * `bond` - The bond to analyze (must implement Bond trait)
+    /// * `bond` - The fixed-coupon bond to analyze
     /// * `settlement` - Settlement date
-    /// * `clean_price` - Clean price as percentage of par (e.g., 110.503)
+    /// * `clean_price` - Clean price per 100 of original face (e.g., 110.503)
     ///
     /// # Returns
     ///
@@ -514,12 +499,11 @@ impl<'a> YASCalculator<'a> {
     /// Returns an error if any calculation fails.
     pub fn analyze(
         &self,
-        bond: &dyn Bond,
+        bond: &dyn FixedCouponBond,
         settlement: NaiveDate,
         clean_price: Decimal,
     ) -> AnalyticsResult<YASResult> {
         let settlement_date: Date = settlement.into();
-        let bond_frequency = bond.frequency().periods_per_year();
         let quote_frequency = match self.frequency {
             1 => Frequency::Annual,
             2 => Frequency::SemiAnnual,
@@ -542,11 +526,10 @@ impl<'a> YASCalculator<'a> {
         }
 
         let cash_flows = bond.try_cash_flows(settlement_date)?;
-        if cash_flows.is_empty() {
-            return Err(AnalyticsError::InvalidInput(
-                "bond has no cash flows".to_string(),
-            ));
-        }
+        let last_payment_date = cash_flows
+            .last()
+            .ok_or_else(|| AnalyticsError::InvalidInput("bond has no cash flows".into()))?
+            .date;
 
         let accrued_decimal = bond.try_accrued_interest(settlement_date)?;
         let dirty_price = clean_price
@@ -557,15 +540,6 @@ impl<'a> YASCalculator<'a> {
             .parse::<f64>()
             .map_err(|_| AnalyticsError::InvalidInput("invalid dirty price".to_string()))?;
 
-        let mut times: Vec<f64> = Vec::new();
-
-        for cf in &cash_flows {
-            let t = settlement_date.days_between(&cf.date) as f64 / 365.25;
-            if t > 0.0 {
-                times.push(t);
-            }
-        }
-
         let ytm_f64 =
             functions::yield_to_maturity(bond, settlement_date, clean_price, quote_frequency)?
                 .yield_value;
@@ -573,50 +547,37 @@ impl<'a> YASCalculator<'a> {
             .checked_mul(Decimal::ONE_HUNDRED)
             .ok_or_else(|| AnalyticsError::InvalidInput("YTM percent overflow".into()))?;
 
-        use convex_bonds::traits::CashFlowType;
-
-        let coupon_flows: Vec<_> = cash_flows
-            .iter()
-            .filter(|cf| cf.flow_type == CashFlowType::Coupon)
-            .collect();
-
-        let periodic_coupon = if coupon_flows.len() >= 2 {
-            coupon_flows[1].amount
-        } else if !coupon_flows.is_empty() {
-            coupon_flows[0].amount
-        } else {
-            cash_flows
-                .last()
-                .map(|cf| {
-                    if cf.flow_type == CashFlowType::CouponAndPrincipal {
-                        (cf.amount - bond.face_value()).max(Decimal::ZERO)
-                    } else {
-                        cf.amount
-                    }
-                })
-                .unwrap_or(Decimal::ZERO)
-        };
-        let annual_coupon = periodic_coupon * Decimal::from(bond_frequency);
+        // Per 100 of original face, as the price is.
+        let unpaid_face = bond
+            .unpaid_principal(settlement_date)
+            .checked_mul(Decimal::ONE_HUNDRED)
+            .and_then(|face| face.checked_div(bond.face_value()))
+            .ok_or_else(|| AnalyticsError::InvalidInput("unpaid face overflow".into()))?;
+        let annual_coupon = bond
+            .coupon_rate()
+            .checked_mul(unpaid_face)
+            .ok_or_else(|| AnalyticsError::InvalidInput("annual coupon overflow".into()))?;
         let current = current_yield_from_amount(annual_coupon, clean_price)?;
+        let average_life = bond
+            .average_life(settlement_date)
+            .map_err(|error| AnalyticsError::BondError(error.to_string()))?;
+        let simple = simple_yield(
+            annual_coupon,
+            clean_price,
+            unpaid_face,
+            average_life.years(),
+        )?;
 
-        let years_decimal =
-            Decimal::from_f64_retain(times.last().copied().unwrap_or(1.0)).unwrap_or(dec!(1));
-        let simple = simple_yield(annual_coupon, clean_price, dec!(100), years_decimal)?;
-
-        let maturity_date = cash_flows
-            .last()
-            .map(|cf| cf.date)
-            .unwrap_or(settlement_date);
         let benchmark_rate_f64 = self
             .govt_curve
-            .zero_rate(maturity_date, convex_curves::Compounding::SemiAnnual)
+            .zero_rate(last_payment_date, convex_curves::Compounding::SemiAnnual)
             .map_err(|e| AnalyticsError::CurveError(format!("benchmark rate: {e}")))?;
         let benchmark_rate = Decimal::from_f64_retain(benchmark_rate_f64).unwrap_or(Decimal::ZERO);
         let benchmark_pct = benchmark_rate * Decimal::ONE_HUNDRED;
         let g_spread_bps = (ytm - benchmark_pct) * Decimal::ONE_HUNDRED;
         let g_spread_value = Spread::new(g_spread_bps, SpreadType::GSpread);
 
-        let years_to_mat_f64 = times.last().copied().unwrap_or(1.0);
+        let years_to_mat_f64 = settlement_date.days_between(&last_payment_date) as f64 / 365.25;
         let bond_currency = bond.currency();
         let (benchmark_tenor_years, benchmark_tenor_label) =
             Self::nearest_on_the_run_tenor(years_to_mat_f64, bond_currency);
@@ -631,7 +592,11 @@ impl<'a> YASCalculator<'a> {
         let benchmark_spread_bps = (ytm - benchmark_tenor_pct) * Decimal::ONE_HUNDRED;
         let benchmark_spread_value = Spread::new(benchmark_spread_bps, SpreadType::GSpread);
 
-        let z_spread_value = self.calculate_z_spread(&cash_flows, dirty_price, settlement_date)?;
+        let z_spread_value = ZSpreadCalculator::new(self.spot_curve).calculate(
+            bond,
+            dirty_price,
+            settlement_date,
+        )?;
 
         let asw_spread_value = ParParAssetSwap::new(self.swap_curve.unwrap_or(self.spot_curve))
             .calculate(
@@ -703,79 +668,13 @@ impl<'a> YASCalculator<'a> {
         })
     }
 
-    /// Calculates Z-spread using Brent solver.
-    fn calculate_z_spread(
-        &self,
-        cash_flows: &[BondCashFlow],
-        dirty_price: Decimal,
-        settlement: Date,
-    ) -> AnalyticsResult<Spread> {
-        let target = dirty_price.to_f64().unwrap_or(100.0);
-
-        // Convert cash flows to (time, amount) pairs
-        let cf_data: Vec<(f64, f64)> = cash_flows
-            .iter()
-            .filter(|cf| cf.date > settlement)
-            .map(|cf| {
-                let t = settlement.days_between(&cf.date) as f64 / 365.0;
-                let amount = cf.amount.to_f64().unwrap_or(0.0);
-                (t, amount)
-            })
-            .collect();
-
-        if cf_data.is_empty() {
-            return Err(AnalyticsError::InvalidInput(
-                "No cash flows after settlement".to_string(),
-            ));
-        }
-
-        let spot_curve = self.spot_curve;
-
-        // Objective function: PV(z) - target = 0
-        let objective = |z: f64| {
-            let mut pv = 0.0;
-            for (t, amount) in &cf_data {
-                // Get discount factor from spot curve
-                let cf_date = settlement.add_days((*t * 365.0) as i64);
-                let df_f64 = spot_curve.discount_factor(cf_date).unwrap_or(1.0);
-                // Adjust for z-spread: DF_adj = DF * exp(-z * t)
-                pv += amount * df_f64 * portable::exp(-z * t);
-            }
-            pv - target
-        };
-
-        let config = SolverConfig::new(1e-10, 100);
-
-        // Search for Z-spread between -5% and +20%
-        let result = brent(objective, -0.05, 0.20, &config).map_err(|_| {
-            AnalyticsError::SolverConvergenceFailed {
-                solver: "Z-spread Brent".to_string(),
-                iterations: 100,
-                residual: 0.0,
-            }
-        })?;
-
-        // Convert to basis points
-        let z_spread_bps = (result.root * 10_000.0).round();
-        Ok(Spread::new(
-            Decimal::from_f64_retain(z_spread_bps).unwrap_or_default(),
-            SpreadType::ZSpread,
-        ))
-    }
-
-    /// Calculates accrued days from last coupon.
+    /// Calculates accrued days from last coupon. A sink may be paid before the next coupon, and
+    /// accrues nothing.
     fn calculate_accrued_days(&self, cash_flows: &[BondCashFlow], settlement: Date) -> i32 {
-        if cash_flows.is_empty() {
-            return 0;
-        }
-
-        if let Some(first_cf) = cash_flows.first() {
-            if let Some(accrual_start) = first_cf.accrual_start {
-                return accrual_start.days_between(&settlement) as i32;
-            }
-        }
-
-        0
+        cash_flows
+            .iter()
+            .find_map(|flow| flow.accrual_start)
+            .map_or(0, |start| start.days_between(&settlement) as i32)
     }
 }
 
@@ -818,7 +717,7 @@ impl<'a> BatchYASCalculator<'a> {
     /// Analyzes a batch of bonds in parallel.
     pub fn analyze_batch(
         &self,
-        bonds: &[Arc<dyn Bond + Send + Sync>],
+        bonds: &[Arc<dyn FixedCouponBond + Send + Sync>],
         settlement: NaiveDate,
         prices: &[Decimal],
     ) -> Vec<AnalyticsResult<YASResult>> {
@@ -859,7 +758,7 @@ impl<'a> BatchYASCalculator<'a> {
     /// Analyzes a batch of bonds sequentially.
     pub fn analyze_batch(
         &self,
-        bonds: &[Arc<dyn Bond + Send + Sync>],
+        bonds: &[Arc<dyn FixedCouponBond + Send + Sync>],
         settlement: NaiveDate,
         prices: &[Decimal],
     ) -> Vec<AnalyticsResult<YASResult>> {
@@ -874,6 +773,7 @@ impl<'a> BatchYASCalculator<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use convex_bonds::traits::Bond;
     use convex_curves::curves::{DiscountCurveBuilder, ZeroCurveBuilder};
     use convex_curves::InterpolationMethod;
     use rust_decimal_macros::dec;

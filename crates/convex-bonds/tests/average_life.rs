@@ -7,6 +7,7 @@ use convex_bonds::contracts::{BondContract, BondContractError};
 use convex_bonds::instruments::{
     FixedRateBond, SinkingFundBond, SinkingFundPayment, SinkingFundSchedule,
 };
+use convex_bonds::traits::Bond;
 use convex_core::calendars::BusinessDayConvention;
 use convex_core::cashflows::CashflowError;
 use convex_core::Date;
@@ -101,6 +102,26 @@ fn each_average_life_is_the_references() {
     for case in &fixture.cases {
         let expected = Decimal::from_str(case.years.as_deref().unwrap()).unwrap();
         assert_eq!(average_life(case).unwrap(), expected, "{}", case.name);
+    }
+}
+
+#[test]
+fn a_bullets_own_average_life_is_its_contracts() {
+    let fixture = fixture();
+    let bond = bullet(fixture.cases.iter().find(|c| c.name == "bullet").unwrap());
+    let contract = bond.contract_terms().unwrap().build().unwrap();
+    let (issue, maturity) = (d("2019-06-15"), d("2029-06-15"));
+    for day in 0..issue.days_between(&maturity) {
+        let settlement = issue.add_days(day);
+        assert_eq!(
+            bond.average_life(settlement).unwrap(),
+            contract.average_life(settlement).unwrap()
+        );
+    }
+    // Before issue, and from maturity.
+    for settlement in [issue.add_days(-1), maturity] {
+        assert!(bond.average_life(settlement).is_err(), "{settlement}");
+        assert!(contract.average_life(settlement).is_err(), "{settlement}");
     }
 }
 
