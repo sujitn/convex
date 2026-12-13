@@ -1,7 +1,8 @@
 //! A bond's average life: the time to each repayment of its principal, weighted by the face
 //! each retires.
 
-use convex_core::{cashflows::BoundarySide, Date};
+use convex_core::cashflows::PaymentDateEntitlement;
+use convex_core::Date;
 use convex_math::decimal::BoundedDecimal;
 use rust_decimal::Decimal;
 
@@ -11,12 +12,8 @@ use super::{invalid, BondContract, BondContractError};
 /// government yields are interpolated on.
 const DAYS_PER_YEAR: i64 = 365;
 
-/// A bond's average life from a settlement date, in years of 365 days.
-///
-/// Each change in outstanding principal after settlement is weighted by the face it retires
-/// and timed at its contractual date, not the business day it pays, so a bullet's average
-/// life is the time to its maturity date.
-/// The time is exact until one final nearest/even rounding to a `Decimal`.
+/// A bond's average life from a settlement date, in years of 365 days, as
+/// [`BondContract::average_life`] gives it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AverageLife {
     settlement: Date,
@@ -38,48 +35,45 @@ impl AverageLife {
 }
 
 impl BondContract {
-    /// The average life of the principal outstanding after `settlement`: the face each
-    /// later change in its outstanding principal retires, times the days from settlement
-    /// to the change's contractual date, summed and divided by 365 times the face
-    /// outstanding.
+    /// The average life of the [`unpaid principal`](Self::unpaid_principal) at
+    /// `settlement`: the face each repayment still to come retires, times the days from
+    /// settlement to its contractual date, summed and divided by 365 times that principal.
+    /// The date is not the business day it pays, so a bullet's average life is the time to
+    /// its maturity date. A repayment past its date and not yet paid counts at zero days. The
+    /// time is exact until one final nearest/even rounding to a `Decimal`.
     ///
-    /// It reads the outstanding principal, not its cash: a sink priced above par retires
-    /// the same face as one at par. Calls and puts are not exercised; the life is that of
-    /// the scheduled principal.
+    /// It reads the principal, not its cash: a sink priced above par retires the same face
+    /// as one at par. Calls and puts are not exercised; the life is that of the scheduled
+    /// principal.
     ///
     /// # Errors
     ///
-    /// An invalid-terms error when `settlement` is before issue, when no principal is
-    /// outstanding after it (at or after the final redemption), or when an amount exceeds
-    /// what the exact sums hold.
+    /// An invalid-terms error when `settlement` is before issue, when no principal is left to
+    /// be paid after it (from maturity, or once the final redemption is paid), or when an
+    /// amount exceeds what the exact sums hold.
     pub fn average_life(&self, settlement: Date) -> Result<AverageLife, BondContractError> {
         self.check_settlement(settlement)?;
-        let outstanding = self.outstanding_principal(settlement, BoundarySide::After)?;
-        if outstanding <= Decimal::ZERO {
+        let unpaid = self.unpaid_principal(settlement);
+        if unpaid <= Decimal::ZERO {
             return Err(invalid(
                 "settlement",
-                "no principal is outstanding after it",
+                "no principal is left to be paid after it",
             ));
         }
         let overflow = |_| invalid("average_life", "exceeds what the exact sums hold");
-        let notional = self.profiles.notional();
         let mut weighted_days = BoundedDecimal::zero();
-        for change_date in notional
-            .entries()
+        for change in self
+            .principal
             .iter()
-            .map(|entry| entry.end)
-            .filter(|end| *end > settlement)
+            .filter(|change| change.is_entitled(settlement, PaymentDateEntitlement::Exclude))
         {
-            let retired =
-                BoundedDecimal::decimal(notional.principal_change(change_date)?.repayment);
-            let days = Decimal::from(settlement.days_between(&change_date));
+            let retired = BoundedDecimal::decimal(change.principal.repayment);
+            let days = Decimal::from(settlement.days_between(&change.effective_date).max(0));
             weighted_days
                 .add(&retired.multiply(days).map_err(overflow)?)
                 .map_err(overflow)?;
         }
-        // The profile is contiguous, so the face retired after settlement is the face
-        // outstanding.
-        let year_face = BoundedDecimal::decimal(outstanding)
+        let year_face = BoundedDecimal::decimal(unpaid)
             .multiply(Decimal::from(DAYS_PER_YEAR))
             .map_err(overflow)?;
         Ok(AverageLife {

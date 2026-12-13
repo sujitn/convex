@@ -122,7 +122,7 @@ rate plus a spread. One swap curve projects the floating leg and discounts both.
 | Proceeds (market) | The dirty price, exchanged for the face at maturity | Nothing |
 
 With V the bond's cash valued on the swap curve at settlement, P its dirty price, F the face
-outstanding (100 for a bullet) and A the annuity of the floating leg, all per 100 of original
+still to be repaid (100 for a bullet) and A the annuity of the floating leg, all per 100 of original
 face:
 
 ```text
@@ -139,13 +139,14 @@ P        = V - par x A
 - **A coupon or sink already paid** by settlement is not swapped, such as a Saturday one paid
   on the Friday the buyer settles.
 - **A coupon gone ex-dividend** is not swapped, since the buyer does not receive it.
-- **A sinking-fund bond's notional** falls with its sinks.
+- **A sinking-fund bond's notional** falls with its sinks. A sink past its date and not yet
+  paid has stopped accruing, but F still counts it, since P pays for it.
 - **A callable** is swapped to maturity.
 - Both spreads are to 0.0001 bp, as the Z-spread is, so a price taken from one gives it back.
 
-`tests/scripts/asset_swap_reference.py` evaluates 52 cases from their terms in 60-digit
+`tests/scripts/asset_swap_reference.py` evaluates 54 cases from their terms in 60-digit
 `Decimal`, without the library. QuantLib 1.40's `AssetSwap` agrees on the 35 it can
-represent, to 0.000001 bp; all 35 pay on their unadjusted coupon dates. The other 17 rest on
+represent, to 0.000001 bp; all 35 pay on their unadjusted coupon dates. The other 19 rest on
 the hand evaluation: sinkers, as QuantLib's swap has one notional; ex-dividend bonds, whose
 lost coupon it counts; and payments moved off a weekend. There the two differ by choice: the
 library takes the floating leg without its spread to be worth par, and QuantLib projects the

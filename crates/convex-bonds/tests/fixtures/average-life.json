@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "convention": "Average life in years of 365 days from settlement: the face each principal change after settlement retires, times its calendar days from settlement, over 365 times the face outstanding. Changes are timed at their contractual dates and weighted by face, not cash.",
+  "convention": "Average life in years of 365 days from settlement: the face each principal change paid after settlement retires, times its calendar days from settlement, over 365 times the face they retire. Changes are timed at their contractual dates, at zero days once past, and weighted by face, not cash.",
   "bond": "6% semiannual 30/360 US corporate, issued 2019-06-15, coupons 15 June and 15 December, maturing as stated; sinks per 100 of original face.",
   "rounding": "Exact rational, rounded once nearest/even to the finest scale <= 28 whose coefficient fits 96 bits.",
   "provenance": "Evaluated with Python fractions from the stated dates and amounts, before the library was run against them; no library import or output.",
@@ -11,6 +11,7 @@
       "face": "100",
       "maturity": "2029-06-15",
       "settlement": "2026-03-10",
+      "business_day_convention": "Following",
       "sinks": [],
       "years": "3.2684931506849315068493150685"
     },
@@ -20,6 +21,7 @@
       "face": "1000000",
       "maturity": "2029-06-15",
       "settlement": "2026-03-10",
+      "business_day_convention": "Following",
       "sinks": [],
       "years": "3.2684931506849315068493150685"
     },
@@ -29,6 +31,7 @@
       "face": "100",
       "maturity": "2029-06-15",
       "settlement": "2024-01-01",
+      "business_day_convention": "Following",
       "sinks": [
         {
           "date": "2025-06-15",
@@ -59,6 +62,7 @@
       "face": "100",
       "maturity": "2029-06-15",
       "settlement": "2026-06-15",
+      "business_day_convention": "Following",
       "sinks": [
         {
           "date": "2025-06-15",
@@ -89,6 +93,7 @@
       "face": "100",
       "maturity": "2029-06-15",
       "settlement": "2028-07-01",
+      "business_day_convention": "Following",
       "sinks": [
         {
           "date": "2025-06-15",
@@ -119,6 +124,7 @@
       "face": "100",
       "maturity": "2029-06-15",
       "settlement": "2024-01-01",
+      "business_day_convention": "Following",
       "sinks": [
         {
           "date": "2025-06-15",
@@ -149,6 +155,7 @@
       "face": "100",
       "maturity": "2029-06-15",
       "settlement": "2024-01-01",
+      "business_day_convention": "Following",
       "sinks": [
         {
           "date": "2025-06-15",
@@ -184,6 +191,7 @@
       "face": "100",
       "maturity": "2029-06-15",
       "settlement": "2024-01-01",
+      "business_day_convention": "Following",
       "sinks": [
         {
           "date": "2025-11-15",
@@ -199,11 +207,54 @@
       "years": "4.0609589041095890410958904110"
     },
     {
+      "name": "weekend_sink_paid_on_the_friday",
+      "note": "Settling on the Friday the Saturday sink is paid: 75 of 100 is left.",
+      "face": "100",
+      "maturity": "2029-06-15",
+      "settlement": "2025-11-14",
+      "business_day_convention": "Preceding",
+      "sinks": [
+        {
+          "date": "2025-11-15",
+          "percent": "25",
+          "price": "100"
+        },
+        {
+          "date": "2027-06-15",
+          "percent": "25",
+          "price": "100"
+        }
+      ],
+      "years": "2.9187214611872146118721461187"
+    },
+    {
+      "name": "weekend_sink_unpaid_on_the_sunday",
+      "note": "The Saturday sink is paid on the Monday: its 25 counts, at zero days.",
+      "face": "100",
+      "maturity": "2029-06-15",
+      "settlement": "2025-11-16",
+      "business_day_convention": "Following",
+      "sinks": [
+        {
+          "date": "2025-11-15",
+          "percent": "25",
+          "price": "100"
+        },
+        {
+          "date": "2027-06-15",
+          "percent": "25",
+          "price": "100"
+        }
+      ],
+      "years": "2.1849315068493150684931506849"
+    },
+    {
       "name": "uneven_sinks",
       "note": "Uneven amounts mid-coupon and on coupon dates, settling on a leap day.",
       "face": "250000",
       "maturity": "2029-06-15",
       "settlement": "2024-02-29",
+      "business_day_convention": "Following",
       "sinks": [
         {
           "date": "2024-12-15",
@@ -231,6 +282,7 @@
       "face": "100",
       "maturity": "2029-06-15",
       "settlement": "2029-06-15",
+      "business_day_convention": "Following",
       "sinks": [
         {
           "date": "2025-06-15",
@@ -261,6 +313,7 @@
       "face": "100",
       "maturity": "2029-06-15",
       "settlement": "2029-07-01",
+      "business_day_convention": "Following",
       "sinks": [],
       "years": null
     },
@@ -270,6 +323,27 @@
       "face": "100",
       "maturity": "2029-06-15",
       "settlement": "2019-06-01",
+      "business_day_convention": "Following",
+      "sinks": [],
+      "years": null
+    },
+    {
+      "name": "redeemed_on_the_friday",
+      "note": "A Saturday maturity paid on the Friday leaves nothing.",
+      "face": "100",
+      "maturity": "2030-06-15",
+      "settlement": "2030-06-14",
+      "business_day_convention": "Preceding",
+      "sinks": [],
+      "years": null
+    },
+    {
+      "name": "on_a_weekend_maturity",
+      "note": "A bond is refused from its maturity, though it redeems on the Monday.",
+      "face": "100",
+      "maturity": "2030-06-15",
+      "settlement": "2030-06-15",
+      "business_day_convention": "Following",
       "sinks": [],
       "years": null
     }

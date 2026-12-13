@@ -622,7 +622,8 @@ Optional sinks, the delivery option and acceleration are not supported.
 - **Quotes coming in.** A sinker's price is quoted per 100 of current face. A Live quote
   by price, `market_price` and the calculator's `price` are each multiplied by the factor
   at their settlement before the bond is valued. The factor is the fraction of original
-  face outstanding after any sink on that date.
+  face still to be paid to a buyer settling then. A sink counts as repaid once
+  it is paid: for one due on a Saturday, the Friday before or the Monday after.
 - **Values going out.** Live records and quote and calculator replies are per 100
   original face, so a book's original face values them as the limit evaluator and
   closes do. A sinker publishes the measure `factor`, and replies carry `factor`. Its

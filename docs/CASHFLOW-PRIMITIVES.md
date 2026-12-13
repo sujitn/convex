@@ -129,7 +129,8 @@ boundary**. Payment lag never chooses the principal.
 At maturity the principal after redemption is zero. A reduction creates
 before-minus-after cash, and an increase creates a signed advance. Internal
 repayments are at par. An explicit 0..10 redemption multiplier applies to the
-final residual principal only.
+final residual principal only. At zero the redemption is still listed, with a zero
+amount, since it retires the principal.
 
 All additions, multiplications, divisions and compound products on these paths
 use checked decimal arithmetic. Decimal has at most 28 digits after the decimal

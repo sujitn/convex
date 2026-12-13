@@ -67,8 +67,8 @@ pub const RUNTIME_MEASURES: [&str; 26] = [
 /// The model a sinking-fund bond is valued under: the router, on its mandatory sinking
 /// cash, per 100 original face.
 pub const SINKING_FUND_SNAPSHOT_MODEL: &str = "convex-sinking-fund-router-v1";
-/// A sinking-fund bond's factor at settlement: the fraction of its original face
-/// outstanding, by which a price per 100 current face becomes one per 100 original face.
+/// A sinking-fund bond's factor at settlement: the fraction of its original face still to be
+/// paid, by which a price per 100 current face becomes one per 100 original face.
 pub const FACTOR_MEASURE: &str = "factor";
 /// The measures a sinking-fund bond publishes: the router's, and its factor.
 pub const SINKING_FUND_MEASURES: [&str; 27] = with_factor(RUNTIME_MEASURES);

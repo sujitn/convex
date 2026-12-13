@@ -227,26 +227,21 @@ macro_rules! with_fixed_cash {
 pub(crate) use with_fixed_cash;
 
 impl FixedCashBond {
-    /// A sinking-fund bond's factor at `settlement`: the fraction of its original face
-    /// outstanding after any sink on that date. None for a bullet. A settlement on or after
-    /// the final redemption, with nothing outstanding, is refused.
+    /// A sinking-fund bond's factor at `settlement`: the fraction of its original face still
+    /// to be paid to a buyer settling then, so that a price per current face is read on the
+    /// principal in its cash flows. None for a bullet. A settlement from maturity, or from
+    /// the final redemption when it is paid earlier, is refused.
     pub(crate) fn factor(&self, settlement: Date) -> Result<Option<Decimal>, EngineError> {
         let Self::Sinker(bond) = self else {
             return Ok(None);
         };
-        let contract = bond.contract();
-        let outstanding = contract
-            .outstanding_principal(settlement, convex_core::cashflows::BoundarySide::After)
-            .map_err(pricing_error)?;
-        if outstanding <= Decimal::ZERO {
+        let factor = bond.current_factor(settlement);
+        if factor <= Decimal::ZERO {
             return Err(EngineError::PricingError(
-                "no face of the sinking-fund bond is outstanding after settlement".into(),
+                "no face of the sinking-fund bond is left to be paid after settlement".into(),
             ));
         }
-        outstanding
-            .checked_div(contract.terms().face_value)
-            .map(|factor| Some(factor.normalize()))
-            .ok_or_else(|| EngineError::PricingError("the factor overflows".into()))
+        Ok(Some(factor.normalize()))
     }
 
     /// Its average life from `settlement`; a bullet's contract is built on `calendar`, the

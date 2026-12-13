@@ -12,7 +12,7 @@ use convex_core::types::{Currency, Date, Frequency};
 use crate::contracts::{AverageLife, BondCalendars, BondContract, BondContractError, BondTerms};
 use crate::error::{BondError, BondResult};
 use crate::instruments::FixedRateBond;
-use crate::traits::{AccrualPeriod, AmortizingBond, Bond, BondCashFlow, FixedCouponBond};
+use crate::traits::{AccrualPeriod, Bond, BondCashFlow, FixedCouponBond};
 use crate::types::{AmortizationSchedule, AmortizationType, BondIdentifiers, BondType, CalendarId};
 
 /// A single sinking fund payment.
@@ -101,33 +101,6 @@ impl SinkingFundSchedule {
         self
     }
 
-    /// Returns remaining principal after sinking fund payments.
-    ///
-    /// # Arguments
-    ///
-    /// * `settlement` - Date to calculate remaining principal as of
-    ///
-    /// # Returns
-    ///
-    /// Remaining principal as a percentage of original face (0.0 to 100.0)
-    #[must_use]
-    pub fn remaining_principal_pct(&self, settlement: Date) -> f64 {
-        let retired: f64 = self
-            .payments
-            .iter()
-            .filter(|p| p.date <= settlement)
-            .map(|p| p.amount_pct)
-            .sum();
-
-        (100.0 - retired).max(0.0)
-    }
-
-    /// Returns the factor (remaining / original) as of a date.
-    #[must_use]
-    pub fn factor(&self, settlement: Date) -> f64 {
-        self.remaining_principal_pct(settlement) / 100.0
-    }
-
     /// Returns all payment dates after settlement.
     #[must_use]
     pub fn payment_dates_from(&self, settlement: Date) -> Vec<Date> {
@@ -195,7 +168,7 @@ impl SinkingFundSchedule {
 /// let sf_bond = SinkingFundBond::new(base_bond, schedule)?;
 ///
 /// // Get current factor
-/// let factor = sf_bond.factor(settlement);
+/// let factor = sf_bond.current_factor(settlement);
 ///
 /// // Average life
 /// let average_life = sf_bond.average_life(settlement)?;
@@ -208,8 +181,6 @@ pub struct SinkingFundBond {
     sinking_schedule: SinkingFundSchedule,
     /// Original face value (for factor calculations)
     original_face: Decimal,
-    /// Cached amortization schedule
-    amortization: AmortizationSchedule,
     /// The checked contract its schedule composes into
     contract: Box<BondContract>,
 }
@@ -253,7 +224,6 @@ impl SinkingFundBond {
         let contract = Box::new(contract);
         Self {
             original_face: base.face_value(),
-            amortization: sinking_schedule.to_amortization_schedule(),
             base,
             sinking_schedule,
             contract,
@@ -284,10 +254,11 @@ impl SinkingFundBond {
         &self.contract
     }
 
-    /// Returns the current factor (remaining principal / original).
+    /// The factor at `settlement`: [`Bond::unpaid_principal`] over the original face, by which
+    /// a price per 100 current face becomes one per 100 original face.
     #[must_use]
-    pub fn current_factor(&self, settlement: Date) -> f64 {
-        self.sinking_schedule.factor(settlement)
+    pub fn current_factor(&self, settlement: Date) -> Decimal {
+        self.unpaid_principal(settlement) / self.original_face
     }
 
     /// The average life from `settlement` of its mandatory sinking cash, as
@@ -298,13 +269,6 @@ impl SinkingFundBond {
     /// As that average life.
     pub fn average_life(&self, settlement: Date) -> Result<AverageLife, BondContractError> {
         self.contract.average_life(settlement)
-    }
-
-    /// Returns the remaining principal at settlement.
-    #[must_use]
-    pub fn remaining_principal(&self, settlement: Date) -> Decimal {
-        let factor = Decimal::try_from(self.current_factor(settlement)).unwrap_or(Decimal::ONE);
-        self.original_face * factor
     }
 }
 
@@ -460,6 +424,11 @@ impl Bond for SinkingFundBond {
         self.original_face
     }
 
+    /// As [`BondContract::unpaid_principal`]: a sink counts as repaid once it is paid.
+    fn unpaid_principal(&self, settlement: Date) -> Decimal {
+        self.contract.unpaid_principal(settlement)
+    }
+
     fn frequency(&self) -> Frequency {
         self.base.frequency()
     }
@@ -501,9 +470,9 @@ impl Bond for SinkingFundBond {
     }
 
     fn redemption_value(&self) -> Decimal {
-        // Final redemption is remaining principal at maturity
-        let maturity = self.base.maturity().unwrap();
-        self.remaining_principal(maturity)
+        // The residual its sinks leave, one on maturity included.
+        let residual = (100.0 - self.sinking_schedule.total_sinking_pct()).max(0.0) / 100.0;
+        self.original_face * Decimal::try_from(residual).unwrap_or(Decimal::ONE)
     }
 }
 
@@ -527,21 +496,6 @@ impl FixedCouponBond for SinkingFundBond {
 
     fn is_ex_dividend(&self, settlement: Date) -> bool {
         self.base.is_ex_dividend(settlement)
-    }
-}
-
-// Implement AmortizingBond
-impl AmortizingBond for SinkingFundBond {
-    fn amortization_schedule(&self) -> &AmortizationSchedule {
-        &self.amortization
-    }
-
-    fn factor(&self, as_of: Date) -> f64 {
-        self.current_factor(as_of)
-    }
-
-    fn outstanding_principal(&self, as_of: Date) -> Decimal {
-        self.remaining_principal(as_of)
     }
 }
 
@@ -585,27 +539,6 @@ mod tests {
     }
 
     #[test]
-    fn test_sinking_fund_schedule_factor() {
-        let schedule = create_sinking_schedule();
-
-        // Before any payments
-        let factor = schedule.factor(date(2024, 1, 1));
-        assert!((factor - 1.0).abs() < 0.001);
-
-        // After first payment (20% retired)
-        let factor = schedule.factor(date(2025, 7, 1));
-        assert!((factor - 0.80).abs() < 0.001);
-
-        // After two payments (40% retired)
-        let factor = schedule.factor(date(2026, 7, 1));
-        assert!((factor - 0.60).abs() < 0.001);
-
-        // After all payments (80% retired, 20% remains)
-        let factor = schedule.factor(date(2028, 7, 1));
-        assert!((factor - 0.20).abs() < 0.001);
-    }
-
-    #[test]
     fn test_sinking_fund_to_amortization() {
         let schedule = create_sinking_schedule();
         let amort = schedule.to_amortization_schedule();
@@ -625,20 +558,50 @@ mod tests {
         assert_eq!(sf_bond.original_face(), dec!(100));
     }
 
+    /// The factor is the principal in the cash flows, whichever side of a weekend sink's date
+    /// it is paid: Saturday 15 November 2025 and Saturday 15 June 2030, the maturity.
     #[test]
-    fn test_sinking_fund_bond_factor() {
-        let base = create_base_bond();
-        let schedule = create_sinking_schedule();
-        let sf_bond = SinkingFundBond::new(base, schedule).unwrap();
-
-        let settlement = date(2025, 7, 1);
-        let factor = sf_bond.current_factor(settlement);
-
-        // After first 20% payment
-        assert!((factor - 0.80).abs() < 0.001);
-
-        let remaining = sf_bond.remaining_principal(settlement);
-        assert_eq!(remaining, dec!(80));
+    fn the_factor_is_the_principal_a_buyer_is_still_paid() {
+        use convex_core::calendars::BusinessDayConvention::{Following, Preceding};
+        let maturity = date(2030, 6, 15);
+        for convention in [Preceding, Following] {
+            let base = FixedRateBond::builder()
+                .cusip_unchecked("123456789")
+                .coupon_percent(6.0)
+                .maturity(maturity)
+                .issue_date(date(2020, 6, 15))
+                .us_corporate()
+                .business_day_convention(convention)
+                .build()
+                .unwrap();
+            let schedule = SinkingFundSchedule::new()
+                .with_payment(SinkingFundPayment::new(date(2025, 11, 15), 20.0))
+                .with_payment(SinkingFundPayment::new(date(2028, 6, 15), 30.0));
+            let sinker = SinkingFundBond::new(base, schedule).unwrap();
+            let around = |day: Date| (-4..=4).map(move |days| day.add_days(days));
+            for settlement in around(date(2025, 11, 15))
+                .chain(around(date(2028, 6, 15)))
+                .chain(around(maturity).filter(|day| *day < maturity))
+            {
+                let unpaid: Decimal = sinker
+                    .cash_flows(settlement)
+                    .iter()
+                    .filter(|flow| flow.flow_type == crate::traits::CashFlowType::Principal)
+                    .map(|flow| flow.amount)
+                    .sum();
+                let case = format!("{convention:?} {settlement}");
+                assert_eq!(sinker.unpaid_principal(settlement), unpaid, "{case}");
+                assert_eq!(
+                    sinker.current_factor(settlement),
+                    unpaid / dec!(100),
+                    "{case}"
+                );
+            }
+            // Nothing from maturity, though the Saturday's redemption can be paid on the Monday;
+            // the redemption itself is the residual its sinks leave.
+            assert_eq!(sinker.unpaid_principal(maturity), Decimal::ZERO);
+            assert_eq!(sinker.redemption_value(), dec!(50));
+        }
     }
 
     #[test]
@@ -678,25 +641,6 @@ mod tests {
             .filter(|cf| cf.flow_type == crate::traits::CashFlowType::Principal)
             .collect();
         assert!(!principal_flows.is_empty());
-    }
-
-    #[test]
-    fn test_amortizing_bond_trait() {
-        let base = create_base_bond();
-        let schedule = create_sinking_schedule();
-        let sf_bond = SinkingFundBond::new(base, schedule).unwrap();
-
-        let settlement = date(2025, 7, 1);
-
-        // Test AmortizingBond trait methods
-        let factor = sf_bond.factor(settlement);
-        assert!((factor - 0.80).abs() < 0.001);
-
-        let outstanding = sf_bond.outstanding_principal(settlement);
-        assert_eq!(outstanding, dec!(80));
-
-        let next_principal = sf_bond.next_principal_date(settlement);
-        assert_eq!(next_principal, Some(date(2026, 6, 15)));
     }
 
     #[test]

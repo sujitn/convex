@@ -886,6 +886,60 @@
       "proceeds_bp": "840.4280626466"
     },
     {
+      "id": "weekend-sinker-unpaid-sink",
+      "settlement": "2027-11-21",
+      "coupon_rate": "0.08",
+      "clean_price": "95",
+      "day_count": "30/360 US",
+      "redemption": "100",
+      "is_ex_dividend": false,
+      "business_day_convention": "Following",
+      "sinks": [
+        {
+          "date": "2027-11-20",
+          "face": "20",
+          "price": "101.5"
+        },
+        {
+          "date": "2028-01-15",
+          "face": "25",
+          "price": "100"
+        }
+      ],
+      "accrued": "2.795555555555556",
+      "bond_value": "107.656717026033",
+      "annuity": "1.159462758610672",
+      "par_bp": "850.4940238265",
+      "proceeds_bp": "869.6653124930"
+    },
+    {
+      "id": "weekend-sinker-unpaid-coupon",
+      "settlement": "2028-01-16",
+      "coupon_rate": "0.08",
+      "clean_price": "95",
+      "day_count": "30/360 US",
+      "redemption": "100",
+      "is_ex_dividend": false,
+      "business_day_convention": "Following",
+      "sinks": [
+        {
+          "date": "2027-11-20",
+          "face": "20",
+          "price": "101.5"
+        },
+        {
+          "date": "2028-01-15",
+          "face": "25",
+          "price": "100"
+        }
+      ],
+      "accrued": "3.767777777777778",
+      "bond_value": "87.896710642265",
+      "annuity": "1.045115950870195",
+      "par_bp": "-1040.1780899489",
+      "proceeds_bp": "-842.5242429078"
+    },
+    {
       "id": "weekend-ex-dividend-sinker",
       "settlement": "2028-01-10",
       "coupon_rate": "0.08",

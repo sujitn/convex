@@ -295,7 +295,8 @@ impl PrincipalCashflow {
 
 /// Project all independently dated principal changes plus final redemption.
 /// Internal increases create negative cash advances. The redemption multiplier
-/// applies only to final residual principal; zero is permitted if contractual.
+/// applies only to final residual principal; at zero, permitted if contractual, the
+/// redemption is still listed, with a zero amount.
 pub fn principal_cashflows(
     notional: &DatedProfile,
     rules: &DateRules,
@@ -317,6 +318,9 @@ pub fn principal_cashflows(
     for entry in notional.entries() {
         let date = entry.end;
         let principal = notional.principal_change(date)?;
+        if principal.repayment == Decimal::ZERO {
+            continue;
+        }
         let is_redemption = date == notional.coverage().1;
         let amount = if is_redemption {
             principal
@@ -326,15 +330,13 @@ pub fn principal_cashflows(
         } else {
             principal.repayment
         };
-        if amount != Decimal::ZERO {
-            cashflows.push(PrincipalCashflow {
-                effective_date: date,
-                payment_date: rules.payment_date(date, calendar)?,
-                principal,
-                amount: rounding.apply(amount)?,
-                is_redemption,
-            });
-        }
+        cashflows.push(PrincipalCashflow {
+            effective_date: date,
+            payment_date: rules.payment_date(date, calendar)?,
+            principal,
+            amount: rounding.apply(amount)?,
+            is_redemption,
+        });
     }
     Ok(cashflows)
 }

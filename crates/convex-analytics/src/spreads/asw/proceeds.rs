@@ -21,7 +21,7 @@ impl<'a> ProceedsAssetSwap<'a> {
     }
 
     /// The proceeds asset swap spread of `bond` at `clean_price`, to 0.0001 bp: its par
-    /// asset swap spread times the face outstanding over the dirty price.
+    /// asset swap spread times the face still to be repaid over the dirty price.
     ///
     /// # Errors
     ///
