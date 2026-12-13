@@ -6,12 +6,14 @@ use convex_analytics::spreads::OASCalculator;
 use convex_analytics::AnalyticsError;
 use convex_bonds::instruments::{CallableBond, FixedRateBond};
 use convex_bonds::options::HullWhite;
+use convex_bonds::traits::Bond;
 use convex_bonds::types::{CalendarId, CallEntry, CallSchedule, CallType};
 use convex_core::calendars::BusinessDayConvention;
 use convex_core::daycounts::DayCountConvention;
 use convex_core::types::{Compounding, Date, Frequency, Mark, Spread, SpreadType};
 use convex_curves::{DiscreteCurve, InterpolationMethod, RateCurve, ValueType};
-use rust_decimal::{prelude::FromPrimitive, Decimal};
+use rust_decimal::prelude::{FromPrimitive, ToPrimitive};
+use rust_decimal::Decimal;
 use rust_decimal_macros::dec;
 use serde_json::Value;
 
@@ -69,6 +71,17 @@ fn callable(
     call_date: Date,
     call_price: f64,
 ) -> CallableBond {
+    let calls =
+        CallSchedule::new(CallType::European).with_entry(CallEntry::new(call_date, call_price));
+    bond_with_calls(maturity, convention, face, calls)
+}
+
+fn bond_with_calls(
+    maturity: Date,
+    convention: BusinessDayConvention,
+    face: Decimal,
+    calls: CallSchedule,
+) -> CallableBond {
     let base = FixedRateBond::builder()
         .cusip_unchecked("CALLABLE")
         .coupon_rate(dec!(0.05))
@@ -80,8 +93,7 @@ fn callable(
         .face_value(face)
         .build()
         .unwrap();
-    let call = CallEntry::new(call_date, call_price).with_end_date(call_date);
-    CallableBond::new(base, CallSchedule::new(CallType::European).with_entry(call))
+    CallableBond::new(base, calls)
 }
 
 fn ten_year(face: Decimal) -> CallableBond {
@@ -193,6 +205,106 @@ fn a_bond_called_on_a_coupon_date_pays_that_coupon() {
         (price - expected).abs() < 1e-8,
         "{price} against {expected}"
     );
+}
+
+/// At next to no volatility the issuer calls on the day that costs least. The curve's forward
+/// rate falls through the 5% coupon in April 2027, between coupon dates, and one case steps
+/// its price down between them.
+#[test]
+fn an_american_call_is_exercised_on_the_cheapest_day() {
+    let settlement = date("2025-04-15");
+    let (rate, slope) = (0.08, -0.0075);
+    let curve = act_365_curve(settlement, rate, slope);
+    let maturity = date("2030-01-15");
+    for convention in [
+        BusinessDayConvention::Unadjusted,
+        BusinessDayConvention::Following,
+    ] {
+        for entries in [
+            vec![(date("2026-01-15"), 100.0)],
+            vec![(date("2026-01-15"), 103.0), (date("2028-03-01"), 100.0)],
+        ] {
+            let calls = entries.iter().fold(
+                CallSchedule::new(CallType::American),
+                |calls, (start, price)| calls.with_entry(CallEntry::new(*start, *price)),
+            );
+            let bond = bond_with_calls(maturity, convention, dec!(100), calls);
+            let discount = |day: Date| {
+                let t = settlement.days_between(&day) as f64 / 365.0;
+                (-(rate + slope * t) * t).exp()
+            };
+            let cash = bond.base_bond().cash_flows(settlement);
+            let paid_by = |day: Date| -> f64 {
+                cash.iter()
+                    .filter(|flow| flow.date <= day)
+                    .map(|flow| flow.amount.to_f64().unwrap() * discount(flow.date))
+                    .sum()
+            };
+            let called_on = |day: Date| {
+                let (_, price) = entries.iter().rfind(|(start, _)| *start <= day).unwrap();
+                let accrued = bond.accrued_interest(day).to_f64().unwrap();
+                paid_by(day) + (price + accrued) * discount(day)
+            };
+            let days = entries[0].0.days_between(&maturity);
+            let cheapest_call = (0..days)
+                .map(|n| entries[0].0.add_days(n))
+                .min_by(|a, b| called_on(*a).total_cmp(&called_on(*b)))
+                .unwrap();
+            let held = paid_by(maturity.add_days(7));
+            assert!(called_on(cheapest_call) < held - 0.5);
+
+            // More steps than days, so every day is a layer.
+            let price = OASCalculator::new(HullWhite::new(0.03, 1e-7), 2000)
+                .price_with_oas(&bond, &curve, 0.0, settlement)
+                .unwrap();
+            let expected = called_on(cheapest_call);
+            assert!(
+                (price - expected).abs() < 1e-4,
+                "{convention:?} on {cheapest_call}: {price} against {expected}"
+            );
+        }
+    }
+}
+
+/// The entry's price is the least the call pays, so it does not cap the bond.
+#[test]
+fn a_make_whole_bond_is_worth_its_straight_price() {
+    let settlement = date("2025-04-15");
+    let curve = act_365_curve(settlement, 0.03, 0.0);
+    let calls =
+        CallSchedule::make_whole(25.0).with_entry(CallEntry::new(date("2025-01-15"), 100.0));
+    let bond = bond_with_calls(
+        date("2035-01-15"),
+        BusinessDayConvention::Unadjusted,
+        dec!(100),
+        calls,
+    );
+    let option_value = OASCalculator::default_hull_white(0.01)
+        .option_value(&bond, &curve, 0.0, settlement)
+        .unwrap();
+    assert!(option_value.abs() < 1e-9, "{option_value}");
+}
+
+/// Maturing on Saturday 15 January 2028 and paid on the Monday.
+#[test]
+fn the_more_days_a_call_can_be_exercised_the_less_the_bond_is_worth() {
+    let settlement = date("2025-04-15");
+    let curve = act_365_curve(settlement, 0.04, 0.0);
+    let price = |call_type: CallType| {
+        let calls =
+            CallSchedule::new(call_type).with_entry(CallEntry::new(date("2026-07-15"), 100.0));
+        let maturity = date("2028-01-15");
+        let bond = bond_with_calls(maturity, BusinessDayConvention::Following, dec!(100), calls);
+        OASCalculator::default_hull_white(0.01)
+            .price_with_oas(&bond, &curve, 0.0, settlement)
+            .unwrap()
+    };
+    let once = price(CallType::European);
+    assert_eq!(price(CallType::Bermudan), once);
+    let any_day = price(CallType::American);
+    assert_eq!(price(CallType::ParCall), any_day);
+    assert!(any_day < once - 0.05, "{any_day} against {once}");
+    assert!(any_day > once - 1.0, "{any_day} against {once}");
 }
 
 #[test]

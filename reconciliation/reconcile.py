@@ -36,16 +36,14 @@ TOLERANCES: dict[str, float] = {
     "nominal_clean_price_pct": 1e-6,
     "nominal_dirty_price_pct": 1e-6,
     "nominal_accrued":         1e-8,
-    # Callable OAS (HW1F trinomial). Convex exercises on coupon dates and
-    # where a call price starts, QL on every day, which is worth up to 0.01 in
-    # price and half a basis point of OAS here. Convex rounds its OAS to a
-    # whole basis point. Effective convexity is a second difference over 1 bp,
-    # so the trees' own error dominates it.
-    "price_at_oas_25bps":          0.02,
-    "price_at_oas_50bps":          0.02,
-    "price_at_oas_100bps":         0.02,
-    "oas_bps_at_market":           1.5,
-    "effective_duration_at_oas":   0.05,
+    # Callable OAS (HW1F trinomial), exercised on any day on both sides. Convex
+    # rounds its OAS to a whole basis point. Effective convexity is a second
+    # difference over 1 bp, so the trees' own error dominates it.
+    "price_at_oas_25bps":          1e-3,
+    "price_at_oas_50bps":          1e-3,
+    "price_at_oas_100bps":         1e-3,
+    "oas_bps_at_market":           0.6,
+    "effective_duration_at_oas":   5e-3,
     "effective_convexity_at_oas":  100.0,
     # Tier 5.2.4 — independent calibration parity. Mean reversion is held
     # fixed on both sides at 0.03, so a-tolerance is exact. σ tolerance is
