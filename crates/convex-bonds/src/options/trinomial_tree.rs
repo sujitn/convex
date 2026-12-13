@@ -1,8 +1,10 @@
-//! Hagan-Brace trinomial tree for HW1F. Matches QL's
-//! `TreeCallableFixedRateBondEngine` lattice (Brigo-Mercurio §3.7).
-//! Supports non-uniform time grids so events land on layers exactly.
+//! Trinomial tree for HW1F, on the lattice of QL's `TreeCallableFixedRateBondEngine`
+//! (Brigo-Mercurio §3.7). Supports non-uniform time grids so events land on layers exactly.
 
 use convex_math::portable;
+
+/// The three nodes of the next layer a node branches to, `k + 1`, `k` and `k - 1`, and their
+/// probabilities.
 #[derive(Debug, Clone, Copy)]
 struct Branching {
     k: i32,
@@ -12,38 +14,18 @@ struct Branching {
 }
 
 /// Branching from `(j, dx_in)` at layer i to layer i+1 (spacing `dx_out`),
-/// with mean-reversion factor `m = exp(-a·dt[i])`. Boundaries at ±j_max use
-/// the alternative {k+1, k, k-1} layout to keep probabilities non-negative.
+/// with mean-reversion factor `m = exp(-a·dt[i])`. `k` is the node nearest the mean, so the
+/// mean is within half a node of it and no probability is negative.
 #[allow(clippy::manual_midpoint)] // polynomial probability formulas, not midpoints
-fn branching_at(j: i32, j_max: i32, m: f64, dx_in: f64, dx_out: f64) -> Branching {
-    let target = j as f64 * (dx_in / dx_out) * m;
-    if j == j_max {
-        let k = j_max - 1;
-        let eta = target - k as f64;
-        Branching {
-            k,
-            pu: 7.0 / 6.0 + (eta * eta + 3.0 * eta) / 2.0,
-            pm: -1.0 / 3.0 - eta * eta - 2.0 * eta,
-            pd: 1.0 / 6.0 + (eta * eta + eta) / 2.0,
-        }
-    } else if j == -j_max {
-        let k = -j_max + 1;
-        let eta = target - k as f64;
-        Branching {
-            k,
-            pu: 1.0 / 6.0 + (eta * eta - eta) / 2.0,
-            pm: -1.0 / 3.0 - eta * eta + 2.0 * eta,
-            pd: 7.0 / 6.0 + (eta * eta - 3.0 * eta) / 2.0,
-        }
-    } else {
-        let k = target.round() as i32;
-        let eta = target - k as f64;
-        Branching {
-            k,
-            pu: 1.0 / 6.0 + (eta * eta + eta) / 2.0,
-            pm: 2.0 / 3.0 - eta * eta,
-            pd: 1.0 / 6.0 + (eta * eta - eta) / 2.0,
-        }
+fn branching_at(j: i32, m: f64, dx_in: f64, dx_out: f64) -> Branching {
+    let mean = j as f64 * (dx_in / dx_out) * m;
+    let k = mean.round() as i32;
+    let eta = mean - k as f64;
+    Branching {
+        k,
+        pu: 1.0 / 6.0 + (eta * eta + eta) / 2.0,
+        pm: 2.0 / 3.0 - eta * eta,
+        pd: 1.0 / 6.0 + (eta * eta - eta) / 2.0,
     }
 }
 
@@ -87,17 +69,23 @@ pub fn build_event_grid(end: f64, mandatory: &[f64], desired_steps: usize) -> Ve
 #[derive(Debug, Clone)]
 pub struct TrinomialTree {
     pub steps: usize,
-    /// `times[0] = 0`, `times[steps] = T`. Length steps+1.
-    pub times: Vec<f64>,
-    /// `dt[i] = times[i+1] - times[i]`. Length steps.
-    pub dt: Vec<f64>,
-    /// j-spacing at layer i: `dx[i+1] = σ·√(3·dt[i])`. Length steps+1.
-    pub dx: Vec<f64>,
-    pub j_max: i32,
+    /// Length of each step in years. Length steps.
+    dt: Vec<f64>,
+    /// j-spacing at layer i+1: √3 standard deviations of the short rate over `dt[i]`, which are
+    /// `σ·√((1 − exp(−2a·dt[i])) / 2a)` each. Length steps+1.
+    dx: Vec<f64>,
+    /// Layer i has the nodes `-half_widths[i]..=half_widths[i]`: every node its layer before
+    /// branches to. Length steps+1.
+    half_widths: Vec<i32>,
     /// `m[i] = exp(-a·dt[i])`. Length steps.
     m: Vec<f64>,
-    /// Arrow-Debreu fitting shift; `alpha[i]` reprices `D(times[i+1])`.
-    pub alpha: Vec<f64>,
+    /// Arrow-Debreu fitting shift; `alpha[i]` reprices the discount factor to layer i+1.
+    alpha: Vec<f64>,
+}
+
+/// The index of node 0 in a row wide enough for every layer.
+fn centre_of(half_widths: &[i32]) -> i32 {
+    half_widths.iter().copied().max().unwrap_or(0)
 }
 
 impl TrinomialTree {
@@ -117,20 +105,22 @@ impl TrinomialTree {
         let times: Vec<f64> = (0..=steps)
             .map(|i| maturity * i as f64 / steps as f64)
             .collect();
-        Self::build_hull_white_on_grid(zero_rates, a, sigma, &times)
+        let discounts: Vec<f64> = times
+            .iter()
+            .map(|&t| portable::exp(-zero_rates(t) * t))
+            .collect();
+        Self::build_hull_white_on_grid(a, sigma, &times, &discounts)
     }
 
-    /// Strictly-increasing grid starting at 0. Use with `build_event_grid`
-    /// to align cashflow and call dates onto layers exactly.
+    /// Strictly-increasing grid starting at 0, and the discount factor to each of its times.
+    /// Use with `build_event_grid` to align cashflow and call dates onto layers exactly.
     #[must_use]
-    pub fn build_hull_white_on_grid<F>(zero_rates: F, a: f64, sigma: f64, times: &[f64]) -> Self
-    where
-        F: Fn(f64) -> f64,
-    {
+    pub fn build_hull_white_on_grid(a: f64, sigma: f64, times: &[f64], discounts: &[f64]) -> Self {
         assert!(a > 0.0, "Hull-White mean reversion must be positive");
         assert!(sigma > 0.0, "Hull-White volatility must be positive");
         assert!(times.len() >= 2, "time grid needs at least 2 points");
         assert!(times[0].abs() < 1e-12, "time grid must start at 0");
+        assert_eq!(times.len(), discounts.len(), "one discount factor a time");
 
         let steps = times.len() - 1;
         let mut dt = Vec::with_capacity(steps);
@@ -145,82 +135,62 @@ impl TrinomialTree {
         }
         // dx[0] is never used in arithmetic that affects results (j=0 at the
         // root); set it equal to dx[1] so branching_at can divide unconditionally.
-        let dx1 = sigma * (3.0 * dt[0]).sqrt();
-        dx.push(dx1);
-        dx.push(dx1);
-        for &d in &dt[1..] {
-            dx.push(sigma * (3.0 * d).sqrt());
+        let spacing =
+            |d: f64| sigma * (3.0 * (1.0 - portable::exp(-2.0 * a * d)) / (2.0 * a)).sqrt();
+        dx.push(spacing(dt[0]));
+        dx.extend(dt.iter().map(|&d| spacing(d)));
+
+        // The outermost node branches furthest, so it sets the next layer's width. Mean
+        // reversion bounds the width on a uniform grid; a shorter step has closer nodes, and
+        // more of them.
+        let mut half_widths = Vec::with_capacity(steps + 1);
+        half_widths.push(0);
+        for i in 0..steps {
+            half_widths.push(branching_at(half_widths[i], m[i], dx[i], dx[i + 1]).k + 1);
         }
+        let centre = centre_of(&half_widths);
 
-        // 0.184/(a·Δt) is the minimum j_max for non-negative boundary
-        // probabilities (Hagan-Brace); take the worst-case dt so every
-        // layer is safe.
-        let min_dt = dt.iter().copied().fold(f64::INFINITY, f64::min);
-        let j_max = ((0.184 / (a * min_dt)).ceil().max(1.0)) as i32;
-
-        // Forward induction with Arrow-Debreu prices Q[i][j+j_max].
-        let row_len = (2 * j_max + 1) as usize;
+        // Forward induction with Arrow-Debreu prices Q[i][j+centre].
+        let row_len = (2 * centre + 1) as usize;
         let mut alpha = vec![0.0f64; steps];
         let mut q = vec![0.0f64; row_len];
-        q[j_max as usize] = 1.0;
+        q[centre as usize] = 1.0;
         let mut q_next = vec![0.0f64; row_len];
 
-        for (i, alpha_i) in alpha.iter_mut().enumerate().take(steps) {
-            let band = (i as i32).min(j_max);
+        for (i, alpha_i) in alpha.iter_mut().enumerate() {
+            let nodes = -half_widths[i]..=half_widths[i];
             let dx_i = dx[i];
             let dt_i = dt[i];
 
             // exp(-α[i]·dt[i]) · Σ_j Q[i][j] · exp(-x_j·dt[i]) = D(t_{i+1})
             let mut numer = 0.0f64;
-            for j in -band..=band {
-                let qij = q[(j + j_max) as usize];
-                if qij > 0.0 {
-                    numer += qij * portable::exp(-(j as f64 * dx_i) * dt_i);
-                }
+            for j in nodes.clone() {
+                numer += q[(j + centre) as usize] * portable::exp(-(j as f64 * dx_i) * dt_i);
             }
-            let d_next = portable::exp(-zero_rates(times[i + 1]) * times[i + 1]);
-            *alpha_i = portable::log((numer / d_next).max(1e-300)) / dt_i;
+            *alpha_i = portable::log((numer / discounts[i + 1]).max(1e-300)) / dt_i;
 
             // Propagate Q[i] → Q[i+1].
             q_next.fill(0.0);
-            for j in -band..=band {
-                let qij = q[(j + j_max) as usize];
-                if qij == 0.0 {
-                    continue;
-                }
-                let br = branching_at(j, j_max, m[i], dx_i, dx[i + 1]);
-                let weight = qij * portable::exp(-(*alpha_i + j as f64 * dx_i) * dt_i);
-                let band_next = ((i + 1) as i32).min(j_max);
-                for (offset, p) in [(1, br.pu), (0, br.pm), (-1, br.pd)] {
-                    let child = br.k + offset;
-                    if child.abs() <= band_next {
-                        q_next[(child + j_max) as usize] += weight * p;
-                    }
-                }
+            for j in nodes {
+                let br = branching_at(j, m[i], dx_i, dx[i + 1]);
+                let weight =
+                    q[(j + centre) as usize] * portable::exp(-(*alpha_i + j as f64 * dx_i) * dt_i);
+                let child = (br.k + centre) as usize;
+                q_next[child + 1] += weight * br.pu;
+                q_next[child] += weight * br.pm;
+                q_next[child - 1] += weight * br.pd;
             }
             std::mem::swap(&mut q, &mut q_next);
         }
 
         Self {
             steps,
-            times: times.to_vec(),
             dt,
             dx,
-            j_max,
+            half_widths,
             m,
             alpha,
         }
-    }
-
-    /// Layer whose time matches `t` within 1e-9 years, else `None`.
-    #[must_use]
-    pub fn step_at_time(&self, t: f64) -> Option<usize> {
-        let tol = 1e-9;
-        let idx = self.times.partition_point(|&ti| ti < t - tol);
-        self.times
-            .get(idx)
-            .filter(|ti| (**ti - t).abs() < tol)
-            .map(|_| idx)
     }
 
     /// Backward-induction PV. `cashflow_at(i)` is added at layer i;
@@ -235,7 +205,8 @@ impl TrinomialTree {
         C: FnMut(usize) -> f64,
         K: FnMut(usize) -> Option<f64>,
     {
-        let row_len = (2 * self.j_max + 1) as usize;
+        let centre = centre_of(&self.half_widths);
+        let row_len = (2 * centre + 1) as usize;
         let n = self.steps;
 
         let terminal = cashflow_at(n);
@@ -243,29 +214,28 @@ impl TrinomialTree {
         let mut new_values = vec![0.0f64; row_len];
 
         for i in (0..n).rev() {
-            let band = (i as i32).min(self.j_max);
             let dx_i = self.dx[i];
             let dx_next = self.dx[i + 1];
             let dt_i = self.dt[i];
             let m_i = self.m[i];
             let cap_at_i = if i > 0 { call_price_at(i) } else { None };
             let cf_i = cashflow_at(i);
-            new_values.fill(0.0);
-            for j in -band..=band {
-                let br = branching_at(j, self.j_max, m_i, dx_i, dx_next);
+            for j in -self.half_widths[i]..=self.half_widths[i] {
+                let br = branching_at(j, m_i, dx_i, dx_next);
                 let r = self.alpha[i] + j as f64 * dx_i + oas;
                 let df = portable::exp(-r * dt_i);
-                let v_up = values[(br.k + 1 + self.j_max) as usize];
-                let v_mid = values[(br.k + self.j_max) as usize];
-                let v_down = values[(br.k - 1 + self.j_max) as usize];
-                let cont = df * (br.pu * v_up + br.pm * v_mid + br.pd * v_down);
+                let child = (br.k + centre) as usize;
+                let cont = df
+                    * (br.pu * values[child + 1]
+                        + br.pm * values[child]
+                        + br.pd * values[child - 1]);
                 let capped = cap_at_i.map_or(cont, |cap| cont.min(cap));
-                new_values[(j + self.j_max) as usize] = capped + cf_i;
+                new_values[(j + centre) as usize] = capped + cf_i;
             }
             std::mem::swap(&mut values, &mut new_values);
         }
 
-        values[self.j_max as usize]
+        values[centre as usize]
     }
 }
 
@@ -373,22 +343,49 @@ mod tests {
     fn non_uniform_grid_recovers_discount() {
         let zero = |t: f64| 0.03 + 0.005 * t;
         let times = build_event_grid(4.0, &[0.71, 1.55, 2.31, 3.07], 80);
-        let tree = TrinomialTree::build_hull_white_on_grid(zero, 0.03, 0.008, &times);
+        let discounts: Vec<f64> = times.iter().map(|&t| (-zero(t) * t).exp()).collect();
+        let tree = TrinomialTree::build_hull_white_on_grid(0.03, 0.008, &times, &discounts);
         let n = tree.steps;
         let pv = tree.price(0.0, |i| if i == n { 100.0 } else { 0.0 }, |_| None);
         assert!((pv - 100.0_f64 * (-zero(4.0) * 4.0).exp()).abs() < 1e-4);
     }
 
     #[test]
-    fn step_at_time_recovers_event_indices() {
-        let mandatory = vec![0.5, 1.25, 2.75];
-        let times = build_event_grid(3.0, &mandatory, 30);
-        let tree = TrinomialTree::build_hull_white_on_grid(flat(0.04), 0.03, 0.008, &times);
-        for m in &mandatory {
-            assert!(tree.step_at_time(*m).is_some());
+    fn every_branch_has_the_mean_and_variance_of_the_short_rate() {
+        // A step as long as the one before it, and steps 30 times longer and shorter.
+        for spacing_ratio in [1.0, 30.0_f64.sqrt(), 30.0_f64.sqrt().recip()] {
+            for j in -200..=200 {
+                let br = branching_at(j, 0.999, spacing_ratio, 1.0);
+                let nodes = [(br.k + 1, br.pu), (br.k, br.pm), (br.k - 1, br.pd)];
+                assert!(nodes.iter().all(|(_, p)| (0.0..=1.0).contains(p)), "{br:?}");
+                let expect = |value: &dyn Fn(f64) -> f64| -> f64 {
+                    nodes.iter().map(|(k, p)| p * value(f64::from(*k))).sum()
+                };
+                let mean = f64::from(j) * spacing_ratio * 0.999;
+                assert!((expect(&|_| 1.0) - 1.0).abs() < 1e-12, "{br:?}");
+                assert!((expect(&|x| x) - mean).abs() < 1e-9, "{br:?}");
+                let variance = expect(&|x| (x - mean).powi(2));
+                assert!((variance - 1.0 / 3.0).abs() < 1e-9, "{br:?}");
+            }
         }
-        assert_eq!(tree.step_at_time(0.0), Some(0));
-        assert_eq!(tree.step_at_time(3.0), Some(tree.steps));
-        assert_eq!(tree.step_at_time(0.123_456_789), None);
+    }
+
+    #[test]
+    fn steps_of_any_length_recover_the_discount_factors() {
+        // Thirty years of semiannual coupons, each the day after a call date.
+        let events: Vec<f64> = (1..60)
+            .flat_map(|half| [half as f64 / 2.0 - 1.0 / 365.0, half as f64 / 2.0])
+            .collect();
+        for steps in [20, 200, 1000] {
+            let times = build_event_grid(30.0, &events, steps);
+            let discounts: Vec<f64> = times.iter().map(|t| (-0.04 * t).exp()).collect();
+            let tree = TrinomialTree::build_hull_white_on_grid(0.03, 0.01, &times, &discounts);
+            for layer in (1..=tree.steps).step_by(tree.steps / 10) {
+                let paid_at = |i| if i == layer { 1.0 } else { 0.0 };
+                let price = tree.price(0.0, paid_at, |_| None);
+                let error = price - discounts[layer];
+                assert!(error.abs() < 1e-10, "{steps} {layer}: {error}");
+            }
+        }
     }
 }

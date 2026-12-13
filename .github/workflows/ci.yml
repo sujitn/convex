@@ -1396,6 +1396,9 @@ jobs:
       - name: Check independent current and simple yield reference
         run: python3 tests/scripts/yas_yield_reference.py check
 
+      - name: Check independent callable bond price reference
+        run: python3 tests/scripts/callable_bond_reference.py check
+
       - name: Check full native signed quote risk and dependent rebuilding
         run: cargo test --locked -p convex-analytics --test quote_risk
 

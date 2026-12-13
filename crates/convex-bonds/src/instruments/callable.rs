@@ -217,7 +217,8 @@ impl CallableBond {
             .ok_or_else(|| BondError::invalid_spec("bond is not callable on the specified date"))?;
 
         // Generate cash flows to call date
-        let flows = self.cash_flows_to_workout(settlement, call_date, call_price);
+        let call_price = Decimal::from_f64_retain(call_price).unwrap_or(Decimal::ONE_HUNDRED);
+        let flows = self.cash_per_100_to_workout(settlement, call_date, call_price);
 
         // Solve for yield
         self.solve_yield(&flows, clean_price, settlement)
@@ -252,13 +253,7 @@ impl CallableBond {
     /// Calculates yield to maturity for the base bond.
     pub fn yield_to_maturity(&self, clean_price: Decimal, settlement: Date) -> BondResult<Decimal> {
         let maturity = self.base.maturity().unwrap();
-        let redemption = self
-            .base
-            .redemption_value()
-            .to_string()
-            .parse()
-            .unwrap_or(100.0);
-        let flows = self.cash_flows_to_workout(settlement, maturity, redemption);
+        let flows = self.cash_per_100_to_workout(settlement, maturity, self.redemption_per_100());
         self.solve_yield(&flows, clean_price, settlement)
     }
 
@@ -306,7 +301,7 @@ impl CallableBond {
 
     /// Calculates the make-whole call price.
     ///
-    /// Make-whole price = PV of remaining cash flows at Treasury + spread.
+    /// Make-whole price = PV of remaining cash flows at Treasury + spread, per 100 of face.
     /// Discount time uses the bond's own day count, matching US-corp 424B2
     /// convention (e.g. 30/360 US for AAPL/MSFT/Verizon/Ford). Frequency
     /// matches the bond's coupon frequency.
@@ -328,13 +323,7 @@ impl CallableBond {
         let discount_rate = treasury_rate + spread_bps / 10000.0;
 
         let maturity = self.base.maturity().unwrap();
-        let redemption = self
-            .base
-            .redemption_value()
-            .to_string()
-            .parse()
-            .unwrap_or(100.0);
-        let flows = self.cash_flows_to_workout(call_date, maturity, redemption);
+        let flows = self.cash_per_100_to_workout(call_date, maturity, self.redemption_per_100());
 
         let mut pv = 0.0;
         let freq = f64::from(self.base.frequency().periods_per_year());
@@ -435,37 +424,38 @@ impl CallableBond {
             .find(|&d| d > date)
     }
 
-    /// Generates cash flows to a specific workout date with redemption amount.
-    fn cash_flows_to_workout(
+    /// The base bond's redemption per 100 of face, as call prices are.
+    fn redemption_per_100(&self) -> Decimal {
+        self.base.redemption_value() * Decimal::ONE_HUNDRED / self.base.face_value()
+    }
+
+    /// The payments to `workout_date` if the bond is repaid on it at `redemption`, all per 100
+    /// of face.
+    fn cash_per_100_to_workout(
         &self,
         settlement: Date,
         workout_date: Date,
-        redemption_price: f64,
+        redemption: Decimal,
     ) -> Vec<BondCashFlow> {
         let mut flows = self.base.cash_flows(settlement);
 
         // Remove flows after workout date
         flows.retain(|cf| cf.date <= workout_date);
+        for flow in &mut flows {
+            flow.amount = flow.amount * Decimal::ONE_HUNDRED / self.base.face_value();
+        }
 
-        let redemption = Decimal::from_f64_retain(redemption_price).unwrap_or(Decimal::ONE_HUNDRED);
-
-        if let Some(last) = flows.last_mut() {
-            if last.date == workout_date {
+        match flows.last_mut() {
+            Some(last) if last.date == workout_date => {
                 if last.is_principal() {
-                    // Replace the final principal payment with call price
-                    let coupon = last.amount - self.base.redemption_value();
-                    last.amount = coupon + redemption;
-                } else {
-                    // Regular coupon on workout date - add redemption to coupon amount
-                    last.amount += redemption;
+                    last.amount -= self.redemption_per_100();
                 }
-            } else if workout_date > settlement {
-                // No cash flow on workout date - add redemption payment
+                last.amount += redemption;
+            }
+            _ if workout_date > settlement => {
                 flows.push(BondCashFlow::principal(workout_date, redemption));
             }
-        } else if workout_date > settlement {
-            // No cash flows at all - just add redemption
-            flows.push(BondCashFlow::principal(workout_date, redemption));
+            _ => {}
         }
 
         flows
@@ -659,7 +649,8 @@ impl EmbeddedOptionBond for CallableBond {
             return None;
         }
 
-        let flows = self.cash_flows_to_workout(settlement, first_put, put_price);
+        let put_price = Decimal::from_f64_retain(put_price).unwrap_or(Decimal::ONE_HUNDRED);
+        let flows = self.cash_per_100_to_workout(settlement, first_put, put_price);
         self.solve_yield(&flows, price, settlement).ok()
     }
 
@@ -879,6 +870,47 @@ mod tests {
         let price = mw_price.unwrap();
         // Price should be above par (positive coupon with low rates)
         assert!(price >= Decimal::ONE_HUNDRED);
+    }
+
+    #[test]
+    fn yields_and_the_make_whole_price_are_the_same_whatever_the_face() {
+        let quotes = |face: Decimal| {
+            let base = FixedRateBond::builder()
+                .cusip_unchecked("097023AH7")
+                .coupon_percent(5.0)
+                .maturity(date(2030, 6, 15))
+                .issue_date(date(2020, 6, 15))
+                .face_value(face)
+                .redemption_value(face * dec!(1.01))
+                .us_corporate()
+                .build()
+                .unwrap();
+            let callable = CallableBond::new(
+                base,
+                CallSchedule::make_whole(25.0).with_entry(CallEntry::new(date(2026, 6, 15), 102.0)),
+            )
+            .with_put_schedule(
+                PutSchedule::new(PutType::European)
+                    .with_entry(PutEntry::new(date(2027, 6, 15), 99.0)),
+            );
+            let (settlement, price) = (date(2025, 1, 15), dec!(99.5));
+            [
+                callable.yield_to_maturity(price, settlement).unwrap(),
+                callable.yield_to_first_call(price, settlement).unwrap(),
+                callable.yield_to_put(price, settlement).unwrap(),
+                callable.yield_to_worst(price, settlement).unwrap(),
+                callable.make_whole_call_price(settlement, 0.03).unwrap(),
+                callable.make_whole_call_price(settlement, 0.09).unwrap(),
+            ]
+        };
+        let per_100 = quotes(dec!(100));
+        assert!(per_100[..4]
+            .iter()
+            .all(|y| *y > dec!(0.04) && *y < dec!(0.08)));
+        assert!(per_100[4] > dec!(107) && per_100[4] < dec!(110));
+        // At 9.25% the payments are worth less than the first call's price.
+        assert_eq!(per_100[5], dec!(102));
+        assert_eq!(quotes(dec!(1000)), per_100);
     }
 
     #[test]
