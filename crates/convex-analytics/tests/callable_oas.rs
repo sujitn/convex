@@ -266,6 +266,35 @@ fn an_american_call_is_exercised_on_the_cheapest_day() {
     }
 }
 
+/// The holder bought every coupon, so a call after one goes ex-dividend pays the same as if it
+/// had not.
+#[test]
+fn an_ex_dividend_period_does_not_change_the_price_of_a_bond_bought_before_it() {
+    let settlement = date("2025-04-15");
+    let curve = act_365_curve(settlement, 0.04, 0.0);
+    let price = |ex_dividend_days| {
+        let base = FixedRateBond::builder()
+            .cusip_unchecked("CALLABLE")
+            .coupon_rate(dec!(0.05))
+            .issue_date(date("2025-01-15"))
+            .maturity(date("2030-01-15"))
+            .us_corporate()
+            .ex_dividend_days(ex_dividend_days)
+            .build()
+            .unwrap();
+        let calls = CallSchedule::new(CallType::American)
+            .with_entry(CallEntry::new(date("2026-01-15"), 100.0));
+        OASCalculator::new(HullWhite::new(0.03, 0.01), 500)
+            .price_with_oas(&CallableBond::new(base, calls), &curve, 0.0, settlement)
+            .unwrap()
+    };
+    let (with_period, without) = (price(10), price(0));
+    assert!(
+        (with_period - without).abs() < 1e-9,
+        "{with_period} against {without}"
+    );
+}
+
 /// The entry's price is the least the call pays, so it does not cap the bond.
 #[test]
 fn a_make_whole_bond_is_worth_its_straight_price() {

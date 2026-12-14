@@ -43,7 +43,8 @@ impl CallableFloatingRateNote {
 
     /// The call dates after `settlement` and before redemption that a margin is taken to: the
     /// first day of each call period and, if the note is callable on any day, the coupon dates
-    /// in it. A make-whole call has none, as its price is not fixed ahead.
+    /// in it and its last day, unless the next day is in another. A make-whole call has none, as
+    /// its price is not fixed ahead.
     #[must_use]
     pub fn all_workout_dates(&self, settlement: Date) -> Vec<Date> {
         self.base.schedule().map_or_else(
@@ -52,7 +53,8 @@ impl CallableFloatingRateNote {
                 self.call_schedule.workout_dates(
                     settlement,
                     self.base.maturity_date(),
-                    schedule.dates(),
+                    // The note's cash flows are paid on unadjusted dates.
+                    schedule.unadjusted_dates(),
                 )
             },
         )
@@ -144,6 +146,31 @@ mod tests {
 
         let dates = cb.all_workout_dates(date(2025, 6, 15));
         assert_eq!(dates, vec![date(2027, 6, 15)]);
+    }
+
+    /// The note pays on unadjusted dates, the last two a Saturday, 31 October 2026, and a
+    /// Sunday, 31 January 2027.
+    #[test]
+    fn a_call_just_before_a_weekend_maturity_is_a_workout() {
+        let frn = FloatingRateNote::builder()
+            .index(RateIndex::Sofr)
+            .maturity(date(2027, 1, 31))
+            .issue_date(date(2026, 1, 31))
+            .frequency(Frequency::Quarterly)
+            .day_count(convex_core::daycounts::DayCountConvention::Act360)
+            .build()
+            .unwrap();
+        let friday = date(2027, 1, 29);
+        assert_eq!(frn.schedule().unwrap().dates().last(), Some(&friday));
+        let workout_dates = |call_type, call_start| {
+            let calls = CallSchedule::new(call_type).with_entry(CallEntry::new(call_start, 98.0));
+            CallableFloatingRateNote::new(frn.clone(), calls).all_workout_dates(date(2026, 6, 2))
+        };
+        assert_eq!(workout_dates(CallType::European, friday), vec![friday]);
+        assert_eq!(
+            workout_dates(CallType::American, date(2026, 7, 31)),
+            vec![date(2026, 7, 31), date(2026, 10, 31)]
+        );
     }
 
     #[test]

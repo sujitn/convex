@@ -257,9 +257,12 @@ the changes that matter when you upgrade.
   price.**
   - **The yield to worst reads a call period already open at settlement,** from the next coupon
     date, and the first day of one that opens later. It tried neither, so a 5% bond callable at
-    par on any day, at 110, read its yield to maturity.
+    par on any day, at 110, read its yield to maturity. A period's last day is a workout too,
+    unless the bond is still callable the next day.
   - **A call inside a coupon period pays the interest accrued to the day.** A 5% bond at par
-    yielded 4.43% to a call five months after a coupon, and yields 5%.
+    yielded 4.43% to a call five months after a coupon, and yields 5%. A call after the coupon
+    goes ex-dividend pays a holder who bought before then the same interest, which
+    `FixedRateBond::accrued_interest_at_redemption` gives.
   - **A coupon or redemption moved by a weekend or holiday is paid once and on its day.** A bond
     paid after such a maturity lost its last coupon, from the make-whole price too: a 5% bond
     maturing on a holiday in 2035 was called in 2026 at 103.85, and is at 105.55. One paid
@@ -271,6 +274,8 @@ the changes that matter when you upgrade.
 - **Breaking: a call schedule answers for its call style.** `is_callable_on`, `call_price_on`
   and `first_call_date` read a European, Bermudan or mandatory call as open only on the day
   each entry starts. An entry with no end date read as open from then on.
+  - `first_call_price` is the price on the first call date, and a make-whole call has none. It
+    was the first entry's, which call protection can rule out.
   - **A make-whole call has no `call_price_on`.** Its entries hold the least it pays, which
     yields and the OAS took as its price. It is no workout, and the OAS never exercises it.
   - An entry ends when the next one starts, as its documentation says. A bond read as callable
@@ -278,7 +283,8 @@ the changes that matter when you upgrade.
   - `CallType::is_continuous` is true of par and make-whole calls too.
   - `CallSchedule::call_period_starts` gives the first day of each call period.
   - `CallableBond::all_workout_dates` takes the settlement date alone. For a floating note it
-    starts on the first day of a call period and leaves out maturity.
+    starts on the first day of a call period, leaves out maturity, and takes coupon dates as the
+    note pays them, not moved to business days.
 - **`TrinomialTree` takes steps of any length.** Each layer is as wide as the one before it
   branches to; nodes outside a fixed width were dropped, or read out of range. **Breaking:**
   `build_hull_white_on_grid` takes the discount factor to each time in place of a zero rate
@@ -393,6 +399,7 @@ the changes that matter when you upgrade.
     European, Bermudan or mandatory one only on the day each entry starts, and a make-whole
     never. Every style was exercised on coupon dates and where a call price starts, so a
     European call with no end date was priced as callable on every coupon date after it.
+  - A call inside a coupon period pays the interest accrued to the day, ex-dividend or not.
   - **Not fixed:** puts and notice are ignored. A solved OAS is a whole basis point.
 - **Discount margins are corrected for some curves, notes and calls.**
   - Each curve is read on its own day count. Both were read as if on ACT/365.

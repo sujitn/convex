@@ -14,7 +14,8 @@ use rust_decimal::prelude::ToPrimitive;
 use rust_decimal::Decimal;
 
 use crate::error::{BondError, BondResult};
-use crate::instruments::FixedRateBond;
+use crate::instruments::{Compounding, FixedRateBond};
+use crate::pricing::zero::from_continuous;
 use crate::traits::{AccrualPeriod, Bond, BondCashFlow, EmbeddedOptionBond, FixedCouponBond};
 use crate::types::{BondIdentifiers, BondType, CalendarId, CallSchedule, CallType, PutSchedule};
 
@@ -317,7 +318,8 @@ impl CallableBond {
 
     /// The call dates after `settlement` and before redemption that a yield is taken to: the
     /// first day of each call period and, if the bond is callable on any day, the coupon dates
-    /// in it. A make-whole call has none, as its price is not fixed ahead.
+    /// in it and its last day, unless the next day is in another. A make-whole call has none, as
+    /// its price is not fixed ahead.
     #[must_use]
     pub fn all_workout_dates(&self, settlement: Date) -> Vec<Date> {
         self.call_schedule.as_ref().map_or_else(Vec::new, |calls| {
@@ -327,7 +329,7 @@ impl CallableBond {
     }
 
     /// Returns the next workout date after the given date. Inside a call period that is the next
-    /// coupon date, though the bond can be called sooner.
+    /// coupon date, or the period's last day, though the bond can be called sooner.
     #[must_use]
     pub fn next_call_date_after(&self, date: Date) -> Option<Date> {
         self.all_workout_dates(date).into_iter().next()
@@ -372,7 +374,9 @@ impl CallableBond {
         }
         let redemption_price = Decimal::from_f64_retain(redemption_price)
             .ok_or_else(|| BondError::invalid_spec("the call or put price is not a number"))?;
-        let accrued = self.base.try_accrued_interest(workout_date)?;
+        let accrued = self
+            .base
+            .accrued_interest_at_redemption(settlement, workout_date)?;
         flows.push(BondCashFlow::principal(
             workout_date,
             redemption_price + accrued,
@@ -417,9 +421,18 @@ impl CallableBond {
 
     /// The yield, compounded at the coupon frequency, equal to a continuous rate.
     fn yield_at_rate(&self, rate: f64) -> BondResult<Decimal> {
-        let periods_per_year = f64::from(self.base.frequency().periods_per_year());
-        Decimal::from_f64_retain(periods_per_year * portable::expm1(rate / periods_per_year))
-            .ok_or(BondError::YieldConvergenceFailed { iterations: 100 })
+        let compounding = match self.base.frequency() {
+            Frequency::Annual => Compounding::Annual,
+            Frequency::SemiAnnual => Compounding::SemiAnnual,
+            Frequency::Quarterly => Compounding::Quarterly,
+            Frequency::Monthly => Compounding::Monthly,
+            Frequency::Zero => {
+                return Err(BondError::invalid_spec(
+                    "a bond with no coupon has no frequency to compound its yield at",
+                ))
+            }
+        };
+        from_continuous(rate, compounding)
     }
 }
 
@@ -659,6 +672,7 @@ impl CallableBondBuilder {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::instruments::FixedRateBondBuilder;
     use crate::types::{CallEntry, PutEntry, PutType};
     use convex_core::calendars::BusinessDayConvention;
     use rust_decimal_macros::dec;
@@ -858,22 +872,28 @@ mod tests {
         assert_eq!(quotes(dec!(1000)), per_100);
     }
 
-    /// A 5% bond paying on 15 January and July, callable at par.
-    fn par_callable(
+    /// A 5% bond paying on 15 January and July.
+    fn five_percent_bond(
         maturity: Date,
         convention: BusinessDayConvention,
-        call_type: CallType,
-        call_start: Date,
-    ) -> CallableBond {
-        let base = FixedRateBond::builder()
+    ) -> FixedRateBondBuilder {
+        FixedRateBond::builder()
             .cusip_unchecked("097023AH7")
             .coupon_percent(5.0)
             .issue_date(date(2025, 1, 15))
             .maturity(maturity)
             .us_corporate()
             .business_day_convention(convention)
-            .build()
-            .unwrap();
+    }
+
+    /// The 5% bond callable at par.
+    fn par_callable(
+        maturity: Date,
+        convention: BusinessDayConvention,
+        call_type: CallType,
+        call_start: Date,
+    ) -> CallableBond {
+        let base = five_percent_bond(maturity, convention).build().unwrap();
         let calls = CallSchedule::new(call_type).with_entry(CallEntry::new(call_start, 100.0));
         CallableBond::new(base, calls)
     }
@@ -960,15 +980,70 @@ mod tests {
                 .yield_to_worst_with_date(price, date(2028, 1, 17))
                 .unwrap()
         };
-        // Ten points lost overnight: close to -200%, the lowest semiannual yield.
-        let (premium_yield, premium_date) = worst(dec!(110));
-        assert_eq!(premium_date, date(2028, 1, 18));
-        assert!(
-            premium_yield > dec!(-2) && premium_yield < dec!(-1.99),
-            "{premium_yield}"
-        );
+        // Ten points or more lost overnight: close to -200%, the lowest semiannual yield, and
+        // at 130 closer than a float holds.
+        for price in [dec!(110), dec!(130)] {
+            let (premium_yield, premium_date) = worst(price);
+            assert_eq!(premium_date, date(2028, 1, 18));
+            assert!(
+                premium_yield > dec!(-2) && premium_yield < dec!(-1.99),
+                "{premium_yield}"
+            );
+        }
         // Forty points gained overnight is not the worst.
         assert_eq!(worst(dec!(60)).1, maturity);
+    }
+
+    /// The July 2028 coupon goes ex-dividend on the 6th, and the bond is called on the 10th.
+    #[test]
+    fn a_call_after_the_ex_dividend_date_pays_the_holder_the_interest_accrued() {
+        let call_date = date(2028, 7, 10);
+        let yield_to_call = |ex_dividend_days, settlement| {
+            let base = five_percent_bond(date(2033, 1, 15), BusinessDayConvention::Unadjusted)
+                .ex_dividend_days(ex_dividend_days)
+                .build()
+                .unwrap();
+            assert_eq!(base.is_ex_dividend(call_date), ex_dividend_days > 0);
+            let calls =
+                CallSchedule::new(CallType::European).with_entry(CallEntry::new(call_date, 100.0));
+            CallableBond::new(base, calls)
+                .yield_to_first_call(dec!(100), settlement)
+                .unwrap()
+        };
+        // Bought with the coupon, so nothing is lost by its going ex-dividend.
+        let before = date(2025, 1, 15);
+        assert_eq!(yield_to_call(7, before), yield_to_call(0, before));
+        // Bought without it: the seller keeps it, and the buyer earns three days of a 360-day
+        // year at 5%.
+        let without_coupon = yield_to_call(7, date(2028, 7, 7));
+        assert!(
+            (without_coupon - dec!(0.05)).abs() < dec!(0.002),
+            "{without_coupon}"
+        );
+    }
+
+    #[test]
+    fn a_call_period_that_ends_before_the_next_coupon_is_worked_out_to_its_last_day() {
+        let last_day = date(2028, 6, 9);
+        let callable = |call_type| {
+            let base = five_percent_bond(date(2033, 1, 15), BusinessDayConvention::Unadjusted)
+                .build()
+                .unwrap();
+            let calls = CallSchedule::new(call_type)
+                .with_entry(CallEntry::new(date(2028, 6, 1), 100.0).with_end_date(last_day));
+            CallableBond::new(base, calls)
+        };
+        let settlement = date(2028, 6, 5);
+        let american = callable(CallType::American);
+        assert_eq!(american.all_workout_dates(settlement), vec![last_day]);
+        let (_, worst_date) = american
+            .yield_to_worst_with_date(dec!(101), settlement)
+            .unwrap();
+        assert_eq!(worst_date, last_day);
+        assert!(american.all_workout_dates(last_day).is_empty());
+        assert!(callable(CallType::European)
+            .all_workout_dates(settlement)
+            .is_empty());
     }
 
     #[test]
@@ -1029,14 +1104,20 @@ mod tests {
     #[test]
     fn the_first_call_after_protection_is_the_next_one_of_its_style() {
         let first_call = |call_type| {
-            CallSchedule::new(call_type)
-                .with_entry(CallEntry::new(date(2026, 6, 15), 100.0))
-                .with_entry(CallEntry::new(date(2027, 6, 15), 100.0))
-                .with_protection(date(2027, 1, 15))
-                .first_call_date()
+            let calls = CallSchedule::new(call_type)
+                .with_entry(CallEntry::new(date(2026, 6, 15), 102.0))
+                .with_entry(CallEntry::new(date(2027, 6, 15), 101.0))
+                .with_protection(date(2027, 1, 15));
+            (calls.first_call_date(), calls.first_call_price())
         };
-        assert_eq!(first_call(CallType::American), Some(date(2027, 1, 15)));
-        assert_eq!(first_call(CallType::Bermudan), Some(date(2027, 6, 15)));
+        let protection_end = Some(date(2027, 1, 15));
+        assert_eq!(
+            first_call(CallType::American),
+            (protection_end, Some(102.0))
+        );
+        let second_entry = Some(date(2027, 6, 15));
+        assert_eq!(first_call(CallType::Bermudan), (second_entry, Some(101.0)));
+        assert_eq!(first_call(CallType::MakeWhole), (protection_end, None));
     }
 
     #[test]

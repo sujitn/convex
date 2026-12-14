@@ -13,7 +13,7 @@ use crate::{
 };
 
 fn numerical() -> BondError {
-    BondError::pricing_failed("zero-coupon calculation exceeds its numerical representation domain")
+    BondError::pricing_failed("yield or price exceeds its numerical representation domain")
 }
 
 fn core(compounding: Compounding) -> CoreCompounding {
@@ -91,7 +91,9 @@ fn continuous(rate: Decimal, compounding: Compounding) -> BondResult<f64> {
     convert_rate(raw, 1.0, core(compounding), CoreCompounding::Continuous).map_err(|_| numerical())
 }
 
-fn from_continuous(rate: f64, compounding: Compounding) -> BondResult<Decimal> {
+/// The decimal rate equal to a continuous one, kept above -100% a period in Decimal where
+/// binary64 would round onto it.
+pub(crate) fn from_continuous(rate: f64, compounding: Compounding) -> BondResult<Decimal> {
     let raw = convert_rate(rate, 1.0, CoreCompounding::Continuous, core(compounding))
         .map_err(|_| numerical())?;
     let result = if let Some(m) = compounding.periods_per_year_opt() {

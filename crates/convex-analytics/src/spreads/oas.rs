@@ -298,7 +298,8 @@ impl OASCalculator {
                     return Ok(None);
                 };
                 let accrued = bond
-                    .try_accrued_interest(*date)?
+                    .base_bond()
+                    .accrued_interest_at_redemption(settlement, *date)?
                     .to_f64()
                     .ok_or_else(|| AnalyticsError::InvalidInput("accrued conversion".into()))?;
                 Ok(Some(call_price + accrued))

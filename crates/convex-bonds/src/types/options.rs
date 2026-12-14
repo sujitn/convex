@@ -302,8 +302,9 @@ impl CallSchedule {
 
     /// The call dates after `settlement` and before the bond is redeemed that a yield or margin
     /// is taken to: the first day of each call period and, standing in for the other days of a
-    /// continuous style, the `coupon_dates` in it. The last coupon date is the redemption's,
-    /// which a weekend or holiday can bring forward from `maturity`.
+    /// continuous style, the `coupon_dates` in it and its last day, unless the next day is in
+    /// another. The last coupon date is the redemption's, which a weekend or holiday can bring
+    /// forward from `maturity`.
     pub(crate) fn workout_dates(
         &self,
         settlement: Date,
@@ -313,9 +314,15 @@ impl CallSchedule {
         let redemption = coupon_dates
             .last()
             .map_or(maturity, |last| maturity.min(*last));
+        let last_days = self
+            .entries
+            .iter()
+            .filter_map(|e| e.end_date)
+            .filter(|end| !self.is_callable_on(end.add_days(1)));
         let mut dates: Vec<Date> = self
             .call_period_starts()
             .chain(coupon_dates.iter().copied())
+            .chain(last_days)
             .filter(|date| {
                 *date > settlement && *date < redemption && self.call_price_on(*date).is_some()
             })
@@ -331,10 +338,10 @@ impl CallSchedule {
         self.call_period_starts().min()
     }
 
-    /// Returns the first call price.
+    /// Returns the price on the first call date, if it is fixed ahead.
     #[must_use]
     pub fn first_call_price(&self) -> Option<f64> {
-        self.entries.first().map(|e| e.call_price)
+        self.call_price_on(self.first_call_date()?)
     }
 
     /// Sorts entries by start date.

@@ -354,22 +354,33 @@ impl FixedRateBond {
     /// Checked accrued per 100 face, using actual validated coupon periods.
     /// Payment-date cash is excluded. Ex-coupon accrual rebates the full coupon.
     pub fn try_accrued_interest(&self, settlement: Date) -> BondResult<Decimal> {
+        self.accrued_interest_at_redemption(settlement, settlement)
+    }
+
+    /// The interest per 100 of face paid with an early redemption on `redemption_date` to a
+    /// buyer who settled on `settlement`: the interest accrued to the day, less the whole coupon
+    /// if it was already ex-coupon at settlement and so is paid to the seller.
+    pub fn accrued_interest_at_redemption(
+        &self,
+        settlement: Date,
+        redemption_date: Date,
+    ) -> BondResult<Decimal> {
         let mut accrued = Decimal::ZERO;
         if self.frequency.is_zero() {
             return Ok(accrued);
         }
         for period in self.try_schedule()?.coupon_periods() {
             let (start, end) = period.accrual_dates();
-            if settlement <= start || settlement >= period.payment_date() {
+            if redemption_date <= start || redemption_date >= period.payment_date() {
                 continue;
             }
-            let full = period
-                .year_fraction(start, end, self.day_count)
-                .map_err(|e| BondError::invalid_spec(e.to_string()))?;
             let elapsed = period
-                .year_fraction(start, settlement.min(end), self.day_count)
+                .year_fraction(start, redemption_date.min(end), self.day_count)
                 .map_err(|e| BondError::invalid_spec(e.to_string()))?;
             let fraction = if period.is_ex_coupon(settlement) {
+                let full = period
+                    .year_fraction(start, end, self.day_count)
+                    .map_err(|e| BondError::invalid_spec(e.to_string()))?;
                 elapsed.checked_sub(full)
             } else {
                 Some(elapsed)
