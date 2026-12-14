@@ -196,8 +196,9 @@ The highest-impact concrete findings are:
   and approximate fallbacks.
 - Shared `CouponSpec` omits first/last/dated coupon dates, EOM, supplied calendar,
   ex/settlement days and redemption. FFI construction also ignores its accepted
-  business-day convention and `CallableSpec.put_schedule`. These terms cannot
-  be certified by a serde roundtrip of the fields that happen to exist.
+  business-day convention. These terms cannot be certified by a serde roundtrip
+  of the fields that happen to exist. `CallableSpec` omits put periods and
+  notice.
 - Native `CallableFloatingRateNote` and DM-to-workout/worst are callable, but
   there is no shared construction variant or complete joint floating/exercise
   model workflow. Forecast cap/floor clipping is not an option price.

@@ -357,23 +357,22 @@ fn build_callable_bond(inst: &Instrument, mut schedule: BondCallSchedule) -> Res
     Ok(CallableBond::new(base, schedule))
 }
 
-/// HW1F trinomial OAS metrics for one callable. `(a, sigma)` come from a
-/// per-snapshot, per-bond swaption-strip calibration produced by the QL
-/// side (`reconciliation/hw1f_params_<snapshot>.json`); both pricers run
-/// against the same parameters so reconciliation tests pricing parity, not
-/// optimizer parity.
-fn callable_oas_rows(
-    inst: &Instrument,
+/// HW1F trinomial OAS metrics for one callable or puttable bond, the OAS at
+/// `target_clean`, and our own calibration of its volatility. The parameters
+/// come from a per-snapshot, per-bond swaption-strip calibration produced by
+/// the QL side (`reconciliation/hw1f_params_<snapshot>.json`); both pricers
+/// run against the same parameters so reconciliation tests pricing parity,
+/// not optimizer parity. Our calibration runs on the same swaption strip.
+fn hw1f_oas_rows(
+    bond: &CallableBond,
+    target_clean: f64,
     valuation: Date,
     sofr_curve: &DiscountCurve,
-    a: f64,
-    sigma: f64,
+    params: &Hw1fParams,
 ) -> Result<Vec<(String, f64)>> {
     const HW_TREE_STEPS: usize = 500;
-    const TARGET_CLEAN: f64 = 99.0;
 
-    let bond = build_callable_bond(inst, BondCallSchedule::new(CallType::American))?;
-    let calc = OASCalculator::new(HullWhite::new(a, sigma), HW_TREE_STEPS);
+    let calc = OASCalculator::new(HullWhite::new(params.a, params.sigma), HW_TREE_STEPS);
 
     // OASCalculator returns dirty PV; subtract accrued so emitted prices
     // are clean (matches QL `bond.cleanPrice()`).
@@ -388,27 +387,40 @@ fn callable_oas_rows(
     for bps in [25_i32, 50, 100] {
         let oas = bps as f64 / 10_000.0;
         let dirty = calc
-            .price_with_oas(&bond, sofr_curve, oas, valuation)
-            .with_context(|| format!("price_with_oas {}bps for {}", bps, inst.id))?;
+            .price_with_oas(bond, sofr_curve, oas, valuation)
+            .with_context(|| format!("price_with_oas {bps}bps"))?;
         rows.push((format!("price_at_oas_{}bps", bps), dirty - accrued));
     }
 
-    let target = Decimal::try_from(TARGET_CLEAN + accrued).unwrap_or(Decimal::ONE_HUNDRED);
+    let target = Decimal::try_from(target_clean + accrued).unwrap_or(Decimal::ONE_HUNDRED);
     let oas_spread = calc
-        .calculate(&bond, target, sofr_curve, valuation)
-        .with_context(|| format!("OAS solve for {}", inst.id))?;
+        .calculate(bond, target, sofr_curve, valuation)
+        .context("OAS solve")?;
     let oas_bps = oas_spread.as_bps().to_f64().unwrap_or(0.0);
     rows.push(("oas_bps_at_market".to_string(), oas_bps));
 
     let oas_dec = oas_bps / 10_000.0;
     let eff_dur = calc
-        .effective_duration(&bond, sofr_curve, oas_dec, valuation)
-        .with_context(|| format!("effective_duration for {}", inst.id))?;
+        .effective_duration(bond, sofr_curve, oas_dec, valuation)
+        .context("effective_duration")?;
     let eff_cvx = calc
-        .effective_convexity(&bond, sofr_curve, oas_dec, valuation)
-        .with_context(|| format!("effective_convexity for {}", inst.id))?;
+        .effective_convexity(bond, sofr_curve, oas_dec, valuation)
+        .context("effective_convexity")?;
     rows.push(("effective_duration_at_oas".to_string(), eff_dur));
     rows.push(("effective_convexity_at_oas".to_string(), eff_cvx));
+
+    let helpers: Vec<CoterminalSwaptionHelper> = params
+        .helpers
+        .iter()
+        .map(|h| CoterminalSwaptionHelper {
+            expiry_years: h.expiry_yrs,
+            tail_years: h.tail_yrs,
+            atm_normal_vol_bps: h.atm_normal_vol_bps,
+        })
+        .collect();
+    let cal = calibrate_hw1f_sigma(sofr_curve, params.a, &helpers).context("calibrate_hw1f_sigma")?;
+    rows.push(("hw1f_a_calibrated".to_string(), cal.a));
+    rows.push(("hw1f_sigma_calibrated".to_string(), cal.sigma));
 
     Ok(rows)
 }
@@ -781,7 +793,7 @@ fn build_puttable(inst: &Instrument) -> Result<CallableBond> {
         let d = parse_date(&e.put_date)?;
         put_sched = put_sched.with_entry(BondPutEntry::new(d, e.price));
     }
-    Ok(CallableBond::new_putable(base).with_put_schedule(put_sched))
+    Ok(CallableBond::new_putable(base, put_sched))
 }
 
 /// Builds a SinkingFundBond from a synthetic_sinker book entry.
@@ -1069,6 +1081,14 @@ fn run_snapshot(root: &Path, snap: &Snapshot<'_>) -> Result<()> {
                 "ytb_workout_date_yyyymmdd".to_string(),
                 workout_date_to_f64(best_date),
             ));
+            if let (Some(curve), Some(params)) =
+                (sofr_curve.as_ref(), hw1f_calibrations.get(&inst.id))
+            {
+                // At 99 the par put 15 days away makes an OAS of thousands of basis points.
+                let oas_rows = hw1f_oas_rows(&bond, 101.0, valuation, curve, params)
+                    .with_context(|| format!("hw1f_oas_rows {}", inst.id))?;
+                put_rows.extend(oas_rows);
+            }
 
             for (metric, value) in put_rows {
                 writeln!(
@@ -1302,29 +1322,13 @@ fn run_snapshot(root: &Path, snap: &Snapshot<'_>) -> Result<()> {
             ));
 
             // HW1F OAS metrics + native Rust σ calibration (5.2.2 / 5.2.4).
-            // The QL-emitted JSON gives us both the per-bond (a, σ) used by
-            // the OAS pricer and the swaption strip used to fit them, so the
-            // Rust calibrator runs against the same helpers QL did.
             if let (Some(curve), Some(params)) =
                 (sofr_curve.as_ref(), hw1f_calibrations.get(&inst.id))
             {
-                let oas_rows = callable_oas_rows(inst, valuation, curve, params.a, params.sigma)
-                    .with_context(|| format!("callable_oas_rows {}", inst.id))?;
+                let bond = build_callable_bond(inst, BondCallSchedule::new(CallType::American))?;
+                let oas_rows = hw1f_oas_rows(&bond, 99.0, valuation, curve, params)
+                    .with_context(|| format!("hw1f_oas_rows {}", inst.id))?;
                 rows.extend(oas_rows);
-
-                let helpers: Vec<CoterminalSwaptionHelper> = params
-                    .helpers
-                    .iter()
-                    .map(|h| CoterminalSwaptionHelper {
-                        expiry_years: h.expiry_yrs,
-                        tail_years: h.tail_yrs,
-                        atm_normal_vol_bps: h.atm_normal_vol_bps,
-                    })
-                    .collect();
-                let cal = calibrate_hw1f_sigma(curve, params.a, &helpers)
-                    .with_context(|| format!("calibrate_hw1f_sigma {}", inst.id))?;
-                rows.push(("hw1f_a_calibrated".to_string(), cal.a));
-                rows.push(("hw1f_sigma_calibrated".to_string(), cal.sigma));
             }
         }
 

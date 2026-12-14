@@ -66,6 +66,23 @@ pub fn build_event_grid(end: f64, mandatory: &[f64], desired_steps: usize) -> Ve
     grid
 }
 
+/// The dirty prices (clean plus accrued) a bond can be redeemed at on one layer, by the issuer
+/// calling it or the holder putting it.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct ExercisePrices {
+    pub call: Option<f64>,
+    pub put: Option<f64>,
+}
+
+impl ExercisePrices {
+    /// The holder's value where the bond is worth `unexercised` if neither side acts. If the put
+    /// price is above the call price, the holder gets the put.
+    fn holder_value(self, unexercised: f64) -> f64 {
+        let called = self.call.map_or(unexercised, |call| unexercised.min(call));
+        self.put.map_or(called, |put| called.max(put))
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct TrinomialTree {
     pub steps: usize,
@@ -193,17 +210,16 @@ impl TrinomialTree {
         }
     }
 
-    /// Backward-induction PV. `cashflow_at(i)` is added at layer i;
-    /// `call_price_at(i)` is the dirty cap (`clean + accrued`). Holder
-    /// value at a callable layer is `min(continuation, cap) + cashflow` —
-    /// the cap bounds the continuation, not the post-coupon dirty value
-    /// (matches QL `CouponAdjustment::post` semantics). `oas` shifts the
-    /// short rate before discounting.
+    /// Backward-induction PV. `cashflow_at(i)` is added at layer i after
+    /// exercise at `exercise_at(i)`: the prices bound the continuation, not
+    /// the post-coupon dirty value (matches QL `CouponAdjustment::post`
+    /// semantics). Layer 0 is not exercised. `oas` shifts the short rate
+    /// before discounting.
     #[must_use]
-    pub fn price<C, K>(&self, oas: f64, mut cashflow_at: C, mut call_price_at: K) -> f64
+    pub fn price<C, E>(&self, oas: f64, mut cashflow_at: C, mut exercise_at: E) -> f64
     where
         C: FnMut(usize) -> f64,
-        K: FnMut(usize) -> Option<f64>,
+        E: FnMut(usize) -> ExercisePrices,
     {
         let centre = centre_of(&self.half_widths);
         let row_len = (2 * centre + 1) as usize;
@@ -218,7 +234,11 @@ impl TrinomialTree {
             let dx_next = self.dx[i + 1];
             let dt_i = self.dt[i];
             let m_i = self.m[i];
-            let cap_at_i = if i > 0 { call_price_at(i) } else { None };
+            let exercise = if i > 0 {
+                exercise_at(i)
+            } else {
+                ExercisePrices::default()
+            };
             let cf_i = cashflow_at(i);
             for j in -self.half_widths[i]..=self.half_widths[i] {
                 let br = branching_at(j, m_i, dx_i, dx_next);
@@ -229,8 +249,7 @@ impl TrinomialTree {
                     * (br.pu * values[child + 1]
                         + br.pm * values[child]
                         + br.pd * values[child - 1]);
-                let capped = cap_at_i.map_or(cont, |cap| cont.min(cap));
-                new_values[(j + centre) as usize] = capped + cf_i;
+                new_values[(j + centre) as usize] = exercise.holder_value(cont) + cf_i;
             }
             std::mem::swap(&mut values, &mut new_values);
         }
@@ -243,6 +262,15 @@ impl TrinomialTree {
 mod tests {
     use super::*;
 
+    const NO_EXERCISE: ExercisePrices = ExercisePrices {
+        call: None,
+        put: None,
+    };
+    const CALLED_AT_PAR: ExercisePrices = ExercisePrices {
+        call: Some(100.0),
+        put: None,
+    };
+
     fn flat(rate: f64) -> impl Fn(f64) -> f64 {
         move |_t: f64| rate
     }
@@ -251,7 +279,7 @@ mod tests {
     fn flat_curve_zero_coupon_recovers_discount() {
         let tree = TrinomialTree::build_hull_white(flat(0.05), 0.03, 0.01, 1.0, 50);
         let n = tree.steps;
-        let pv = tree.price(0.0, |i| if i == n { 100.0 } else { 0.0 }, |_| None);
+        let pv = tree.price(0.0, |i| if i == n { 100.0 } else { 0.0 }, |_| NO_EXERCISE);
         assert!((pv - 100.0_f64 * (-0.05_f64).exp()).abs() < 5e-6);
     }
 
@@ -260,7 +288,7 @@ mod tests {
         let zero = |t: f64| 0.03 + 0.01 * t;
         let tree = TrinomialTree::build_hull_white(zero, 0.03, 0.008, 5.0, 60);
         let n = tree.steps;
-        let pv = tree.price(0.0, |i| if i == n { 100.0 } else { 0.0 }, |_| None);
+        let pv = tree.price(0.0, |i| if i == n { 100.0 } else { 0.0 }, |_| NO_EXERCISE);
         assert!((pv - 100.0_f64 * (-zero(5.0) * 5.0).exp()).abs() < 5e-5);
     }
 
@@ -269,7 +297,11 @@ mod tests {
         let zero = |t: f64| 0.04 - 0.001 * t;
         let tree = TrinomialTree::build_hull_white(zero, 0.05, 0.012, 5.0, 100);
         let half = tree.steps / 2;
-        let pv = tree.price(0.0, |i| if i == half { 100.0 } else { 0.0 }, |_| None);
+        let pv = tree.price(
+            0.0,
+            |i| if i == half { 100.0 } else { 0.0 },
+            |_| NO_EXERCISE,
+        );
         let t_half = tree.dt.iter().take(half).sum::<f64>();
         assert!((pv - 100.0_f64 * (-zero(t_half) * t_half).exp()).abs() < 1e-3);
     }
@@ -278,8 +310,8 @@ mod tests {
     fn oas_shifts_price_consistently() {
         let tree = TrinomialTree::build_hull_white(flat(0.04), 0.03, 0.01, 5.0, 60);
         let n = tree.steps;
-        let pv0 = tree.price(0.0, |i| if i == n { 100.0 } else { 0.0 }, |_| None);
-        let pv100 = tree.price(0.01, |i| if i == n { 100.0 } else { 0.0 }, |_| None);
+        let pv0 = tree.price(0.0, |i| if i == n { 100.0 } else { 0.0 }, |_| NO_EXERCISE);
+        let pv100 = tree.price(0.01, |i| if i == n { 100.0 } else { 0.0 }, |_| NO_EXERCISE);
         // 100bp OAS over 5Y: ratio ≈ exp(-0.01 · 5) = exp(-0.05).
         let ratio = pv100 / pv0;
         assert!((ratio - (-0.01_f64 * 5.0).exp()).abs() < 1e-3);
@@ -299,8 +331,8 @@ mod tests {
                 0.0
             }
         };
-        let pv_uncalled = tree.price(0.0, cf, |_| None);
-        let pv_called = tree.price(0.0, cf, |i| if i > 0 { Some(100.0) } else { None });
+        let pv_uncalled = tree.price(0.0, cf, |_| NO_EXERCISE);
+        let pv_called = tree.price(0.0, cf, |_| CALLED_AT_PAR);
         assert!(pv_called <= pv_uncalled);
     }
 
@@ -316,8 +348,12 @@ mod tests {
             i if i == mid => 3.0,
             _ => 0.0,
         };
-        let pv_open = tree.price(0.0, cf, |_| None);
-        let pv_call = tree.price(0.0, cf, |i| if i == mid { Some(100.0) } else { None });
+        let pv_open = tree.price(0.0, cf, |_| NO_EXERCISE);
+        let pv_call = tree.price(
+            0.0,
+            cf,
+            |i| if i == mid { CALLED_AT_PAR } else { NO_EXERCISE },
+        );
         let receive = (-0.02_f64 * 0.5).exp() * 103.0;
         let forfeit = (-0.02_f64 * 0.5).exp() * 100.0;
         assert!(pv_call < pv_open);
@@ -346,7 +382,7 @@ mod tests {
         let discounts: Vec<f64> = times.iter().map(|&t| (-zero(t) * t).exp()).collect();
         let tree = TrinomialTree::build_hull_white_on_grid(0.03, 0.008, &times, &discounts);
         let n = tree.steps;
-        let pv = tree.price(0.0, |i| if i == n { 100.0 } else { 0.0 }, |_| None);
+        let pv = tree.price(0.0, |i| if i == n { 100.0 } else { 0.0 }, |_| NO_EXERCISE);
         assert!((pv - 100.0_f64 * (-zero(4.0) * 4.0).exp()).abs() < 1e-4);
     }
 
@@ -382,7 +418,7 @@ mod tests {
             let tree = TrinomialTree::build_hull_white_on_grid(0.03, 0.01, &times, &discounts);
             for layer in (1..=tree.steps).step_by(tree.steps / 10) {
                 let paid_at = |i| if i == layer { 1.0 } else { 0.0 };
-                let price = tree.price(0.0, paid_at, |_| None);
+                let price = tree.price(0.0, paid_at, |_| NO_EXERCISE);
                 let error = price - discounts[layer];
                 assert!(error.abs() < 1e-10, "{steps} {layer}: {error}");
             }

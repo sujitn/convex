@@ -3,24 +3,31 @@
 //! OAS is the constant spread that, when added to the short rate at
 //! every tree node, makes the model price equal the market price.
 //!
-//! Prices and call prices are per 100 of face, and discounting runs from settlement, whatever
-//! the curve's date. A call pays its price and accrued interest, beside any coupon due that
-//! day. A continuous [`CallType`](convex_bonds::types::CallType) is exercised on every layer of
-//! the tree it is callable on, and the others on the day each call entry starts. The
-//! approximations: a call at a make-whole price, which costs the issuer about what the bond is
-//! worth, is never exercised, though the par call after it is; notice and puts are ignored; the
-//! solved OAS is rounded to a whole basis point.
+//! Prices, call prices and put prices are per 100 of face, and discounting runs from settlement,
+//! whatever the curve's date. A call or put pays its price and accrued interest, beside any
+//! coupon due that day. A continuous [`CallType`](convex_bonds::types::CallType) or
+//! [`PutType`](convex_bonds::types::PutType) is exercised on every layer of the tree it is open
+//! on, and the others on the day each entry starts.
 //!
-//! Use [`crate::optional_bond`] for declared model inputs, notice and exercise cash, puts,
-//! fractional OAS and numerical diagnostics.
+//! The approximations: a call at a make-whole price, which costs the issuer about what the bond
+//! is worth, is never exercised, though the par call after it is. Notice is ignored, so each side
+//! decides on the day, which matters most when the next call date falls within the notice. A put
+//! that needs an event is refused.
+//!
+//! Use [`crate::optional_bond`] for declared model inputs, notice and exercise cash, and
+//! numerical diagnostics.
 
 use convex_math::portable;
 use rust_decimal::prelude::ToPrimitive;
 use rust_decimal::Decimal;
 
 use convex_bonds::instruments::CallableBond;
-use convex_bonds::options::{build_event_grid, HullWhite, ShortRateModel, TrinomialTree};
+use convex_bonds::options::{
+    build_event_grid, ExercisePrices, HullWhite, ShortRateModel, TrinomialTree,
+};
+use convex_bonds::pricing::risk_math::{convexity_stencil, duration_stencil};
 use convex_bonds::traits::{Bond, EmbeddedOptionBond};
+use convex_bonds::types::{CallSchedule, PutSchedule};
 use convex_core::types::{Date, Spread, SpreadType};
 use convex_curves::RateCurveDyn;
 use convex_curves::{Compounding, CurveResult};
@@ -28,7 +35,7 @@ use convex_math::solvers::{brent, SolverConfig};
 
 use crate::error::{AnalyticsError, AnalyticsResult};
 use crate::spreads::discounting::{discount_from_settlement, years_from};
-use crate::spreads::ZSpreadCalculator;
+use crate::spreads::{rounded_spread, ZSpreadCalculator};
 
 /// A wrapper curve that applies a parallel shift to all rates.
 struct ShiftedCurve<'a> {
@@ -85,20 +92,45 @@ impl RateCurveDyn for ShiftedCurve<'_> {
     }
 }
 
-/// OAS calculator for callable bonds on a Hull-White trinomial tree.
+/// The parallel shift a duration is taken over.
+const DURATION_SHIFT: f64 = 0.0001;
+
+/// The parallel shift a convexity is taken over. The tree's price kinks wherever exercise moves
+/// from one node to the next, and a smaller shift measures the kinks: on the default tree at a 1%
+/// volatility the nodes are 27 bp apart for a bond of 5 years and 67 bp for one of 30.
+const CONVEXITY_SHIFT: f64 = 0.005;
+
+/// The largest OAS, either side of zero, that is searched for.
+const MAX_OAS: f64 = 0.5;
+
+/// Prices at one OAS with the curve as it is and shifted up and down.
+struct ShiftedPrices {
+    base: f64,
+    up: f64,
+    down: f64,
+}
+
+/// OAS calculator for callable and puttable bonds on a Hull-White trinomial tree.
 pub struct OASCalculator {
     model: Box<dyn ShortRateModel>,
     tree_steps: usize,
 }
 
-/// Cached lattice + per-layer payoffs per 100 of face. Reused across OAS evaluations.
-struct TreeContext {
+/// A bond on its lattice: the cash and exercise prices of each layer, per 100 of face. Reused
+/// across OAS evaluations.
+struct BondTree {
     tree: TrinomialTree,
-    step_amount: Vec<f64>,
-    step_call: Vec<Option<f64>>,
+    cash: Vec<f64>,
+    exercise: Vec<ExercisePrices>,
 }
 
-/// The payments left after `settlement` if the bond is never called, per 100 of face.
+impl BondTree {
+    fn price(&self, oas: f64) -> f64 {
+        self.tree.price(oas, |i| self.cash[i], |i| self.exercise[i])
+    }
+}
+
+/// The payments left after `settlement` if the bond is never called or put, per 100 of face.
 fn cash_per_100(bond: &CallableBond, settlement: Date) -> AnalyticsResult<Vec<(Date, f64)>> {
     let base_bond = bond.base_bond();
     let cash: Vec<_> = base_bond
@@ -167,18 +199,12 @@ impl OASCalculator {
         self.tree_steps
     }
 
-    /// Calculates OAS for a callable bond.
+    /// The OAS, to 0.0001 bp, at which the bond is worth `dirty_price` per 100 of face.
     ///
-    /// # Arguments
+    /// # Errors
     ///
-    /// * `bond` - The callable bond
-    /// * `dirty_price` - Market dirty price
-    /// * `curve` - Interest rate curve
-    /// * `settlement` - Settlement date
-    ///
-    /// # Returns
-    ///
-    /// OAS spread in basis points.
+    /// Returns an error if no OAS within 5,000 bp of zero gives the price. A price well below a
+    /// put a few days away needs a larger one.
     pub fn calculate(
         &self,
         bond: &CallableBond,
@@ -186,39 +212,30 @@ impl OASCalculator {
         curve: &dyn RateCurveDyn,
         settlement: Date,
     ) -> AnalyticsResult<Spread> {
-        let target_price = dirty_price.to_f64().unwrap_or(100.0);
+        let target_price = dirty_price
+            .to_f64()
+            .ok_or_else(|| AnalyticsError::InvalidInput("dirty price conversion".into()))?;
 
         // Tree depends only on curve+model — build once, Brent-solve OAS.
-        let ctx = self.build_tree_context(bond, curve, settlement)?;
-        let objective = |oas: f64| {
-            self.price_on_tree(&ctx, oas)
-                .map(|p| p - target_price)
-                .unwrap_or(f64::NAN)
-        };
+        let tree = self.bond_tree(bond, curve, settlement)?;
+        let objective = |oas: f64| tree.price(oas) - target_price;
 
-        // Premium callables can need deeply negative OAS; widen the low side.
-        let cfg = SolverConfig::new(1e-8, 100);
-        let mut low = -0.05;
-        let high = 0.10;
-        let f_high = objective(high);
-        let mut f_low = objective(low);
-        while f_low.is_finite() && f_high.is_finite() && f_low * f_high > 0.0 && low > -0.50 {
-            low -= 0.05;
-            f_low = objective(low);
+        // The price falls as the OAS rises.
+        if objective(-MAX_OAS) < 0.0 || objective(MAX_OAS) > 0.0 {
+            return Err(AnalyticsError::InvalidInput(format!(
+                "no OAS within {} bp of zero gives a dirty price of {dirty_price}",
+                MAX_OAS * 10_000.0
+            )));
         }
-        let result = brent(objective, low, high, &cfg).map_err(|e| {
+        let cfg = SolverConfig::new(1e-8, 100);
+        let result = brent(objective, -MAX_OAS, MAX_OAS, &cfg).map_err(|e| {
             AnalyticsError::SolverConvergenceFailed {
                 solver: format!("OAS Brent: {e}"),
                 iterations: cfg.max_iterations,
                 residual: 0.0,
             }
         })?;
-
-        let oas_bps = result.root * 10000.0;
-        Ok(Spread::new(
-            Decimal::from_f64_retain(oas_bps.round()).unwrap_or(Decimal::ZERO),
-            SpreadType::OAS,
-        ))
+        rounded_spread(result.root * 10_000.0, SpreadType::OAS)
     }
 
     /// Price on an event-aligned HW1F trinomial tree. Rebuilds the tree
@@ -230,16 +247,15 @@ impl OASCalculator {
         oas: f64,
         settlement: Date,
     ) -> AnalyticsResult<f64> {
-        let ctx = self.build_tree_context(bond, curve, settlement)?;
-        self.price_on_tree(&ctx, oas)
+        Ok(self.bond_tree(bond, curve, settlement)?.price(oas))
     }
 
-    fn build_tree_context(
+    fn bond_tree(
         &self,
         bond: &CallableBond,
         curve: &dyn RateCurveDyn,
         settlement: Date,
-    ) -> AnalyticsResult<TreeContext> {
+    ) -> AnalyticsResult<BondTree> {
         let maturity = bond.maturity().ok_or_else(|| {
             AnalyticsError::InvalidInput("Bond has no maturity (perpetual)".to_string())
         })?;
@@ -251,16 +267,21 @@ impl OASCalculator {
             });
         }
 
-        let call_schedule = bond
-            .call_schedule()
-            .ok_or_else(|| AnalyticsError::InvalidInput("Bond has no call schedule".to_string()))?;
+        let calls = bond.call_schedule();
+        let puts = bond.put_schedule();
+        if puts.is_some_and(|puts| puts.put_type.is_triggered()) {
+            return Err(AnalyticsError::InvalidInput(
+                "the OAS of a put that needs an event is not supported".to_string(),
+            ));
+        }
         let cash = cash_per_100(bond, settlement)?;
         // The redemption, which can be paid on a business day either side of maturity.
         let last_payment = cash[cash.len() - 1].0;
         let events: Vec<Date> = cash
             .iter()
             .map(|(date, _)| *date)
-            .chain(call_schedule.call_period_starts())
+            .chain(calls.into_iter().flat_map(CallSchedule::call_period_starts))
+            .chain(puts.into_iter().flat_map(PutSchedule::put_period_starts))
             .filter(|date| *date > settlement && *date < last_payment)
             .collect();
         let dates = layer_dates(settlement, last_payment, &events, self.tree_steps);
@@ -279,47 +300,44 @@ impl OASCalculator {
         let sigma = self.model.volatility(0.0);
         let tree = TrinomialTree::build_hull_white_on_grid(a, sigma, &times, &discounts);
 
-        let mut step_amount = vec![0.0_f64; dates.len()];
+        let mut cash_at = vec![0.0_f64; dates.len()];
         for (date, amount) in &cash {
             let layer = dates
                 .binary_search(date)
                 .map_err(|_| AnalyticsError::InvalidInput(format!("{date} is not on the tree")))?;
-            step_amount[layer] += amount;
+            cash_at[layer] += amount;
         }
-        // The tree adds a layer's cash after its cap, so a coupon paid on the call date is the
+        // The tree adds a layer's cash after exercise, so a coupon paid on the day is the
         // holder's.
-        let step_call = dates
+        let exercise = dates
             .iter()
             .map(|date| {
-                let call_price = call_schedule
-                    .call_price_on(*date)
-                    .filter(|_| *date < maturity);
-                let Some(call_price) = call_price else {
-                    return Ok(None);
-                };
+                let call = bond.call_price_on(*date);
+                let put = bond.put_price_on(*date);
+                if *date >= maturity || (call.is_none() && put.is_none()) {
+                    return Ok(ExercisePrices::default());
+                }
                 let accrued = bond
                     .base_bond()
                     .accrued_interest_at_redemption(settlement, *date)?
                     .to_f64()
                     .ok_or_else(|| AnalyticsError::InvalidInput("accrued conversion".into()))?;
-                Ok(Some(call_price + accrued))
+                Ok(ExercisePrices {
+                    call: call.map(|price| price + accrued),
+                    put: put.map(|price| price + accrued),
+                })
             })
             .collect::<AnalyticsResult<Vec<_>>>()?;
 
-        Ok(TreeContext {
+        Ok(BondTree {
             tree,
-            step_amount,
-            step_call,
+            cash: cash_at,
+            exercise,
         })
     }
 
-    fn price_on_tree(&self, ctx: &TreeContext, oas: f64) -> AnalyticsResult<f64> {
-        Ok(ctx
-            .tree
-            .price(oas, |i| ctx.step_amount[i], |i| ctx.step_call[i]))
-    }
-
-    /// Calculates effective duration using OAS.
+    /// Effective duration: the price change for a 1 bp parallel shift of the curve's continuous
+    /// zero rates, at a constant OAS.
     pub fn effective_duration(
         &self,
         bond: &CallableBond,
@@ -327,24 +345,14 @@ impl OASCalculator {
         oas: f64,
         settlement: Date,
     ) -> AnalyticsResult<f64> {
-        let shift = 0.0001;
-
-        let price = self.price_with_oas(bond, curve, oas, settlement)?;
-
-        let curve_up = ShiftedCurve::new(curve, shift);
-        let curve_down = ShiftedCurve::new(curve, -shift);
-
-        let price_up = self.price_with_oas(bond, &curve_up, oas, settlement)?;
-        let price_down = self.price_with_oas(bond, &curve_down, oas, settlement)?;
-
-        if price.abs() < 1e-10 {
-            return Err(AnalyticsError::InvalidInput("Price is zero".to_string()));
-        }
-
-        Ok((price_down - price_up) / (2.0 * price * shift))
+        let shift = DURATION_SHIFT;
+        let ShiftedPrices { base, up, down } =
+            self.prices_across_shift(bond, curve, oas, settlement, shift)?;
+        Ok(duration_stencil(up, down, base, shift)?)
     }
 
-    /// Calculates effective convexity using OAS.
+    /// Effective convexity: the curvature of the price over a 50 bp parallel shift of the curve's
+    /// continuous zero rates, at a constant OAS.
     pub fn effective_convexity(
         &self,
         bond: &CallableBond,
@@ -352,24 +360,31 @@ impl OASCalculator {
         oas: f64,
         settlement: Date,
     ) -> AnalyticsResult<f64> {
-        let shift = 0.0001;
-
-        let price = self.price_with_oas(bond, curve, oas, settlement)?;
-
-        let curve_up = ShiftedCurve::new(curve, shift);
-        let curve_down = ShiftedCurve::new(curve, -shift);
-
-        let price_up = self.price_with_oas(bond, &curve_up, oas, settlement)?;
-        let price_down = self.price_with_oas(bond, &curve_down, oas, settlement)?;
-
-        if price.abs() < 1e-10 {
-            return Err(AnalyticsError::InvalidInput("Price is zero".to_string()));
-        }
-
-        Ok((price_down + price_up - 2.0 * price) / (price * shift * shift))
+        let shift = CONVEXITY_SHIFT;
+        let ShiftedPrices { base, up, down } =
+            self.prices_across_shift(bond, curve, oas, settlement, shift)?;
+        Ok(convexity_stencil(up, down, base, shift)?)
     }
 
-    /// Bullet PV at the same OAS minus the callable model price.
+    fn prices_across_shift(
+        &self,
+        bond: &CallableBond,
+        curve: &dyn RateCurveDyn,
+        oas: f64,
+        settlement: Date,
+        shift: f64,
+    ) -> AnalyticsResult<ShiftedPrices> {
+        let price =
+            |shift| self.price_with_oas(bond, &ShiftedCurve::new(curve, shift), oas, settlement);
+        Ok(ShiftedPrices {
+            base: self.price_with_oas(bond, curve, oas, settlement)?,
+            up: price(shift)?,
+            down: price(-shift)?,
+        })
+    }
+
+    /// The price without the bond's calls and puts, less its price with them, at one OAS.
+    /// Positive where the calls are worth more, and negative where the puts are.
     pub fn option_value(
         &self,
         bond: &CallableBond,
@@ -377,13 +392,13 @@ impl OASCalculator {
         oas: f64,
         settlement: Date,
     ) -> AnalyticsResult<f64> {
-        let callable_price = self.price_with_oas(bond, curve, oas, settlement)?;
+        let price = self.price_with_oas(bond, curve, oas, settlement)?;
         let straight_price = ZSpreadCalculator::new(curve).try_price_with_spread(
             bond.base_bond(),
             oas,
             settlement,
         )?;
-        Ok(straight_price - callable_price)
+        Ok(straight_price - price)
     }
 
     /// OAS spread duration. Curve fixed, OAS shifts — tree reused across the 3 prices.
@@ -394,18 +409,10 @@ impl OASCalculator {
         oas: f64,
         settlement: Date,
     ) -> AnalyticsResult<f64> {
-        let shift = 0.0001;
-        let ctx = self.build_tree_context(bond, curve, settlement)?;
-
-        let price = self.price_on_tree(&ctx, oas)?;
-        let price_up = self.price_on_tree(&ctx, oas + shift)?;
-        let price_down = self.price_on_tree(&ctx, oas - shift)?;
-
-        if price.abs() < 1e-10 {
-            return Err(AnalyticsError::InvalidInput("Price is zero".to_string()));
-        }
-
-        Ok(-(price_up - price_down) / (2.0 * price * shift))
+        let shift = DURATION_SHIFT;
+        let tree = self.bond_tree(bond, curve, settlement)?;
+        let (up, down) = (tree.price(oas + shift), tree.price(oas - shift));
+        Ok(duration_stencil(up, down, tree.price(oas), shift)?)
     }
 }
 

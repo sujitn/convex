@@ -34,6 +34,12 @@ mod zspread;
 
 pub mod asw;
 
+use convex_core::types::{Spread, SpreadType};
+use rust_decimal::prelude::FromPrimitive;
+use rust_decimal::Decimal;
+
+use crate::error::{AnalyticsError, AnalyticsResult};
+
 // Re-export main types and functions
 pub use benchmark::{BenchmarkSpec, SecurityId};
 pub use discount_margin::{simple_margin, z_discount_margin, DiscountMarginCalculator};
@@ -46,3 +52,11 @@ pub use zspread::{z_spread, z_spread_from_curve, ZSpreadCalculator};
 
 // Re-export ASW types
 pub use asw::{ParParAssetSwap, ProceedsAssetSwap};
+
+/// A solved spread to 0.0001 bp, which drops the solver's noise and still returns the price it was
+/// solved from.
+fn rounded_spread(bps: f64, spread_type: SpreadType) -> AnalyticsResult<Spread> {
+    Decimal::from_f64((bps * 10_000.0).round() / 10_000.0)
+        .map(|bps| Spread::new(bps, spread_type))
+        .ok_or_else(|| AnalyticsError::InvalidInput(format!("{spread_type} is out of range")))
+}

@@ -145,6 +145,15 @@ pub struct CallEntrySpec {
     pub end_date: Option<Date>,
 }
 
+/// One date the holder can put the bond on. Price is % of par.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+pub struct PutEntrySpec {
+    pub date: Date,
+    pub price: f64,
+}
+
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
@@ -166,6 +175,7 @@ pub struct CallableSpec {
     pub id: BondIdentifier,
     #[serde(flatten)]
     pub coupon: CouponSpec,
+    #[serde(default)]
     pub call_schedule: Vec<CallEntrySpec>,
     #[serde(default)]
     pub call_style: CallStyle,
@@ -174,7 +184,7 @@ pub struct CallableSpec {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub make_whole_spread_bps: Option<f64>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub put_schedule: Vec<CallEntrySpec>,
+    pub put_schedule: Vec<PutEntrySpec>,
 }
 
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq, Hash)]
@@ -602,13 +612,14 @@ pub struct SpreadResponse {
     /// Spread duration (years equivalent).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub spread_duration: Option<f64>,
-    /// OAS only: option value (clean equivalent).
+    /// OAS only: the price without the bond's calls and puts, less its price with them. Positive
+    /// where the calls are worth more, and negative where the puts are.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub option_value: Option<f64>,
-    /// OAS only: effective duration.
+    /// OAS only: effective duration, over a 1 bp shift of the curve.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub effective_duration: Option<f64>,
-    /// OAS only: effective convexity.
+    /// OAS only: effective convexity, over a 50 bp shift of the curve.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub effective_convexity: Option<f64>,
 }

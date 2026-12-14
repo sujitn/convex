@@ -34,7 +34,6 @@ use convex_bonds::instruments::{
 };
 use convex_bonds::traits::{Bond, CashFlowType, FixedCouponBond};
 use convex_core::types::{Compounding, Frequency, Mark, Price, SpreadType, Yield};
-use convex_curves::bumping::ParallelBump;
 use convex_curves::{DiscreteCurve, RateCurve, RateCurveDyn};
 use rust_decimal::Decimal;
 
@@ -465,7 +464,7 @@ fn spread_inner(request: serde_json::Value) -> Result<SpreadResponse, DispatchEr
     match (req.spread_type, registry::kind_of(req.bond)) {
         (SpreadType::OAS, Some(ObjectKind::Bond(BondKind::Callable))) => spread_oas(&req, &mark),
         (SpreadType::OAS, _) => Err(DispatchError::input(format!(
-            "OAS requires a callable bond (handle {} is not callable)",
+            "OAS requires a callable or puttable bond (handle {} is neither)",
             req.bond
         ))),
         (SpreadType::DiscountMargin, Some(ObjectKind::Bond(BondKind::FloatingRate))) => {
@@ -562,8 +561,8 @@ fn spread_fixed<B: Bond + FixedCouponBond>(
     }
 }
 
-// OAS via HW1F trinomial. Effective dur/cvx are ±1bp parallel curve shifts at
-// constant OAS (not spread DV01).
+// OAS via HW1F trinomial. Effective duration and convexity are curve shifts at constant OAS (not
+// spread DV01), as the risk profile has them.
 fn spread_oas(req: &SpreadRequest, mark: &Mark) -> Result<SpreadResponse, DispatchError> {
     let typed_curve = clone_typed_curve(req.curve)?;
     let vol = req.params.volatility.ok_or_else(|| {
@@ -591,28 +590,20 @@ fn spread_oas(req: &SpreadRequest, mark: &Mark) -> Result<SpreadResponse, Dispat
         let oas = calc.calculate(cb, dirty_dec, &typed_curve, req.settlement)?;
         let oas_decimal = oas.as_decimal_f64()?;
 
-        let inner = typed_curve.inner();
-        let curve_up = RateCurve::new(ParallelBump::new(1.0).apply(inner));
-        let curve_dn = RateCurve::new(ParallelBump::new(-1.0).apply(inner));
+        let effective_duration =
+            calc.effective_duration(cb, &typed_curve, oas_decimal, req.settlement)?;
+        let effective_convexity =
+            calc.effective_convexity(cb, &typed_curve, oas_decimal, req.settlement)?;
 
-        let p0 = calc.price_with_oas(cb, &typed_curve, oas_decimal, req.settlement)?;
-        let p_up = calc.price_with_oas(cb, &curve_up, oas_decimal, req.settlement)?;
-        let p_dn = calc.price_with_oas(cb, &curve_dn, oas_decimal, req.settlement)?;
-        let dy = 1e-4;
-        let eff_dur = (p_dn - p_up) / (2.0 * p0 * dy);
-        let eff_cvx = (p_up + p_dn - 2.0 * p0) / (p0 * dy * dy);
-
-        // Bullet PV at OAS minus callable PV — same curve and OAS, so the
-        // optionality cost is isolated cleanly.
-        let opt_val = calc.option_value(cb, &typed_curve, oas_decimal, req.settlement)?;
+        let option_value = calc.option_value(cb, &typed_curve, oas_decimal, req.settlement)?;
 
         Ok::<SpreadResponse, DispatchError>(SpreadResponse {
             spread_bps: dec_to_f64(oas.as_bps()),
             spread_dv01: None,
             spread_duration: None,
-            option_value: Some(opt_val),
-            effective_duration: Some(eff_dur),
-            effective_convexity: Some(eff_cvx),
+            option_value: Some(option_value),
+            effective_duration: Some(effective_duration),
+            effective_convexity: Some(effective_convexity),
         })
     })?
 }

@@ -68,13 +68,16 @@ impl PutType {
         matches!(self, PutType::American)
     }
 
+    /// Returns true if the holder can put only after an event, so not on any date known ahead.
+    #[must_use]
+    pub fn is_triggered(&self) -> bool {
+        matches!(self, PutType::ChangeOfControl | PutType::DeathPut)
+    }
+
     /// Returns true if this put type requires a model.
     #[must_use]
     pub fn requires_model(&self) -> bool {
-        matches!(
-            self,
-            PutType::American | PutType::Bermudan | PutType::European
-        )
+        !self.is_triggered()
     }
 }
 
@@ -184,6 +187,41 @@ impl PutEntry {
     }
 }
 
+trait ScheduleEntry {
+    fn start_date(&self) -> Date;
+    fn is_active_on(&self, date: Date) -> bool;
+}
+
+impl ScheduleEntry for CallEntry {
+    fn start_date(&self) -> Date {
+        self.start_date
+    }
+
+    fn is_active_on(&self, date: Date) -> bool {
+        CallEntry::is_active_on(self, date)
+    }
+}
+
+impl ScheduleEntry for PutEntry {
+    fn start_date(&self) -> Date {
+        self.start_date
+    }
+
+    fn is_active_on(&self, date: Date) -> bool {
+        PutEntry::is_active_on(self, date)
+    }
+}
+
+/// The entry that can be exercised on the given date: the last one started, while it is active. A
+/// continuous style can be on any day of an entry's period, and the others only the day it starts.
+fn entry_on<E: ScheduleEntry>(entries: &[E], is_continuous: bool, date: Date) -> Option<&E> {
+    entries
+        .iter()
+        .filter(|e| e.start_date() <= date)
+        .max_by_key(|e| e.start_date())
+        .filter(|e| e.is_active_on(date) && (is_continuous || e.start_date() == date))
+}
+
 /// Call schedule for a callable bond.
 ///
 /// Contains the type of call provision and the schedule of call dates/prices.
@@ -259,20 +297,11 @@ impl CallSchedule {
         self
     }
 
-    /// The entry the bond is callable under on the given date: the last one started, while it is
-    /// open. A continuous style is callable any day of an entry's period, and the others only the
-    /// day it starts.
     fn entry_on(&self, date: Date) -> Option<&CallEntry> {
         if self.protection_end.is_some_and(|end| date < end) {
             return None;
         }
-        self.entries
-            .iter()
-            .filter(|e| e.start_date <= date)
-            .max_by_key(|e| e.start_date)
-            .filter(|e| {
-                e.is_active_on(date) && (self.call_type.is_continuous() || e.start_date == date)
-            })
+        entry_on(&self.entries, self.call_type.is_continuous(), date)
     }
 
     /// Returns true if the issuer can call the bond on the given date at a scheduled price, so
@@ -373,35 +402,44 @@ impl PutSchedule {
         self
     }
 
-    /// Returns true if the bond is puttable on the given date.
-    #[must_use]
-    pub fn is_puttable_on(&self, date: Date) -> bool {
-        self.entries.iter().any(|e| e.is_active_on(date))
-    }
-
-    /// Returns the put price on the given date, if puttable.
-    #[must_use]
-    pub fn put_price_on(&self, date: Date) -> Option<f64> {
-        if !self.is_puttable_on(date) {
+    fn entry_on(&self, date: Date) -> Option<&PutEntry> {
+        if self.put_type.is_triggered() {
             return None;
         }
+        entry_on(&self.entries, self.put_type.is_continuous(), date)
+    }
 
+    /// Returns true if the holder can put the bond on the given date, so not if that needs an
+    /// event.
+    #[must_use]
+    pub fn is_puttable_on(&self, date: Date) -> bool {
+        self.entry_on(date).is_some()
+    }
+
+    /// Returns the price the bond is put at on the given date, if it is puttable then.
+    #[must_use]
+    pub fn put_price_on(&self, date: Date) -> Option<f64> {
+        self.entry_on(date).map(|e| e.put_price)
+    }
+
+    /// The first day the bond is puttable under each entry.
+    pub fn put_period_starts(&self) -> impl Iterator<Item = Date> + '_ {
         self.entries
             .iter()
-            .rfind(|e| e.start_date <= date)
-            .map(|e| e.put_price)
+            .map(|e| e.start_date)
+            .filter(|date| self.is_puttable_on(*date))
     }
 
-    /// Returns the first put date.
+    /// Returns the first date the bond is puttable.
     #[must_use]
     pub fn first_put_date(&self) -> Option<Date> {
-        self.entries.first().map(|e| e.start_date)
+        self.put_period_starts().min()
     }
 
-    /// Returns the first put price.
+    /// Returns the price on the first put date.
     #[must_use]
     pub fn first_put_price(&self) -> Option<f64> {
-        self.entries.first().map(|e| e.put_price)
+        self.put_price_on(self.first_put_date()?)
     }
 
     /// Sorts entries by start date.
@@ -497,5 +535,41 @@ mod tests {
         assert!(schedule.is_puttable_on(date(2025, 1, 15)));
         assert_eq!(schedule.put_price_on(date(2025, 1, 15)), Some(100.0));
         assert_eq!(schedule.first_put_date(), Some(date(2025, 1, 15)));
+    }
+
+    #[test]
+    fn a_put_style_says_which_days_of_an_entrys_period_it_is_open_on() {
+        let puts = |put_type| {
+            PutSchedule::new(put_type)
+                .with_entry(PutEntry::new(date(2027, 1, 15), 99.0).with_end_date(date(2028, 1, 14)))
+                .with_entry(PutEntry::new(date(2025, 1, 15), 98.0))
+        };
+        let days = [
+            date(2025, 1, 14),
+            date(2025, 1, 15),
+            date(2026, 6, 15),
+            date(2027, 1, 15),
+            date(2027, 6, 15),
+            date(2029, 1, 15),
+        ];
+        let prices = |put_type| days.map(|day| puts(put_type).put_price_on(day));
+        assert_eq!(
+            prices(PutType::American),
+            [None, Some(98.0), Some(98.0), Some(99.0), Some(99.0), None]
+        );
+        for once_an_entry in [PutType::European, PutType::Bermudan] {
+            assert_eq!(
+                prices(once_an_entry),
+                [None, Some(98.0), None, Some(99.0), None, None]
+            );
+        }
+        for put_type in [PutType::American, PutType::European] {
+            assert_eq!(puts(put_type).first_put_date(), Some(days[1]));
+            assert_eq!(puts(put_type).first_put_price(), Some(98.0));
+        }
+        for triggered in [PutType::ChangeOfControl, PutType::DeathPut] {
+            assert_eq!(prices(triggered), [None; 6]);
+            assert_eq!(puts(triggered).first_put_date(), None);
+        }
     }
 }

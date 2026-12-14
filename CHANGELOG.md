@@ -295,6 +295,13 @@ the changes that matter when you upgrade.
   - `CallableBond::all_workout_dates` takes the settlement date alone. For a floating note it
     starts on the first day of a call period, leaves out maturity, and takes coupon dates as the
     note pays them, not moved to business days.
+- **Breaking: a put schedule answers for its put style,** as a call schedule does: an American put
+  is open on any day of an entry's period, and a European or Bermudan one only the day it starts.
+  An entry with no end date was open from its start on, whatever the style. A change-of-control or
+  death put is never open on a date known ahead.
+- **`CallableBond::yield_to_put` is to the next put period to start after settlement.** It was to
+  the first, so a bond with later puts had none once that passed. **Breaking:**
+  `CallableBond::new_putable` takes the put schedule.
 - **`TrinomialTree` takes steps of any length.** Each layer is as wide as the one before it
   branches to; nodes outside a fixed width were dropped, or read out of range. **Breaking:**
   `build_hull_white_on_grid` takes the discount factor to each time in place of a zero rate
@@ -411,7 +418,17 @@ the changes that matter when you upgrade.
     coupon dates and where a call price starts, so a European call with no end date was priced as
     callable on every coupon date after it.
   - A call inside a coupon period pays the interest accrued to the day, ex-dividend or not.
-  - **Not fixed:** puts and notice are ignored. A solved OAS is a whole basis point.
+  - **Puts are priced.** A 4% bond of 2035, puttable at par in January 2028, has an OAS of 167 bp
+    at 96 over a flat 4% curve, as in QuantLib. It read 46 with the put ignored, and a bond with
+    puts alone was refused. A put that needs an event, such as a change of control, is refused.
+  - **A solved OAS is kept to 0.0001 bp,** as a Z-spread is. It was a whole basis point, so prices
+    of 105.00 and 105.04 had the same one.
+  - **Effective convexity is taken over a 50 bp shift of the curve.** Over 1 bp it was the tree's
+    noise: a 30-year bond callable at par in 2030 read -647 for about -123.
+  - An OAS of up to 5,000 bp either way is solved. The search stopped at 1,000 bp above zero.
+  - **Breaking:** `TrinomialTree::price` takes an `ExercisePrices`, a call and a put, on each layer
+    in place of a call price.
+  - **Not fixed:** notice is ignored.
 - **Discount margins are corrected for some curves, notes and calls.**
   - Each curve is read on its own day count. Both were read as if on ACT/365.
   - A margin to a call inside a coupon period counts the interest accrued to the day.
@@ -603,7 +620,12 @@ the changes that matter when you upgrade.
   1,000 at 99.5 yielded -8.18%, and yields 5.06%. Explicit `terms` already gave their own
   `redemption_value`.
 - **A callable's OAS, option value and effective risk are corrected, at every face** (see
-  convex-analytics).
+  convex-analytics). `convex_spread`'s effective duration and convexity are now those of
+  `convex_risk_profile`; it shifted the curve's own rates, which on a semiannual curve gave a
+  duration 2% lower.
+- **The `put_schedule` of a callable is read, and `convex_spread` and `convex_risk_profile` price
+  it at an OAS.** It was dropped without an error. A bond with puts alone has no `call_schedule`.
+  **Breaking:** each entry is one date and a price, and an `end_date` is refused.
 - **Breaking: `convex_make_whole`, and `CX.MW`, return the price without accrued interest, per
   100 for any face,** as a prospectus states it (see convex-bonds). At face 1,000 it returned ten
   times that.
@@ -611,8 +633,8 @@ the changes that matter when you upgrade.
   none. Excel's `CX.BOND.CALLABLE` and the Java builder take one with no call too.
 - **`make_whole_spread_bps` is read whatever the `call_style`,** for a make-whole call before the
   first call date. It was dropped unless the style was `make_whole`.
-- **Breaking:** `convex_bond_from_json` refuses a callable with neither a call nor a make-whole
-  spread, and a `make_whole` one with no spread, which was read as zero.
+- **Breaking:** `convex_bond_from_json` refuses a callable with no call, put or make-whole spread,
+  and a `make_whole` one with no spread, which was read as zero.
 - **`convex_yas` returns corrected yields, Z-spreads and accrued days** (see
   convex-analytics).
 - **`AssetSwapPar` and `AssetSwapProceeds` return corrected numbers** from `convex_spread`,

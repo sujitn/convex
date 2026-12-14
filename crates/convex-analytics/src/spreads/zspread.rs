@@ -12,6 +12,7 @@ use convex_core::types::{Date, Spread, SpreadType};
 use convex_curves::RateCurveDyn;
 use convex_math::solvers::{brent, SolverConfig};
 
+use super::rounded_spread;
 use crate::error::{AnalyticsError, AnalyticsResult};
 
 /// (years_from_settle, fwd_df_from_settle, amount) — Z-spread anchored at settle.
@@ -225,16 +226,7 @@ impl<'a> ZSpreadCalculator<'a> {
             }
         })?;
 
-        // 1e-4 bp rounding: suppresses solver float noise without the
-        // DV01-scale round-trip price gap that whole-bp rounding caused.
-        let z_spread_bps = (result.root * 10_000.0 * 10_000.0).round() / 10_000.0;
-        // from_f64 (not from_f64_retain): the division is not exactly
-        // representable in binary, and retain would carry that noise into
-        // the Decimal (51.2346000000000001…).
-        Ok(Spread::new(
-            Decimal::from_f64(z_spread_bps).unwrap_or_default(),
-            SpreadType::ZSpread,
-        ))
+        rounded_spread(result.root * 10_000.0, SpreadType::ZSpread)
     }
 
     /// Fallible settlement-anchored PV. No missing DF or failed conversion is zero.
@@ -373,16 +365,7 @@ impl<'a> ZSpreadCalculator<'a> {
             }
         })?;
 
-        // 1e-4 bp rounding: suppresses solver float noise without the
-        // DV01-scale round-trip price gap that whole-bp rounding caused.
-        let z_spread_bps = (result.root * 10_000.0 * 10_000.0).round() / 10_000.0;
-        // from_f64 (not from_f64_retain): the division is not exactly
-        // representable in binary, and retain would carry that noise into
-        // the Decimal (51.2346000000000001…).
-        Ok(Spread::new(
-            Decimal::from_f64(z_spread_bps).unwrap_or_default(),
-            SpreadType::ZSpread,
-        ))
+        rounded_spread(result.root * 10_000.0, SpreadType::ZSpread)
     }
 }
 
