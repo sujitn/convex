@@ -445,8 +445,7 @@ def _build_callable_bond(inst: dict) -> ql.CallableFixedRateBond:
     record. Mirrors `build_callable_bond` on the Convex side.
 
     Convex's `CallType::American` is continuously callable from the first
-    `call_date` with a step-down price, which Convex's tree exercises only on
-    coupon dates and where a price starts. QL's `CallabilitySchedule` is
+    `call_date` with a step-down price. QL's `CallabilitySchedule` is
     Bermudan — each entry is a single-date right. To match the American
     semantics we densify the schedule to a daily grid from the first
     `call_date` through maturity, with each grid date carrying the
@@ -1212,13 +1211,15 @@ def _run_snapshot(snap: dict) -> int:
                 )
                 emitted.append(("oas_bps_at_market", oas * 10_000.0))
                 # Effective duration + convexity at the solved OAS, sticky-strike
-                # (hold OAS fixed, parallel-shift the rate curve ±1 bp).
+                # (hold OAS fixed, parallel-shift the rate curve ±1 bp) and per unit
+                # of dirty price, as Convex reports them.
                 shift = 1e-4
                 px0 = _ql_callable_price(inst, base_handle, oas, a_cal, sigma_cal, 0.0)
                 px_up = _ql_callable_price(inst, base_handle, oas, a_cal, sigma_cal, shift)
                 px_dn = _ql_callable_price(inst, base_handle, oas, a_cal, sigma_cal, -shift)
-                eff_dur = (px_dn - px_up) / (2.0 * px0 * shift)
-                eff_cnv = (px_dn + px_up - 2.0 * px0) / (px0 * shift * shift)
+                dirty = px0 + _build_callable_bond(inst).accruedAmount()
+                eff_dur = (px_dn - px_up) / (2.0 * dirty * shift)
+                eff_cnv = (px_dn + px_up - 2.0 * px0) / (dirty * shift * shift)
                 emitted.append(("effective_duration_at_oas", eff_dur))
                 emitted.append(("effective_convexity_at_oas", eff_cnv))
 

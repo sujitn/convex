@@ -253,7 +253,38 @@ the changes that matter when you upgrade.
   `AmortizingBond` trait, and `SinkingFundSchedule::factor` and `remaining_principal_pct`.
 - **A callable's make-whole price and its yields to call, put, worst and maturity are per 100
   for any face.** They discounted the bond's own cash against a price and a call price per 100.
-  **Not fixed:** the yield to worst ignores a call window already open at settlement.
+- **A callable's yields to a call, a put, worst and maturity are corrected, and its make-whole
+  price.**
+  - **The yield to worst reads a call period already open at settlement,** from the next coupon
+    date, and the first day of one that opens later. It tried neither, so a 5% bond callable at
+    par on any day, at 110, read its yield to maturity. A period's last day is a workout too,
+    unless the bond is still callable the next day.
+  - **A call inside a coupon period pays the interest accrued to the day.** A 5% bond at par
+    yielded 4.43% to a call five months after a coupon, and yields 5%. A call after the coupon
+    goes ex-dividend pays a holder who bought before then the same interest, which
+    `FixedRateBond::accrued_interest_at_redemption` gives.
+  - **A coupon or redemption moved by a weekend or holiday is paid once and on its day.** A bond
+    paid after such a maturity lost its last coupon, from the make-whole price too: a 5% bond
+    maturing on a holiday in 2035 was called in 2026 at 103.85, and is at 105.55. One paid
+    before it was redeemed twice.
+  - A premium lost, or a discount earned, within days of a call has a yield, where the solve
+    failed. A workout that would be the worst but cannot be solved is an error; it was left out.
+  - The first call after a protection period is the next one of its style. A Bermudan call was
+    taken to the day protection ends.
+- **Breaking: a call schedule answers for its call style.** `is_callable_on`, `call_price_on`
+  and `first_call_date` read a European, Bermudan or mandatory call as open only on the day
+  each entry starts. An entry with no end date read as open from then on.
+  - `first_call_price` is the price on the first call date, and a make-whole call has none. It
+    was the first entry's, which call protection can rule out.
+  - **A make-whole call has no `call_price_on`.** Its entries hold the least it pays, which
+    yields and the OAS took as its price. It is no workout, and the OAS never exercises it.
+  - An entry ends when the next one starts, as its documentation says. A bond read as callable
+    at an ended entry's price while an earlier one had no end date.
+  - `CallType::is_continuous` is true of par and make-whole calls too.
+  - `CallSchedule::call_period_starts` gives the first day of each call period.
+  - `CallableBond::all_workout_dates` takes the settlement date alone. For a floating note it
+    starts on the first day of a call period, leaves out maturity, and takes coupon dates as the
+    note pays them, not moved to business days.
 - **`TrinomialTree` takes steps of any length.** Each layer is as wide as the one before it
   branches to; nodes outside a fixed width were dropped, or read out of range. **Breaking:**
   `build_hull_white_on_grid` takes the discount factor to each time in place of a zero rate
@@ -356,7 +387,7 @@ the changes that matter when you upgrade.
   - **A bond called on a coupon date pays that coupon.** The holder received the call price
     alone, so model prices were low by up to 2.6 points on the bonds tried, and an OAS solved
     from a price was too low: the step-down bond of the reconciliation book read 278 bp, and
-    reads 390.
+    reads 389.
   - **Bonds of ten years and more are priced.** The tree lost the nodes beyond a fixed width, so
     a ten-year bond could panic, and a 29-year read 61.93 where it is worth 98.10.
   - **Discounting runs from settlement.** The tree read the curve from the curve's own date, so
@@ -364,9 +395,19 @@ the changes that matter when you upgrade.
   - **Prices are per 100 for any face.** At other faces the OAS solve failed.
   - A redemption paid before a weekend maturity is counted once.
   - A curve dated after settlement is refused.
-  - **Not fixed:** a call of any style is exercised on coupon dates and where a call price
-    starts, so a European call with no end date is priced as callable on every coupon date
-    after it. Puts are ignored. A solved OAS is a whole basis point.
+  - **The call style is read.** An American or par call is exercised on any day it is open, a
+    European, Bermudan or mandatory one only on the day each entry starts, and a make-whole
+    never. Every style was exercised on coupon dates and where a call price starts, so a
+    European call with no end date was priced as callable on every coupon date after it.
+  - A call inside a coupon period pays the interest accrued to the day, ex-dividend or not.
+  - **Not fixed:** puts and notice are ignored. A solved OAS is a whole basis point.
+- **Discount margins are corrected for some curves, notes and calls.**
+  - Each curve is read on its own day count. Both were read as if on ACT/365.
+  - A margin to a call inside a coupon period counts the interest accrued to the day.
+  - A margin outside -5% to 20% is solved, such as one to a call days away.
+  - **Breaking:** `DiscountMarginCalculator::price_with_dm` returns a `Result`. A curve error
+    was a price of zero, and a curve dated after settlement was accepted.
+  - `simple_margin` reads its price per 100 for any face.
 - **The YAS analysis is corrected, and some of its numbers change.** The two yields are
   checked against an independent evaluation of 12 cases. See
   [Yields in the YAS analysis](docs/YIELD-SCALARS.md#yields-in-the-yas-analysis).
@@ -553,7 +594,10 @@ the changes that matter when you upgrade.
 - **A callable's OAS, option value and effective risk are corrected, at every face** (see
   convex-analytics).
 - **`convex_make_whole` returns a price per 100 for any face.** At face 1,000 it returned ten
-  times that, and compared it with the call price per 100.
+  times that, and compared it with the call price per 100. It also keeps the last coupon of a
+  bond whose maturity is a weekend or holiday (see convex-bonds). So does `CX.MW`.
+- **The OAS of a `make_whole` callable is that of a bond never called.** It was priced as
+  callable at the schedule's price, which is only the least a make-whole call pays.
 - **`convex_yas` returns corrected yields, Z-spreads and accrued days** (see
   convex-analytics).
 - **`AssetSwapPar` and `AssetSwapProceeds` return corrected numbers** from `convex_spread`,

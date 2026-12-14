@@ -5,8 +5,7 @@
 use convex_core::types::Date;
 
 use crate::instruments::FloatingRateNote;
-use crate::traits::Bond;
-use crate::types::{CallSchedule, CallType};
+use crate::types::CallSchedule;
 
 /// A floating-rate note with an issuer call schedule.
 #[derive(Debug, Clone)]
@@ -42,60 +41,23 @@ impl CallableFloatingRateNote {
         Ok(terms)
     }
 
-    /// Workout dates strictly after `settlement`. Bermudan/European return
-    /// each entry's start date; American/ParCall expand to all coupon dates
-    /// inside each entry's window. Entries whose start ≥ maturity (after
-    /// clamping) are suppressed — DM-to-call-at-maturity ≡ DM-to-maturity.
+    /// The call dates after `settlement` and before redemption that a margin is taken to: the
+    /// first day of each call period and, if the note is callable on any day, the coupon dates
+    /// in it and its last day, unless the next day is in another. A make-whole call has none, as
+    /// its price is not fixed ahead.
     #[must_use]
     pub fn all_workout_dates(&self, settlement: Date) -> Vec<Date> {
-        let Some(maturity) = self.base.maturity() else {
-            return Vec::new();
-        };
-        let mut dates = Vec::new();
-        let protection_end = self.call_schedule.protection_end;
-        for entry in &self.call_schedule.entries {
-            // Clamp the window's start to settlement and (if any) to
-            // protection_end, so windows that opened earlier but extend past
-            // the protection period still contribute future workout dates.
-            let mut start = entry.start_date.max(settlement);
-            if let Some(pe) = protection_end {
-                start = start.max(pe);
-            }
-            let end = entry.end_date.unwrap_or(maturity).min(maturity);
-            if start >= end {
-                continue;
-            }
-            match self.call_schedule.call_type {
-                CallType::American | CallType::MakeWhole | CallType::ParCall => {
-                    if let Some(first) = self.base.next_coupon_date(start) {
-                        let mut current = first;
-                        while current <= end {
-                            if current > settlement {
-                                dates.push(current);
-                            }
-                            match self.base.next_coupon_date(current) {
-                                Some(next) if next > current => current = next,
-                                _ => break,
-                            }
-                        }
-                    }
-                }
-                CallType::European | CallType::Bermudan | CallType::Mandatory => {
-                    // Discrete exercise date — emit only if it's after both
-                    // settlement and the end of any protection window.
-                    let after_protection = match protection_end {
-                        Some(pe) => entry.start_date >= pe,
-                        None => true,
-                    };
-                    if entry.start_date > settlement && after_protection {
-                        dates.push(entry.start_date);
-                    }
-                }
-            }
-        }
-        dates.sort();
-        dates.dedup();
-        dates
+        self.base.schedule().map_or_else(
+            |_| Vec::new(),
+            |schedule| {
+                self.call_schedule.workout_dates(
+                    settlement,
+                    self.base.maturity_date(),
+                    // The note's cash flows are paid on unadjusted dates.
+                    schedule.unadjusted_dates(),
+                )
+            },
+        )
     }
 
     #[must_use]
@@ -107,7 +69,7 @@ impl CallableFloatingRateNote {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::types::{CallEntry, CallSchedule};
+    use crate::types::{CallEntry, CallSchedule, CallType};
     use convex_core::types::Frequency;
     use convex_curves::multicurve::RateIndex;
 
@@ -146,7 +108,7 @@ mod tests {
     fn workout_dates_american_window_open_at_settlement() {
         // Window opens 2026-01-15, runs through 2030-01-15 maturity.
         // Settlement 2027-04-01 sits inside the open window — every coupon
-        // date strictly after settlement should be emitted.
+        // date after settlement and before maturity should be emitted.
         let frn = build_frn();
         let entry = CallEntry::new(date(2026, 1, 15), 100.0).with_end_date(date(2030, 1, 15));
         let schedule = CallSchedule::new(CallType::American).with_entry(entry);
@@ -154,15 +116,14 @@ mod tests {
 
         let dates = cb.all_workout_dates(date(2027, 4, 1));
         assert_eq!(dates.first().copied(), Some(date(2027, 4, 15)));
-        assert!(dates.contains(&date(2030, 1, 15)));
+        assert_eq!(dates.last().copied(), Some(date(2029, 10, 15)));
         assert!(dates.iter().all(|d| *d > date(2027, 4, 1)));
     }
 
     #[test]
     fn american_window_starting_inside_protection_clamps_to_protection_end() {
-        // Window opens 2026-01-15 but protection runs through 2027-01-15.
-        // The first emitted workout should be the first coupon strictly
-        // after protection_end, not after entry.start_date.
+        // Window opens 2026-01-15 but the bond is protected until 2027-01-15, the first day
+        // it can be called.
         let frn = build_frn();
         let entry = CallEntry::new(date(2026, 1, 15), 100.0).with_end_date(date(2030, 1, 15));
         let schedule = CallSchedule::new(CallType::American)
@@ -171,8 +132,7 @@ mod tests {
         let cb = CallableFloatingRateNote::new(frn, schedule);
 
         let dates = cb.all_workout_dates(date(2025, 6, 15));
-        assert_eq!(dates.first().copied(), Some(date(2027, 4, 15)));
-        assert!(dates.iter().all(|d| *d >= date(2027, 1, 15)));
+        assert_eq!(dates[..2], [date(2027, 1, 15), date(2027, 4, 15)]);
     }
 
     #[test]
@@ -188,6 +148,31 @@ mod tests {
         assert_eq!(dates, vec![date(2027, 6, 15)]);
     }
 
+    /// The note pays on unadjusted dates, the last two a Saturday, 31 October 2026, and a
+    /// Sunday, 31 January 2027.
+    #[test]
+    fn a_call_just_before_a_weekend_maturity_is_a_workout() {
+        let frn = FloatingRateNote::builder()
+            .index(RateIndex::Sofr)
+            .maturity(date(2027, 1, 31))
+            .issue_date(date(2026, 1, 31))
+            .frequency(Frequency::Quarterly)
+            .day_count(convex_core::daycounts::DayCountConvention::Act360)
+            .build()
+            .unwrap();
+        let friday = date(2027, 1, 29);
+        assert_eq!(frn.schedule().unwrap().dates().last(), Some(&friday));
+        let workout_dates = |call_type, call_start| {
+            let calls = CallSchedule::new(call_type).with_entry(CallEntry::new(call_start, 98.0));
+            CallableFloatingRateNote::new(frn.clone(), calls).all_workout_dates(date(2026, 6, 2))
+        };
+        assert_eq!(workout_dates(CallType::European, friday), vec![friday]);
+        assert_eq!(
+            workout_dates(CallType::American, date(2026, 7, 31)),
+            vec![date(2026, 7, 31), date(2026, 10, 31)]
+        );
+    }
+
     #[test]
     fn call_price_lookup() {
         let frn = build_frn();
@@ -197,8 +182,8 @@ mod tests {
         let cb = CallableFloatingRateNote::new(frn, schedule);
         assert_eq!(cb.call_price_on(date(2027, 1, 15)), Some(101.0));
         assert_eq!(cb.call_price_on(date(2028, 1, 15)), Some(100.0));
-        // Between entries, the most recent active one governs.
-        assert_eq!(cb.call_price_on(date(2027, 6, 15)), Some(101.0));
+        // A Bermudan call is exercised only on the day an entry starts.
+        assert_eq!(cb.call_price_on(date(2027, 6, 15)), None);
         // Before the first call date, the bond is not callable.
         assert_eq!(cb.call_price_on(date(2026, 12, 31)), None);
     }

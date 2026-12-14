@@ -334,7 +334,7 @@ impl FloatingRateNote {
         period_coupon * Decimal::from(accrued_days) / Decimal::from(period_days)
     }
 
-    fn schedule(&self) -> BondResult<&Schedule> {
+    pub(crate) fn schedule(&self) -> BondResult<&Schedule> {
         self.schedule.get_or_try_init(|| {
             let config = ScheduleConfig::new(self.issue_date, self.maturity, self.frequency)
                 .with_calendar(self.calendar.clone());

@@ -50,9 +50,10 @@ with a daily `CallabilitySchedule` and `ZeroSpreadedTermStructure` for OAS
 shifts. The schedule leaves out the seven days before each coupon: QL moves
 those calls to the coupon date without its coupon, and underprices the bond.
 Convex: `OASCalculator` + `TrinomialTree::build_hull_white_on_grid`, exercised
-on coupon dates and where a call price starts. Call cap on the Convex side is
-dirty (`clean_price + accrued(call_date)`), beside any coupon paid that day, to
-match QL's `Callability(_, Clean, _)` semantics.
+on every layer of the tree from the first call date. Call cap on the Convex side
+is dirty (`clean_price + accrued(call_date)`), beside any coupon paid that day,
+to match QL's `Callability(_, Clean, _)` semantics. Effective duration and
+convexity are per unit of dirty price on both sides.
 
 Call sites: `tools/reconcile_bench/src/main.rs::callable_oas_rows` and
 the callable block in `reconciliation/ql_bench.py`.

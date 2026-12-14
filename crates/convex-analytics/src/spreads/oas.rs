@@ -5,9 +5,11 @@
 //!
 //! Prices and call prices are per 100 of face, and discounting runs from settlement, whatever
 //! the curve's date. A call pays its price and accrued interest, beside any coupon due that
-//! day. The approximations: a call is exercised only on a payment date or where a call entry
-//! starts, whatever the [`CallType`](convex_bonds::types::CallType); notice and puts are
-//! ignored; the solved OAS is rounded to a whole basis point.
+//! day. A continuous [`CallType`](convex_bonds::types::CallType) is exercised on every layer of
+//! the tree it is callable on, and the others on the day each call entry starts. The
+//! approximations: a make-whole call, which costs the issuer about what the bond is worth, is
+//! never exercised; notice and puts are ignored; the solved OAS is rounded to a whole basis
+//! point.
 //!
 //! Use [`crate::optional_bond`] for declared model inputs, notice and exercise cash, puts,
 //! fractional OAS and numerical diagnostics.
@@ -25,6 +27,7 @@ use convex_curves::{Compounding, CurveResult};
 use convex_math::solvers::{brent, SolverConfig};
 
 use crate::error::{AnalyticsError, AnalyticsResult};
+use crate::spreads::discounting::{discount_from_settlement, years_from};
 use crate::spreads::ZSpreadCalculator;
 
 /// A wrapper curve that applies a parallel shift to all rates.
@@ -95,11 +98,6 @@ struct TreeContext {
     step_call: Vec<Option<f64>>,
 }
 
-/// Years of 365 days from settlement, the tree's time axis.
-fn years_from(settlement: Date, date: Date) -> f64 {
-    settlement.days_between(&date) as f64 / 365.0
-}
-
 /// The payments left after `settlement` if the bond is never called, per 100 of face.
 fn cash_per_100(bond: &CallableBond, settlement: Date) -> AnalyticsResult<Vec<(Date, f64)>> {
     let base_bond = bond.base_bond();
@@ -119,25 +117,6 @@ fn cash_per_100(bond: &CallableBond, settlement: Date) -> AnalyticsResult<Vec<(D
         ));
     }
     Ok(cash)
-}
-
-/// The curve's discount factor from `settlement`, not its reference date, to a later date.
-fn discount_from_settlement(
-    curve: &dyn RateCurveDyn,
-    settlement: Date,
-) -> AnalyticsResult<impl Fn(Date) -> AnalyticsResult<f64> + '_> {
-    let discount_to = move |date: Date| -> AnalyticsResult<f64> {
-        let factor = curve.discount_factor(curve.date_to_tenor(date)?)?;
-        if factor.is_finite() && factor > 0.0 {
-            Ok(factor)
-        } else {
-            Err(AnalyticsError::CurveError(format!(
-                "discount factor {factor} on {date}"
-            )))
-        }
-    };
-    let to_settlement = discount_to(settlement)?;
-    Ok(move |date: Date| Ok(discount_to(date)? / to_settlement))
 }
 
 /// The dates of the tree's layers from settlement to the last payment: every event, and about
@@ -278,11 +257,10 @@ impl OASCalculator {
         let cash = cash_per_100(bond, settlement)?;
         // The redemption, which can be paid on a business day either side of maturity.
         let last_payment = cash[cash.len() - 1].0;
-        let call_starts = call_schedule.entries.iter().map(|entry| entry.start_date);
         let events: Vec<Date> = cash
             .iter()
             .map(|(date, _)| *date)
-            .chain(call_starts)
+            .chain(call_schedule.call_period_starts())
             .filter(|date| *date > settlement && *date < last_payment)
             .collect();
         let dates = layer_dates(settlement, last_payment, &events, self.tree_steps);
@@ -301,28 +279,32 @@ impl OASCalculator {
         let sigma = self.model.volatility(0.0);
         let tree = TrinomialTree::build_hull_white_on_grid(a, sigma, &times, &discounts);
 
-        let layer_of = |date: Date| {
-            dates
-                .binary_search(&date)
-                .map_err(|_| AnalyticsError::InvalidInput(format!("{date} is not on the tree")))
-        };
-
         let mut step_amount = vec![0.0_f64; dates.len()];
         for (date, amount) in &cash {
-            step_amount[layer_of(*date)?] += amount;
+            let layer = dates
+                .binary_search(date)
+                .map_err(|_| AnalyticsError::InvalidInput(format!("{date} is not on the tree")))?;
+            step_amount[layer] += amount;
         }
         // The tree adds a layer's cash after its cap, so a coupon paid on the call date is the
         // holder's.
-        let mut step_call: Vec<Option<f64>> = vec![None; dates.len()];
-        for date in events {
-            if let Some(call_price) = call_schedule.call_price_on(date) {
+        let step_call = dates
+            .iter()
+            .map(|date| {
+                let call_price = call_schedule
+                    .call_price_on(*date)
+                    .filter(|_| *date < maturity);
+                let Some(call_price) = call_price else {
+                    return Ok(None);
+                };
                 let accrued = bond
-                    .try_accrued_interest(date)?
+                    .base_bond()
+                    .accrued_interest_at_redemption(settlement, *date)?
                     .to_f64()
                     .ok_or_else(|| AnalyticsError::InvalidInput("accrued conversion".into()))?;
-                step_call[layer_of(date)?] = Some(call_price + accrued);
-            }
-        }
+                Ok(Some(call_price + accrued))
+            })
+            .collect::<AnalyticsResult<Vec<_>>>()?;
 
         Ok(TreeContext {
             tree,

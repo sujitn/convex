@@ -24,6 +24,7 @@
 
 mod benchmark;
 mod discount_margin;
+mod discounting;
 mod government_curve;
 mod gspread;
 mod ispread;
