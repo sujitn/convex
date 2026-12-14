@@ -652,7 +652,7 @@ impl EmbeddedOptionBond for CallableBond {
     }
 
     /// To the first put date after settlement on which a put period starts, so not to a put
-    /// already open.
+    /// already open. There is none to a put on maturity.
     fn yield_to_put(&self, price: Decimal, settlement: Date) -> Option<Decimal> {
         let put_schedule = self.put_schedule.as_ref()?;
         let next_put = put_schedule

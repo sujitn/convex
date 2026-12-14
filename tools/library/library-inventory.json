@@ -7280,7 +7280,7 @@
     ],
     "test_execution": "Not inferred from source; actual commands belong in task evidence."
   },
-  "dated_puts": {
+  "ignored_put": {
     "assessment": "partial",
     "note": "CallableSpec takes each put on one date, and build_callable attaches them through the native with_put_schedule API for the OAS and the risk at it. Put periods, notice and event puts have no field.",
     "public_apis": [
@@ -13277,7 +13277,7 @@
       ],
       "observation_ids": [
         "optional",
-        "dated_puts",
+        "ignored_put",
         "bond_contracts",
         "optional_bonds"
       ]
@@ -13303,7 +13303,7 @@
       ],
       "observation_ids": [
         "optional",
-        "dated_puts",
+        "ignored_put",
         "bond_contracts",
         "optional_bonds"
       ]
@@ -13329,7 +13329,7 @@
       ],
       "observation_ids": [
         "optional",
-        "dated_puts",
+        "ignored_put",
         "bond_contracts",
         "optional_bonds"
       ]
@@ -13355,7 +13355,7 @@
       ],
       "observation_ids": [
         "optional",
-        "dated_puts",
+        "ignored_put",
         "bond_contracts",
         "optional_bonds"
       ]
@@ -13381,7 +13381,7 @@
       ],
       "observation_ids": [
         "optional",
-        "dated_puts",
+        "ignored_put",
         "bond_contracts",
         "optional_bonds"
       ]
@@ -13407,7 +13407,7 @@
       ],
       "observation_ids": [
         "optional",
-        "dated_puts",
+        "ignored_put",
         "bond_contracts",
         "optional_bonds"
       ]
@@ -13433,7 +13433,7 @@
       ],
       "observation_ids": [
         "optional",
-        "dated_puts",
+        "ignored_put",
         "bond_contracts",
         "optional_bonds"
       ]
@@ -13459,7 +13459,7 @@
       ],
       "observation_ids": [
         "optional",
-        "dated_puts",
+        "ignored_put",
         "bond_contracts",
         "optional_bonds"
       ]
@@ -13485,7 +13485,7 @@
       ],
       "observation_ids": [
         "optional",
-        "dated_puts",
+        "ignored_put",
         "bond_contracts",
         "optional_bonds"
       ]
@@ -13511,7 +13511,7 @@
       ],
       "observation_ids": [
         "optional",
-        "dated_puts",
+        "ignored_put",
         "bond_contracts",
         "optional_bonds"
       ]
@@ -13537,7 +13537,7 @@
       ],
       "observation_ids": [
         "optional",
-        "dated_puts",
+        "ignored_put",
         "bond_contracts",
         "optional_bonds"
       ]
@@ -13563,7 +13563,7 @@
       ],
       "observation_ids": [
         "optional",
-        "dated_puts",
+        "ignored_put",
         "bond_contracts",
         "optional_bonds"
       ]
@@ -13589,7 +13589,7 @@
       ],
       "observation_ids": [
         "optional",
-        "dated_puts",
+        "ignored_put",
         "bond_contracts",
         "optional_bonds"
       ]
@@ -13615,7 +13615,7 @@
       ],
       "observation_ids": [
         "optional",
-        "dated_puts",
+        "ignored_put",
         "bond_contracts",
         "optional_bonds"
       ]
@@ -13641,7 +13641,7 @@
       ],
       "observation_ids": [
         "optional",
-        "dated_puts",
+        "ignored_put",
         "bond_contracts",
         "optional_bonds"
       ]

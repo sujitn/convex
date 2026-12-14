@@ -281,6 +281,76 @@ fn the_more_days_a_put_can_be_exercised_the_more_the_bond_is_worth() {
     }
 }
 
+/// QuantLib 1.40 drops an option dated on settlement too, and has one a day later worth par.
+#[test]
+fn an_option_open_on_the_settlement_date_alone_is_worth_nothing() {
+    let settlement = date("2025-04-15");
+    let maturity = date("2035-01-15");
+    let unadjusted = BusinessDayConvention::Unadjusted;
+    let calculator = OASCalculator::default_hull_white(0.01);
+    for (rate, is_put) in [(0.08, true), (0.01, false)] {
+        let curve = act_365_curve(settlement, rate, 0.0);
+        let exercised_on = |day| {
+            if is_put {
+                puttable(maturity, dec!(100), put_on(PutType::European, day, 100.0))
+            } else {
+                callable(maturity, unadjusted, dec!(100), day, 100.0)
+            }
+        };
+        let option_value = |day| {
+            calculator
+                .option_value(&exercised_on(day), &curve, 0.0, settlement)
+                .unwrap()
+        };
+        let on_settlement = option_value(settlement);
+        assert!(on_settlement.abs() < 1e-8, "{rate}: {on_settlement}");
+        let next_day = date("2025-04-16");
+        let bond = exercised_on(next_day);
+        let price = calculator
+            .price_with_oas(&bond, &curve, 0.0, settlement)
+            .unwrap();
+        let par = 100.0
+            + bond
+                .try_accrued_interest(next_day)
+                .unwrap()
+                .to_f64()
+                .unwrap();
+        assert!((price - par).abs() < 0.03, "{rate}: {price} against {par}");
+    }
+}
+
+#[test]
+fn an_option_on_maturity_changes_the_redemption() {
+    let settlement = date("2025-04-15");
+    let curve = act_365_curve(settlement, 0.04, 0.0);
+    let calculator = OASCalculator::default_hull_white(0.01);
+    // On a business day, and on a Monday redemption two days after a Saturday maturity.
+    for (maturity, paid) in [("2035-01-15", "2035-01-15"), ("2033-01-15", "2033-01-17")] {
+        let (maturity, paid) = (date(maturity), date(paid));
+        let following = BusinessDayConvention::Following;
+        let base = || five_percent_bond(maturity, following, dec!(100));
+        let put_at =
+            |price| CallableBond::new_putable(base(), put_on(PutType::European, maturity, price));
+        let called_at = |price| callable(maturity, following, dec!(100), maturity, price);
+        let years = settlement.days_between(&paid) as f64 / 365.0;
+        for (bond, redemption) in [
+            (put_at(105.0), 105.0),
+            (put_at(95.0), 100.0),
+            (called_at(95.0), 95.0),
+            (called_at(105.0), 100.0),
+        ] {
+            let option_value = calculator
+                .option_value(&bond, &curve, 0.01, settlement)
+                .unwrap();
+            let expected = (100.0 - redemption) * (-0.05 * years).exp();
+            assert!(
+                (option_value - expected).abs() < 1e-8,
+                "{maturity} {redemption}: {option_value} against {expected}"
+            );
+        }
+    }
+}
+
 /// Puttable at par in 30 days, so at 97 the holder earns about 3% in that time.
 #[test]
 fn a_price_below_a_put_days_away_has_a_large_oas_or_none() {

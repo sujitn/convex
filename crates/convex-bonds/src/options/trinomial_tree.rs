@@ -77,7 +77,8 @@ pub struct ExercisePrices {
 impl ExercisePrices {
     /// The holder's value where the bond is worth `unexercised` if neither side acts. If the put
     /// price is above the call price, the holder gets the put.
-    fn holder_value(self, unexercised: f64) -> f64 {
+    #[must_use]
+    pub fn holder_value(self, unexercised: f64) -> f64 {
         let called = self.call.map_or(unexercised, |call| unexercised.min(call));
         self.put.map_or(called, |put| called.max(put))
     }
@@ -213,8 +214,8 @@ impl TrinomialTree {
     /// Backward-induction PV. `cashflow_at(i)` is added at layer i after
     /// exercise at `exercise_at(i)`: the prices bound the continuation, not
     /// the post-coupon dirty value (matches QL `CouponAdjustment::post`
-    /// semantics). Layer 0 is not exercised. `oas` shifts the short rate
-    /// before discounting.
+    /// semantics). The first and last layers are not exercised. `oas`
+    /// shifts the short rate before discounting.
     #[must_use]
     pub fn price<C, E>(&self, oas: f64, mut cashflow_at: C, mut exercise_at: E) -> f64
     where

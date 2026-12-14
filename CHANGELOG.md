@@ -421,6 +421,8 @@ the changes that matter when you upgrade.
   - **Puts are priced.** A 4% bond of 2035, puttable at par in January 2028, has an OAS of 167 bp
     at 96 over a flat 4% curve, as in QuantLib. It read 46 with the put ignored, and a bond with
     puts alone was refused. A put that needs an event, such as a change of control, is refused.
+  - A call or put on the maturity date bounds the redemption, as in QuantLib. One dated then was
+    ignored.
   - **A solved OAS is kept to 0.0001 bp,** as a Z-spread is. It was a whole basis point, so prices
     of 105.00 and 105.04 had the same one.
   - **Effective convexity is taken over a 50 bp shift of the curve.** Over 1 bp it was the tree's

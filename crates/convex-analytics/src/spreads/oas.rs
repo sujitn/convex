@@ -7,7 +7,9 @@
 //! whatever the curve's date. A call or put pays its price and accrued interest, beside any
 //! coupon due that day. A continuous [`CallType`](convex_bonds::types::CallType) or
 //! [`PutType`](convex_bonds::types::PutType) is exercised on every layer of the tree it is open
-//! on, and the others on the day each entry starts.
+//! on, and the others on the day each entry starts. The price is the buyer's, whose first day to
+//! put the bond or have it called is the one after settlement, so an option open on the
+//! settlement date alone is worth nothing. One open on maturity bounds the redemption.
 //!
 //! The approximations: a call at a make-whole price, which costs the issuer about what the bond
 //! is worth, is never exercised, though the par call after it is. Notice is ignored, so each side
@@ -102,6 +104,9 @@ const CONVEXITY_SHIFT: f64 = 0.005;
 
 /// The largest OAS, either side of zero, that is searched for.
 const MAX_OAS: f64 = 0.5;
+
+/// What a bond pays at maturity per 100 of face, beside its last coupon.
+const REDEMPTION: f64 = 100.0;
 
 /// Prices at one OAS with the curve as it is and shifted up and down.
 struct ShiftedPrices {
@@ -307,6 +312,13 @@ impl OASCalculator {
                 .map_err(|_| AnalyticsError::InvalidInput(format!("{date} is not on the tree")))?;
             cash_at[layer] += amount;
         }
+        // An option open on maturity bounds the redemption, which the last layer pays.
+        let at_maturity = ExercisePrices {
+            call: bond.call_price_on(maturity),
+            put: bond.put_price_on(maturity),
+        };
+        cash_at[dates.len() - 1] += at_maturity.holder_value(REDEMPTION) - REDEMPTION;
+
         // The tree adds a layer's cash after exercise, so a coupon paid on the day is the
         // holder's.
         let exercise = dates
