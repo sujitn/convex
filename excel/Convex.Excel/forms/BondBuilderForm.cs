@@ -207,7 +207,9 @@ namespace Convex.Excel.Forms
                     if (row.IsNewRow) continue;
                     var date = (row.Cells[0].Value ?? "").ToString()!.Trim();
                     var priceText = (row.Cells[1].Value ?? "").ToString()!.Trim();
-                    if (date.Length == 0 || priceText.Length == 0) continue;
+                    if (date.Length == 0 && priceText.Length == 0) continue;
+                    if (date.Length == 0 || priceText.Length == 0)
+                        throw new ConvexException("call_schedule: a row needs both a date and a price");
                     if (!double.TryParse(priceText, NumberStyles.Any, CultureInfo.InvariantCulture, out var p))
                         throw new ConvexException("call_schedule: invalid price " + priceText);
                     schedule.Add(new JObject { ["date"] = date, ["price"] = p });

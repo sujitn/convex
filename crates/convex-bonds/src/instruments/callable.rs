@@ -322,13 +322,13 @@ impl CallableBond {
 
     /// The payments' value on `date` at a rate compounded at the coupon frequency, over time in
     /// the bond's day count. A payment a weekend or holiday moves is discounted from its
-    /// scheduled day.
+    /// scheduled day, and one already due is not discounted.
     fn present_value(&self, payments: &[BondCashFlow], date: Date, rate: f64) -> BondResult<f64> {
         let cash = payments
             .iter()
             .map(|payment| {
-                let scheduled = payment.accrual_end.unwrap_or(payment.date);
-                Ok((self.coupon_years(date, scheduled)?, number(payment.amount)?))
+                let years = self.coupon_years(date, scheduled_date(payment).max(date))?;
+                Ok((years, number(payment.amount)?))
             })
             .collect::<BondResult<Vec<_>>>()?;
         let frequency = f64::from(self.base.frequency().periods_per_year());
@@ -403,8 +403,8 @@ impl CallableBond {
     }
 
     /// The payments after `settlement` if the bond is called or put on `workout_date`. The
-    /// redemption price is paid with the interest accrued to that day, which is a whole coupon
-    /// while a weekend or holiday puts off its payment.
+    /// redemption price is paid with the interest accrued to that day. A coupon due by then but
+    /// delayed by a weekend or holiday is paid that day too.
     fn payments_to_workout(
         &self,
         settlement: Date,
@@ -416,16 +416,18 @@ impl CallableBond {
                 "the bond is redeemed by the workout date",
             ));
         }
+        let mut redemption_amount = decimal_price(redemption_price)?
+            + self
+                .base
+                .accrued_interest_at_redemption(settlement, workout_date)?;
         let mut flows = self.cash_per_100(settlement);
-        flows.retain(|flow| flow.date <= workout_date);
-        let redemption_price = decimal_price(redemption_price)?;
-        let accrued = self
-            .base
-            .accrued_interest_at_redemption(settlement, workout_date)?;
-        flows.push(BondCashFlow::principal(
-            workout_date,
-            redemption_price + accrued,
-        ));
+        flows.retain(|flow| flow.date <= workout_date || scheduled_date(flow) <= workout_date);
+        for coupon in flows.iter_mut().filter(|flow| flow.date > workout_date) {
+            // Accrued interest counts a delayed coupon until it is paid.
+            redemption_amount -= coupon.amount;
+            coupon.date = workout_date;
+        }
+        flows.push(BondCashFlow::principal(workout_date, redemption_amount));
         Ok(flows)
     }
 
@@ -510,6 +512,11 @@ fn price_at_rate(payments: &[TimedPayment], rate: f64) -> f64 {
         .iter()
         .map(|payment| payment.amount * portable::exp(-rate * payment.years))
         .sum()
+}
+
+/// The day a payment is due before a weekend or holiday moves it.
+fn scheduled_date(payment: &BondCashFlow) -> Date {
+    payment.accrual_end.unwrap_or(payment.date)
 }
 
 fn decimal_price(price: f64) -> BondResult<Decimal> {

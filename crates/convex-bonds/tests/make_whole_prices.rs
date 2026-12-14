@@ -177,3 +177,29 @@ fn a_make_whole_price_hardly_moves_when_a_coupon_goes_ex_dividend() {
         "{ex_dividend} against {with_coupon}"
     );
 }
+
+/// The coupons of 15 January and 15 July 2028 fall on Saturdays, and are paid on the Tuesday after
+/// a holiday and on the Monday. The call on 16 January and the par call on 16 July fall before
+/// those payments.
+#[test]
+fn a_weekend_or_holiday_that_delays_a_coupon_does_not_move_a_make_whole_price() {
+    use convex_core::calendars::BusinessDayConvention::{Following, Unadjusted};
+    let par_call = CallEntry::new(date("2028-07-16"), 100.0);
+    for calls in [
+        CallSchedule::make_whole(25.0),
+        CallSchedule::make_whole(25.0).with_entry(par_call),
+    ] {
+        for call_date in ["2026-01-15", "2028-01-14", "2028-01-15", "2028-01-16"] {
+            let price_under = |convention| {
+                let base = five_percent_bond().business_day_convention(convention);
+                let bond = CallableBond::new(base.build().unwrap(), calls.clone());
+                price(&bond, date(call_date), 0.02)
+            };
+            let (delayed, on_time) = (price_under(Following), price_under(Unadjusted));
+            assert!(
+                (delayed - on_time).abs() < 1e-9,
+                "{call_date}: {delayed} against {on_time}"
+            );
+        }
+    }
+}
