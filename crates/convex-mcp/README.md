@@ -57,7 +57,7 @@ See [docs/integration-guide.md](docs/integration-guide.md) for additional client
 | `get_zero_rate` | Zero rate at a tenor. |
 | `list_all_bonds` | List stored bonds. |
 | `list_all_curves` | List stored curves. |
-| `make_whole_call_price` | Make-whole call price for a callable bond with a make-whole spread. |
+| `make_whole_call_price` | Call price, per 100 and without accrued interest, of a bond with a make-whole spread: the make-whole price before its par call date, 100 from then. |
 | `compute_position_risk` | Per-position DV01, durations, convexity and key-rate buckets. |
 | `aggregate_book_risk` | Combine position risks into one book risk profile. |
 | `propose_hedges` | Propose hedges for a risk profile. |

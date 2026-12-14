@@ -183,9 +183,6 @@ namespace Convex.Excel.Forms
                 Text = "Callable";
                 _style.Items.AddRange(new object[] { "american", "european", "bermudan", "make_whole" });
                 _style.SelectedIndex = 0;
-                _style.SelectedIndexChanged += (_, _) =>
-                    _mwSpread.Enabled = (string?)_style.SelectedItem == "make_whole";
-                _mwSpread.Enabled = false;
                 _schedule.Columns.Add("date", "Call date (yyyy-mm-dd)");
                 _schedule.Columns.Add("price", "Call price (% par)");
 
@@ -215,12 +212,12 @@ namespace Convex.Excel.Forms
                         throw new ConvexException("call_schedule: invalid price " + priceText);
                     schedule.Add(new JObject { ["date"] = date, ["price"] = p });
                 }
-                if (schedule.Count == 0)
-                    throw new ConvexException("call_schedule must have at least one entry");
                 var style = (string)_style.SelectedItem!;
                 double? mwSpread = null;
-                if (style == "make_whole" && _mwSpread.Text.Trim().Length > 0)
+                if (_mwSpread.Text.Trim().Length > 0)
                     mwSpread = Parse(_mwSpread, "make_whole_spread_bps");
+                if (schedule.Count == 0 && mwSpread == null)
+                    throw new ConvexException("call_schedule must have at least one entry");
                 return Callable(
                     _id.Text,
                     Parse(_coupon, "coupon_rate"),

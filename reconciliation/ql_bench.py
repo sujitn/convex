@@ -440,6 +440,15 @@ def calibrate_hw1f(
     return a, sigma, rmse
 
 
+def coupon_schedule(inst: dict, end: ql.Date) -> ql.Schedule:
+    """Unadjusted coupon dates rolled back from `end`."""
+    return ql.Schedule(
+        to_ql_date(inst.get("dated_date") or inst["issue_date"]), end,
+        ql.Period(FREQUENCY_MAP[inst["frequency"].lower()]), ql.NullCalendar(),
+        ql.Unadjusted, ql.Unadjusted, ql.DateGeneration.Backward, False,
+    )
+
+
 def _build_callable_bond(inst: dict) -> ql.CallableFixedRateBond:
     """Constructs a `ql.CallableFixedRateBond` from a book.json callable
     record. Mirrors `build_callable_bond` on the Convex side.
@@ -457,14 +466,10 @@ def _build_callable_bond(inst: dict) -> ql.CallableFixedRateBond:
     """
     issue = to_ql_date(inst.get("dated_date") or inst["issue_date"])
     maturity = to_ql_date(inst["maturity_date"])
-    freq = FREQUENCY_MAP[inst["frequency"].lower()]
     dcc = day_count(inst["day_count"])
     coupon = effective_coupon_pct(inst) / 100.0
 
-    schedule = ql.Schedule(
-        issue, maturity, ql.Period(freq), ql.NullCalendar(),
-        ql.Unadjusted, ql.Unadjusted, ql.DateGeneration.Backward, False,
-    )
+    schedule = coupon_schedule(inst, maturity)
     callability = ql.CallabilitySchedule()
 
     raw = sorted(
@@ -559,21 +564,11 @@ def build_bullet(
 ) -> tuple[ql.FixedRateBond, ql.DayCounter, int]:
     """Build a hypothetical bullet of `inst` redeeming at `workout_date`.
     Returns (bond, day_counter, frequency_enum)."""
-    issue = to_ql_date(inst.get("dated_date") or inst["issue_date"])
     freq = FREQUENCY_MAP[inst["frequency"].lower()]
     dcc = day_count(inst["day_count"])
     coupon = effective_coupon_pct(inst) / 100.0
 
-    schedule = ql.Schedule(
-        issue,
-        workout_date,
-        ql.Period(freq),
-        ql.NullCalendar(),
-        ql.Unadjusted,
-        ql.Unadjusted,
-        ql.DateGeneration.Backward,
-        False,
-    )
+    schedule = coupon_schedule(inst, workout_date)
     bond = ql.FixedRateBond(
         0,
         100.0,
@@ -668,50 +663,26 @@ def zero_yield_conventions(inst: dict) -> tuple[int, int]:
     return ql.Compounded, COMPOUNDING_FROM_NAME[name]
 
 
-def make_whole_redemption_qq(
-    inst: dict,
-    call_date: ql.Date,
-    treasury_rate: float,
-) -> float:
-    """Mirror of CallableBond::make_whole_call_price.
-
-    Discount time uses the bond's own day count (matches US-corp 424B2:
-    30/360 US for AAPL/MSFT/Verizon/Ford). Frequency matches the bond.
+def make_whole_price(inst: dict, call_date: ql.Date, treasury_rate: float) -> float:
+    """QL's clean price of the bond at the Treasury rate plus the make-whole spread, as if it
+    matured at its first scheduled call, if it has one, and at least 100. That is the price
+    before the first scheduled call in a prospectus such as Ford's.
     """
-    spread_bps = (inst.get("make_whole") or {}).get("spread_bps") or 0.0
-    discount_rate = treasury_rate + spread_bps / 10_000.0
-    coupon = inst["coupon_rate"] / 100.0
-    freq = FREQUENCY_MAP[inst["frequency"].lower()]
-    periods_per_year = {ql.Annual: 1, ql.Semiannual: 2, ql.Quarterly: 4, ql.Monthly: 12}[freq]
-    issue = to_ql_date(inst.get("dated_date") or inst["issue_date"])
-    maturity = to_ql_date(inst["maturity_date"])
+    schedule = coupon_schedule(inst, to_ql_date(inst["maturity_date"]))
+    calls = inst.get("call_schedule") or [{"call_date": inst["maturity_date"], "price": 100.0}]
+    first_call = min(calls, key=lambda entry: entry["call_date"])
+    redemption_date = to_ql_date(first_call["call_date"])
+    coupon_dates = [day for day in schedule if day < redemption_date] + [redemption_date]
     dcc = day_count(inst["day_count"])
-
-    schedule = ql.Schedule(
-        issue, maturity, ql.Period(freq), ql.NullCalendar(),
-        ql.Unadjusted, ql.Unadjusted, ql.DateGeneration.Backward, False,
+    bond = ql.FixedRateBond(
+        0, 100.0, ql.Schedule(coupon_dates), [effective_coupon_pct(inst) / 100.0], dcc,
+        ql.Unadjusted, first_call["price"],
     )
-
-    pv = 0.0
-    period_coupon = coupon * 100.0 / periods_per_year
-    schedule_dates = list(schedule)
-    for i in range(1, len(schedule_dates)):
-        pay_date = schedule_dates[i]
-        if pay_date <= call_date:
-            continue
-        amount = period_coupon
-        if pay_date == maturity:
-            amount += 100.0
-        t_years = dcc.yearFraction(call_date, pay_date)
-        df = 1.0 / (1.0 + discount_rate / periods_per_year) ** (periods_per_year * t_years)
-        pv += amount * df
-
-    # Floor at first call entry's price (typically par), matching Convex semantics.
-    floor = 100.0
-    call_schedule = inst.get("call_schedule") or []
-    if call_schedule:
-        floor = call_schedule[0].get("price", 100.0)
-    return max(pv, floor)
+    discount_rate = treasury_rate + inst["make_whole"]["spread_bps"] / 10_000.0
+    frequency = COMPOUNDING_FREQUENCY[FREQUENCY_MAP[inst["frequency"].lower()]]
+    price = ql.BondFunctions.cleanPrice(
+        bond, discount_rate, dcc, ql.Compounded, frequency, call_date)
+    return max(price, 100.0)
 
 
 def price_sinker(inst: dict, valuation: ql.Date, ref_yield: float) -> dict[str, float]:
@@ -1229,7 +1200,7 @@ def _run_snapshot(snap: dict) -> int:
                 ("mw_redemption_call_2026_06_15_ust_300bps", "2026-06-15", 0.030),
                 ("mw_redemption_call_2026_06_15_ust_500bps", "2026-06-15", 0.050),
             ]:
-                mw = make_whole_redemption_qq(inst, to_ql_date(call_date_str), treasury_rate)
+                mw = make_whole_price(inst, to_ql_date(call_date_str), treasury_rate)
                 emitted.append((metric, mw))
 
         for metric, value in emitted:

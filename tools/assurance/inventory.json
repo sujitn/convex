@@ -1751,7 +1751,10 @@
         "crates/convex-core/tests/weekday_operations.rs",
         "crates/convex-core/tests/fixtures/weekday-operations.json",
         "crates/convex-bonds/tests/entitled_cash.rs",
-        "crates/convex-bonds/tests/accrual_periods.rs"
+        "crates/convex-bonds/tests/accrual_periods.rs",
+        "crates/convex-bonds/tests/make_whole_prices.rs",
+        "crates/convex-bonds/tests/fixtures/make-whole-prices.json",
+        "tests/scripts/make_whole_reference.py"
       ],
       "exceptions": []
     },
@@ -4694,7 +4697,7 @@
     },
     {
       "path": "crates/convex-analytics/src/spreads/oas.rs",
-      "invariants": "Original financial operators, arguments, terms and validation remain; shared explicitly locked IEEE primitive selection. Checked financial owners retain input/domain/finiteness and diagnostics. Dated queries reuse actual context-free day counts, preserve zero curve time and propagate checked source errors. Prices and call prices are per 100 of face whatever the face; discount factors run from settlement on the curve's own tenors; a call pays its price and accrued interest beside any coupon paid that day. American and par calls are exercised on every tree layer they are open on, make-whole calls never, and the others on the day each entry starts.",
+      "invariants": "Original financial operators, arguments, terms and validation remain; shared explicitly locked IEEE primitive selection. Checked financial owners retain input/domain/finiteness and diagnostics. Dated queries reuse actual context-free day counts, preserve zero curve time and propagate checked source errors. Prices and call prices are per 100 of face whatever the face; discount factors run from settlement on the curve's own tenors; a call pays its price and accrued interest beside any coupon paid that day. American and par calls, the par call after a make-whole period included, are exercised on every tree layer they are open on, calls at a make-whole price never, and the others on the day each entry starts.",
       "bounds": "Original caller bounds and work budgets; fixed binary64 primitive arithmetic. No additional runtime/provider/database/MQ dependency.",
       "failure_contract": "Existing checked financial errors remain. The low-level IEEE kernel can return NaN/infinity; no successful financial substitute. A curve dated after settlement, a discount factor that is not positive and a bond with no payment after settlement are refused.",
       "tests": [

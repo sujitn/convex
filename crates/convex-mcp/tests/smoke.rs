@@ -30,6 +30,7 @@ fn ust_10y_spec() -> BondSpec {
         currency: Currency::USD,
         face_value: 100.0,
         make_whole_spread_bps: None,
+        par_call_date: None,
     }
 }
 

@@ -158,6 +158,11 @@ public final class ConvexAnalytics {
 
     // ---- make-whole ---------------------------------------------------------
 
+    /**
+     * The price, without accrued interest, at which a bond with a make-whole spread is called on
+     * {@code callDate}: the make-whole price before its first scheduled call, the scheduled price
+     * from then.
+     */
     public static MakeWholeResult makeWhole(Bond callable, LocalDate callDate, double treasuryRate) {
         ObjectNode req = Json.object();
         req.put("bond", callable.handle());

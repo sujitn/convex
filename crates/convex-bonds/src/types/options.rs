@@ -15,7 +15,9 @@ pub enum CallType {
     European,
     /// Bermudan-style: callable on specific dates within period
     Bermudan,
-    /// Make-whole call: redemption at treasury + spread
+    /// Make-whole call: callable at the remaining payments' value at a Treasury rate plus a
+    /// spread, until the first entry starts. From then it is a par call, on any day of an
+    /// entry's period at the entry's price
     MakeWhole,
     /// Par call: callable at par on or after a specific date
     ParCall,
@@ -207,7 +209,8 @@ pub struct CallSchedule {
     pub entries: Vec<CallEntry>,
     /// Protection period end date (bond cannot be called before this)
     pub protection_end: Option<Date>,
-    /// Make-whole spread in basis points (for make-whole calls)
+    /// Make-whole spread in basis points. With it the bond can also be called before the first
+    /// entry starts, at a make-whole price
     pub make_whole_spread: Option<f64>,
 }
 
@@ -223,7 +226,8 @@ impl CallSchedule {
         }
     }
 
-    /// Creates a make-whole call schedule with the given spread.
+    /// Creates a make-whole call schedule with the given spread. Its entries are the par call that
+    /// follows; with none the make-whole call runs to maturity.
     #[must_use]
     pub fn make_whole(spread_bps: f64) -> Self {
         Self {
@@ -271,21 +275,18 @@ impl CallSchedule {
             })
     }
 
-    /// Returns true if the issuer can call the bond on the given date.
+    /// Returns true if the issuer can call the bond on the given date at a scheduled price, so
+    /// not if it can only be called at a make-whole price.
     #[must_use]
     pub fn is_callable_on(&self, date: Date) -> bool {
         self.entry_on(date).is_some()
     }
 
-    /// Returns the price the bond is called at on the given date, if it is callable then.
-    ///
-    /// A make-whole call has none: its entries hold the least it pays, and its price is the
-    /// remaining payments' value at a treasury rate.
+    /// Returns the scheduled price the bond is called at on the given date, if it is callable
+    /// then.
     #[must_use]
     pub fn call_price_on(&self, date: Date) -> Option<f64> {
-        self.entry_on(date)
-            .filter(|_| self.call_type != CallType::MakeWhole)
-            .map(|e| e.call_price)
+        self.entry_on(date).map(|e| e.call_price)
     }
 
     /// The first day the bond is callable under each entry. Entries started before call
@@ -303,17 +304,13 @@ impl CallSchedule {
     /// The call dates after `settlement` and before the bond is redeemed that a yield or margin
     /// is taken to: the first day of each call period and, standing in for the other days of a
     /// continuous style, the `coupon_dates` in it and its last day, unless the next day is in
-    /// another. The last coupon date is the redemption's, which a weekend or holiday can bring
-    /// forward from `maturity`.
+    /// another.
     pub(crate) fn workout_dates(
         &self,
         settlement: Date,
-        maturity: Date,
+        redemption: Date,
         coupon_dates: &[Date],
     ) -> Vec<Date> {
-        let redemption = coupon_dates
-            .last()
-            .map_or(maturity, |last| maturity.min(*last));
         let last_days = self
             .entries
             .iter()
@@ -323,22 +320,20 @@ impl CallSchedule {
             .call_period_starts()
             .chain(coupon_dates.iter().copied())
             .chain(last_days)
-            .filter(|date| {
-                *date > settlement && *date < redemption && self.call_price_on(*date).is_some()
-            })
+            .filter(|date| *date > settlement && *date < redemption && self.is_callable_on(*date))
             .collect();
         dates.sort();
         dates.dedup();
         dates
     }
 
-    /// Returns the first date the bond is callable.
+    /// Returns the first date the bond is callable at a scheduled price.
     #[must_use]
     pub fn first_call_date(&self) -> Option<Date> {
         self.call_period_starts().min()
     }
 
-    /// Returns the price on the first call date, if it is fixed ahead.
+    /// Returns the price on the first call date.
     #[must_use]
     pub fn first_call_price(&self) -> Option<f64> {
         self.call_price_on(self.first_call_date()?)

@@ -1,0 +1,142 @@
+{
+  "schema_version": 1,
+  "provenance": "Evaluated by tests/scripts/make_whole_reference.py from the stated terms; no library import or output.",
+  "bonds": {
+    "ford-2028": {
+      "coupon": "6.798",
+      "issued": "2023-11-07",
+      "maturity": "2028-11-07",
+      "spread_bps": 35,
+      "first_call": "2028-10-07",
+      "first_call_price": "100"
+    },
+    "microsoft-2035": {
+      "coupon": "3.5",
+      "issued": "2015-02-12",
+      "maturity": "2035-02-12",
+      "spread_bps": 20,
+      "first_call": "2034-08-12",
+      "first_call_price": "100"
+    },
+    "no-par-call": {
+      "coupon": "5",
+      "issued": "2025-01-15",
+      "maturity": "2035-01-15",
+      "spread_bps": 25,
+      "first_call": null,
+      "first_call_price": "100"
+    },
+    "first-call-at-a-premium": {
+      "coupon": "7",
+      "issued": "2025-01-15",
+      "maturity": "2033-01-15",
+      "spread_bps": 50,
+      "first_call": "2028-01-15",
+      "first_call_price": "103.5"
+    }
+  },
+  "cases": [
+    {
+      "bond": "ford-2028",
+      "call_date": "2026-05-07",
+      "treasury_rate": "0.04",
+      "price": "105.563122130165"
+    },
+    {
+      "bond": "ford-2028",
+      "call_date": "2026-06-15",
+      "treasury_rate": "0.03",
+      "price": "107.605882129630"
+    },
+    {
+      "bond": "ford-2028",
+      "call_date": "2026-10-15",
+      "treasury_rate": "0.04",
+      "price": "104.592274179617"
+    },
+    {
+      "bond": "ford-2028",
+      "call_date": "2026-10-15",
+      "treasury_rate": "0.075",
+      "price": "100.000000000000"
+    },
+    {
+      "bond": "ford-2028",
+      "call_date": "2026-11-06",
+      "treasury_rate": "0.05",
+      "price": "102.613827569190"
+    },
+    {
+      "bond": "ford-2028",
+      "call_date": "2028-06-07",
+      "treasury_rate": "0.04",
+      "price": "100.801442130243"
+    },
+    {
+      "bond": "ford-2028",
+      "call_date": "2028-10-06",
+      "treasury_rate": "0.04",
+      "price": "100.006591674645"
+    },
+    {
+      "bond": "ford-2028",
+      "call_date": "2028-10-07",
+      "treasury_rate": "0.04",
+      "price": "100.000000000000"
+    },
+    {
+      "bond": "ford-2028",
+      "call_date": "2028-10-20",
+      "treasury_rate": "0.04",
+      "price": "100.000000000000"
+    },
+    {
+      "bond": "microsoft-2035",
+      "call_date": "2026-02-12",
+      "treasury_rate": "0.02",
+      "price": "110.028256315100"
+    },
+    {
+      "bond": "microsoft-2035",
+      "call_date": "2026-07-01",
+      "treasury_rate": "0.03",
+      "price": "102.126496956920"
+    },
+    {
+      "bond": "microsoft-2035",
+      "call_date": "2026-07-01",
+      "treasury_rate": "0.04",
+      "price": "100.000000000000"
+    },
+    {
+      "bond": "no-par-call",
+      "call_date": "2026-01-15",
+      "treasury_rate": "0.03",
+      "price": "113.561036515324"
+    },
+    {
+      "bond": "no-par-call",
+      "call_date": "2034-11-15",
+      "treasury_rate": "0.04",
+      "price": "100.117410214961"
+    },
+    {
+      "bond": "first-call-at-a-premium",
+      "call_date": "2026-04-15",
+      "treasury_rate": "0.04",
+      "price": "107.390367485854"
+    },
+    {
+      "bond": "first-call-at-a-premium",
+      "call_date": "2026-04-15",
+      "treasury_rate": "0.09",
+      "price": "100.000000000000"
+    },
+    {
+      "bond": "first-call-at-a-premium",
+      "call_date": "2028-02-01",
+      "treasury_rate": "0.04",
+      "price": "103.500000000000"
+    }
+  ]
+}
