@@ -295,23 +295,32 @@ fn an_ex_dividend_period_does_not_change_the_price_of_a_bond_bought_before_it() 
     );
 }
 
-/// The entry's price is the least the call pays, so it does not cap the bond.
+/// A make-whole call costs the issuer about what the bond is worth, so only the par call that
+/// follows it counts.
 #[test]
-fn a_make_whole_bond_is_worth_its_straight_price() {
+fn a_make_whole_bond_is_worth_what_its_par_call_leaves() {
     let settlement = date("2025-04-15");
-    let curve = act_365_curve(settlement, 0.03, 0.0);
-    let calls =
-        CallSchedule::make_whole(25.0).with_entry(CallEntry::new(date("2025-01-15"), 100.0));
-    let bond = bond_with_calls(
-        date("2035-01-15"),
-        BusinessDayConvention::Unadjusted,
-        dec!(100),
-        calls,
-    );
-    let option_value = OASCalculator::default_hull_white(0.01)
-        .option_value(&bond, &curve, 0.0, settlement)
-        .unwrap();
-    assert!(option_value.abs() < 1e-9, "{option_value}");
+    let curve = act_365_curve(settlement, 0.04, 0.0);
+    let option_value = |calls: CallSchedule| {
+        let maturity = date("2035-01-15");
+        let bond = bond_with_calls(
+            maturity,
+            BusinessDayConvention::Unadjusted,
+            dec!(100),
+            calls,
+        );
+        OASCalculator::default_hull_white(0.01)
+            .option_value(&bond, &curve, 0.0, settlement)
+            .unwrap()
+    };
+    let par_call = CallEntry::new(date("2034-07-15"), 100.0);
+    let after_make_whole =
+        option_value(CallSchedule::make_whole(25.0).with_entry(par_call.clone()));
+    let alone = option_value(CallSchedule::new(CallType::ParCall).with_entry(par_call));
+    assert_eq!(after_make_whole, alone);
+    assert!(alone > 0.1, "{alone}");
+    let never_at_par = option_value(CallSchedule::make_whole(25.0));
+    assert!(never_at_par.abs() < 1e-9, "{never_at_par}");
 }
 
 /// Maturing on Saturday 15 January 2028 and paid on the Monday.

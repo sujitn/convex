@@ -100,7 +100,7 @@ The full surface:
 | UDF | Description |
 |---|---|
 | `CX.BOND(id, couponDecimal, maturity, issue, [freq], [dayCount], [currency], [face])` | Fixed-rate bond. |
-| `CX.BOND.CALLABLE(id, couponDecimal, maturity, issue, callDates, callPrices, [freq], [style], [dayCount])` | Callable bond. American/European/Bermudan. |
+| `CX.BOND.CALLABLE(id, couponDecimal, maturity, issue, callDates, callPrices, [freq], [style], [dayCount], [makeWholeSpreadBps])` | Callable bond. American/European/Bermudan/make-whole. With a make-whole spread the bond is also callable at a make-whole price before the first call date. For `make_whole` the call dates hold the par call date, and are blank if there is none. |
 | `CX.BOND.FRN(id, spreadBps, maturity, issue, [index], [freq], [dayCount], [cap], [floor])` | Floating-rate note. |
 | `CX.BOND.ZERO(id, maturity, issue, [compounding], [dayCount])` | Zero-coupon bond. |
 | `CX.CURVE(name, refDate, tenors, values, [valueKind], [interp], [dayCount], [compounding])` | Discrete curve from `(tenor, value)` pairs. |
@@ -372,7 +372,7 @@ The two reads are separate requests, so a quote can arrive between them.
 | `CX.CLEAR()` | Release every handle (and the error log). |
 | `CX.LIBRARY(requestJson)` | Run a complete `LibraryRequest` JSON; returns the result envelope as text. |
 | `CX.LIBRARY.RANGE(requestCells)` | Same, with the request split across text cells; returns the result in one-column chunks. |
-| `CX.MW(...)` | Make-whole call price for a callable bond with a make-whole spread. |
+| `CX.MW(...)` | Call price, per 100 and without accrued interest, of a callable bond with a make-whole spread: the make-whole price before the first call date, the scheduled price from then. |
 
 **Frame-to-topic latency** in `CX.DIAG()` is the p50 and p99 of the last 1,024
 frames that changed a cell, from the frame's receipt to the last cell it

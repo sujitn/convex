@@ -185,9 +185,9 @@ char *convex_library(const char *request_json);
 /**
  * Make-whole call price. Request: `MakeWholeRequest`. Response: `MakeWholeResponse`.
  *
- * Computes the make-whole call redemption price at a future call date for
- * a callable bond carrying a make-whole spread. Discount uses the bond's
- * own day count and frequency; treasury rate is supplied by the caller.
+ * The price, without accrued interest, at which a callable bond with a
+ * make-whole spread is called on a date, at the caller's Treasury rate: the
+ * make-whole price before its first scheduled call, the scheduled price after.
  *
  * # Safety
  * Input must be null or a readable NUL-terminated C string in one allocation,

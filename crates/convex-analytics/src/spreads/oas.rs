@@ -7,9 +7,9 @@
 //! the curve's date. A call pays its price and accrued interest, beside any coupon due that
 //! day. A continuous [`CallType`](convex_bonds::types::CallType) is exercised on every layer of
 //! the tree it is callable on, and the others on the day each call entry starts. The
-//! approximations: a make-whole call, which costs the issuer about what the bond is worth, is
-//! never exercised; notice and puts are ignored; the solved OAS is rounded to a whole basis
-//! point.
+//! approximations: a call at a make-whole price, which costs the issuer about what the bond is
+//! worth, is never exercised, though the par call after it is; notice and puts are ignored; the
+//! solved OAS is rounded to a whole basis point.
 //!
 //! Use [`crate::optional_bond`] for declared model inputs, notice and exercise cash, puts,
 //! fractional OAS and numerical diagnostics.

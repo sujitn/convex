@@ -593,7 +593,7 @@ fn make_whole_round_trip() {
             "coupon_rate": 0.06798,
             "frequency": "SemiAnnual",
             "maturity": "2028-11-07",
-            "issue":    "2018-11-07",
+            "issue":    "2023-11-07",
             "day_count": "Thirty360US",
             "currency": "USD",
             "face_value": 100,
@@ -605,38 +605,18 @@ fn make_whole_round_trip() {
         });
         let bond = build_handle(spec);
 
-        // ATM scenario: UST = 5% ≈ coupon → MW close to par.
-        let req_atm = json!({
-            "bond": bond,
-            "call_date": "2026-04-15",
-            "treasury_rate": 0.05
-        });
-        let resp = rpc(convex_ffi::convex_make_whole, &req_atm.to_string());
-        assert_eq!(resp["ok"], "true", "response: {resp}");
-        let r = &resp["result"];
-        let price_atm = r["price"].as_f64().unwrap();
-        assert!((r["spread_bps"].as_f64().unwrap() - 35.0).abs() < 1e-9);
-        assert!((r["discount_rate"].as_f64().unwrap() - 0.0535).abs() < 1e-9);
-        // Floored at the call entry's price; shouldn't drop below par.
-        assert!(price_atm >= 100.0, "ATM price {price_atm} below floor");
-        assert!(
-            price_atm < 110.0,
-            "ATM price {price_atm} unexpectedly far above par"
-        );
-
-        // ITM scenario: UST = 3% (well below coupon) → MW well above par.
-        let req_itm = json!({
-            "bond": bond,
-            "call_date": "2026-04-15",
-            "treasury_rate": 0.03
-        });
-        let resp = rpc(convex_ffi::convex_make_whole, &req_itm.to_string());
-        assert_eq!(resp["ok"], "true");
-        let price_itm = resp["result"]["price"].as_f64().unwrap();
-        assert!(
-            price_itm > price_atm + 1.0,
-            "ITM ({price_itm}) should exceed ATM ({price_atm}) by >1pt"
-        );
+        // The prospectus price: the payments to the par call date, less accrued interest.
+        let request = json!({"bond": bond, "call_date": "2026-10-15", "treasury_rate": 0.04});
+        let response = rpc(convex_ffi::convex_make_whole, &request.to_string());
+        assert_eq!(response["ok"], "true", "{response}");
+        for (field, expected) in [
+            ("price", 104.592274179617),
+            ("discount_rate", 0.0435),
+            ("spread_bps", 35.0),
+        ] {
+            let value = response["result"][field].as_f64().unwrap();
+            assert!((value - expected).abs() < 1e-9, "{field}: {response}");
+        }
     }
 }
 
@@ -711,6 +691,96 @@ fn a_callables_oas_and_make_whole_price_are_the_same_whatever_the_face() {
         let per_100 = make_whole(100.0, treasury_rate);
         assert!((100.0..120.0).contains(&per_100), "{per_100}");
         assert!((make_whole(1000.0, treasury_rate) - per_100).abs() < 1e-9);
+    }
+}
+
+/// The par call is worth 6 bp here: with the make-whole call alone the OAS was 50.
+#[test]
+fn a_make_whole_bonds_oas_exercises_its_par_call() {
+    let oas = |call_schedule: Value| unsafe {
+        let bond = build_handle(json!({
+            "type": "callable",
+            "name": uid("MWOAS"),
+            "coupon_rate": 0.06798,
+            "frequency": "SemiAnnual",
+            "maturity": "2028-11-07",
+            "issue": "2023-11-07",
+            "day_count": "Thirty360US",
+            "currency": "USD",
+            "call_style": "make_whole",
+            "make_whole_spread_bps": 35.0,
+            "call_schedule": call_schedule
+        }));
+        let mut curve = flat_curve(0.04);
+        curve["ref_date"] = json!("2026-06-15");
+        let request = json!({
+            "bond": bond,
+            "curve": build_curve(curve),
+            "settlement": "2026-06-15",
+            "mark": "105C",
+            "spread_type": "OAS",
+            "params": {"volatility": 0.01}
+        });
+        let response = rpc(convex_ffi::convex_spread, &request.to_string());
+        response["result"]["spread_bps"]
+            .as_f64()
+            .unwrap_or_else(|| panic!("{response}"))
+    };
+    assert_eq!(oas(json!([{"date": "2028-10-07", "price": 100.0}])), 44.0);
+    assert_eq!(oas(json!([])), 50.0);
+}
+
+#[test]
+fn a_make_whole_spread_applies_before_the_first_call_of_any_style() {
+    unsafe {
+        let bond = build_handle(json!({
+            "type": "callable",
+            "name": uid("MWAMER"),
+            "coupon_rate": 0.07,
+            "frequency": "SemiAnnual",
+            "maturity": "2033-01-15",
+            "issue": "2025-01-15",
+            "day_count": "Thirty360US",
+            "currency": "USD",
+            "call_style": "american",
+            "make_whole_spread_bps": 50.0,
+            "call_schedule": [{"date": "2028-01-15", "price": 103.5}]
+        }));
+        for (call_date, expected) in [("2026-04-15", 107.390367485854), ("2028-02-01", 103.5)] {
+            let request = json!({"bond": bond, "call_date": call_date, "treasury_rate": 0.04});
+            let response = rpc(convex_ffi::convex_make_whole, &request.to_string());
+            let price = response["result"]["price"].as_f64().unwrap();
+            assert!((price - expected).abs() < 1e-9, "{call_date}: {response}");
+        }
+    }
+}
+
+#[test]
+fn a_callable_with_no_call_or_a_make_whole_one_with_no_spread_is_refused() {
+    let call = json!([{"date": "2034-07-15", "price": 100.0}]);
+    for (style, calls, reason) in [
+        ("american", json!([]), "needs a call_schedule entry"),
+        ("make_whole", call, "needs make_whole_spread_bps"),
+    ] {
+        let spec = json!({
+            "type": "callable",
+            "name": uid("NOCALL"),
+            "coupon_rate": 0.05,
+            "frequency": "SemiAnnual",
+            "maturity": "2035-01-15",
+            "issue": "2025-01-15",
+            "day_count": "Thirty360US",
+            "currency": "USD",
+            "call_style": style,
+            "call_schedule": calls
+        });
+        let spec = CString::new(spec.to_string()).unwrap();
+        unsafe {
+            assert_eq!(convex_ffi::convex_bond_from_json(spec.as_ptr()), 0);
+            let error = convex_ffi::convex_last_error();
+            let error = std::ffi::CStr::from_ptr(error).to_str().unwrap();
+            assert!(error.contains(reason), "{error}");
+        }
     }
 }
 

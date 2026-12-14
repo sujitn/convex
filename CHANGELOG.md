@@ -253,8 +253,7 @@ the changes that matter when you upgrade.
   `AmortizingBond` trait, and `SinkingFundSchedule::factor` and `remaining_principal_pct`.
 - **A callable's make-whole price and its yields to call, put, worst and maturity are per 100
   for any face.** They discounted the bond's own cash against a price and a call price per 100.
-- **A callable's yields to a call, a put, worst and maturity are corrected, and its make-whole
-  price.**
+- **A callable's yields to a call, a put, worst and maturity are corrected.**
   - **The yield to worst reads a call period already open at settlement,** from the next coupon
     date, and the first day of one that opens later. It tried neither, so a 5% bond callable at
     par on any day, at 110, read its yield to maturity. A period's last day is a workout too,
@@ -264,20 +263,31 @@ the changes that matter when you upgrade.
     goes ex-dividend pays a holder who bought before then the same interest, which
     `FixedRateBond::accrued_interest_at_redemption` gives.
   - **A coupon or redemption moved by a weekend or holiday is paid once and on its day.** A bond
-    paid after such a maturity lost its last coupon, from the make-whole price too: a 5% bond
-    maturing on a holiday in 2035 was called in 2026 at 103.85, and is at 105.55. One paid
-    before it was redeemed twice.
+    paid after such a maturity lost its last coupon, and one paid before it was redeemed twice.
   - A premium lost, or a discount earned, within days of a call has a yield, where the solve
     failed. A workout that would be the worst but cannot be solved is an error; it was left out.
   - The first call after a protection period is the next one of its style. A Bermudan call was
     taken to the day protection ends.
+- **A make-whole call is the one prospectuses describe.** Ford's 6.798% notes of 2028, called on
+  15 October 2026 with Treasuries at 4%, came back at 107.76, and are called at 104.59 plus 2.98
+  of accrued interest.
+  - **The entries of a `MakeWhole` schedule are the par call that ends the make-whole period,**
+    which yields to worst and the OAS take as any other. **An entry dated when the make-whole
+    period starts now reads as a par call from that day;** leave it out.
+  - **Breaking:** `make_whole_call_price` returns a price without accrued interest. It included
+    it, except at the floor.
+  - The remaining payments are valued as if the bond were redeemed at its first scheduled call,
+    not at maturity, and from that call the price is the scheduled one.
+  - The floor is 100. It was the first entry's price.
+  - Payments are discounted from their scheduled dates, so a weekend or holiday does not move
+    the price.
+  - A bond with no make-whole spread, a call inside call protection or after the bond is
+    redeemed, and a rate the payments cannot be discounted at are errors.
 - **Breaking: a call schedule answers for its call style.** `is_callable_on`, `call_price_on`
   and `first_call_date` read a European, Bermudan or mandatory call as open only on the day
   each entry starts. An entry with no end date read as open from then on.
-  - `first_call_price` is the price on the first call date, and a make-whole call has none. It
-    was the first entry's, which call protection can rule out.
-  - **A make-whole call has no `call_price_on`.** Its entries hold the least it pays, which
-    yields and the OAS took as its price. It is no workout, and the OAS never exercises it.
+  - `first_call_price` is the price on the first call date. It was the first entry's, which call
+    protection can rule out.
   - An entry ends when the next one starts, as its documentation says. A bond read as callable
     at an ended entry's price while an earlier one had no end date.
   - `CallType::is_continuous` is true of par and make-whole calls too.
@@ -395,10 +405,11 @@ the changes that matter when you upgrade.
   - **Prices are per 100 for any face.** At other faces the OAS solve failed.
   - A redemption paid before a weekend maturity is counted once.
   - A curve dated after settlement is refused.
-  - **The call style is read.** An American or par call is exercised on any day it is open, a
-    European, Bermudan or mandatory one only on the day each entry starts, and a make-whole
-    never. Every style was exercised on coupon dates and where a call price starts, so a
-    European call with no end date was priced as callable on every coupon date after it.
+  - **The call style is read.** An American or par call, or the par call after a make-whole
+    period, is exercised on any day it is open, and a European, Bermudan or mandatory one only on
+    the day each entry starts. A call at a make-whole price never is. Every style was exercised on
+    coupon dates and where a call price starts, so a European call with no end date was priced as
+    callable on every coupon date after it.
   - A call inside a coupon period pays the interest accrued to the day, ex-dividend or not.
   - **Not fixed:** puts and notice are ignored. A solved OAS is a whole basis point.
 - **Discount margins are corrected for some curves, notes and calls.**
@@ -593,11 +604,15 @@ the changes that matter when you upgrade.
   `redemption_value`.
 - **A callable's OAS, option value and effective risk are corrected, at every face** (see
   convex-analytics).
-- **`convex_make_whole` returns a price per 100 for any face.** At face 1,000 it returned ten
-  times that, and compared it with the call price per 100. It also keeps the last coupon of a
-  bond whose maturity is a weekend or holiday (see convex-bonds). So does `CX.MW`.
-- **The OAS of a `make_whole` callable is that of a bond never called.** It was priced as
-  callable at the schedule's price, which is only the least a make-whole call pays.
+- **Breaking: `convex_make_whole`, and `CX.MW`, return the price without accrued interest, per
+  100 for any face,** as a prospectus states it (see convex-bonds). At face 1,000 it returned ten
+  times that.
+- **The `call_schedule` of a `make_whole` callable holds its par call,** and is empty if it has
+  none. Excel's `CX.BOND.CALLABLE` and the Java builder take one with no call too.
+- **`make_whole_spread_bps` is read whatever the `call_style`,** for a make-whole call before the
+  first call date. It was dropped unless the style was `make_whole`.
+- **Breaking:** `convex_bond_from_json` refuses a callable with neither a call nor a make-whole
+  spread, and a `make_whole` one with no spread, which was read as zero.
 - **`convex_yas` returns corrected yields, Z-spreads and accrued days** (see
   convex-analytics).
 - **`AssetSwapPar` and `AssetSwapProceeds` return corrected numbers** from `convex_spread`,
@@ -615,7 +630,8 @@ the changes that matter when you upgrade.
 
 - **A bond with a `face_value` other than 100 redeems at that face** (see convex-bonds).
 - **A callable priced or risked from an OAS, and `make_whole_call_price`, return corrected
-  numbers** (see convex-ffi).
+  numbers** (see convex-ffi). **Breaking:** the make-whole price is without accrued interest.
+- `par_call_date` on an inline bond is the date its make-whole period ends.
 - **Server tools, behind the `server-tools` feature.** Started with `--server-url`, the server
   also reads market data from a Convex server and proposes overrides to it:
   `curve_definition`, `market_data_set`, `active_overrides` and `propose_override`.

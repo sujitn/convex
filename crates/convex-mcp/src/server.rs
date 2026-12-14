@@ -19,11 +19,12 @@ use convex::{
     aggregate_risk_profiles, barbell_futures, cash_bond_pair, compare_hedges,
     compute_callable_position_risk, compute_position_risk, duration_futures, interest_rate_swap,
     key_rate_futures, narrate, position_contributions, price_callable_from_mark, price_from_mark,
-    yield_to_maturity, Bond, BondFuture, CallSchedule, CallableBond, ComparisonReport, Compounding,
-    Constraints, Currency, Date, DayCountConvention, Deposit, DiscreteCurve, FixedRateBond,
-    FloatingRateNote, Frequency, GlobalFitter, HedgeProposal, ISpreadCalculator, InstrumentSet,
-    InterpolationMethod, Mark, Ois, PositionContribution, RateCurve, RateCurveDyn, RiskProfile,
-    SpreadType, Swap, ValueType, Yield, ZSpreadCalculator, ZeroCouponBond, ADVISOR_KEY_RATE_TENORS,
+    yield_to_maturity, Bond, BondFuture, CallEntry, CallSchedule, CallableBond, ComparisonReport,
+    Compounding, Constraints, Currency, Date, DayCountConvention, Deposit, DiscreteCurve,
+    FixedRateBond, FloatingRateNote, Frequency, GlobalFitter, HedgeProposal, ISpreadCalculator,
+    InstrumentSet, InterpolationMethod, Mark, Ois, PositionContribution, RateCurve, RateCurveDyn,
+    RiskProfile, SpreadType, Swap, ValueType, Yield, ZSpreadCalculator, ZeroCouponBond,
+    ADVISOR_KEY_RATE_TENORS,
 };
 
 use crate::error::McpToolError;
@@ -165,16 +166,24 @@ fn build_fixed_bond(id: &str, spec: &BondSpec) -> Result<FixedRateBond, McpToolE
 /// `make_whole_call_price` can find them.
 fn build_bond(id: &str, spec: &BondSpec) -> Result<StoredBond, McpToolError> {
     let base = build_fixed_bond(id, spec)?;
-    match spec.make_whole_spread_bps {
-        Some(bps) if bps.is_finite() => Ok(StoredBond::Callable(CallableBond::new(
-            base,
-            CallSchedule::make_whole(bps),
-        ))),
-        Some(_) => Err(McpToolError::InvalidInput(
-            "make_whole_spread_bps must be finite".into(),
-        )),
-        None => Ok(StoredBond::Fixed(base)),
+    let mut calls = match spec.make_whole_spread_bps {
+        Some(bps) if bps.is_finite() => CallSchedule::make_whole(bps),
+        Some(_) => {
+            return Err(McpToolError::InvalidInput(
+                "make_whole_spread_bps must be finite".into(),
+            ))
+        }
+        None if spec.par_call_date.is_some() => {
+            return Err(McpToolError::InvalidInput(
+                "par_call_date needs make_whole_spread_bps".into(),
+            ))
+        }
+        None => return Ok(StoredBond::Fixed(base)),
+    };
+    if let Some(par_call_date) = &spec.par_call_date {
+        calls = calls.with_entry(CallEntry::new(par_call_date.to_date()?, 100.0));
     }
+    Ok(StoredBond::Callable(CallableBond::new(base, calls)))
 }
 
 fn build_curve(spec: &CurveSpec) -> Result<StoredCurve, McpToolError> {
@@ -251,9 +260,9 @@ impl DateInput {
 
 /// Inline bond specification. Defaults match a US corporate
 /// (semi-annual, 30/360 US, USD, face 100). Override for non-US bonds.
-/// Set `make_whole_spread_bps` to get a make-whole callable bond
-/// (resolves to `StoredBond::Callable`); leave it `None` for a plain
-/// bullet (resolves to `StoredBond::Fixed`).
+/// Set `make_whole_spread_bps`, and `par_call_date` if the bond has one, to
+/// get a make-whole callable bond (resolves to `StoredBond::Callable`);
+/// leave both `None` for a plain bullet (resolves to `StoredBond::Fixed`).
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
 pub struct BondSpec {
     /// Annual coupon rate as percentage (5.0 means 5%).
@@ -279,6 +288,10 @@ pub struct BondSpec {
     /// `make_whole_call_price` becomes valid.
     #[serde(default)]
     pub make_whole_spread_bps: Option<f64>,
+    /// Date the make-whole period ends and the bond becomes callable at 100,
+    /// often one to six months before maturity. Needs `make_whole_spread_bps`.
+    #[serde(default)]
+    pub par_call_date: Option<DateInput>,
 }
 
 fn default_frequency() -> Frequency {
@@ -944,11 +957,12 @@ impl ConvexMcpServer {
     }
 
     #[tool(
-        description = "Compute the make-whole call price for a callable bond carrying a \
-            make-whole spread. Discount uses the bond's own day count and frequency (matches \
-            US-corp 424B2 convention, e.g. 30/360 US for AAPL/MSFT/Verizon/Ford). \
-            `bond` accepts either a stored id (string) or an inline spec (object). \
-            Returns price floored at the first call entry's price (typically par)."
+        description = "Compute the price, per 100 and without accrued interest, at which a bond \
+            with a make-whole spread is called on a date. Before its par call date that is the \
+            remaining payments, as if it matured then (or at maturity if it has none), discounted \
+            at the Treasury rate plus the spread, less accrued interest, and at least 100. From \
+            the par call date it is 100. Discounting uses the bond's own day count and frequency. \
+            `bond` accepts either a stored id (string) or an inline spec (object)."
     )]
     pub async fn make_whole_call_price(
         &self,
@@ -1597,6 +1611,7 @@ mod tests {
             currency: Currency::USD,
             face_value: 100.0,
             make_whole_spread_bps: None,
+            par_call_date: None,
         }
     }
 
@@ -1621,14 +1636,21 @@ mod tests {
     }
 
     #[test]
-    fn build_bond_dispatches_make_whole_to_callable() {
+    fn a_make_whole_bond_is_callable_at_100_from_its_par_call_date() {
         let mut spec = ust_10y_spec();
+        spec.par_call_date = Some(date(2034, 10, 15));
+        assert!(build_bond("F.MW", &spec).is_err());
         spec.make_whole_spread_bps = Some(35.0);
-        let stored = build_bond("F.MW", &spec).unwrap();
-        assert!(matches!(stored, StoredBond::Callable(_)));
-        if let StoredBond::Callable(cb) = stored {
-            assert_eq!(cb.make_whole_spread(), Some(35.0));
-        }
+        let StoredBond::Callable(bond) = build_bond("F.MW", &spec).unwrap() else {
+            panic!("not callable");
+        };
+        assert_eq!(bond.make_whole_spread(), Some(35.0));
+        let price = |call_date: DateInput| {
+            bond.make_whole_call_price(call_date.to_date().unwrap(), 0.02)
+                .unwrap()
+        };
+        assert!(price(date(2034, 10, 14)) > Decimal::ONE_HUNDRED);
+        assert_eq!(price(date(2034, 10, 15)), Decimal::ONE_HUNDRED);
     }
 
     #[test]
@@ -1807,6 +1829,7 @@ mod tests {
             currency: Currency::USD,
             face_value: 100.0,
             make_whole_spread_bps: None,
+            par_call_date: None,
         };
         server
             .create_bond(Parameters(CreateBondParams {
@@ -2176,6 +2199,7 @@ mod tests {
                 currency: Currency::USD,
                 face_value: 100.0,
                 make_whole_spread_bps: None,
+                par_call_date: None,
             },
         )
         .unwrap();
@@ -2328,6 +2352,7 @@ mod tests {
                 currency: Currency::USD,
                 face_value: 100.0,
                 make_whole_spread_bps: None,
+                par_call_date: None,
             }),
             settlement: "2026-01-15".into(),
             mark: "4.5%@SA".into(),
@@ -2348,6 +2373,7 @@ mod tests {
                 currency: Currency::USD,
                 face_value: 100.0,
                 make_whole_spread_bps: None,
+                par_call_date: None,
             }),
             settlement: "2026-01-15".into(),
             mark: "4.5%@SA".into(),

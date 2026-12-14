@@ -341,14 +341,13 @@ fn build_workout_bullet(
 /// Build a `CallableBond` from the bench `Instrument`. Mirrors the QL-side
 /// `_build_callable_bond` so both pricers see the same call schedule and base
 /// fixed-rate bond.
-fn build_callable_bond(inst: &Instrument) -> Result<CallableBond> {
+fn build_callable_bond(inst: &Instrument, mut schedule: BondCallSchedule) -> Result<CallableBond> {
     let maturity = parse_date(
         inst.maturity_date
             .as_deref()
             .ok_or_else(|| anyhow!("{}: missing maturity_date", inst.id))?,
     )?;
     let base = build_workout_bullet(inst, maturity, 100.0)?;
-    let mut schedule = BondCallSchedule::new(CallType::American);
     if let Some(entries) = &inst.call_schedule {
         for e in entries {
             let d = parse_date(&e.call_date)?;
@@ -373,7 +372,7 @@ fn callable_oas_rows(
     const HW_TREE_STEPS: usize = 500;
     const TARGET_CLEAN: f64 = 99.0;
 
-    let bond = build_callable_bond(inst)?;
+    let bond = build_callable_bond(inst, BondCallSchedule::new(CallType::American))?;
     let calc = OASCalculator::new(HullWhite::new(a, sigma), HW_TREE_STEPS);
 
     // OASCalculator returns dirty PV; subtract accrued so emitted prices
@@ -783,18 +782,6 @@ fn build_puttable(inst: &Instrument) -> Result<CallableBond> {
         put_sched = put_sched.with_entry(BondPutEntry::new(d, e.price));
     }
     Ok(CallableBond::new_putable(base).with_put_schedule(put_sched))
-}
-
-/// Bullet bond + a MakeWhole call schedule carrying the MW spread.
-fn build_mw_callable(inst: &Instrument, spread_bps: f64) -> Result<CallableBond> {
-    let maturity = parse_date(
-        inst.maturity_date
-            .as_deref()
-            .ok_or_else(|| anyhow!("{}: missing maturity_date", inst.id))?,
-    )?;
-    let base = build_workout_bullet(inst, maturity, 100.0)?;
-    let schedule = BondCallSchedule::make_whole(spread_bps);
-    Ok(CallableBond::new(base, schedule))
 }
 
 /// Builds a SinkingFundBond from a synthetic_sinker book entry.
@@ -1344,7 +1331,7 @@ fn run_snapshot(root: &Path, snap: &Snapshot<'_>) -> Result<()> {
         // Make-whole redemption: one ITM scenario (UST 3% → MW well above par)
         // and one near-ATM (UST 5% ≈ coupon → MW close to par).
         if let Some(spread_bps) = inst.make_whole.as_ref().and_then(|mw| mw.spread_bps) {
-            let mw_bond = build_mw_callable(inst, spread_bps)?;
+            let mw_bond = build_callable_bond(inst, BondCallSchedule::make_whole(spread_bps))?;
             for (metric, call_date_str, treasury_rate) in [
                 ("mw_redemption_call_2026_06_15_ust_300bps", "2026-06-15", 0.030),
                 ("mw_redemption_call_2026_06_15_ust_500bps", "2026-06-15", 0.050),

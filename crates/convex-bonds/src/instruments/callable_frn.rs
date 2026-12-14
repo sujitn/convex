@@ -43,8 +43,8 @@ impl CallableFloatingRateNote {
 
     /// The call dates after `settlement` and before redemption that a margin is taken to: the
     /// first day of each call period and, if the note is callable on any day, the coupon dates
-    /// in it and its last day, unless the next day is in another. A make-whole call has none, as
-    /// its price is not fixed ahead.
+    /// in it and its last day, unless the next day is in another. A make-whole call is not one,
+    /// as its price is not fixed ahead.
     #[must_use]
     pub fn all_workout_dates(&self, settlement: Date) -> Vec<Date> {
         self.base.schedule().map_or_else(

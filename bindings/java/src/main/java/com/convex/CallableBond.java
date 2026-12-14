@@ -14,7 +14,8 @@ import java.util.List;
  *
  * <p>Add call entries with {@link Builder#call(LocalDate, double)}. For a
  * make-whole bond, set {@link Builder#callStyle(CallStyle)} to
- * {@link CallStyle#MAKE_WHOLE} and supply {@link Builder#makeWholeSpreadBps(double)}.
+ * {@link CallStyle#MAKE_WHOLE}, supply {@link Builder#makeWholeSpreadBps(double)}
+ * and add the par call that ends the make-whole period, if there is one.
  */
 public final class CallableBond {
 
@@ -71,9 +72,10 @@ public final class CallableBond {
 
         public Bond build() {
             // The FFI's callable builder consumes only the call schedule (puts
-            // are not yet wired), so at least one call entry is required.
-            if (calls.isEmpty()) {
-                throw new IllegalArgumentException("callable bond requires at least one call entry");
+            // are not yet wired), so a call entry or a make-whole call is required.
+            if (calls.isEmpty() && makeWholeSpreadBps == null) {
+                throw new IllegalArgumentException(
+                        "callable bond requires a call entry or makeWholeSpreadBps");
             }
             if (callStyle == CallStyle.MAKE_WHOLE && makeWholeSpreadBps == null) {
                 throw new IllegalArgumentException("make-whole call style requires makeWholeSpreadBps");

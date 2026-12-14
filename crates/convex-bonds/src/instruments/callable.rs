@@ -15,6 +15,7 @@ use rust_decimal::Decimal;
 
 use crate::error::{BondError, BondResult};
 use crate::instruments::{Compounding, FixedRateBond};
+use crate::pricing::yield_cash::{value_dated_cash, CashYieldCompounding};
 use crate::pricing::zero::from_continuous;
 use crate::traits::{AccrualPeriod, Bond, BondCashFlow, EmbeddedOptionBond, FixedCouponBond};
 use crate::types::{BondIdentifiers, BondType, CalendarId, CallSchedule, CallType, PutSchedule};
@@ -26,7 +27,7 @@ use crate::types::{BondIdentifiers, BondType, CalendarId, CallSchedule, CallType
 /// - American-style (continuous) calls
 /// - Bermudan-style (periodic) calls
 /// - European-style (single date) calls
-/// - Make-whole calls (treasury + spread)
+/// - Make-whole calls (treasury + spread), up to the first scheduled call
 /// - Step-down call schedules
 ///
 /// # Performance
@@ -234,8 +235,7 @@ impl CallableBond {
 
     /// Calculates yield to maturity for the base bond.
     pub fn yield_to_maturity(&self, clean_price: Decimal, settlement: Date) -> BondResult<Decimal> {
-        let payments = timed_payments(settlement, &self.cash_per_100(settlement))?;
-        self.yield_at_price(&payments, clean_price, settlement)
+        self.yield_at_price(&self.cash_per_100(settlement), clean_price, settlement)
     }
 
     /// Calculates yield to worst - the minimum yield across all exercise dates.
@@ -259,7 +259,8 @@ impl CallableBond {
             // Only a call whose payments are worth less than the price at the worst rate so far
             // is worse. The rest are not solved: a discount repaid within days is a yield too
             // large to hold.
-            let payments = self.payments_to_call(settlement, call_date)?;
+            let payments =
+                timed_payments(settlement, &self.payments_to_call(settlement, call_date)?)?;
             if price_at_rate(&payments, worst_rate) < dirty_price {
                 worst_rate = self.rate_at_price(&payments, dirty_price)?;
                 worst_date = call_date;
@@ -268,63 +269,102 @@ impl CallableBond {
         Ok((self.yield_at_rate(worst_rate)?, worst_date))
     }
 
-    /// Calculates the make-whole call price.
+    /// The price per 100 of face, without accrued interest, at which the issuer can call the bond
+    /// on `call_date`.
     ///
-    /// Make-whole price = PV of remaining cash flows at Treasury + spread, per 100 of face.
-    /// Discount time uses the bond's own day count, matching US-corp 424B2
-    /// convention (e.g. 30/360 US for AAPL/MSFT/Verizon/Ford). Frequency
-    /// matches the bond's coupon frequency.
+    /// Before the first scheduled call that is the make-whole price: the remaining payments as if
+    /// the bond were redeemed at that call, discounted at `treasury_rate` plus the make-whole
+    /// spread, less accrued interest, and at least 100. A bond with no scheduled call is taken to
+    /// maturity. From the first scheduled call, its price applies.
     ///
-    /// # Arguments
+    /// The discount rate compounds at the coupon frequency, over time in the bond's day count. The
+    /// price is not rounded, though a prospectus may round it.
     ///
-    /// * `call_date` - Date of call exercise
-    /// * `treasury_rate` - Current treasury rate for the relevant tenor
+    /// # Errors
+    ///
+    /// Returns an error if the bond has no make-whole spread, cannot be called on `call_date`, or
+    /// its payments cannot be discounted at the rate.
     pub fn make_whole_call_price(
         &self,
         call_date: Date,
         treasury_rate: f64,
     ) -> BondResult<Decimal> {
-        let call_schedule = self
+        let calls = self
             .call_schedule
             .as_ref()
             .ok_or_else(|| BondError::invalid_spec("bond has no call schedule"))?;
-        let spread_bps = call_schedule.make_whole_spread.unwrap_or(0.0);
-        let discount_rate = treasury_rate + spread_bps / 10000.0;
-
-        let flows = self.cash_per_100(call_date);
-
-        let mut pv = 0.0;
-        let freq = f64::from(self.base.frequency().periods_per_year());
-        let dc = self.base.day_count().to_day_count();
-
-        for flow in flows {
-            let t = dc
-                .year_fraction(call_date, flow.date)
-                .to_f64()
-                .unwrap_or(0.0);
-            let df = 1.0 / portable::pow(1.0 + discount_rate / freq, freq * t);
-            let amount = flow.amount.to_string().parse::<f64>().unwrap_or(0.0);
-            pv += amount * df;
+        let spread_bps = calls
+            .make_whole_spread
+            .ok_or_else(|| BondError::invalid_spec("bond has no make-whole spread"))?;
+        let redemption = self.redemption_date();
+        if call_date >= redemption || calls.protection_end.is_some_and(|end| call_date < end) {
+            return Err(BondError::invalid_spec(
+                "call_date must be before the bond is redeemed and not in its call protection",
+            ));
         }
+        let payments = match calls.first_call_date().filter(|date| *date < redemption) {
+            Some(first_call) if first_call <= call_date => {
+                let call_price = calls.call_price_on(call_date).ok_or_else(|| {
+                    BondError::invalid_spec(
+                        "the make-whole period has ended and the bond is not callable on call_date",
+                    )
+                })?;
+                return decimal_price(call_price);
+            }
+            Some(first_call) => self.payments_to_call(call_date, first_call)?,
+            None => self.cash_per_100(call_date),
+        };
+        let present_value =
+            self.present_value(&payments, call_date, treasury_rate + spread_bps / 10_000.0)?;
+        let price = present_value - number(self.base.try_accrued_interest(call_date)?)?;
+        decimal_price(price.max(100.0))
+    }
 
-        // Apply floor if specified
-        let floor = call_schedule
-            .entries
-            .first()
-            .map_or(100.0, |e| e.call_price);
+    /// The payments' value on `date` at a rate compounded at the coupon frequency, over time in
+    /// the bond's day count. A payment a weekend or holiday moves is discounted from its
+    /// scheduled day, and one already due is not discounted.
+    fn present_value(&self, payments: &[BondCashFlow], date: Date, rate: f64) -> BondResult<f64> {
+        let cash = payments
+            .iter()
+            .map(|payment| {
+                let years = self.coupon_years(date, scheduled_date(payment).max(date))?;
+                Ok((years, number(payment.amount)?))
+            })
+            .collect::<BondResult<Vec<_>>>()?;
+        let frequency = f64::from(self.base.frequency().periods_per_year());
+        value_dated_cash(&cash, rate, CashYieldCompounding::Periodic { frequency })
+            .map(|(present_value, _)| present_value)
+    }
 
-        Ok(Decimal::from_f64_retain(pv.max(floor)).unwrap_or(Decimal::ONE_HUNDRED))
+    /// The years between two dates in the bond's day count, coupon period by coupon period. The
+    /// rest of a period is the whole less what has accrued, so a 30/360 month end counts once.
+    fn coupon_years(&self, start: Date, end: Date) -> BondResult<f64> {
+        let mut years = Decimal::ZERO;
+        for period in self.base.schedule().coupon_periods() {
+            let (period_start, period_end) = period.accrual_dates();
+            let accrued_years = |date: Date| {
+                period
+                    .year_fraction(
+                        period_start,
+                        date.clamp(period_start, period_end),
+                        self.base.day_count(),
+                    )
+                    .map_err(|e| BondError::invalid_spec(e.to_string()))
+            };
+            years += accrued_years(end)? - accrued_years(start)?;
+        }
+        number(years)
     }
 
     /// The call dates after `settlement` and before redemption that a yield is taken to: the
     /// first day of each call period and, if the bond is callable on any day, the coupon dates
-    /// in it and its last day, unless the next day is in another. A make-whole call has none, as
+    /// in it and its last day, unless the next day is in another. A make-whole call is not one, as
     /// its price is not fixed ahead.
     #[must_use]
     pub fn all_workout_dates(&self, settlement: Date) -> Vec<Date> {
         self.call_schedule.as_ref().map_or_else(Vec::new, |calls| {
-            let maturity = self.base.maturity().unwrap();
-            calls.workout_dates(settlement, maturity, self.base.schedule().dates())
+            let coupon_dates = self.base.schedule().dates();
+            calls.workout_dates(settlement, self.redemption_date(), coupon_dates)
         })
     }
 
@@ -333,6 +373,16 @@ impl CallableBond {
     #[must_use]
     pub fn next_call_date_after(&self, date: Date) -> Option<Date> {
         self.all_workout_dates(date).into_iter().next()
+    }
+
+    /// The day the bond is repaid if it is never called: its maturity, or the business day before
+    /// it if a weekend or holiday brings the payment forward.
+    fn redemption_date(&self) -> Date {
+        let maturity = self.base.maturity().unwrap();
+        let coupon_dates = self.base.schedule().dates();
+        coupon_dates
+            .last()
+            .map_or(maturity, |last| maturity.min(*last))
     }
 
     /// The payments after `settlement` if the bond runs to maturity, per 100 of face.
@@ -345,7 +395,7 @@ impl CallableBond {
     }
 
     /// The payments after `settlement` if the bond is called on `call_date`.
-    fn payments_to_call(&self, settlement: Date, call_date: Date) -> BondResult<Vec<TimedPayment>> {
+    fn payments_to_call(&self, settlement: Date, call_date: Date) -> BondResult<Vec<BondCashFlow>> {
         let call_price = self
             .call_price_on(call_date)
             .ok_or_else(|| BondError::invalid_spec("bond is not callable on the specified date"))?;
@@ -353,35 +403,32 @@ impl CallableBond {
     }
 
     /// The payments after `settlement` if the bond is called or put on `workout_date`. The
-    /// redemption price is paid with the interest accrued to that day, which is a whole coupon
-    /// while a weekend or holiday puts off its payment.
+    /// redemption price is paid with the interest accrued to that day. A coupon due by then but
+    /// delayed by a weekend or holiday is paid that day too.
     fn payments_to_workout(
         &self,
         settlement: Date,
         workout_date: Date,
         redemption_price: f64,
-    ) -> BondResult<Vec<TimedPayment>> {
-        let mut flows = self.cash_per_100(settlement);
-        flows.retain(|flow| flow.date <= workout_date);
-        let is_matured = self
-            .base
-            .maturity()
-            .is_some_and(|date| workout_date >= date);
-        if is_matured || flows.iter().any(BondCashFlow::is_principal) {
+    ) -> BondResult<Vec<BondCashFlow>> {
+        if workout_date >= self.redemption_date() {
             return Err(BondError::invalid_spec(
                 "the bond is redeemed by the workout date",
             ));
         }
-        let redemption_price = Decimal::from_f64_retain(redemption_price)
-            .ok_or_else(|| BondError::invalid_spec("the call or put price is not a number"))?;
-        let accrued = self
-            .base
-            .accrued_interest_at_redemption(settlement, workout_date)?;
-        flows.push(BondCashFlow::principal(
-            workout_date,
-            redemption_price + accrued,
-        ));
-        timed_payments(settlement, &flows)
+        let mut redemption_amount = decimal_price(redemption_price)?
+            + self
+                .base
+                .accrued_interest_at_redemption(settlement, workout_date)?;
+        let mut flows = self.cash_per_100(settlement);
+        flows.retain(|flow| flow.date <= workout_date || scheduled_date(flow) <= workout_date);
+        for coupon in flows.iter_mut().filter(|flow| flow.date > workout_date) {
+            // Accrued interest counts a delayed coupon until it is paid.
+            redemption_amount -= coupon.amount;
+            coupon.date = workout_date;
+        }
+        flows.push(BondCashFlow::principal(workout_date, redemption_amount));
+        Ok(flows)
     }
 
     fn dirty_price(&self, clean_price: Decimal, settlement: Date) -> BondResult<f64> {
@@ -390,12 +437,13 @@ impl CallableBond {
 
     fn yield_at_price(
         &self,
-        payments: &[TimedPayment],
+        payments: &[BondCashFlow],
         clean_price: Decimal,
         settlement: Date,
     ) -> BondResult<Decimal> {
+        let payments = timed_payments(settlement, payments)?;
         let dirty_price = self.dirty_price(clean_price, settlement)?;
-        self.yield_at_rate(self.rate_at_price(payments, dirty_price)?)
+        self.yield_at_rate(self.rate_at_price(&payments, dirty_price)?)
     }
 
     /// The continuous rate at a dirty price. Newton's steps on the yield itself go past -100% a
@@ -464,6 +512,16 @@ fn price_at_rate(payments: &[TimedPayment], rate: f64) -> f64 {
         .iter()
         .map(|payment| payment.amount * portable::exp(-rate * payment.years))
         .sum()
+}
+
+/// The day a payment is due before a weekend or holiday moves it.
+fn scheduled_date(payment: &BondCashFlow) -> Date {
+    payment.accrual_end.unwrap_or(payment.date)
+}
+
+fn decimal_price(price: f64) -> BondResult<Decimal> {
+    Decimal::from_f64_retain(price)
+        .ok_or_else(|| BondError::invalid_spec("a call or put price is out of range"))
 }
 
 fn number(value: Decimal) -> BondResult<f64> {
@@ -813,24 +871,17 @@ mod tests {
     fn test_make_whole_bond() {
         let base = create_base_bond();
         let call_schedule = CallSchedule::make_whole(25.0) // T+25 bps
-            .with_entry(CallEntry::new(date(2022, 6, 15), 100.0));
+            .with_entry(CallEntry::new(date(2030, 3, 15), 100.0));
 
         let callable = CallableBond::new(base, call_schedule);
 
         assert!(callable.is_make_whole());
         assert_eq!(callable.make_whole_spread(), Some(25.0));
         assert_eq!(callable.bond_type(), BondType::MakeWholeCallable);
-
-        // Test make-whole price calculation
-        let mw_price = callable.make_whole_call_price(date(2025, 6, 15), 0.045);
-        assert!(mw_price.is_ok());
-        let price = mw_price.unwrap();
-        // Price should be above par (positive coupon with low rates)
-        assert!(price >= Decimal::ONE_HUNDRED);
     }
 
     #[test]
-    fn yields_and_the_make_whole_price_are_the_same_whatever_the_face() {
+    fn yields_are_the_same_whatever_the_face() {
         let quotes = |face: Decimal| {
             let base = FixedRateBond::builder()
                 .cusip_unchecked("097023AH7")
@@ -845,7 +896,6 @@ mod tests {
             let callable = CallableBond::new(
                 base,
                 CallSchedule::new(CallType::American)
-                    .with_make_whole_spread(25.0)
                     .with_entry(CallEntry::new(date(2026, 6, 15), 102.0)),
             )
             .with_put_schedule(
@@ -858,17 +908,10 @@ mod tests {
                 callable.yield_to_first_call(price, settlement).unwrap(),
                 callable.yield_to_put(price, settlement).unwrap(),
                 callable.yield_to_worst(price, settlement).unwrap(),
-                callable.make_whole_call_price(settlement, 0.03).unwrap(),
-                callable.make_whole_call_price(settlement, 0.09).unwrap(),
             ]
         };
         let per_100 = quotes(dec!(100));
-        assert!(per_100[..4]
-            .iter()
-            .all(|y| *y > dec!(0.04) && *y < dec!(0.08)));
-        assert!(per_100[4] > dec!(107) && per_100[4] < dec!(110));
-        // At 9.25% the payments are worth less than the first call's price.
-        assert_eq!(per_100[5], dec!(102));
+        assert!(per_100.iter().all(|y| *y > dec!(0.04) && *y < dec!(0.08)));
         assert_eq!(quotes(dec!(1000)), per_100);
     }
 
@@ -1059,46 +1102,57 @@ mod tests {
         assert!(callable.yield_to_worst(dec!(100), maturity).is_none());
     }
 
-    /// The entry's price is the least a make-whole call pays, not what it pays.
+    /// Its par call, six months before maturity, is a workout. A make-whole call is not, as its
+    /// price is not fixed ahead.
     #[test]
-    fn a_make_whole_call_is_no_workout() {
+    fn the_worst_call_of_a_make_whole_bond_is_its_par_call() {
         let maturity = date(2035, 1, 15);
-        let callable = par_callable(
-            maturity,
-            BusinessDayConvention::Unadjusted,
-            CallType::MakeWhole,
-            date(2025, 1, 15),
-        );
+        let par_call = date(2034, 7, 15);
+        let callable = |call_type, call_start| {
+            let convention = BusinessDayConvention::Unadjusted;
+            par_callable(maturity, convention, call_type, call_start)
+        };
         let settlement = date(2026, 2, 1);
-        assert!(callable.is_callable_on(settlement));
-        assert_eq!(callable.call_price_on(settlement), None);
-        assert!(callable.yield_to_first_call(dec!(110), settlement).is_err());
-        let (worst, worst_date) = callable
+        let make_whole = callable(CallType::MakeWhole, par_call);
+        assert_eq!(make_whole.call_price_on(settlement), None);
+        assert_eq!(make_whole.all_workout_dates(settlement), vec![par_call]);
+        let worst = make_whole
             .yield_to_worst_with_date(dec!(110), settlement)
             .unwrap();
-        assert_eq!(worst_date, maturity);
+        assert_eq!(worst.1, par_call);
         assert_eq!(
             worst,
-            callable.yield_to_maturity(dec!(110), settlement).unwrap()
+            callable(CallType::ParCall, par_call)
+                .yield_to_worst_with_date(dec!(110), settlement)
+                .unwrap()
         );
     }
 
-    /// Maturing on Saturday 15 January 2033, paid then or on the Monday.
+    /// Maturing on Saturday 15 January 2033, and paid then, on the Monday or on the Friday.
     #[test]
-    fn a_make_whole_price_keeps_the_last_coupon_of_a_bond_paid_after_a_weekend() {
-        let price = |convention| {
-            par_callable(
-                date(2033, 1, 15),
-                convention,
-                CallType::MakeWhole,
-                date(2025, 1, 15),
-            )
-            .make_whole_call_price(date(2026, 1, 15), 0.0425)
-            .unwrap()
+    fn a_make_whole_price_keeps_the_last_coupon_of_a_bond_maturing_on_a_weekend() {
+        use BusinessDayConvention::{Following, Preceding, Unadjusted};
+        let bond = |convention| {
+            let base = five_percent_bond(date(2033, 1, 15), convention)
+                .build()
+                .unwrap();
+            CallableBond::new(base, CallSchedule::make_whole(0.0))
         };
-        let difference =
-            price(BusinessDayConvention::Following) - price(BusinessDayConvention::Unadjusted);
-        assert!(difference.abs() < dec!(0.05), "{difference}");
+        let price = |convention| {
+            bond(convention)
+                .make_whole_call_price(date(2026, 1, 15), 0.0425)
+                .unwrap()
+        };
+        for convention in [Following, Preceding] {
+            let difference = price(convention) - price(Unadjusted);
+            assert!(
+                difference.abs() < dec!(0.05),
+                "{convention:?}: {difference}"
+            );
+        }
+        assert!(bond(Preceding)
+            .make_whole_call_price(date(2033, 1, 14), 0.0425)
+            .is_err());
     }
 
     #[test]
@@ -1117,7 +1171,10 @@ mod tests {
         );
         let second_entry = Some(date(2027, 6, 15));
         assert_eq!(first_call(CallType::Bermudan), (second_entry, Some(101.0)));
-        assert_eq!(first_call(CallType::MakeWhole), (protection_end, None));
+        assert_eq!(
+            first_call(CallType::MakeWhole),
+            (protection_end, Some(102.0))
+        );
     }
 
     #[test]

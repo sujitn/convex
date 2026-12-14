@@ -61,17 +61,18 @@ namespace Convex.Excel
             [ExcelArgument("Coupon rate as decimal")] double couponDecimal,
             DateTime maturity,
             DateTime issue,
-            [ExcelArgument("Call dates (range)")] object callDates,
+            [ExcelArgument("Call dates (range). For make_whole, the par call date; blank if none")] object callDates,
             [ExcelArgument("Call prices % of par, parallel to dates")] object callPrices,
             [ExcelArgument("Frequency, default SA")] object frequency,
             [ExcelArgument("Style: american (default) | european | bermudan | make_whole")] object callStyle,
             [ExcelArgument("Day count, default Thirty360US")] object dayCount,
-            [ExcelArgument("Make-whole spread, basis points (only for make_whole)")] object makeWholeSpreadBps) =>
+            [ExcelArgument("Make-whole spread, basis points: callable at a make-whole price before the first call date")] object makeWholeSpreadBps) =>
             Safe(() =>
             {
                 var dates = CxParse.AsDatesStrict(callDates, "call dates");
                 var prices = CxParse.AsDoublesStrict(callPrices, "call prices");
-                if (dates.Length == 0)
+                double? mwSpread = IsBlank(makeWholeSpreadBps) ? (double?)null : AsDouble(makeWholeSpreadBps, 0.0);
+                if (dates.Length == 0 && mwSpread == null)
                     throw new ConvexException("call dates range is empty");
                 if (dates.Length != prices.Length)
                     throw new ConvexException(
@@ -83,7 +84,6 @@ namespace Convex.Excel
                         ["date"] = CxParse.AsIsoDate(dates[i]),
                         ["price"] = prices[i],
                     });
-                double? mwSpread = IsBlank(makeWholeSpreadBps) ? (double?)null : AsDouble(makeWholeSpreadBps, 0.0);
                 return CxParse.FormatHandle(Cx.BuildBondInCell(BondSpecs.Callable(
                     AsString(id, ""), couponDecimal,
                     CxParse.AsFrequency(frequency),
@@ -376,7 +376,7 @@ namespace Convex.Excel
             });
 
         [ExcelFunction(Name = "CX.MW",
-            Description = "Make-whole call price for a callable bond carrying a make-whole spread. " +
+            Description = "Call price, without accrued interest, of a callable bond with a make-whole spread. " +
                           "Returns price (default), discount_rate, or spread_bps.",
             Category = "Convex Bonds", IsThreadSafe = true)]
         public static object CxMakeWhole(

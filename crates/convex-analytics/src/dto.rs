@@ -153,6 +153,8 @@ pub enum CallStyle {
     American,
     European,
     Bermudan,
+    /// Callable at a make-whole price until the first call date, the par call date, and from then
+    /// on any day at the scheduled price. With no par call, leave `call_schedule` empty.
     MakeWhole,
 }
 
@@ -167,9 +169,8 @@ pub struct CallableSpec {
     pub call_schedule: Vec<CallEntrySpec>,
     #[serde(default)]
     pub call_style: CallStyle,
-    /// Make-whole spread in basis points. Only meaningful when
-    /// `call_style == MakeWhole`. Read by `convex_make_whole` to compute the
-    /// MW redemption price = treasury_rate + spread/10000.
+    /// Make-whole spread over the Treasury rate, in basis points. With it, and any
+    /// `call_style`, the bond is also callable at a make-whole price before its first call date.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub make_whole_spread_bps: Option<f64>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -614,9 +615,11 @@ pub struct SpreadResponse {
 
 // ---- Make-whole call ------------------------------------------------------
 
-/// Computes the make-whole call price at a future call date given a
-/// reference treasury rate. The make-whole spread is read from the bond's
-/// own call schedule. Discount uses the bond's day count and frequency.
+/// The price a bond with a make-whole spread is called at on a date, at a given Treasury rate.
+/// Before the first scheduled call that is the remaining payments, as if the bond were redeemed
+/// at that call (or at maturity if it has none), discounted at the Treasury rate plus the spread,
+/// less accrued interest, and at least 100. From the first scheduled call it is the scheduled
+/// price. The rate compounds at the coupon frequency, over time in the bond's day count.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
@@ -631,10 +634,9 @@ pub struct MakeWholeRequest {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 pub struct MakeWholeResponse {
-    /// Make-whole price per 100 face, floored at the first call entry's price
-    /// (typically par).
+    /// Call price per 100 face, without accrued interest, which is paid on top.
     pub price: f64,
-    /// Discount rate actually applied = treasury_rate + spread/10000.
+    /// Make-whole discount rate = treasury_rate + spread/10000. A scheduled price does not use it.
     pub discount_rate: f64,
     /// Make-whole spread in basis points read from the call schedule.
     pub spread_bps: f64,
