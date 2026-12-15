@@ -553,7 +553,7 @@ unsafe fn read_input<'a>(ptr: *const c_char) -> Result<&'a str, String> {
 unsafe fn with_str(ptr: *const c_char, f: fn(&str) -> Handle) -> Handle {
     // SAFETY: borrowed input contract is forwarded from the export.
     match unsafe { read_input(ptr) }.and_then(|s| {
-        ingress::parse(s)?;
+        ingress::parse(s).map_err(|error| error.message)?;
         Ok(s)
     }) {
         Ok(s) => f(s),
@@ -575,11 +575,14 @@ where
 unsafe fn rpc(request_json: *const c_char, handler: fn(&str) -> String) -> *mut c_char {
     guard_envelope(|| {
         // SAFETY: caller retains the request allocation through this call.
-        let response = match unsafe { read_input(request_json) }
-            .and_then(|s| ingress::parse(s).map(|_| handler(s)))
-        {
-            Ok(response) => response,
+        let response = match unsafe { read_input(request_json) } {
             Err(error) => err_envelope("invalid_input", &error),
+            Ok(s) => match ingress::parse(s) {
+                Ok(_) => handler(s),
+                Err(error) => {
+                    err_envelope_field("invalid_input", &error.message, error.field.as_deref())
+                }
+            },
         };
         to_owned_c(response)
     })
@@ -600,7 +603,11 @@ pub(crate) fn err_envelope(code: &str, message: &str) -> String {
     body.to_string()
 }
 
-pub(crate) fn err_envelope_field(code: &str, message: &str, field: &str) -> String {
+/// An error envelope naming the field refused, if there is one.
+pub(crate) fn err_envelope_field(code: &str, message: &str, field: Option<&str>) -> String {
+    let Some(field) = field else {
+        return err_envelope(code, message);
+    };
     let body = serde_json::json!({
         "ok": "false",
         "error": { "code": code, "message": message, "field": field }

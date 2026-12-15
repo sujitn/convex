@@ -89,14 +89,9 @@ impl<E: std::fmt::Display> From<E> for DispatchError {
 fn to_envelope<T: serde::Serialize>(r: Result<T, DispatchError>) -> String {
     match r {
         Ok(v) => crate::ok_envelope(&v),
-        Err(DispatchError::InvalidInput {
-            message,
-            field: Some(f),
-        }) => crate::err_envelope_field("invalid_input", &message, f),
-        Err(DispatchError::InvalidInput {
-            message,
-            field: None,
-        }) => crate::err_envelope("invalid_input", &message),
+        Err(DispatchError::InvalidInput { message, field }) => {
+            crate::err_envelope_field("invalid_input", &message, field)
+        }
         Err(DispatchError::InvalidHandle(m)) => crate::err_envelope("invalid_handle", &m),
         Err(DispatchError::Analytics(m)) => crate::err_envelope("analytics", &m),
     }

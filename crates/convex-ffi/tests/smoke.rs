@@ -807,72 +807,82 @@ unsafe fn four_percent_bond(is_callable: bool, is_puttable: bool) -> u64 {
 
 /// A callable's tree needs a volatility above zero. Zero panicked in the tree.
 #[test]
-fn a_callable_at_zero_volatility_is_refused() {
+fn a_callable_at_a_volatility_of_zero_or_less_is_refused() {
     let (bond, curve) = unsafe {
         (
             four_percent_bond(true, false),
             build_curve(flat_curve(0.04)),
         )
     };
-    let spread = json!({
-        "bond": bond,
-        "curve": curve,
-        "settlement": "2025-04-15",
-        "mark": "96C",
-        "spread_type": "OAS",
-        "params": {"volatility": 0.0}
-    });
-    let risk = json!({
-        "bond": bond,
-        "curve": curve,
-        "settlement": "2025-04-15",
-        "mark": "50 OAS@USD.SOFR",
-        "notional_face": 1_000_000.0,
-        "volatility": 0.0
-    });
-    for (entry, request, field) in [
-        (
-            convex_ffi::convex_spread as unsafe extern "C" fn(*const i8) -> *mut i8,
-            spread,
-            "params.volatility",
-        ),
-        (convex_ffi::convex_risk_profile, risk, "volatility"),
-    ] {
-        let response = unsafe { rpc(entry, &request.to_string()) };
-        assert_eq!(response["ok"], "false", "{response}");
-        assert_eq!(response["error"]["code"], "invalid_input", "{response}");
-        assert_eq!(response["error"]["field"], field, "{response}");
+    // Zero is refused in dispatch, and below zero at ingress.
+    for volatility in [0.0, -0.01] {
+        let spread = json!({
+            "bond": bond,
+            "curve": curve,
+            "settlement": "2025-04-15",
+            "mark": "96C",
+            "spread_type": "OAS",
+            "params": {"volatility": volatility}
+        });
+        let risk = json!({
+            "bond": bond,
+            "curve": curve,
+            "settlement": "2025-04-15",
+            "mark": "50 OAS@USD.SOFR",
+            "notional_face": 1_000_000.0,
+            "volatility": volatility
+        });
+        for (entry, request, field) in [
+            (
+                convex_ffi::convex_spread as unsafe extern "C" fn(*const i8) -> *mut i8,
+                spread,
+                "params.volatility",
+            ),
+            (convex_ffi::convex_risk_profile, risk, "volatility"),
+        ] {
+            assert_refused(unsafe { rpc(entry, &request.to_string()) }, field);
+        }
     }
 }
 
 #[test]
-fn a_key_rate_ladder_out_of_order_is_refused() {
+fn a_key_rate_ladder_out_of_order_or_out_of_range_is_refused() {
     let (bond, curve) = unsafe {
         (
             build_handle(fixed_rate_5pct()),
             build_curve(flat_curve(0.04)),
         )
     };
-    let risk = json!({
-        "bond": bond,
-        "curve": curve,
-        "settlement": "2025-04-15",
-        "mark": "99.5C",
-        "key_rate_tenors": [5.0, 2.0, 10.0]
-    });
-    let mut profile = risk.clone();
-    profile["notional_face"] = json!(1_000_000.0);
-    for (entry, request) in [
-        (
-            convex_ffi::convex_risk as unsafe extern "C" fn(*const i8) -> *mut i8,
-            risk,
-        ),
-        (convex_ffi::convex_risk_profile, profile),
+    // Out of order, and at 150 years, are refused in dispatch; beyond 150 years, and beyond 64
+    // tenors, at ingress.
+    let sixty_five_tenors: Vec<f64> = (1..=65).map(f64::from).collect();
+    for tenors in [
+        json!([5.0, 2.0, 10.0]),
+        json!([2.0, 150.0]),
+        json!([2.0, 151.0]),
+        json!(sixty_five_tenors),
     ] {
-        assert_refused(
-            unsafe { rpc(entry, &request.to_string()) },
-            "key_rate_tenors",
-        );
+        let risk = json!({
+            "bond": bond,
+            "curve": curve,
+            "settlement": "2025-04-15",
+            "mark": "99.5C",
+            "key_rate_tenors": tenors
+        });
+        let mut profile = risk.clone();
+        profile["notional_face"] = json!(1_000_000.0);
+        for (entry, request) in [
+            (
+                convex_ffi::convex_risk as unsafe extern "C" fn(*const i8) -> *mut i8,
+                risk,
+            ),
+            (convex_ffi::convex_risk_profile, profile),
+        ] {
+            assert_refused(
+                unsafe { rpc(entry, &request.to_string()) },
+                "key_rate_tenors",
+            );
+        }
     }
 
     let mut position = unsafe { build_position_profile() };

@@ -662,6 +662,10 @@ the changes that matter when you upgrade.
   **Breaking:** each entry is one date and a price, and an `end_date` is refused.
 - **`convex_risk_profile`'s key-rate buckets add up to a parallel shift, and `convex_hedge`'s
   `key_rate_futures` sizes change with them** (see convex-analytics).
+- **A request refused at ingress names the field refused,** as a dotted path such as
+  `params.volatility`: a number out of range, an array over its field's item limit, or a bad date.
+  Such refusals had no field. A request over the parser's own limits (size, depth, 4,096 items,
+  a duplicate key) still has none.
 - `convex_risk` and `convex_risk_profile` refuse a key-rate ladder out of order or out of range,
   as `invalid_input` on `key_rate_tenors`, and `convex_hedge` a position whose buckets are out of
   order, on `position.key_rate_buckets`. `convex_risk` gave an `analytics` error, and the others
