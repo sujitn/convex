@@ -126,7 +126,8 @@ The complete request / response shapes are defined in
 
 { "type": "callable", ...fixed_rate fields...,
   "call_schedule": [{ "date": "2030-01-15", "price": 102.0 }],
-  "call_style": "american" }
+  "call_style": "american",
+  "put_schedule": [{ "date": "2028-01-15", "price": 100.0 }] }
 
 { "type": "floating_rate", "spread_bps": 75, "rate_index": "sofr",
   "frequency": "Quarterly", "day_count": "Act360", ... }

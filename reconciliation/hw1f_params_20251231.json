@@ -40,6 +40,23 @@
           "atm_normal_vol_bps": 105.0
         }
       ]
+    },
+    "SYNTH_PUTTABLE_5Y_BERMUDAN": {
+      "a": 0.03,
+      "sigma": 0.009813433745874456,
+      "rmse_price": 0.00014584680074411572,
+      "helpers": [
+        {
+          "expiry_yrs": 1,
+          "tail_yrs": 2,
+          "atm_normal_vol_bps": 95.0
+        },
+        {
+          "expiry_yrs": 2,
+          "tail_yrs": 1,
+          "atm_normal_vol_bps": 100.0
+        }
+      ]
     }
   }
 }

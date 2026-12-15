@@ -85,7 +85,11 @@ impl TryFrom<BondSpec> for ValidatedBondSpec {
             BondSpec::FixedRate(v) => validate_coupon(&v.coupon)?,
             BondSpec::Callable(v) => {
                 let face = validate_coupon(&v.coupon)?;
-                for entry in v.call_schedule.iter().chain(&v.put_schedule) {
+                for entry in &v.put_schedule {
+                    BusinessDate::try_from(entry.date)?;
+                    finite(entry.price, "put_schedule.price")?;
+                }
+                for entry in &v.call_schedule {
                     BusinessDate::try_from(entry.date)?;
                     finite(entry.price, "call_schedule.price")?;
                     if let Some(end) = entry.end_date {

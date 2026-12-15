@@ -2,12 +2,14 @@
 //! `tests/scripts/callable_bond_reference.py`, and where no reference is needed.
 use convex_analytics::pricing::price_callable_from_mark;
 use convex_analytics::risk::compute_callable_position_risk;
-use convex_analytics::spreads::OASCalculator;
+use convex_analytics::spreads::{OASCalculator, ZSpreadCalculator};
 use convex_analytics::AnalyticsError;
 use convex_bonds::instruments::{CallableBond, FixedRateBond};
 use convex_bonds::options::HullWhite;
 use convex_bonds::traits::Bond;
-use convex_bonds::types::{CalendarId, CallEntry, CallSchedule, CallType};
+use convex_bonds::types::{
+    CalendarId, CallEntry, CallSchedule, CallType, PutEntry, PutSchedule, PutType,
+};
 use convex_core::calendars::BusinessDayConvention;
 use convex_core::daycounts::DayCountConvention;
 use convex_core::types::{Compounding, Date, Frequency, Mark, Spread, SpreadType};
@@ -82,7 +84,15 @@ fn bond_with_calls(
     face: Decimal,
     calls: CallSchedule,
 ) -> CallableBond {
-    let base = FixedRateBond::builder()
+    CallableBond::new(five_percent_bond(maturity, convention, face), calls)
+}
+
+fn five_percent_bond(
+    maturity: Date,
+    convention: BusinessDayConvention,
+    face: Decimal,
+) -> FixedRateBond {
+    FixedRateBond::builder()
         .cusip_unchecked("CALLABLE")
         .coupon_rate(dec!(0.05))
         .issue_date(date("2025-01-15"))
@@ -92,8 +102,17 @@ fn bond_with_calls(
         .business_day_convention(convention)
         .face_value(face)
         .build()
-        .unwrap();
-    CallableBond::new(base, calls)
+        .unwrap()
+}
+
+/// The reference's 5% bond, of `face`, puttable and not callable.
+fn puttable(maturity: Date, face: Decimal, puts: PutSchedule) -> CallableBond {
+    let base = five_percent_bond(maturity, BusinessDayConvention::Unadjusted, face);
+    CallableBond::new_putable(base, puts)
+}
+
+fn put_on(put_type: PutType, put_date: Date, price: f64) -> PutSchedule {
+    PutSchedule::new(put_type).with_entry(PutEntry::new(put_date, price))
 }
 
 fn ten_year(face: Decimal) -> CallableBond {
@@ -107,7 +126,7 @@ fn ten_year(face: Decimal) -> CallableBond {
 }
 
 #[test]
-fn a_bond_callable_once_is_at_its_closed_form_price_whatever_the_face() {
+fn a_bond_exercised_once_is_at_its_closed_form_price_whatever_the_face() {
     let reference = reference();
     let model = || {
         HullWhite::new(
@@ -119,43 +138,240 @@ fn a_bond_callable_once_is_at_its_closed_form_price_whatever_the_face() {
     assert_eq!(cases.len(), 9);
     for case in cases {
         let field = |key: &str| date(case[key].as_str().unwrap());
-        let settlement = field("settlement");
+        let (settlement, maturity) = (field("settlement"), field("maturity"));
         let curve = act_365_curve(
             field("curve_date"),
             number(case, "rate"),
             number(case, "slope"),
         );
         let oas = number(case, "oas_bps") / 10_000.0;
-        for face in [dec!(100), dec!(1000)] {
-            let bond = callable(
-                field("maturity"),
-                BusinessDayConvention::Unadjusted,
-                face,
-                field("call_date"),
-                number(case, "call_price"),
-            );
-            let years = settlement.days_between(&field("maturity")) as f64 / 365.0;
+        let years = settlement.days_between(&maturity) as f64 / 365.0;
+        let check = |bond: &CallableBond, reference_price: &str| {
             for steps in [200, 1000] {
                 // The tree's error falls with the length of its steps.
                 let tolerance = 0.3 * years / steps as f64;
                 let calculator = OASCalculator::new(model(), steps);
                 let price = calculator
-                    .price_with_oas(&bond, &curve, oas, settlement)
+                    .price_with_oas(bond, &curve, oas, settlement)
                     .unwrap();
                 let option = calculator
-                    .option_value(&bond, &curve, oas, settlement)
+                    .option_value(bond, &curve, oas, settlement)
                     .unwrap();
-                let id = &case["id"];
-                let error = price - number(case, "callable_price");
-                assert!(error.abs() < tolerance, "{id} {face} {steps}: {error}");
+                let id = format!("{} {steps} {reference_price}", case["id"]);
+                let error = price - number(case, reference_price);
+                assert!(error.abs() < tolerance, "{id}: {error}");
                 let straight = price + option;
                 assert!(
                     (straight - number(case, "straight_price")).abs() < 1e-8,
-                    "{id} {face} straight: {straight}"
+                    "{id} straight: {straight}"
                 );
             }
+        };
+        let (day, price) = (field("exercise_date"), number(case, "exercise_price"));
+        for face in [dec!(100), dec!(1000)] {
+            let unadjusted = BusinessDayConvention::Unadjusted;
+            check(
+                &callable(maturity, unadjusted, face, day, price),
+                "callable_price",
+            );
+            check(
+                &puttable(maturity, face, put_on(PutType::European, day, price)),
+                "puttable_price",
+            );
         }
     }
+}
+
+/// The same 4% bond and Hull-White model in QuantLib 1.40, whose OAS differ by at most 0.14 bp
+/// between 200 and 1,500 steps.
+#[test]
+fn a_puttable_bonds_oas_is_quantlibs() {
+    let settlement = date("2025-04-15");
+    let curve = act_365_curve(settlement, 0.04, 0.0);
+    let base = || {
+        FixedRateBond::builder()
+            .cusip_unchecked("PUTTABLE")
+            .coupon_rate(dec!(0.04))
+            .issue_date(date("2025-01-15"))
+            .maturity(date("2035-01-15"))
+            .us_corporate()
+            .build()
+            .unwrap()
+    };
+    let put_in_2028 = |price| put_on(PutType::Bermudan, date("2028-01-15"), price);
+    let put_yearly = put_in_2028(100.0)
+        .with_entry(PutEntry::new(date("2027-01-15"), 100.0))
+        .with_entry(PutEntry::new(date("2029-01-15"), 100.0));
+    let called_yearly = ["2030", "2031", "2032", "2033", "2034"]
+        .iter()
+        .fold(CallSchedule::new(CallType::Bermudan), |calls, year| {
+            calls.with_entry(CallEntry::new(date(&format!("{year}-01-15")), 100.0))
+        });
+    for (bond, quantlib_oas, quantlib_convexity) in [
+        (
+            CallableBond::new_putable(base(), put_in_2028(100.0)),
+            166.85,
+            85.6,
+        ),
+        (CallableBond::new_putable(base(), put_yearly), 241.41, 46.9),
+        (
+            CallableBond::new(base(), called_yearly).with_put_schedule(put_in_2028(98.0)),
+            100.44,
+            62.5,
+        ),
+    ] {
+        let accrued = bond.try_accrued_interest(settlement).unwrap();
+        let calculator = OASCalculator::default_hull_white(0.01);
+        let oas = calculator
+            .calculate(&bond, dec!(96) + accrued, &curve, settlement)
+            .unwrap()
+            .as_bps()
+            .to_f64()
+            .unwrap();
+        assert!(
+            (oas - quantlib_oas).abs() < 0.3,
+            "{oas} against {quantlib_oas}"
+        );
+        let convexity = calculator
+            .effective_convexity(&bond, &curve, oas / 10_000.0, settlement)
+            .unwrap();
+        assert!(
+            (convexity / quantlib_convexity - 1.0).abs() < 0.1,
+            "{convexity} against {quantlib_convexity}"
+        );
+    }
+}
+
+#[test]
+fn a_bond_called_or_put_at_one_price_on_one_day_matures_that_day() {
+    let settlement = date("2025-04-15");
+    let curve = act_365_curve(settlement, 0.04, 0.002);
+    let exercise_date = date("2030-01-15");
+    let unadjusted = BusinessDayConvention::Unadjusted;
+    let bond =
+        ten_year(dec!(100)).with_put_schedule(put_on(PutType::European, exercise_date, 100.0));
+    let matures_then = five_percent_bond(exercise_date, unadjusted, dec!(100));
+    for oas in [-0.01, 0.0, 0.03] {
+        let price = OASCalculator::default_hull_white(0.01)
+            .price_with_oas(&bond, &curve, oas, settlement)
+            .unwrap();
+        let expected = ZSpreadCalculator::new(&curve)
+            .try_price_with_spread(&matures_then, oas, settlement)
+            .unwrap();
+        assert!((price - expected).abs() < 1e-8, "{oas}: {price} {expected}");
+    }
+}
+
+#[test]
+fn the_more_days_a_put_can_be_exercised_the_more_the_bond_is_worth() {
+    let settlement = date("2025-04-15");
+    let curve = act_365_curve(settlement, 0.06, 0.0);
+    let price = |put_type: PutType| {
+        let puts = put_on(put_type, date("2026-07-15"), 99.0);
+        let bond = puttable(date("2030-01-15"), dec!(100), puts);
+        OASCalculator::default_hull_white(0.01).price_with_oas(&bond, &curve, 0.0, settlement)
+    };
+    let once = price(PutType::European).unwrap();
+    assert_eq!(price(PutType::Bermudan).unwrap(), once);
+    let any_day = price(PutType::American).unwrap();
+    assert!(any_day > once + 0.05, "{any_day} against {once}");
+    for triggered in [PutType::ChangeOfControl, PutType::DeathPut] {
+        let error = price(triggered).unwrap_err();
+        assert!(matches!(error, AnalyticsError::InvalidInput(_)), "{error}");
+    }
+}
+
+/// QuantLib 1.40 drops an option dated on settlement too, and has one a day later worth par.
+#[test]
+fn an_option_open_on_the_settlement_date_alone_is_worth_nothing() {
+    let settlement = date("2025-04-15");
+    let maturity = date("2035-01-15");
+    let unadjusted = BusinessDayConvention::Unadjusted;
+    let calculator = OASCalculator::default_hull_white(0.01);
+    for (rate, is_put) in [(0.08, true), (0.01, false)] {
+        let curve = act_365_curve(settlement, rate, 0.0);
+        let exercised_on = |day| {
+            if is_put {
+                puttable(maturity, dec!(100), put_on(PutType::European, day, 100.0))
+            } else {
+                callable(maturity, unadjusted, dec!(100), day, 100.0)
+            }
+        };
+        let option_value = |day| {
+            calculator
+                .option_value(&exercised_on(day), &curve, 0.0, settlement)
+                .unwrap()
+        };
+        let on_settlement = option_value(settlement);
+        assert!(on_settlement.abs() < 1e-8, "{rate}: {on_settlement}");
+        let next_day = date("2025-04-16");
+        let bond = exercised_on(next_day);
+        let price = calculator
+            .price_with_oas(&bond, &curve, 0.0, settlement)
+            .unwrap();
+        let par = 100.0
+            + bond
+                .try_accrued_interest(next_day)
+                .unwrap()
+                .to_f64()
+                .unwrap();
+        assert!((price - par).abs() < 0.03, "{rate}: {price} against {par}");
+    }
+}
+
+#[test]
+fn an_option_on_maturity_changes_the_redemption() {
+    let settlement = date("2025-04-15");
+    let curve = act_365_curve(settlement, 0.04, 0.0);
+    let calculator = OASCalculator::default_hull_white(0.01);
+    // On a business day, and on a Monday redemption two days after a Saturday maturity.
+    for (maturity, paid) in [("2035-01-15", "2035-01-15"), ("2033-01-15", "2033-01-17")] {
+        let (maturity, paid) = (date(maturity), date(paid));
+        let following = BusinessDayConvention::Following;
+        let base = || five_percent_bond(maturity, following, dec!(100));
+        let put_at =
+            |price| CallableBond::new_putable(base(), put_on(PutType::European, maturity, price));
+        let called_at = |price| callable(maturity, following, dec!(100), maturity, price);
+        let years = settlement.days_between(&paid) as f64 / 365.0;
+        for (bond, redemption) in [
+            (put_at(105.0), 105.0),
+            (put_at(95.0), 100.0),
+            (called_at(95.0), 95.0),
+            (called_at(105.0), 100.0),
+        ] {
+            let option_value = calculator
+                .option_value(&bond, &curve, 0.01, settlement)
+                .unwrap();
+            let expected = (100.0 - redemption) * (-0.05 * years).exp();
+            assert!(
+                (option_value - expected).abs() < 1e-8,
+                "{maturity} {redemption}: {option_value} against {expected}"
+            );
+        }
+    }
+}
+
+/// Puttable at par in 30 days, so at 97 the holder earns about 3% in that time.
+#[test]
+fn a_price_below_a_put_days_away_has_a_large_oas_or_none() {
+    let settlement = date("2025-06-15");
+    let curve = act_365_curve(settlement, 0.04, 0.0);
+    let puts = put_on(PutType::European, date("2025-07-15"), 100.0);
+    let bond = puttable(date("2035-01-15"), dec!(100), puts);
+    let calculator = OASCalculator::default_hull_white(0.01);
+    let oas = |clean: Decimal| {
+        let dirty = clean + bond.try_accrued_interest(settlement).unwrap();
+        calculator.calculate(&bond, dirty, &curve, settlement)
+    };
+    let at_97 = oas(dec!(97)).unwrap().as_bps().to_f64().unwrap();
+    let paid = 97.0 + 5.0 * 150.0 / 360.0;
+    let expected = ((102.5_f64 / paid).ln() * 365.0 / 30.0 - 0.04) * 10_000.0;
+    assert!(
+        (at_97 - expected).abs() < 1e-3,
+        "{at_97} against {expected}"
+    );
+    let error = oas(dec!(90)).unwrap_err().to_string();
+    assert!(error.contains("5000 bp"), "{error}");
 }
 
 /// Maturing on Saturday 15 January 2028, so the redemption is paid on the Friday or the
@@ -359,13 +575,45 @@ fn the_oas_is_the_one_the_price_was_taken_at() {
             100.0,
         );
         let price = calculator
-            .price_with_oas(&bond, &curve, 0.0075, settlement)
+            .price_with_oas(&bond, &curve, 0.007_512_34, settlement)
             .unwrap();
         let price = Decimal::from_f64(price).unwrap();
         let oas = calculator
             .calculate(&bond, price, &curve, settlement)
             .unwrap();
-        assert_eq!(oas.as_bps(), dec!(75), "{maturity}");
+        assert_eq!(oas.as_bps(), dec!(75.1234), "{maturity}");
+    }
+}
+
+/// The tree's price kinks wherever exercise moves from one node to the next, a few tens of basis
+/// points apart, so a convexity taken over less is noise.
+#[test]
+fn an_effective_convexity_is_the_one_a_finer_tree_gives() {
+    let settlement = date("2025-04-15");
+    let curve = act_365_curve(settlement, 0.04, 0.0);
+    for (maturity, call_date, style) in [
+        ("2030-01-15", "2026-03-01", CallType::American),
+        ("2035-01-15", "2028-01-15", CallType::American),
+        ("2035-01-15", "2028-01-15", CallType::European),
+        ("2055-01-15", "2030-01-15", CallType::American),
+    ] {
+        let calls = CallSchedule::new(style).with_entry(CallEntry::new(date(call_date), 100.0));
+        let bond = bond_with_calls(
+            date(maturity),
+            BusinessDayConvention::Unadjusted,
+            dec!(100),
+            calls,
+        );
+        let convexity = |steps: usize| {
+            OASCalculator::new(HullWhite::new(0.03, 0.01), steps)
+                .effective_convexity(&bond, &curve, 0.005, settlement)
+                .unwrap()
+        };
+        let (at_200, at_1000) = (convexity(200), convexity(1000));
+        assert!(
+            (at_200 / at_1000 - 1.0).abs() < 0.15,
+            "{maturity} {style:?}: {at_200} against {at_1000}"
+        );
     }
 }
 

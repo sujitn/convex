@@ -43,4 +43,4 @@ pub use models::{HullWhite, ModelError, ShortRateModel};
 pub use swaption_hw1f::{
     bachelier_atm_price, forward_annuity, forward_swap_rate, payer_swaption_hw1f,
 };
-pub use trinomial_tree::{build_event_grid, TrinomialTree};
+pub use trinomial_tree::{build_event_grid, ExercisePrices, TrinomialTree};

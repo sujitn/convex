@@ -13,7 +13,7 @@ use convex_bonds::instruments::{
     CallableBond, FixedRateBond, FloatingRateNote, SinkingFundBond, SinkingFundPayment,
     SinkingFundSchedule, ZeroCouponBond,
 };
-use convex_bonds::types::{CallEntry, CallSchedule, CallType};
+use convex_bonds::types::{CallEntry, CallSchedule, CallType, PutEntry, PutSchedule, PutType};
 use convex_core::daycounts::DayCountConvention;
 use convex_core::types::{Date, Frequency};
 use convex_curves::{
@@ -233,28 +233,41 @@ fn build_callable(spec: CallableSpec, hash: u64) -> Handle {
         CallStyle::MakeWhole => CallType::MakeWhole,
     };
 
-    if spec.make_whole_spread_bps.is_none() {
-        if spec.call_schedule.is_empty() {
-            set_last_error("CallableBond needs a call_schedule entry or make_whole_spread_bps");
-            return INVALID_HANDLE;
-        }
-        if call_type == CallType::MakeWhole {
-            set_last_error("call_style make_whole needs make_whole_spread_bps");
-            return INVALID_HANDLE;
-        }
+    let is_callable = !spec.call_schedule.is_empty() || spec.make_whole_spread_bps.is_some();
+    if !is_callable && spec.put_schedule.is_empty() {
+        set_last_error(
+            "CallableBond needs a call_schedule or put_schedule entry, or make_whole_spread_bps",
+        );
+        return INVALID_HANDLE;
+    }
+    if call_type == CallType::MakeWhole && spec.make_whole_spread_bps.is_none() {
+        set_last_error("call_style make_whole needs make_whole_spread_bps");
+        return INVALID_HANDLE;
     }
 
-    let mut schedule = CallSchedule::new(call_type);
-    schedule.make_whole_spread = spec.make_whole_spread_bps;
-    for entry in &spec.call_schedule {
-        let mut e = CallEntry::new(entry.date, entry.price);
-        if let Some(end) = entry.end_date {
-            e = e.with_end_date(end);
-        }
-        schedule.entries.push(e);
+    let mut puts = PutSchedule::new(PutType::Bermudan);
+    for entry in &spec.put_schedule {
+        puts = puts.with_entry(PutEntry::new(entry.date, entry.price));
     }
-
-    let bond = CallableBond::new(base, schedule);
+    let bond = if is_callable {
+        let mut calls = CallSchedule::new(call_type);
+        calls.make_whole_spread = spec.make_whole_spread_bps;
+        for entry in &spec.call_schedule {
+            let mut e = CallEntry::new(entry.date, entry.price);
+            if let Some(end) = entry.end_date {
+                e = e.with_end_date(end);
+            }
+            calls.entries.push(e);
+        }
+        let callable = CallableBond::new(base, calls);
+        if puts.entries.is_empty() {
+            callable
+        } else {
+            callable.with_put_schedule(puts)
+        }
+    } else {
+        CallableBond::new_putable(base, puts)
+    };
     registry::register(
         bond,
         ObjectKind::Bond(BondKind::Callable),

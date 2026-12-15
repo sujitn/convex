@@ -4,7 +4,7 @@ use std::hint::black_box;
 
 use criterion::{criterion_group, criterion_main, BenchmarkId, Criterion};
 
-use convex_bonds::options::TrinomialTree;
+use convex_bonds::options::{ExercisePrices, TrinomialTree};
 
 fn bench_backward_induction(c: &mut Criterion) {
     let mut group = c.benchmark_group("trinomial_backward_induction");
@@ -36,20 +36,17 @@ fn bench_backward_induction(c: &mut Criterion) {
                 0.0
             }
         };
-        let no_call = |_: usize| -> Option<f64> { None };
+        let no_exercise = |_: usize| ExercisePrices::default();
 
         group.bench_with_input(BenchmarkId::new("straight", steps), &steps, |b, _| {
-            b.iter(|| black_box(tree.price(black_box(0.0050), cashflow_at, no_call)));
+            b.iter(|| black_box(tree.price(black_box(0.0050), cashflow_at, no_exercise)));
         });
 
         let cap = 100.0;
         let call_start = n / 2;
-        let call_capped = |i: usize| -> Option<f64> {
-            if (call_start..n).contains(&i) {
-                Some(cap)
-            } else {
-                None
-            }
+        let call_capped = |i: usize| ExercisePrices {
+            call: (call_start..n).contains(&i).then_some(cap),
+            put: None,
         };
 
         group.bench_with_input(BenchmarkId::new("callable", steps), &steps, |b, _| {

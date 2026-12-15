@@ -620,6 +620,15 @@ fn make_whole_round_trip() {
     }
 }
 
+fn ok_result(
+    entry: unsafe extern "C" fn(*const std::ffi::c_char) -> *mut std::ffi::c_char,
+    request: &Value,
+) -> Value {
+    let response = unsafe { rpc(entry, &request.to_string()) };
+    assert_eq!(response["ok"], "true", "{request}: {response}");
+    response["result"].clone()
+}
+
 #[test]
 fn a_callables_oas_and_make_whole_price_are_the_same_whatever_the_face() {
     let callable = |face: f64, style: &str, maturity: &str| {
@@ -639,17 +648,12 @@ fn a_callables_oas_and_make_whole_price_are_the_same_whatever_the_face() {
         });
         unsafe { build_handle(spec) }
     };
-    let result = |entry: unsafe extern "C" fn(*const i8) -> *mut i8, request: Value| {
-        let response = unsafe { rpc(entry, &request.to_string()) };
-        assert_eq!(response["ok"], "true", "{request}: {response}");
-        response["result"].clone()
-    };
     let curve = unsafe { build_curve(flat_curve(0.04)) };
     for maturity in ["2032-01-15", "2035-01-15", "2055-01-15"] {
         let spread = |face: f64| {
-            result(
+            ok_result(
                 convex_ffi::convex_spread,
-                json!({
+                &json!({
                     "bond": callable(face, "american", maturity),
                     "curve": curve,
                     "settlement": "2025-04-15",
@@ -676,9 +680,9 @@ fn a_callables_oas_and_make_whole_price_are_the_same_whatever_the_face() {
         }
     }
     let make_whole = |face: f64, treasury_rate: f64| {
-        result(
+        ok_result(
             convex_ffi::convex_make_whole,
-            json!({
+            &json!({
                 "bond": callable(face, "make_whole", "2035-01-15"),
                 "call_date": "2026-01-15",
                 "treasury_rate": treasury_rate
@@ -694,7 +698,7 @@ fn a_callables_oas_and_make_whole_price_are_the_same_whatever_the_face() {
     }
 }
 
-/// The par call is worth 6 bp here: with the make-whole call alone the OAS was 50.
+/// The par call is worth 7 bp here: with the make-whole call alone the OAS is 50.
 #[test]
 fn a_make_whole_bonds_oas_exercises_its_par_call() {
     let oas = |call_schedule: Value| unsafe {
@@ -726,8 +730,163 @@ fn a_make_whole_bonds_oas_exercises_its_par_call() {
             .as_f64()
             .unwrap_or_else(|| panic!("{response}"))
     };
-    assert_eq!(oas(json!([{"date": "2028-10-07", "price": 100.0}])), 44.0);
-    assert_eq!(oas(json!([])), 50.0);
+    assert_eq!(oas(json!([{"date": "2028-10-07", "price": 100.0}])), 43.542);
+    assert_eq!(oas(json!([])), 50.4804);
+}
+
+#[test]
+fn an_oas_and_the_risk_at_it_have_one_duration_and_convexity() {
+    unsafe {
+        let bond = build_handle(json!({
+            "type": "callable",
+            "name": uid("OASRISK"),
+            "coupon_rate": 0.05,
+            "frequency": "SemiAnnual",
+            "maturity": "2035-01-15",
+            "issue": "2025-01-15",
+            "day_count": "Thirty360US",
+            "currency": "USD",
+            "call_schedule": [{"date": "2030-01-15", "price": 100.0}]
+        }));
+        let mut curve = flat_curve(0.04);
+        curve["compounding"] = json!("SemiAnnual");
+        let curve = build_curve(curve);
+        let spread = rpc(
+            convex_ffi::convex_spread,
+            &json!({
+                "bond": bond,
+                "curve": curve,
+                "settlement": "2025-04-15",
+                "mark": "99.5C",
+                "spread_type": "OAS",
+                "params": {"volatility": 0.01}
+            })
+            .to_string(),
+        );
+        let field = |response: &Value, name: &str| {
+            response["result"][name]
+                .as_f64()
+                .unwrap_or_else(|| panic!("{name}: {response}"))
+        };
+        let risk = rpc(
+            convex_ffi::convex_risk_profile,
+            &json!({
+                "bond": bond,
+                "curve": curve,
+                "settlement": "2025-04-15",
+                "mark": format!("{} OAS@USD.SOFR", field(&spread, "spread_bps")),
+                "notional_face": 1_000_000.0,
+                "volatility": 0.01
+            })
+            .to_string(),
+        );
+        for (effective, position) in [
+            ("effective_duration", "modified_duration_years"),
+            ("effective_convexity", "convexity"),
+        ] {
+            let (a, b) = (field(&spread, effective), field(&risk, position));
+            assert!((a - b).abs() < 1e-9, "{effective}: {a} against {b}");
+        }
+    }
+}
+
+/// A 4% bond of 2035, callable at par in 2030 and puttable at par in 2028 if asked.
+unsafe fn four_percent_bond(is_callable: bool, is_puttable: bool) -> u64 {
+    let mut spec = fixed_rate_5pct();
+    spec["type"] = json!("callable");
+    spec["name"] = json!(uid("PUT"));
+    spec["coupon_rate"] = json!(0.04);
+    if is_callable {
+        spec["call_schedule"] = json!([{"date": "2030-01-15", "price": 100.0}]);
+    }
+    if is_puttable {
+        spec["put_schedule"] = json!([{"date": "2028-01-15", "price": 100.0}]);
+    }
+    build_handle(spec)
+}
+
+/// QuantLib 1.40 gives an OAS of 166.85 bp and a duration of 3.21. With the put ignored they were
+/// 46 bp and 8.1.
+#[test]
+fn a_put_raises_the_oas_and_shortens_the_bond() {
+    let curve = unsafe { build_curve(flat_curve(0.04)) };
+    let spread = |is_callable, is_puttable| {
+        let result = ok_result(
+            convex_ffi::convex_spread,
+            &json!({
+                "bond": unsafe { four_percent_bond(is_callable, is_puttable) },
+                "curve": curve,
+                "settlement": "2025-04-15",
+                "mark": "96C",
+                "spread_type": "OAS",
+                "params": {"volatility": 0.01}
+            }),
+        );
+        ["spread_bps", "effective_duration", "option_value"]
+            .map(|field| result[field].as_f64().unwrap())
+    };
+    let [puttable, duration, option_value] = spread(false, true);
+    assert!((puttable - 166.85).abs() < 0.3, "{puttable}");
+    assert!((duration - 3.21).abs() < 0.1, "{duration}");
+    assert!(option_value < -5.0, "{option_value}");
+
+    let [callable, ..] = spread(true, false);
+    let [both, ..] = spread(true, true);
+    assert!(
+        callable < both && both < puttable,
+        "{callable} {both} {puttable}"
+    );
+}
+
+#[test]
+fn a_put_changes_only_the_oas_and_the_risk_at_it() {
+    let curve = unsafe { build_curve(flat_curve(0.04)) };
+    let callable = unsafe { four_percent_bond(true, false) };
+    let puttable = unsafe { four_percent_bond(true, true) };
+    let quote = |bond: u64, mark: &str| json!({"bond": bond, "curve": curve, "settlement": "2025-04-15", "mark": mark});
+    let risk_at = |bond: u64, mark: &str| {
+        let mut request = quote(bond, mark);
+        request["notional_face"] = json!(1_000_000.0);
+        request["volatility"] = json!(0.01);
+        ok_result(convex_ffi::convex_risk_profile, &request)
+    };
+    let without_the_put = |bond: u64| {
+        let mut z_spread = quote(bond, "96C");
+        z_spread["spread_type"] = json!("ZSpread");
+        [
+            ok_result(convex_ffi::convex_price, &quote(bond, "96C")),
+            ok_result(convex_ffi::convex_risk, &quote(bond, "96C")),
+            ok_result(convex_ffi::convex_yas, &quote(bond, "96C")),
+            ok_result(convex_ffi::convex_spread, &z_spread),
+            ok_result(
+                convex_ffi::convex_cashflows,
+                &json!({"bond": bond, "settlement": "2025-04-15"}),
+            ),
+            risk_at(bond, "96C"),
+        ]
+    };
+    assert_eq!(without_the_put(callable), without_the_put(puttable));
+
+    let duration = |bond| {
+        risk_at(bond, "50 OAS@USD.SOFR")["modified_duration_years"]
+            .as_f64()
+            .unwrap()
+    };
+    assert!(duration(puttable) < duration(callable) - 1.0);
+}
+
+#[test]
+fn a_put_with_an_end_date_is_refused() {
+    let mut spec = fixed_rate_5pct();
+    spec["type"] = json!("callable");
+    spec["put_schedule"] =
+        json!([{"date": "2028-01-15", "price": 100.0, "end_date": "2028-07-15"}]);
+    let spec = CString::new(spec.to_string()).unwrap();
+    unsafe {
+        assert_eq!(convex_ffi::convex_bond_from_json(spec.as_ptr()), 0);
+        let error = CStr::from_ptr(convex_ffi::convex_last_error()).to_string_lossy();
+        assert!(error.contains("end_date"), "{error}");
+    }
 }
 
 #[test]
@@ -756,10 +915,14 @@ fn a_make_whole_spread_applies_before_the_first_call_of_any_style() {
 }
 
 #[test]
-fn a_callable_with_no_call_or_a_make_whole_one_with_no_spread_is_refused() {
+fn a_callable_with_no_call_or_put_or_a_make_whole_one_with_no_spread_is_refused() {
     let call = json!([{"date": "2034-07-15", "price": 100.0}]);
     for (style, calls, reason) in [
-        ("american", json!([]), "needs a call_schedule entry"),
+        (
+            "american",
+            json!([]),
+            "needs a call_schedule or put_schedule entry",
+        ),
         ("make_whole", call, "needs make_whole_spread_bps"),
     ] {
         let spec = json!({

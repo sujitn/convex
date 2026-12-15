@@ -7,119 +7,128 @@
     {
       "id": "two-year",
       "maturity": "2027-01-15",
-      "call_date": "2026-01-15",
-      "call_price": 100.0,
+      "exercise_date": "2026-01-15",
+      "exercise_price": 100.0,
       "settlement": "2025-04-15",
       "curve_date": "2025-04-15",
       "rate": 0.04,
       "slope": 0.0,
       "oas_bps": 0,
       "straight_price": 102.83638823,
-      "callable_price": 101.877510126
+      "callable_price": 101.877510126,
+      "puttable_price": 102.891112504
     },
     {
       "id": "ten-year",
       "maturity": "2035-01-15",
-      "call_date": "2030-01-15",
-      "call_price": 100.0,
+      "exercise_date": "2030-01-15",
+      "exercise_price": 100.0,
       "settlement": "2025-04-15",
       "curve_date": "2025-04-15",
       "rate": 0.04,
       "slope": 0.0,
       "oas_bps": 0,
       "straight_price": 108.884523617,
-      "callable_price": 103.897607586
+      "callable_price": 103.897607586,
+      "puttable_price": 110.318562586
     },
     {
       "id": "ten-year-at-100-bp",
       "maturity": "2035-01-15",
-      "call_date": "2030-01-15",
-      "call_price": 100.0,
+      "exercise_date": "2030-01-15",
+      "exercise_price": 100.0,
       "settlement": "2025-04-15",
       "curve_date": "2025-04-15",
       "rate": 0.04,
       "slope": 0.0,
       "oas_bps": 100,
       "straight_price": 100.727090721,
-      "callable_price": 98.169243077
+      "callable_price": 98.169243077,
+      "puttable_price": 103.509971797
     },
     {
       "id": "ten-year-at-minus-50-bp",
       "maturity": "2035-01-15",
-      "call_date": "2030-01-15",
-      "call_price": 100.0,
+      "exercise_date": "2030-01-15",
+      "exercise_price": 100.0,
       "settlement": "2025-04-15",
       "curve_date": "2025-04-15",
       "rate": 0.04,
       "slope": 0.0,
       "oas_bps": -50,
       "straight_price": 113.247099161,
-      "callable_price": 106.634615799
+      "callable_price": 106.634615799,
+      "puttable_price": 114.210164373
     },
     {
       "id": "ten-year-from-a-coupon-date",
       "maturity": "2035-01-15",
-      "call_date": "2028-07-15",
-      "call_price": 100.0,
+      "exercise_date": "2028-07-15",
+      "exercise_price": 100.0,
       "settlement": "2025-07-15",
       "curve_date": "2025-07-15",
       "rate": 0.04,
       "slope": 0.0,
       "oas_bps": 0,
       "straight_price": 107.475818195,
-      "callable_price": 101.397855197
+      "callable_price": 101.397855197,
+      "puttable_price": 108.752950062
     },
     {
-      "id": "ten-year-called-between-coupons",
+      "id": "ten-year-exercised-between-coupons",
       "maturity": "2035-01-15",
-      "call_date": "2030-04-15",
-      "call_price": 102.0,
+      "exercise_date": "2030-04-15",
+      "exercise_price": 102.0,
       "settlement": "2025-04-15",
       "curve_date": "2025-04-15",
       "rate": 0.04,
       "slope": 0.0,
       "oas_bps": 0,
       "straight_price": 108.884523617,
-      "callable_price": 105.139436341
+      "callable_price": 105.139436341,
+      "puttable_price": 110.925895465
     },
     {
       "id": "ten-year-on-a-sloped-curve",
       "maturity": "2035-01-15",
-      "call_date": "2030-01-15",
-      "call_price": 100.0,
+      "exercise_date": "2030-01-15",
+      "exercise_price": 100.0,
       "settlement": "2025-04-15",
       "curve_date": "2025-04-15",
       "rate": 0.03,
       "slope": 0.002,
       "oas_bps": 0,
       "straight_price": 102.349898847,
-      "callable_price": 100.964698171
+      "callable_price": 100.964698171,
+      "puttable_price": 107.099227163
     },
     {
       "id": "ten-year-on-a-sloped-curve-three-months-old",
       "maturity": "2035-01-15",
-      "call_date": "2030-01-15",
-      "call_price": 100.0,
+      "exercise_date": "2030-01-15",
+      "exercise_price": 100.0,
       "settlement": "2025-04-15",
       "curve_date": "2025-01-15",
       "rate": 0.03,
       "slope": 0.002,
       "oas_bps": 0,
       "straight_price": 101.575336205,
-      "callable_price": 100.307805741
+      "callable_price": 100.307805741,
+      "puttable_price": 106.53928945
     },
     {
       "id": "thirty-year",
       "maturity": "2055-01-15",
-      "call_date": "2035-01-15",
-      "call_price": 100.0,
+      "exercise_date": "2035-01-15",
+      "exercise_price": 100.0,
       "settlement": "2025-04-15",
       "curve_date": "2025-04-15",
       "rate": 0.04,
       "slope": 0.0,
       "oas_bps": 0,
       "straight_price": 117.712716666,
-      "callable_price": 104.523548373
+      "callable_price": 104.523548373,
+      "puttable_price": 122.07369191
     }
   ]
 }

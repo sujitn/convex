@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Independent prices of a fixed bond callable on one date, in closed form.
+"""Independent prices of a fixed bond callable, or puttable, on one date, in closed form.
 
 One stated bond: 5% semiannual 30/360, issued 15 January 2025, every date on a 15th and paid
 on it. The short rate is Hull-White with mean reversion 3% and volatility 1%. The curve's
@@ -9,12 +9,15 @@ the OAS is added to it continuously.
 For each case, per 100 of face:
 - discount factors run from settlement: the curve's to each date over its to settlement;
 - the straight price is the sum of the discounted payments after settlement;
-- the issuer may call on one date T for the call price K plus accrued, after paying any coupon
-  due that day. Seen from T, a zero-coupon bond paying 1 at S is F exp(-s z - s^2 / 2), with F
-  its forward price, s = volatility * B(S - T) * sqrt(B2(T)) and z one standard normal common to
-  every S (Jamshidian's decomposition). All later payments together are worth the strike at one
-  z*, so the call is worth P(T) * (sum c F N(z* + s) - K N(z*));
-- the callable price is the straight price less the call.
+- the issuer may call on one date T for a strike K, the exercise price plus accrued, after paying
+  any coupon due that day. Seen from T, a zero-coupon bond paying 1 at S is
+  F exp(-s z - s^2 / 2), with F its forward price, s = volatility * B(S - T) * sqrt(B2(T)) and z
+  one standard normal common to every S (Jamshidian's decomposition). All later payments together
+  are worth the strike at one z*, so the call is worth P(T) * (sum c F N(z* + s) - K N(z*));
+- the holder may instead put for the same strike on the same date, which is worth
+  P(T) * (K N(-z*) - sum c F N(-z* - s));
+- the callable price is the straight price less the call, and the puttable price the straight
+  price plus the put.
 
 `write` evaluates the cases in double precision with no library. `check` recomputes them.
 """
@@ -33,11 +36,11 @@ MEAN_REVERSION = 0.03
 VOLATILITY = 0.01
 
 
-def case(name, maturity, call_date, call_price=100.0, settlement='2025-04-15',
+def case(name, maturity, exercise_date, exercise_price=100.0, settlement='2025-04-15',
          curve_date='2025-04-15', rate=0.04, slope=0.0, oas_bps=0):
-    return dict(id=name, maturity=maturity, call_date=call_date, call_price=call_price,
-                settlement=settlement, curve_date=curve_date, rate=rate, slope=slope,
-                oas_bps=oas_bps)
+    return dict(id=name, maturity=maturity, exercise_date=exercise_date,
+                exercise_price=exercise_price, settlement=settlement, curve_date=curve_date,
+                rate=rate, slope=slope, oas_bps=oas_bps)
 
 
 CASES = [
@@ -47,7 +50,7 @@ CASES = [
     case('ten-year-at-minus-50-bp', '2035-01-15', '2030-01-15', oas_bps=-50),
     case('ten-year-from-a-coupon-date', '2035-01-15', '2028-07-15', settlement='2025-07-15',
          curve_date='2025-07-15'),
-    case('ten-year-called-between-coupons', '2035-01-15', '2030-04-15', call_price=102.0),
+    case('ten-year-exercised-between-coupons', '2035-01-15', '2030-04-15', exercise_price=102.0),
     case('ten-year-on-a-sloped-curve', '2035-01-15', '2030-01-15', rate=0.03, slope=0.002),
     case('ten-year-on-a-sloped-curve-three-months-old', '2035-01-15', '2030-01-15',
          curve_date='2025-01-15', rate=0.03, slope=0.002),
@@ -69,9 +72,9 @@ def coupon_dates(maturity):
 
 
 def evaluate(row):
-    settlement, curve_date, call_date, maturity = (
+    settlement, curve_date, exercise_date, maturity = (
         date.fromisoformat(row[key])
-        for key in ('settlement', 'curve_date', 'call_date', 'maturity'))
+        for key in ('settlement', 'curve_date', 'exercise_date', 'maturity'))
 
     def curve(day):
         t = (day - curve_date).days / 365
@@ -87,13 +90,13 @@ def evaluate(row):
             for day in coupon_dates(maturity) if day > settlement]
     straight = sum(amount * discount(day) for day, amount in cash)
 
-    last_coupon = max(day for day in [ISSUED, *coupon_dates(maturity)] if day <= call_date)
-    months = 12 * (call_date.year - last_coupon.year) + call_date.month - last_coupon.month
-    strike = row['call_price'] + COUPON * months / 12
-    spread = sqrt(loading(2 * MEAN_REVERSION, years(call_date)))
-    later = [(amount * discount(day) / discount(call_date),
-              VOLATILITY * loading(MEAN_REVERSION, years(day) - years(call_date)) * spread)
-             for day, amount in cash if day > call_date]
+    last_coupon = max(day for day in [ISSUED, *coupon_dates(maturity)] if day <= exercise_date)
+    months = 12 * (exercise_date.year - last_coupon.year) + exercise_date.month - last_coupon.month
+    strike = row['exercise_price'] + COUPON * months / 12
+    spread = sqrt(loading(2 * MEAN_REVERSION, years(exercise_date)))
+    later = [(amount * discount(day) / discount(exercise_date),
+              VOLATILITY * loading(MEAN_REVERSION, years(day) - years(exercise_date)) * spread)
+             for day, amount in cash if day > exercise_date]
 
     def value(z):
         return sum(forward * exp(-s * z - s * s / 2) for forward, s in later)
@@ -102,9 +105,13 @@ def evaluate(row):
     for _ in range(200):
         middle = (low + high) / 2
         low, high = (middle, high) if value(middle) > strike else (low, middle)
-    call = discount(call_date) * (
+    call = discount(exercise_date) * (
         sum(forward * normal(low + s) for forward, s in later) - strike * normal(low))
-    return {**row, 'straight_price': round(straight, 9), 'callable_price': round(straight - call, 9)}
+    put = discount(exercise_date) * (
+        strike * normal(-low) - sum(forward * normal(-low - s) for forward, s in later))
+    prices = dict(straight_price=straight, callable_price=straight - call,
+                  puttable_price=straight + put)
+    return row | {name: round(price, 9) for name, price in prices.items()}
 
 
 def document():
@@ -122,7 +129,7 @@ def main():
         TARGET.write_text(json.dumps(document(), indent=2) + '\n')
         return
     written, now = json.loads(TARGET.read_text()), document()
-    prices = ('straight_price', 'callable_price')
+    prices = ('straight_price', 'callable_price', 'puttable_price')
     for old, new in zip(written['cases'], now['cases'], strict=True):
         for key in prices:
             # Math libraries differ in the last bits.

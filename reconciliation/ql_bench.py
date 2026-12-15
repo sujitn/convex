@@ -450,8 +450,9 @@ def coupon_schedule(inst: dict, end: ql.Date) -> ql.Schedule:
 
 
 def _build_callable_bond(inst: dict) -> ql.CallableFixedRateBond:
-    """Constructs a `ql.CallableFixedRateBond` from a book.json callable
-    record. Mirrors `build_callable_bond` on the Convex side.
+    """Constructs a `ql.CallableFixedRateBond` from a book.json callable or
+    puttable record. Mirrors `build_callable_bond` and `build_puttable` on the
+    Convex side. A put is a single date on both.
 
     Convex's `CallType::American` is continuously callable from the first
     `call_date` with a step-down price. QL's `CallabilitySchedule` is
@@ -495,6 +496,15 @@ def _build_callable_bond(inst: dict) -> ql.CallableFixedRateBond:
                     )
                 )
             dt = dt + ql.Period(1, ql.Days)
+
+    for entry in inst.get("put_schedule") or []:
+        callability.append(
+            ql.Callability(
+                ql.BondPrice(entry["price"], ql.BondPrice.Clean),
+                ql.Callability.Put,
+                to_ql_date(entry["put_date"]),
+            )
+        )
 
     return ql.CallableFixedRateBond(
         0, 100.0, schedule, [coupon], dcc, ql.Following,
@@ -553,6 +563,72 @@ def _ql_solve_oas_at_price(
     solver = ql.Brent()
     solver.setMaxEvaluations(100)
     return solver.solve(f, 1e-8, 0.0, -0.05, 0.10)
+
+
+def hw1f_oas_rows(
+    inst: dict,
+    valuation: ql.Date,
+    base_handle: ql.YieldTermStructureHandle,
+    swaption_surface: list[tuple[float, float]],
+    target: float,
+) -> tuple[list[tuple[str, float]], dict]:
+    """The prices, OAS at a clean price of `target` and effective risk of a
+    callable or puttable bond, and the calibration of its volatility that Convex
+    reads."""
+    maturity = to_ql_date(inst["maturity_date"])
+    emitted: list[tuple[str, float]] = []
+    strip = coterminal_helpers(
+        valuation, maturity, swaption_surface, base_handle,
+    )
+    if not strip:
+        raise RuntimeError(
+            f"{inst['id']}: residual maturity too short for a "
+            "co-terminal swaption strip"
+        )
+    helpers = [h for (h, _, _, _) in strip]
+    a_cal, sigma_cal, rmse = calibrate_hw1f(helpers, base_handle)
+    calibration = {
+        "a": a_cal,
+        "sigma": sigma_cal,
+        "rmse_price": rmse,
+        "helpers": [
+            {"expiry_yrs": e, "tail_yrs": t, "atm_normal_vol_bps": v}
+            for (_, e, t, v) in strip
+        ],
+    }
+    # Tier 5.2.4: emit calibrated (a, σ) as reconciliation rows so
+    # the Rust independent calibration can diff against QL's σ to
+    # ~1e-5 tolerance (calibration parity, separate from pricing
+    # parity which uses these same params).
+    emitted.append(("hw1f_a_calibrated", a_cal))
+    emitted.append(("hw1f_sigma_calibrated", sigma_cal))
+    # Stage 1: OAS-given parity. Three reference spreads.
+    for bps in (25, 50, 100):
+        px = _ql_callable_price(
+            inst, base_handle, bps / 10_000.0, a_cal, sigma_cal,
+        )
+        emitted.append((f"price_at_oas_{bps}bps", px))
+    # Stage 2: OAS-from-price parity, at a synthetic target so the
+    # solver runs end-to-end and Convex/QL agree on the implied spread.
+    oas = _ql_solve_oas_at_price(
+        inst, base_handle, target, a_cal, sigma_cal,
+    )
+    emitted.append(("oas_bps_at_market", oas * 10_000.0))
+    # Effective duration + convexity at the solved OAS, sticky-strike
+    # (hold OAS fixed, parallel-shift the rate curve) and per unit of
+    # dirty price, as Convex reports them: over 1 bp and 50 bp.
+    def px_at(shift: float) -> float:
+        return _ql_callable_price(
+            inst, base_handle, oas, a_cal, sigma_cal, shift,
+        )
+
+    px0 = px_at(0.0)
+    dirty = px0 + _build_callable_bond(inst).accruedAmount()
+    eff_dur = (px_at(-1e-4) - px_at(1e-4)) / (2.0 * dirty * 1e-4)
+    eff_cnv = (px_at(-5e-3) + px_at(5e-3) - 2.0 * px0) / (dirty * 5e-3**2)
+    emitted.append(("effective_duration_at_oas", eff_dur))
+    emitted.append(("effective_convexity_at_oas", eff_cnv))
+    return emitted, calibration
 
 
 # ---------------------------------------------------------------- price/risk helpers
@@ -919,6 +995,15 @@ def _run_snapshot(snap: dict) -> int:
             yyyymmdd = best_date.year() * 10000 + best_date.month() * 100 + best_date.dayOfMonth()
             emitted.append(("ytb_workout_date_yyyymmdd", float(yyyymmdd)))
 
+            if sofr_curve is not None and swaption_surface is not None:
+                # At 99 the par put 15 days away makes an OAS of thousands of basis
+                # points.
+                oas_rows, hw1f_calibrations[inst["id"]] = hw1f_oas_rows(
+                    inst, valuation, build_sofr_curve(sofr_curve, valuation),
+                    swaption_surface, 101.0,
+                )
+                emitted.extend(oas_rows)
+
             for metric, value in emitted:
                 rows.append(
                     {
@@ -1142,57 +1227,10 @@ def _run_snapshot(snap: dict) -> int:
             # SOFR_OIS_CURVE as the discount curve (continuously-compounded).
             if sofr_curve is not None and swaption_surface is not None:
                 base_handle = build_sofr_curve(sofr_curve, valuation)
-                strip = coterminal_helpers(
-                    valuation, maturity, swaption_surface, base_handle,
+                oas_rows, hw1f_calibrations[inst["id"]] = hw1f_oas_rows(
+                    inst, valuation, base_handle, swaption_surface, 99.0,
                 )
-                if not strip:
-                    raise RuntimeError(
-                        f"{inst['id']}: residual maturity too short for a "
-                        "co-terminal swaption strip"
-                    )
-                helpers = [h for (h, _, _, _) in strip]
-                a_cal, sigma_cal, rmse = calibrate_hw1f(helpers, base_handle)
-                hw1f_calibrations[inst["id"]] = {
-                    "a": a_cal,
-                    "sigma": sigma_cal,
-                    "rmse_price": rmse,
-                    "helpers": [
-                        {"expiry_yrs": e, "tail_yrs": t, "atm_normal_vol_bps": v}
-                        for (_, e, t, v) in strip
-                    ],
-                }
-                # Tier 5.2.4: emit calibrated (a, σ) as reconciliation rows so
-                # the Rust independent calibration can diff against QL's σ to
-                # ~1e-5 tolerance (calibration parity, separate from pricing
-                # parity which uses these same params).
-                emitted.append(("hw1f_a_calibrated", a_cal))
-                emitted.append(("hw1f_sigma_calibrated", sigma_cal))
-                # Stage 1: OAS-given parity. Three reference spreads.
-                for bps in (25, 50, 100):
-                    px = _ql_callable_price(
-                        inst, base_handle, bps / 10_000.0, a_cal, sigma_cal,
-                    )
-                    emitted.append((f"price_at_oas_{bps}bps", px))
-                # Stage 2: OAS-from-price parity. Use a synthetic 99.0 target
-                # so the solver runs end-to-end and Convex/QL agree on the
-                # implied spread.
-                target = 99.0
-                oas = _ql_solve_oas_at_price(
-                    inst, base_handle, target, a_cal, sigma_cal,
-                )
-                emitted.append(("oas_bps_at_market", oas * 10_000.0))
-                # Effective duration + convexity at the solved OAS, sticky-strike
-                # (hold OAS fixed, parallel-shift the rate curve ±1 bp) and per unit
-                # of dirty price, as Convex reports them.
-                shift = 1e-4
-                px0 = _ql_callable_price(inst, base_handle, oas, a_cal, sigma_cal, 0.0)
-                px_up = _ql_callable_price(inst, base_handle, oas, a_cal, sigma_cal, shift)
-                px_dn = _ql_callable_price(inst, base_handle, oas, a_cal, sigma_cal, -shift)
-                dirty = px0 + _build_callable_bond(inst).accruedAmount()
-                eff_dur = (px_dn - px_up) / (2.0 * dirty * shift)
-                eff_cnv = (px_dn + px_up - 2.0 * px0) / (dirty * shift * shift)
-                emitted.append(("effective_duration_at_oas", eff_dur))
-                emitted.append(("effective_convexity_at_oas", eff_cnv))
+                emitted.extend(oas_rows)
 
         mw_block = inst.get("make_whole") or {}
         if mw_block.get("spread_bps") is not None:

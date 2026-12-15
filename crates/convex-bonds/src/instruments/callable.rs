@@ -86,15 +86,13 @@ impl CallableBond {
         }
     }
 
-    /// Creates a put-only bond (no call schedule). Use [`Self::with_put_schedule`]
-    /// to attach the put schedule. Avoids having to fabricate an empty
-    /// `CallSchedule` and rely on its "no entries → not callable" invariant.
+    /// Creates a bond that is puttable and not callable.
     #[must_use]
-    pub fn new_putable(base: FixedRateBond) -> Self {
+    pub fn new_putable(base: FixedRateBond, put_schedule: PutSchedule) -> Self {
         Self {
             base,
             call_schedule: None,
-            put_schedule: None,
+            put_schedule: Some(put_schedule),
         }
     }
 
@@ -653,16 +651,17 @@ impl EmbeddedOptionBond for CallableBond {
         self.yield_to_first_call(price, settlement).ok()
     }
 
+    /// To the first put date after settlement on which a put period starts, so not to a put
+    /// already open. There is none to a put on maturity.
     fn yield_to_put(&self, price: Decimal, settlement: Date) -> Option<Decimal> {
         let put_schedule = self.put_schedule.as_ref()?;
-        let first_put = put_schedule.first_put_date()?;
-        let put_price = put_schedule.first_put_price()?;
+        let next_put = put_schedule
+            .put_period_starts()
+            .filter(|date| *date > settlement)
+            .min()?;
+        let put_price = put_schedule.put_price_on(next_put)?;
 
-        if first_put <= settlement {
-            return None;
-        }
-
-        self.payments_to_workout(settlement, first_put, put_price)
+        self.payments_to_workout(settlement, next_put, put_price)
             .and_then(|payments| self.yield_at_price(&payments, price, settlement))
             .ok()
     }
@@ -1250,7 +1249,7 @@ mod tests {
         let put_schedule = PutSchedule::new(PutType::Bermudan)
             .with_entry(PutEntry::new(date(2025, 6, 15), 100.0))
             .with_entry(PutEntry::new(date(2026, 6, 15), 100.0));
-        let bond = CallableBond::new_putable(base).with_put_schedule(put_schedule);
+        let bond = CallableBond::new_putable(base, put_schedule);
 
         assert_eq!(bond.bond_type(), BondType::Puttable);
         assert_eq!(bond.call_type(), None);
@@ -1273,6 +1272,17 @@ mod tests {
         // YTP and YTW still work via the put schedule.
         let ytp = bond.yield_to_put(dec!(101.0), date(2024, 1, 1));
         assert!(ytp.is_some(), "YTP must solve for a put-only bond");
+
+        // Once the first put has passed, the yield is to the next.
+        let after_first = date(2025, 9, 15);
+        let to_second = bond
+            .payments_to_workout(after_first, date(2026, 6, 15), 100.0)
+            .and_then(|payments| bond.yield_at_price(&payments, dec!(101.0), after_first));
+        assert_eq!(
+            bond.yield_to_put(dec!(101.0), after_first),
+            Some(to_second.unwrap())
+        );
+        assert_eq!(bond.yield_to_put(dec!(101.0), date(2026, 6, 15)), None);
         let ytw = bond.yield_to_worst(dec!(101.0), date(2024, 1, 1));
         assert!(ytw.is_some(), "YTW must solve for a put-only bond");
     }

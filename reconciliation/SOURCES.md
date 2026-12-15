@@ -42,7 +42,7 @@ space, pillars at integer days from the reference (`round(tenor × 365)` with
 half-away-from-zero rounding — use `math.floor(x + 0.5)` in Python since
 builtin `round` is banker's and picks different days at .5 boundaries).
 
-## Callable-bond OAS (Tier 5.2)
+## OAS of callable and puttable bonds (Tier 5.2)
 
 HW1F trinomial tree on the SOFR_OIS_CURVE; both sides locked to
 `a=0.03, σ=0.008, 500 steps`. QL: `ql.TreeCallableFixedRateBondEngine`
@@ -52,11 +52,12 @@ those calls to the coupon date without its coupon, and underprices the bond.
 Convex: `OASCalculator` + `TrinomialTree::build_hull_white_on_grid`, exercised
 on every layer of the tree from the first call date. Call cap on the Convex side
 is dirty (`clean_price + accrued(call_date)`), beside any coupon paid that day,
-to match QL's `Callability(_, Clean, _)` semantics. Effective duration and
-convexity are per unit of dirty price on both sides.
+to match QL's `Callability(_, Clean, _)` semantics. A put is a
+dirty floor in the same way, on its own date on both sides. Effective duration, over 1 bp, and
+convexity, over 50 bp, are per unit of dirty price on both sides.
 
-Call sites: `tools/reconcile_bench/src/main.rs::callable_oas_rows` and
-the callable block in `reconciliation/ql_bench.py`.
+Call sites: `hw1f_oas_rows` in `tools/reconcile_bench/src/main.rs` and in
+`reconciliation/ql_bench.py`.
 
 ## SOFR FRN ARRC compound-in-arrears convention
 

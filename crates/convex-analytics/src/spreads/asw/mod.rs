@@ -23,9 +23,10 @@ use convex_bonds::traits::Bond;
 use convex_core::cashflows::MAX_SCHEDULE_PERIODS;
 use convex_core::types::{Currency, Date, Price, Spread, SpreadType};
 use convex_curves::RateCurveDyn;
-use rust_decimal::prelude::{FromPrimitive, ToPrimitive};
+use rust_decimal::prelude::ToPrimitive;
 use rust_decimal::Decimal;
 
+use super::rounded_spread;
 use crate::error::{AnalyticsError, AnalyticsResult};
 
 /// A bond's cash and the floating leg it is swapped for, valued at settlement on the swap
@@ -104,7 +105,7 @@ impl AssetSwapPackage {
 
     /// The par asset swap spread at `clean_price`.
     fn par_spread(&self, clean_price: Price) -> AnalyticsResult<Spread> {
-        spread(
+        rounded_spread(
             self.par_spread_bps(self.dirty_price(clean_price)?),
             SpreadType::AssetSwapPar,
         )
@@ -119,7 +120,7 @@ impl AssetSwapPackage {
                 "a proceeds asset swap needs a positive dirty price",
             ));
         }
-        spread(
+        rounded_spread(
             self.par_spread_bps(dirty) * self.unpaid_face / dirty,
             SpreadType::AssetSwapProceeds,
         )
@@ -158,13 +159,6 @@ impl AssetSwapPackage {
             .ok_or_else(|| invalid("the asset swap price is out of range"))?;
         Ok(Price::new(dirty - self.accrued, self.currency))
     }
-}
-
-/// A spread to 0.0001 bp, as the Z-spread is, so a price taken from it returns it.
-fn spread(bps: f64, spread_type: SpreadType) -> AnalyticsResult<Spread> {
-    Decimal::from_f64((bps * 10_000.0).round() / 10_000.0)
-        .map(|bps| Spread::new(bps, spread_type))
-        .ok_or_else(|| invalid("the asset swap spread is out of range"))
 }
 
 fn float(value: Decimal) -> AnalyticsResult<f64> {
