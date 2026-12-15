@@ -616,7 +616,8 @@ def hw1f_oas_rows(
     emitted.append(("oas_bps_at_market", oas * 10_000.0))
     # Effective duration + convexity at the solved OAS, sticky-strike
     # (hold OAS fixed, parallel-shift the rate curve) and per unit of
-    # dirty price, as Convex reports them: over 1 bp and 50 bp.
+    # dirty price, as Convex reports them: over a quarter of the
+    # volatility and over half of it.
     def px_at(shift: float) -> float:
         return _ql_callable_price(
             inst, base_handle, oas, a_cal, sigma_cal, shift,
@@ -624,8 +625,14 @@ def hw1f_oas_rows(
 
     px0 = px_at(0.0)
     dirty = px0 + _build_callable_bond(inst).accruedAmount()
-    eff_dur = (px_at(-1e-4) - px_at(1e-4)) / (2.0 * dirty * 1e-4)
-    eff_cnv = (px_at(-5e-3) + px_at(5e-3) - 2.0 * px0) / (dirty * 5e-3**2)
+    duration_shift = sigma_cal / 4.0
+    eff_dur = (px_at(-duration_shift) - px_at(duration_shift)) / (
+        2.0 * dirty * duration_shift
+    )
+    convexity_shift = sigma_cal / 2.0
+    eff_cnv = (
+        px_at(-convexity_shift) + px_at(convexity_shift) - 2.0 * px0
+    ) / (dirty * convexity_shift**2)
     emitted.append(("effective_duration_at_oas", eff_dur))
     emitted.append(("effective_convexity_at_oas", eff_cnv))
     return emitted, calibration

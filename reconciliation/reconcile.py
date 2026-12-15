@@ -37,14 +37,15 @@ TOLERANCES: dict[str, float] = {
     "nominal_dirty_price_pct": 1e-6,
     "nominal_accrued":         1e-8,
     # OAS of callable and puttable bonds (HW1F trinomial): calls on any day and
-    # puts on their dates, on both sides. A duration over 1 bp moves by a percent
-    # or so with the number of steps, in either library.
+    # puts on their dates, on both sides. The two trees' layers differ, and so
+    # do the shifts at which their prices kink, which moves a convexity by up to
+    # about 0.1.
     "price_at_oas_25bps":          1e-3,
     "price_at_oas_50bps":          1e-3,
     "price_at_oas_100bps":         1e-3,
     "oas_bps_at_market":           0.02,
-    "effective_duration_at_oas":   0.02,
-    "effective_convexity_at_oas":  0.05,
+    "effective_duration_at_oas":   0.005,
+    "effective_convexity_at_oas":  0.1,
     # Tier 5.2.4 — independent calibration parity. Mean reversion is held
     # fixed on both sides at 0.03, so a-tolerance is exact. σ tolerance is
     # 1e-4 absolute: observed Rust-vs-QL σ residual is 1.6e-5 worst-case

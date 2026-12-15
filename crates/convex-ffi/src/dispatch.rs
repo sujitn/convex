@@ -561,16 +561,24 @@ fn spread_fixed<B: Bond + FixedCouponBond>(
     }
 }
 
+/// The short-rate volatility a callable is priced at, which its tree needs above zero.
+fn short_rate_volatility(
+    volatility: Option<f64>,
+    field: &'static str,
+) -> Result<f64, DispatchError> {
+    volatility.filter(|v| *v > 0.0).ok_or_else(|| {
+        DispatchError::input_field(
+            field,
+            "a callable needs a short-rate volatility above zero (decimal, 0.01 = 1%)",
+        )
+    })
+}
+
 // OAS via HW1F trinomial. Effective duration and convexity are curve shifts at constant OAS (not
 // spread DV01), as the risk profile has them.
 fn spread_oas(req: &SpreadRequest, mark: &Mark) -> Result<SpreadResponse, DispatchError> {
     let typed_curve = clone_typed_curve(req.curve)?;
-    let vol = req.params.volatility.ok_or_else(|| {
-        DispatchError::input_field(
-            "params.volatility",
-            "OAS requires short-rate volatility (decimal)",
-        )
-    })?;
+    let vol = short_rate_volatility(req.params.volatility, "params.volatility")?;
 
     let dirty = with_callable(req.bond, |cb| {
         let p = price_from_mark(
@@ -705,12 +713,7 @@ fn risk_profile_inner(request: serde_json::Value) -> Result<RiskProfile, Dispatc
 
     match registry::kind_of(req.bond) {
         Some(ObjectKind::Bond(BondKind::Callable)) => {
-            let vol = req.volatility.ok_or_else(|| {
-                DispatchError::input_field(
-                    "volatility",
-                    "callable position risk requires short-rate volatility (decimal)",
-                )
-            })?;
+            let vol = short_rate_volatility(req.volatility, "volatility")?;
             with_callable(req.bond, |cb| {
                 compute_callable_position_risk(
                     cb,
