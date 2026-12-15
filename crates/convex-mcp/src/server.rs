@@ -1893,10 +1893,10 @@ mod tests {
                 "missing strategy {name}"
             );
         }
-        // KeyRateFutures pins each KRD bucket; the parallel residual is the
-        // KRD-vs-parallel-DV01 leakage and is position-specific (depends on
-        // the CTDs' duration vs each ladder bucket). Other strategies
-        // neutralize parallel DV01 to <0.1%.
+        // KeyRateFutures pins each KRD bucket, not the parallel DV01, so the
+        // residual is how far the DV01s of the position and the futures are
+        // from the sums of their buckets. Other strategies neutralize
+        // parallel DV01 to <0.1%.
         for p in &proposed.proposals {
             let bound = if p.strategy == "KeyRateFutures" {
                 0.10

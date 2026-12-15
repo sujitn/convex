@@ -6,6 +6,7 @@ use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 
 use convex_bonds::instruments::CallableBond;
+use convex_bonds::pricing::risk_math;
 use convex_bonds::traits::{Bond, FixedCouponBond};
 #[cfg(test)]
 use convex_core::types::Compounding;
@@ -13,6 +14,7 @@ use convex_core::types::{Currency, Date, Frequency, Mark, SpreadType};
 use convex_curves::bumping::KeyRateBump;
 use convex_curves::{DiscreteCurve, RateCurve, RateCurveDyn};
 
+use crate::bond_quote::validate_key_rate_ladder;
 use crate::error::{AnalyticsError, AnalyticsResult};
 use crate::pricing::{price_callable_from_mark, price_from_mark};
 use crate::risk::calculator::BondRiskCalculator;
@@ -89,9 +91,21 @@ pub struct RiskProfile {
     pub provenance: Provenance,
 }
 
+impl RiskProfile {
+    /// The tenors of the key-rate ladder the buckets are on.
+    #[must_use]
+    pub fn key_rate_tenors(&self) -> Vec<f64> {
+        self.key_rate_buckets
+            .iter()
+            .map(|b| b.tenor_years)
+            .collect()
+    }
+}
+
 /// Per-position risk: price the bond, derive analytical metrics via
-/// [`BondRiskCalculator`], then bucket DV01 with ±1bp triangular bumps at
-/// each `key_rate_tenor` holding the implied Z-spread fixed.
+/// [`BondRiskCalculator`], then bucket DV01 with 1 bp bumps at each
+/// `key_rate_tenor`, triangles between its neighbours in the ladder, holding
+/// the implied Z-spread fixed.
 #[allow(clippy::too_many_arguments)]
 pub fn compute_position_risk<B>(
     bond: &B,
@@ -139,30 +153,13 @@ where
     let z = ZSpreadCalculator::new(discount_curve).calculate(bond, dirty_dec, settlement)?;
     let z_decimal = z.as_decimal_f64()?;
 
-    let tenors = key_rate_tenors.unwrap_or(STANDARD_KEY_RATE_TENORS);
-    let base_inner = discount_curve.inner().clone();
-    let bump_bps = 1.0_f64;
-    let mut buckets = Vec::with_capacity(tenors.len());
-    for &tenor in tenors {
-        let up = RateCurve::new(KeyRateBump::new(tenor, bump_bps).apply(&base_inner));
-        let dn = RateCurve::new(KeyRateBump::new(tenor, -bump_bps).apply(&base_inner));
-        let dirty_up =
-            ZSpreadCalculator::new(&up).try_price_with_spread(bond, z_decimal, settlement)?;
-        let dirty_dn =
-            ZSpreadCalculator::new(&dn).try_price_with_spread(bond, z_decimal, settlement)?;
-        // Per-100 partial DV01 = (dirty_dn − dirty_up) / 2 for ±1bp.
-        let partial_per_100 = (dirty_dn - dirty_up) * 0.5;
-        let partial_dv01 = partial_per_100 * face_scale;
-        if !partial_dv01.is_finite() {
-            return Err(AnalyticsError::InvalidInput(
-                "nonfinite key-rate DV01".into(),
-            ));
-        }
-        buckets.push(KeyRateBucket {
-            tenor_years: tenor,
-            partial_dv01,
-        });
-    }
+    let buckets = key_rate_buckets(
+        discount_curve,
+        key_rate_tenors.unwrap_or(STANDARD_KEY_RATE_TENORS),
+        1.0,
+        face_f64,
+        |curve| ZSpreadCalculator::new(curve).try_price_with_spread(bond, z_decimal, settlement),
+    )?;
 
     Ok(RiskProfile {
         position_id,
@@ -347,6 +344,35 @@ pub(crate) fn merge_key_rate_buckets(into: &mut Vec<KeyRateBucket>, from: &[KeyR
     }
 }
 
+/// The partial DV01 of a position of `notional_face` at each tenor of `tenors`, per basis point.
+/// The curve is bumped by `bump_bps` either way at each tenor, in a triangle between its
+/// neighbours in the ladder and flat beyond the first and last, so the bumps add up to a parallel
+/// shift. `dirty_price` prices the bond per 100 on a bumped curve, at the spread held fixed.
+fn key_rate_buckets(
+    discount_curve: &RateCurve<DiscreteCurve>,
+    tenors: &[f64],
+    bump_bps: f64,
+    notional_face: f64,
+    dirty_price: impl Fn(&dyn RateCurveDyn) -> AnalyticsResult<f64>,
+) -> AnalyticsResult<Vec<KeyRateBucket>> {
+    validate_key_rate_ladder(tenors)?;
+    let curve = discount_curve.inner();
+    let ups = KeyRateBump::custom_profile(tenors, bump_bps);
+    let downs = KeyRateBump::custom_profile(tenors, -bump_bps);
+    ups.iter()
+        .zip(&downs)
+        .map(|(up, down)| {
+            let price_up = dirty_price(&RateCurve::new(up.apply(curve)))?;
+            let price_down = dirty_price(&RateCurve::new(down.apply(curve)))?;
+            let per_100 = risk_math::dv01_from_prices(price_up, price_down)? / bump_bps;
+            Ok(KeyRateBucket {
+                tenor_years: up.key_tenor(),
+                partial_dv01: per_100 * notional_face / 100.0,
+            })
+        })
+        .collect()
+}
+
 /// Per-position risk for a [`CallableBond`] under an OAS spread mark.
 ///
 /// Routes the price through [`price_callable_from_mark`] (HW1F trinomial),
@@ -354,9 +380,11 @@ pub(crate) fn merge_key_rate_buckets(into: &mut Vec<KeyRateBucket>, from: &[KeyR
 /// discount curve at constant OAS via the same HW1F pricer, by
 /// [`OASCalculator::duration_shift`] and [`OASCalculator::convexity_shift`],
 /// which scale with the volatility. KRD: bump the curve at each tenor
-/// (triangular weight) by the duration's shift and reprice — again, OAS
-/// held constant. The reported `dv01` is the position-scaled effective
-/// DV01, not the bullet-cashflow YTM DV01.
+/// (a triangle between its neighbours in the ladder) by the duration's
+/// shift and reprice — again, OAS held constant. The reported `dv01` is the
+/// position-scaled effective DV01, not the bullet-cashflow YTM DV01. The
+/// buckets add up to it on a curve of continuous zero rates; on compounded
+/// rates to less, as the bumps shift the curve's own rates.
 ///
 /// `volatility_decimal` is the annual normal vol (decimal, `0.01` = 1%) and
 /// is required. Non-OAS marks forward to the generic [`compute_position_risk`]
@@ -455,31 +483,14 @@ pub fn compute_callable_position_risk(
     let dv01_per_100 = eff_duration * priced.dirty_price_per_100 * 1.0e-4;
     let dv01 = dv01_per_100 * face_scale;
 
-    // Key-rate buckets: each tenor bumped by the duration's shift and repriced at the same OAS,
-    // per basis point.
-    let tenors = key_rate_tenors.unwrap_or(STANDARD_KEY_RATE_TENORS);
-    let base_inner = discount_curve.inner().clone();
-    let bump_bps = calculator.duration_shift() * 10_000.0;
-    let mut buckets = Vec::with_capacity(tenors.len());
-    for &tenor in tenors {
-        let up = RateCurve::new(KeyRateBump::new(tenor, bump_bps).apply(&base_inner));
-        let dn = RateCurve::new(KeyRateBump::new(tenor, -bump_bps).apply(&base_inner));
-        let dirty_up =
-            calculator.price_with_oas(bond, &up as &dyn RateCurveDyn, oas_decimal, settlement)?;
-        let dirty_dn =
-            calculator.price_with_oas(bond, &dn as &dyn RateCurveDyn, oas_decimal, settlement)?;
-        let partial_per_100 = (dirty_dn - dirty_up) / (2.0 * bump_bps);
-        let partial_dv01 = partial_per_100 * face_scale;
-        if !partial_dv01.is_finite() {
-            return Err(AnalyticsError::InvalidInput(
-                "nonfinite key-rate DV01".into(),
-            ));
-        }
-        buckets.push(KeyRateBucket {
-            tenor_years: tenor,
-            partial_dv01,
-        });
-    }
+    // Key-rate buckets over the duration's shift, at the same OAS.
+    let buckets = key_rate_buckets(
+        discount_curve,
+        key_rate_tenors.unwrap_or(STANDARD_KEY_RATE_TENORS),
+        calculator.duration_shift() * 10_000.0,
+        face_f64,
+        |curve| calculator.price_with_oas(bond, curve, oas_decimal, settlement),
+    )?;
 
     Ok(RiskProfile {
         position_id,
@@ -511,6 +522,7 @@ mod tests {
     use approx::assert_relative_eq;
     use convex_bonds::instruments::FixedRateBond;
     use convex_core::daycounts::DayCountConvention;
+    use convex_curves::bumping::ParallelBump;
     use convex_curves::{InterpolationMethod, ValueType};
     use rust_decimal_macros::dec;
 
@@ -519,10 +531,15 @@ mod tests {
     }
 
     fn bond_5pct_10y() -> FixedRateBond {
+        bond_5pct(d(2035, 1, 15))
+    }
+
+    /// A 5% semiannual bond issued on 15 January 2025.
+    fn bond_5pct(maturity: Date) -> FixedRateBond {
         FixedRateBond::builder()
-            .cusip_unchecked("TEST10Y5")
+            .cusip_unchecked("TEST5PCT")
             .coupon_rate(dec!(0.05))
-            .maturity(d(2035, 1, 15))
+            .maturity(maturity)
             .issue_date(d(2025, 1, 15))
             .frequency(Frequency::SemiAnnual)
             .day_count(DayCountConvention::Thirty360US)
@@ -728,41 +745,96 @@ mod tests {
         assert_relative_eq!(p10.dv01, p1.dv01 * 10.0, epsilon = 1e-6);
     }
 
+    /// The DV01 of a position of `face` in `bond` for a 1 bp parallel shift of the curve, at the
+    /// bond's Z-spread.
+    fn parallel_curve_dv01(
+        bond: &FixedRateBond,
+        curve: &RateCurve<DiscreteCurve>,
+        settlement: Date,
+        dirty_price: f64,
+        face: f64,
+    ) -> f64 {
+        let dirty = Decimal::from_f64_retain(dirty_price).unwrap();
+        let z = ZSpreadCalculator::new(curve)
+            .calculate(bond, dirty, settlement)
+            .unwrap()
+            .as_decimal_f64()
+            .unwrap();
+        let price = |bps: f64| {
+            let shifted = RateCurve::new(ParallelBump::new(bps).apply(curve.inner()));
+            ZSpreadCalculator::new(&shifted)
+                .try_price_with_spread(bond, z, settlement)
+                .unwrap()
+        };
+        risk_math::dv01_from_prices(price(1.0), price(-1.0)).unwrap() * face / 100.0
+    }
+
+    /// Each tenor's bump runs to its neighbours in the ladder, so the bumps of any ladder add up
+    /// to a parallel shift, and their buckets to its DV01.
     #[test]
-    fn key_rate_buckets_sum_close_to_parallel_dv01() {
-        let bond = bond_5pct_10y();
+    fn key_rate_buckets_of_any_ladder_add_up_to_a_parallel_shift() {
+        let bond = bond_5pct(d(2055, 1, 15));
         let curve = flat_curve(0.05);
+        let settlement = d(2026, 1, 15);
         let mark = Mark::Yield {
             value: dec!(0.05),
             frequency: Frequency::SemiAnnual,
         };
-        // Use the 4-tenor advisor ladder (ends padded).
-        let tenors = [2.0, 5.0, 10.0, 30.0];
+        for tenors in [
+            STANDARD_KEY_RATE_TENORS,
+            ADVISOR_KEY_RATE_TENORS,
+            &[5.0][..],
+        ] {
+            let profile = compute_position_risk(
+                &bond,
+                settlement,
+                &mark,
+                dec!(1_000_000),
+                &curve,
+                "c",
+                None,
+                Some(tenors),
+                None,
+            )
+            .unwrap();
+            let sum: f64 = profile
+                .key_rate_buckets
+                .iter()
+                .map(|b| b.partial_dv01)
+                .sum();
+            let parallel = parallel_curve_dv01(
+                &bond,
+                &curve,
+                settlement,
+                profile.dirty_price_per_100,
+                1_000_000.0,
+            );
+            assert!(
+                (sum / parallel - 1.0).abs() < 1e-4,
+                "{tenors:?}: {sum} against {parallel}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_key_rate_ladder_out_of_order_is_refused() {
         let profile = compute_position_risk(
-            &bond,
+            &bond_5pct_10y(),
             d(2026, 1, 15),
-            &mark,
+            &Mark::Yield {
+                value: dec!(0.05),
+                frequency: Frequency::SemiAnnual,
+            },
             dec!(1_000_000),
-            &curve,
+            &flat_curve(0.05),
             "c",
             None,
-            Some(&tenors),
+            Some(&[5.0, 2.0, 10.0]),
             None,
-        )
-        .unwrap();
-
-        let bucket_sum: f64 = profile
-            .key_rate_buckets
-            .iter()
-            .map(|b| b.partial_dv01)
-            .sum();
-        // Triangular bumps with 4 tenors don't cover the full ladder, so the sum
-        // is approximate. For a 9Y bullet with most weight at 10Y, the residual
-        // gap to parallel DV01 should be a few percent.
-        let ratio = bucket_sum / profile.dv01;
+        );
         assert!(
-            (0.85..=1.15).contains(&ratio),
-            "bucket_sum/dv01 = {ratio}, expected ~1"
+            matches!(profile, Err(AnalyticsError::InvalidInput(_))),
+            "{profile:?}"
         );
     }
 
@@ -1010,10 +1082,9 @@ mod tests {
 
     #[test]
     fn callable_key_rate_buckets_sum_close_to_effective_dv01() {
-        // Use the dense STANDARD_KEY_RATE_TENORS (0.25/0.5/1/2/3/5/7/10/20/30Y);
-        // sparse ladders like [2,5,10,30] don't span a 5Y bond's life and
-        // would leave a large gap. With dense triangular weights, the bucket
-        // sum should approach the effective DV01 within a few percent.
+        // The bumps add up to a parallel shift of the continuous zero rates of
+        // this curve, so the buckets add up to the effective DV01 but for the
+        // tree's kinks, which each bump moves differently.
         let bond = callable_5pct_5y();
         let curve = flat_curve(0.04);
         let mark = oas_mark(50.0);
@@ -1037,7 +1108,7 @@ mod tests {
             .sum();
         let ratio = sum / profile.dv01;
         assert!(
-            (0.85..=1.15).contains(&ratio),
+            (0.97..=1.03).contains(&ratio),
             "bucket_sum/dv01 = {ratio} (sum={sum}, dv01={})",
             profile.dv01,
         );

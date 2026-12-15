@@ -257,17 +257,23 @@ fn missing(role: &str) -> AnalyticsError {
 }
 
 fn risk_settings(bump: f64, tenors: &[f64]) -> AnalyticsResult<()> {
-    if !bump.is_finite()
-        || bump <= 0.0
-        || bump > 100.0
-        || tenors.len() > 64
+    if !bump.is_finite() || bump <= 0.0 || bump > 100.0 {
+        return Err(AnalyticsError::InvalidInput("invalid risk bump".into()));
+    }
+    validate_key_rate_ladder(tenors)
+}
+
+/// Refuses a key-rate ladder that is not at most 64 tenors, each above zero and under 150 years,
+/// in increasing order. Each tenor's bump runs to its neighbours in the ladder.
+pub fn validate_key_rate_ladder(tenors: &[f64]) -> AnalyticsResult<()> {
+    if tenors.len() > 64
         || tenors
             .iter()
             .any(|t| !t.is_finite() || *t <= 0.0 || *t >= 150.0)
         || tenors.windows(2).any(|w| w[1] <= w[0])
     {
         return Err(AnalyticsError::InvalidInput(
-            "invalid risk bump/tenors".into(),
+            "key-rate tenors must be at most 64, between 0 and 150 years, and increasing".into(),
         ));
     }
     Ok(())

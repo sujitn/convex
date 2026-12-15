@@ -777,6 +777,8 @@ pub enum ScenarioBumpSpec {
         #[serde(default = "default_pivot_tenor")]
         pivot_tenor: f64,
     },
+    /// A shift at `tenor` that falls to zero at its neighbours among the standard tenors 0.25,
+    /// 0.5, 1, 2, 3, 5, 7, 10, 15, 20, 25 and 30 years, flat beyond the first and last.
     KeyRate {
         tenor: f64,
         shift_bps: f64,
@@ -878,7 +880,7 @@ pub struct RiskProfileRequest {
     /// Compounding for the derived YTM. Defaults to the bond's frequency.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub quote_frequency: Option<Frequency>,
-    /// KRD ladder in years. Empty → advisor default (`ADVISOR_KEY_RATE_TENORS`).
+    /// KRD ladder in years, increasing. Empty → `STANDARD_KEY_RATE_TENORS`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub key_rate_tenors: Vec<f64>,
     /// Optional position label echoed back on the profile.

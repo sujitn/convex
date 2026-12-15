@@ -440,6 +440,29 @@ the changes that matter when you upgrade.
   - **Breaking:** `TrinomialTree::price` takes an `ExercisePrices`, a call and a put, on each layer
     in place of a call price.
   - **Not fixed:** notice is ignored.
+- **Breaking: a risk profile's key-rate buckets are triangles between each tenor's neighbours in
+  the ladder asked for,** flat beyond the first and last, so they add up to a parallel shift.
+  `compute_position_risk` and `compute_callable_position_risk` took the neighbours from a fixed
+  list with 15 and 25 years, so the default ladder's 10-, 20- and 30-year buckets left gaps, and
+  other ladders more: a 30-year bond's buckets added up to 1,185 for a parallel DV01 of 1,561. On
+  the default ladder, cash flows within 10 years of the curve's date are bucketed as before, so
+  only longer bonds move. On a sparser ladder every bond moves: on [2, 5, 10, 30] a 10-year bond's
+  buckets now add up to 7,994, where they added up to 7,088. A ladder out of order, or with a
+  tenor at or beyond 150 years, is refused.
+  - **`key_rate_futures` buckets the futures on the position's ladder.** It bucketed them on the
+    tenors it targets, which under these triangles are other buckets than the position's. On the
+    default ladder the hedge of a 10-year bond is -0.35, -0.12, -82.4 and -11.1 contracts, where
+    it was -86.8 for the 10-year contract and -7.2 for the long one. Its residual DV01 is -1,994
+    of a DV01 of 7,795, where it was -1,588, and its buckets now show where: -656 at 20 years and
+    -1,359 at 30, the long contract's, which no bucket held before.
+  - **Not fixed:** four contracts pin the four largest buckets, so on a wider ladder the long
+    contract's exposure beyond them stays open.
+  - **Not fixed:** the bumps shift the curve's rates in its own compounding, and a callable's DV01
+    shifts its continuous zero rates, so on a curve of compounded zero rates a callable's buckets
+    add up to about 1/(1 + r/m) of its DV01: 97.6% on semiannual rates and 95.3% on annual, on a
+    flat 5% curve.
+  - **Not fixed:** a scenario's key-rate bumps take their neighbours from the standard tenors, so
+    a scenario of several leaves gaps between them where the standard tenors fall between theirs.
 - **Discount margins are corrected for some curves, notes and calls.**
   - Each curve is read on its own day count. Both were read as if on ACT/365.
   - A margin to a call inside a coupon period counts the interest accrued to the day.
@@ -637,6 +660,12 @@ the changes that matter when you upgrade.
 - **The `put_schedule` of a callable is read, and `convex_spread` and `convex_risk_profile` price
   it at an OAS.** It was dropped without an error. A bond with puts alone has no `call_schedule`.
   **Breaking:** each entry is one date and a price, and an `end_date` is refused.
+- **`convex_risk_profile`'s key-rate buckets add up to a parallel shift, and `convex_hedge`'s
+  `key_rate_futures` sizes change with them** (see convex-analytics).
+- `convex_risk` and `convex_risk_profile` refuse a key-rate ladder out of order or out of range,
+  as `invalid_input` on `key_rate_tenors`, and `convex_hedge` a position whose buckets are out of
+  order, on `position.key_rate_buckets`. `convex_risk` gave an `analytics` error, and the others
+  accepted them.
 - `convex_spread` and `convex_risk_profile` refuse a callable at a volatility of zero, as
   `invalid_input` on the volatility field. `convex_spread` panicked in the tree, and
   `convex_risk_profile` gave an `analytics` error.
@@ -664,6 +693,9 @@ the changes that matter when you upgrade.
 
 ### convex-mcp
 
+- **`compute_position_risk`'s key-rate buckets add up to a parallel shift** (see
+  convex-analytics). Its default ladder is [2, 5, 10, 30], on which every bond's buckets move, and
+  the `KeyRateFutures` hedges sized from them.
 - **A bond with a `face_value` other than 100 redeems at that face** (see convex-bonds).
 - **A callable priced or risked from an OAS, and `make_whole_call_price`, return corrected
   numbers** (see convex-ffi). **Breaking:** the make-whole price is without accrued interest.

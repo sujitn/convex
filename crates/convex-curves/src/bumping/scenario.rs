@@ -166,7 +166,9 @@ impl ScenarioBump {
         }
     }
 
-    /// Creates a key-rate bump.
+    /// Creates a key-rate bump: a triangle between the neighbors of `tenor` in
+    /// [`STANDARD_KEY_TENORS`](super::key_rate::STANDARD_KEY_TENORS), so one
+    /// bump alone has a shape, flat beyond the first and last.
     #[must_use]
     pub fn key_rate(tenor: f64, shift_bps: f64) -> Self {
         use super::key_rate::STANDARD_KEY_TENORS;

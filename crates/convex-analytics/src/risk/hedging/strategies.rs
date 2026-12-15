@@ -37,11 +37,7 @@ pub fn duration_futures(
     let cost_feed = cost_feed.unwrap_or(&heuristic);
     check_no_duplicate_keys(basket_overrides)?;
     let contract = pick_future_contract(position, discount_curve, settlement, basket_overrides)?;
-    let key_rate_tenors: Vec<f64> = position
-        .key_rate_buckets
-        .iter()
-        .map(|b| b.tenor_years)
-        .collect();
+    let key_rate_tenors = position.key_rate_tenors();
     let risk = bond_future_risk(
         &contract,
         discount_curve,
@@ -131,11 +127,7 @@ pub fn barbell_futures(
         .expect("non-empty by check above");
 
     let (lo, hi) = pick_barbell_pair(position, discount_curve, settlement, basket_overrides)?;
-    let key_rate_tenors: Vec<f64> = position
-        .key_rate_buckets
-        .iter()
-        .map(|b| b.tenor_years)
-        .collect();
+    let key_rate_tenors = position.key_rate_tenors();
     let lo_risk = bond_future_risk(
         &lo,
         discount_curve,
@@ -289,11 +281,7 @@ pub fn cash_bond_pair(
         currency: position.currency,
         face_amount: Decimal::ONE,
     };
-    let key_rate_tenors: Vec<f64> = position
-        .key_rate_buckets
-        .iter()
-        .map(|b| b.tenor_years)
-        .collect();
+    let key_rate_tenors = position.key_rate_tenors();
     let unit_risk = cash_bond_risk(
         &unit_leg,
         discount_curve,
@@ -406,11 +394,7 @@ pub fn interest_rate_swap(
         notional: Decimal::ONE,
         currency: position.currency,
     };
-    let key_rate_tenors: Vec<f64> = position
-        .key_rate_buckets
-        .iter()
-        .map(|b| b.tenor_years)
-        .collect();
+    let key_rate_tenors = position.key_rate_tenors();
     let unit_risk = interest_rate_swap_risk(
         &unit_swap,
         discount_curve,
@@ -527,7 +511,9 @@ pub fn key_rate_futures(
         })
         .collect();
 
-    // Build each future's KRD profile against the same target tenors.
+    // Each future's KRD profile on the position's ladder, so that its bucket at
+    // a target tenor is the same triangle as the position's.
+    let key_rate_tenors = position.key_rate_tenors();
     let mut leg_risks: Vec<BondFutureRisk> = Vec::with_capacity(n);
     for spec in &ladder {
         leg_risks.push(bond_future_risk(
@@ -535,7 +521,7 @@ pub fn key_rate_futures(
             discount_curve,
             discount_curve_id,
             settlement,
-            Some(&target_tenors),
+            Some(&key_rate_tenors),
         )?);
     }
 
@@ -848,11 +834,7 @@ fn pick_swap_tenor(
     }
 
     let (frequency, day_count, idx) = swap_conventions_for(position.currency)?;
-    let tenor_grid: Vec<f64> = position
-        .key_rate_buckets
-        .iter()
-        .map(|b| b.tenor_years)
-        .collect();
+    let tenor_grid = position.key_rate_tenors();
     let curve_t = curve_tenor_to(discount_curve, settlement);
 
     let mut best: Option<(f64, f64)> = None;
@@ -1065,6 +1047,13 @@ mod tests {
     }
 
     fn long_10y_corporate() -> (RiskProfile, RateCurve<DiscreteCurve>) {
+        long_10y_corporate_on(Some(crate::risk::ADVISOR_KEY_RATE_TENORS))
+    }
+
+    /// A $10mm 10-year 5% corporate bucketed on `key_rate_tenors`, and its curve.
+    fn long_10y_corporate_on(
+        key_rate_tenors: Option<&[f64]>,
+    ) -> (RiskProfile, RateCurve<DiscreteCurve>) {
         let bond = FixedRateBond::builder()
             .cusip_unchecked("CORP10Y5")
             .coupon_rate(dec!(0.05))
@@ -1089,7 +1078,7 @@ mod tests {
             &curve,
             "usd_sofr",
             None,
-            Some(&[2.0, 5.0, 10.0, 30.0]),
+            key_rate_tenors,
             Some("CORP10Y5".into()),
         )
         .unwrap();
@@ -1478,11 +1467,37 @@ mod tests {
         }
     }
 
+    /// A future's bucket at a tenor is the same triangle as the position's only on the same
+    /// ladder, so the futures are bucketed on the position's ladder, not on the tenors targeted.
+    #[test]
+    fn key_rate_futures_are_bucketed_on_the_position_ladder() {
+        let (position, curve) = long_10y_corporate_on(None);
+        let proposal = key_rate_futures(
+            &position,
+            &Constraints::default(),
+            &curve,
+            "c",
+            d(2026, 1, 15),
+            &[],
+            None,
+        )
+        .unwrap();
+        assert!(proposal.trades.len() < position.key_rate_buckets.len());
+        for trade in &proposal.trades {
+            let trade_tenors: Vec<f64> = trade
+                .key_rate_buckets
+                .iter()
+                .map(|b| b.tenor_years)
+                .collect();
+            assert_eq!(trade_tenors, position.key_rate_tenors());
+        }
+    }
+
     #[test]
     fn key_rate_futures_residual_dv01_is_bounded() {
-        // KRF pins each KRD bucket exactly; residual parallel DV01 is the
-        // KRD-vs-parallel-DV01 leakage from triangular bumps not summing
-        // to a true parallel shift. A few percent on a 10Y position.
+        // KRF pins each KRD bucket, not the parallel DV01, so the residual
+        // is how far the DV01s of the position and the futures are from the
+        // sums of their buckets. A few percent on a 10Y position.
         let (pos, curve) = long_10y_corporate();
         let p = key_rate_futures(
             &pos,
