@@ -12,6 +12,7 @@
 //! get dedicated dispatchers (their analytics surfaces differ from a
 //! YTM-driven bullet).
 
+use convex_analytics::bond_quote::validate_key_rate_ladder;
 use convex_analytics::dto::{
     CashflowEntry, CashflowRequest, CashflowResponse, CompareRequest, CompareResponse,
     CurveQueryKind, CurveQueryRequest, CurveQueryResponse, HedgeRequest, HedgeStrategyKind,
@@ -19,6 +20,7 @@ use convex_analytics::dto::{
     RiskProfileRequest, RiskRequest, RiskResponse, ScenarioBumpSpec, ScenarioRequest,
     ScenarioResponse, ScenarioRow, SpreadRequest, SpreadResponse, YasRequest, YasResponse,
 };
+use convex_analytics::error::AnalyticsError;
 use convex_analytics::pricing::price_from_mark;
 use convex_analytics::risk::{
     barbell_futures, cash_bond_pair, compare_hedges, compute_callable_position_risk,
@@ -87,14 +89,9 @@ impl<E: std::fmt::Display> From<E> for DispatchError {
 fn to_envelope<T: serde::Serialize>(r: Result<T, DispatchError>) -> String {
     match r {
         Ok(v) => crate::ok_envelope(&v),
-        Err(DispatchError::InvalidInput {
-            message,
-            field: Some(f),
-        }) => crate::err_envelope_field("invalid_input", &message, f),
-        Err(DispatchError::InvalidInput {
-            message,
-            field: None,
-        }) => crate::err_envelope("invalid_input", &message),
+        Err(DispatchError::InvalidInput { message, field }) => {
+            crate::err_envelope_field("invalid_input", &message, field)
+        }
         Err(DispatchError::InvalidHandle(m)) => crate::err_envelope("invalid_handle", &m),
         Err(DispatchError::Analytics(m)) => crate::err_envelope("analytics", &m),
     }
@@ -338,6 +335,7 @@ fn risk_inner(request: serde_json::Value) -> Result<RiskResponse, DispatchError>
     let req: RiskRequest = serde_json::from_value(request)
         .map_err(|e| DispatchError::input(format!("RiskRequest: {e}")))?;
     let mark = parse_mark(&req.mark)?;
+    validate_key_rate_tenors(&req.key_rate_tenors, "key_rate_tenors")?;
 
     match registry::kind_of(req.bond) {
         Some(ObjectKind::Bond(BondKind::FloatingRate)) => risk_frn(&req, &mark),
@@ -561,6 +559,14 @@ fn spread_fixed<B: Bond + FixedCouponBond>(
     }
 }
 
+/// Refuses a key-rate ladder out of order or out of range, as invalid input on `field`.
+fn validate_key_rate_tenors(tenors: &[f64], field: &'static str) -> Result<(), DispatchError> {
+    validate_key_rate_ladder(tenors).map_err(|error| match error {
+        AnalyticsError::InvalidInput(message) => DispatchError::input_field(field, message),
+        other => other.into(),
+    })
+}
+
 /// The short-rate volatility a callable is priced at, which its tree needs above zero.
 fn short_rate_volatility(
     volatility: Option<f64>,
@@ -705,6 +711,7 @@ fn risk_profile_inner(request: serde_json::Value) -> Result<RiskProfile, Dispatc
         .map_err(|e| DispatchError::input(format!("RiskProfileRequest: {e}")))?;
     let mark = parse_mark(&req.mark)?;
     let curve = clone_typed_curve(req.curve)?;
+    validate_key_rate_tenors(&req.key_rate_tenors, "key_rate_tenors")?;
     let tenors: Option<&[f64]> = if req.key_rate_tenors.is_empty() {
         None
     } else {
@@ -762,6 +769,7 @@ pub fn hedge(request_json: &str) -> String {
 fn hedge_inner(request: serde_json::Value) -> Result<HedgeProposal, DispatchError> {
     let req: HedgeRequest = serde_json::from_value(request)
         .map_err(|e| DispatchError::input(format!("HedgeRequest: {e}")))?;
+    validate_key_rate_tenors(&req.position.key_rate_tenors(), "position.key_rate_buckets")?;
     let curve = clone_typed_curve(req.curve)?;
     // cost_feed = None → strategies fall back to the built-in heuristic model.
     let proposal = match req.strategy {

@@ -807,42 +807,107 @@ unsafe fn four_percent_bond(is_callable: bool, is_puttable: bool) -> u64 {
 
 /// A callable's tree needs a volatility above zero. Zero panicked in the tree.
 #[test]
-fn a_callable_at_zero_volatility_is_refused() {
+fn a_callable_at_a_volatility_of_zero_or_less_is_refused() {
     let (bond, curve) = unsafe {
         (
             four_percent_bond(true, false),
             build_curve(flat_curve(0.04)),
         )
     };
-    let spread = json!({
-        "bond": bond,
-        "curve": curve,
-        "settlement": "2025-04-15",
-        "mark": "96C",
-        "spread_type": "OAS",
-        "params": {"volatility": 0.0}
-    });
-    let risk = json!({
-        "bond": bond,
-        "curve": curve,
-        "settlement": "2025-04-15",
-        "mark": "50 OAS@USD.SOFR",
-        "notional_face": 1_000_000.0,
-        "volatility": 0.0
-    });
-    for (entry, request, field) in [
-        (
-            convex_ffi::convex_spread as unsafe extern "C" fn(*const i8) -> *mut i8,
-            spread,
-            "params.volatility",
-        ),
-        (convex_ffi::convex_risk_profile, risk, "volatility"),
-    ] {
-        let response = unsafe { rpc(entry, &request.to_string()) };
-        assert_eq!(response["ok"], "false", "{response}");
-        assert_eq!(response["error"]["code"], "invalid_input", "{response}");
-        assert_eq!(response["error"]["field"], field, "{response}");
+    // Zero is refused in dispatch, and below zero at ingress.
+    for volatility in [0.0, -0.01] {
+        let spread = json!({
+            "bond": bond,
+            "curve": curve,
+            "settlement": "2025-04-15",
+            "mark": "96C",
+            "spread_type": "OAS",
+            "params": {"volatility": volatility}
+        });
+        let risk = json!({
+            "bond": bond,
+            "curve": curve,
+            "settlement": "2025-04-15",
+            "mark": "50 OAS@USD.SOFR",
+            "notional_face": 1_000_000.0,
+            "volatility": volatility
+        });
+        for (entry, request, field) in [
+            (
+                convex_ffi::convex_spread as unsafe extern "C" fn(*const i8) -> *mut i8,
+                spread,
+                "params.volatility",
+            ),
+            (convex_ffi::convex_risk_profile, risk, "volatility"),
+        ] {
+            assert_refused(unsafe { rpc(entry, &request.to_string()) }, field);
+        }
     }
+}
+
+#[test]
+fn a_key_rate_ladder_out_of_order_or_out_of_range_is_refused() {
+    let (bond, curve) = unsafe {
+        (
+            build_handle(fixed_rate_5pct()),
+            build_curve(flat_curve(0.04)),
+        )
+    };
+    // Out of order, and at 150 years, are refused in dispatch; beyond 150 years, and beyond 64
+    // tenors, at ingress.
+    let sixty_five_tenors: Vec<f64> = (1..=65).map(f64::from).collect();
+    for tenors in [
+        json!([5.0, 2.0, 10.0]),
+        json!([2.0, 150.0]),
+        json!([2.0, 151.0]),
+        json!(sixty_five_tenors),
+    ] {
+        let risk = json!({
+            "bond": bond,
+            "curve": curve,
+            "settlement": "2025-04-15",
+            "mark": "99.5C",
+            "key_rate_tenors": tenors
+        });
+        let mut profile = risk.clone();
+        profile["notional_face"] = json!(1_000_000.0);
+        for (entry, request) in [
+            (
+                convex_ffi::convex_risk as unsafe extern "C" fn(*const i8) -> *mut i8,
+                risk,
+            ),
+            (convex_ffi::convex_risk_profile, profile),
+        ] {
+            assert_refused(
+                unsafe { rpc(entry, &request.to_string()) },
+                "key_rate_tenors",
+            );
+        }
+    }
+
+    let mut position = unsafe { build_position_profile() };
+    position["key_rate_buckets"]
+        .as_array_mut()
+        .unwrap()
+        .reverse();
+    let hedge = json!({
+        "strategy": "key_rate_futures",
+        "position": position,
+        "curve": curve,
+        "curve_id": "USD.SOFR",
+        "settlement": "2025-04-15"
+    });
+    assert_refused(
+        unsafe { rpc(convex_ffi::convex_hedge, &hedge.to_string()) },
+        "position.key_rate_buckets",
+    );
+}
+
+/// Asserts that `response` refuses its request as invalid input on `field`.
+fn assert_refused(response: Value, field: &str) {
+    assert_eq!(response["ok"], "false", "{response}");
+    assert_eq!(response["error"]["code"], "invalid_input", "{response}");
+    assert_eq!(response["error"]["field"], field, "{response}");
 }
 
 /// QuantLib 1.40 gives an OAS of 166.85 bp and a duration of 3.21. With the put ignored they were
@@ -1081,9 +1146,9 @@ fn risk_profile_has_dv01_and_buckets() {
         let md = p["modified_duration_years"].as_f64().unwrap();
         assert!(dv01.abs() > 0.0, "dv01 should be non-zero: {p}");
         assert!(md > 0.0 && md < 30.0, "modified duration = {md}");
-        // Default KRD ladder is [2,5,10,30] → four buckets.
+        // The pinned ladder [2,5,10,30] → four buckets.
         let buckets = p["key_rate_buckets"].as_array().unwrap();
-        assert_eq!(buckets.len(), 4, "expected 4 default key-rate buckets: {p}");
+        assert_eq!(buckets.len(), 4, "expected 4 key-rate buckets: {p}");
         // The market value of a ~par $10mm position is on the order of $10mm.
         let mv = p["market_value"].as_f64().unwrap();
         assert!(mv > 9_000_000.0 && mv < 11_000_000.0, "market_value = {mv}");

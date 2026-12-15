@@ -48,9 +48,10 @@ pub struct KeyRateBump {
 }
 
 impl KeyRateBump {
-    /// Creates a new key-rate bump with automatic neighbor detection.
-    ///
-    /// Uses standard key-rate tenors to determine the triangular weight profile.
+    /// Creates a new key-rate bump whose neighbors are those of `key_tenor` in
+    /// [`STANDARD_KEY_TENORS`], whatever ladder it belongs to. The bumps of
+    /// another ladder made this way leave gaps and do not add up to a parallel
+    /// shift: use [`Self::custom_profile`] for them.
     ///
     /// # Arguments
     ///
@@ -96,7 +97,8 @@ impl KeyRateBump {
             .collect()
     }
 
-    /// Creates a set of key-rate bumps for custom tenors.
+    /// Creates a set of key-rate bumps for custom tenors, each a triangle
+    /// between its neighbors in `tenors`, which must be in increasing order.
     #[must_use]
     pub fn custom_profile(tenors: &[f64], shift_bps: f64) -> Vec<Self> {
         tenors
