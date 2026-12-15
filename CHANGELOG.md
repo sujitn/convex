@@ -425,8 +425,17 @@ the changes that matter when you upgrade.
     ignored.
   - **A solved OAS is kept to 0.0001 bp,** as a Z-spread is. It was a whole basis point, so prices
     of 105.00 and 105.04 had the same one.
-  - **Effective convexity is taken over a 50 bp shift of the curve.** Over 1 bp it was the tree's
-    noise: a 30-year bond callable at par in 2030 read -647 for about -123.
+  - **Effective duration and convexity are taken over shifts of the curve in proportion to the
+    volatility:** a quarter of it for the duration, so 25 bp at 1%, and half of it for the
+    convexity, so 50 bp. The tree's price kinks where exercise moves from node to node, and the
+    nodes are spaced in proportion to the volatility, so over 1 bp both measured the kinks. On
+    bonds exercised once, at volatilities of 0.5% to 2%, a duration, and the DV01 taken from it,
+    was up to 4.4% from the closed form and is within 0.8%. A 30-year bond callable at par in
+    2030 had a convexity of -647 for about -123.
+    `OASCalculator::duration_shift` and `convexity_shift` give the shifts.
+  - **The callable risk profile's key-rate buckets are taken over the duration's shift,** still
+    per basis point. They were over 1 bp.
+  - A volatility of zero is an error, where the tree panicked.
   - An OAS of up to 5,000 bp either way is solved. The search stopped at 1,000 bp above zero.
   - **Breaking:** `TrinomialTree::price` takes an `ExercisePrices`, a call and a put, on each layer
     in place of a call price.
@@ -628,6 +637,9 @@ the changes that matter when you upgrade.
 - **The `put_schedule` of a callable is read, and `convex_spread` and `convex_risk_profile` price
   it at an OAS.** It was dropped without an error. A bond with puts alone has no `call_schedule`.
   **Breaking:** each entry is one date and a price, and an `end_date` is refused.
+- `convex_spread` and `convex_risk_profile` refuse a callable at a volatility of zero, as
+  `invalid_input` on the volatility field. `convex_spread` panicked in the tree, and
+  `convex_risk_profile` gave an `analytics` error.
 - **Breaking: `convex_make_whole`, and `CX.MW`, return the price without accrued interest, per
   100 for any face,** as a prospectus states it (see convex-bonds). At face 1,000 it returned ten
   times that.

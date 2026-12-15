@@ -671,7 +671,7 @@ fn a_callables_oas_and_make_whole_price_are_the_same_whatever_the_face() {
         for (field, value) in per_100.as_object().unwrap() {
             if let Some(value) = value.as_f64() {
                 let other = per_1000[field].as_f64().unwrap();
-                // A convexity is a second difference over 1 bp, which magnifies rounding.
+                // A convexity is a second difference, which magnifies rounding.
                 assert!(
                     (other - value).abs() < 1e-3,
                     "{maturity} {field}: {value} {other}"
@@ -803,6 +803,46 @@ unsafe fn four_percent_bond(is_callable: bool, is_puttable: bool) -> u64 {
         spec["put_schedule"] = json!([{"date": "2028-01-15", "price": 100.0}]);
     }
     build_handle(spec)
+}
+
+/// A callable's tree needs a volatility above zero. Zero panicked in the tree.
+#[test]
+fn a_callable_at_zero_volatility_is_refused() {
+    let (bond, curve) = unsafe {
+        (
+            four_percent_bond(true, false),
+            build_curve(flat_curve(0.04)),
+        )
+    };
+    let spread = json!({
+        "bond": bond,
+        "curve": curve,
+        "settlement": "2025-04-15",
+        "mark": "96C",
+        "spread_type": "OAS",
+        "params": {"volatility": 0.0}
+    });
+    let risk = json!({
+        "bond": bond,
+        "curve": curve,
+        "settlement": "2025-04-15",
+        "mark": "50 OAS@USD.SOFR",
+        "notional_face": 1_000_000.0,
+        "volatility": 0.0
+    });
+    for (entry, request, field) in [
+        (
+            convex_ffi::convex_spread as unsafe extern "C" fn(*const i8) -> *mut i8,
+            spread,
+            "params.volatility",
+        ),
+        (convex_ffi::convex_risk_profile, risk, "volatility"),
+    ] {
+        let response = unsafe { rpc(entry, &request.to_string()) };
+        assert_eq!(response["ok"], "false", "{response}");
+        assert_eq!(response["error"]["code"], "invalid_input", "{response}");
+        assert_eq!(response["error"]["field"], field, "{response}");
+    }
 }
 
 /// QuantLib 1.40 gives an OAS of 166.85 bp and a duration of 3.21. With the put ignored they were

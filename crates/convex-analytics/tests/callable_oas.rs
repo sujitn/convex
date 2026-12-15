@@ -31,6 +31,59 @@ fn number(row: &Value, key: &str) -> f64 {
     row[key].as_f64().unwrap()
 }
 
+/// The reference's Hull-White model for one of its cases.
+fn model(reference: &Value, case: &Value) -> HullWhite {
+    HullWhite::new(
+        number(reference, "mean_reversion"),
+        number(case, "volatility"),
+    )
+}
+
+/// One case of the reference: the terms its bond is priced on, and the day it is exercised.
+struct ReferenceCase {
+    settlement: Date,
+    maturity: Date,
+    curve: RateCurve<DiscreteCurve>,
+    oas: f64,
+    exercise_date: Date,
+    exercise_price: f64,
+}
+
+impl ReferenceCase {
+    fn new(row: &Value) -> Self {
+        let field = |key: &str| date(row[key].as_str().unwrap());
+        Self {
+            settlement: field("settlement"),
+            maturity: field("maturity"),
+            curve: act_365_curve(
+                field("curve_date"),
+                number(row, "rate"),
+                number(row, "slope"),
+            ),
+            oas: number(row, "oas_bps") / 10_000.0,
+            exercise_date: field("exercise_date"),
+            exercise_price: number(row, "exercise_price"),
+        }
+    }
+
+    /// The case's bond of `face`, callable and then puttable on the exercise date alone, each
+    /// with the prefix of its reference fields.
+    fn bonds(&self, face: Decimal) -> [(&'static str, CallableBond); 2] {
+        let (day, price) = (self.exercise_date, self.exercise_price);
+        let unadjusted = BusinessDayConvention::Unadjusted;
+        [
+            (
+                "callable",
+                callable(self.maturity, unadjusted, face, day, price),
+            ),
+            (
+                "puttable",
+                puttable(self.maturity, face, put_on(PutType::European, day, price)),
+            ),
+        ]
+    }
+}
+
 /// A continuous zero rate of `rate + slope * t`, t in years of 365 days, held on tenors of
 /// `day_count`.
 fn linear_zero_curve(
@@ -128,55 +181,66 @@ fn ten_year(face: Decimal) -> CallableBond {
 #[test]
 fn a_bond_exercised_once_is_at_its_closed_form_price_whatever_the_face() {
     let reference = reference();
-    let model = || {
-        HullWhite::new(
-            number(&reference, "mean_reversion"),
-            number(&reference, "volatility"),
-        )
-    };
-    let cases = reference["cases"].as_array().unwrap();
-    assert_eq!(cases.len(), 9);
-    for case in cases {
-        let field = |key: &str| date(case[key].as_str().unwrap());
-        let (settlement, maturity) = (field("settlement"), field("maturity"));
-        let curve = act_365_curve(
-            field("curve_date"),
-            number(case, "rate"),
-            number(case, "slope"),
-        );
-        let oas = number(case, "oas_bps") / 10_000.0;
-        let years = settlement.days_between(&maturity) as f64 / 365.0;
-        let check = |bond: &CallableBond, reference_price: &str| {
-            for steps in [200, 1000] {
-                // The tree's error falls with the length of its steps.
-                let tolerance = 0.3 * years / steps as f64;
-                let calculator = OASCalculator::new(model(), steps);
-                let price = calculator
-                    .price_with_oas(bond, &curve, oas, settlement)
-                    .unwrap();
-                let option = calculator
-                    .option_value(bond, &curve, oas, settlement)
-                    .unwrap();
-                let id = format!("{} {steps} {reference_price}", case["id"]);
-                let error = price - number(case, reference_price);
-                assert!(error.abs() < tolerance, "{id}: {error}");
-                let straight = price + option;
-                assert!(
-                    (straight - number(case, "straight_price")).abs() < 1e-8,
-                    "{id} straight: {straight}"
-                );
-            }
-        };
-        let (day, price) = (field("exercise_date"), number(case, "exercise_price"));
+    let rows = reference["cases"].as_array().unwrap();
+    assert_eq!(rows.len(), 14);
+    for row in rows {
+        let case = ReferenceCase::new(row);
+        let years = case.settlement.days_between(&case.maturity) as f64 / 365.0;
         for face in [dec!(100), dec!(1000)] {
-            let unadjusted = BusinessDayConvention::Unadjusted;
-            check(
-                &callable(maturity, unadjusted, face, day, price),
-                "callable_price",
+            for (kind, bond) in case.bonds(face) {
+                for steps in [200, 1000] {
+                    // The tree's error falls with the length of its steps, and rises with the
+                    // volatility.
+                    let tolerance = 0.3 * years / steps as f64 * number(row, "volatility") / 0.01;
+                    let calculator = OASCalculator::new(model(&reference, row), steps);
+                    let price = calculator
+                        .price_with_oas(&bond, &case.curve, case.oas, case.settlement)
+                        .unwrap();
+                    let option = calculator
+                        .option_value(&bond, &case.curve, case.oas, case.settlement)
+                        .unwrap();
+                    let id = format!("{} {face} {steps} {kind}", row["id"]);
+                    let error = price - number(row, &format!("{kind}_price"));
+                    assert!(error.abs() < tolerance, "{id}: {error}");
+                    let straight = price + option;
+                    assert!(
+                        (straight - number(row, "straight_price")).abs() < 1e-8,
+                        "{id} straight: {straight}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// The tree's price kinks wherever exercise moves from one node to the next, and the nodes are
+/// spaced in proportion to the volatility, so a duration or convexity taken over a shift much
+/// smaller than the volatility measures the kinks. Fixed shifts fail the cases at 0.5% and 2%.
+#[test]
+fn an_effective_duration_and_convexity_are_the_closed_forms() {
+    let reference = reference();
+    for row in reference["cases"].as_array().unwrap() {
+        let case = ReferenceCase::new(row);
+        let calculator = OASCalculator::new(model(&reference, row), 200);
+        for (kind, bond) in case.bonds(dec!(100)) {
+            let id = format!("{} {kind}", row["id"]);
+            let duration = calculator
+                .effective_duration(&bond, &case.curve, case.oas, case.settlement)
+                .unwrap();
+            let reference_duration = number(row, &format!("{kind}_duration"));
+            let error = duration / reference_duration - 1.0;
+            assert!(
+                error.abs() < 0.005,
+                "{id} duration: {duration} against {reference_duration}"
             );
-            check(
-                &puttable(maturity, face, put_on(PutType::European, day, price)),
-                "puttable_price",
+            let convexity = calculator
+                .effective_convexity(&bond, &case.curve, case.oas, case.settlement)
+                .unwrap();
+            let reference_convexity = number(row, &format!("{kind}_convexity"));
+            let error = convexity - reference_convexity;
+            assert!(
+                error.abs() < 10.0,
+                "{id} convexity: {convexity} against {reference_convexity}"
             );
         }
     }

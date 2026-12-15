@@ -94,13 +94,14 @@ impl RateCurveDyn for ShiftedCurve<'_> {
     }
 }
 
-/// The parallel shift a duration is taken over.
-const DURATION_SHIFT: f64 = 0.0001;
+/// The parallel shift a duration is taken over, per unit of the model's volatility. The tree's
+/// price kinks wherever exercise moves from one node to the next, so a smaller shift measures the
+/// kinks, and a larger one the curvature of the options. Both scale with the volatility: on the
+/// default tree at 1% the nodes are 27 bp apart for a bond of 5 years and 67 bp for one of 30.
+const DURATION_SHIFT_PER_VOLATILITY: f64 = 0.25;
 
-/// The parallel shift a convexity is taken over. The tree's price kinks wherever exercise moves
-/// from one node to the next, and a smaller shift measures the kinks: on the default tree at a 1%
-/// volatility the nodes are 27 bp apart for a bond of 5 years and 67 bp for one of 30.
-const CONVEXITY_SHIFT: f64 = 0.005;
+/// The parallel shift a convexity is taken over, per unit of the model's volatility.
+const CONVEXITY_SHIFT_PER_VOLATILITY: f64 = 0.5;
 
 /// The largest OAS, either side of zero, that is searched for.
 const MAX_OAS: f64 = 0.5;
@@ -204,6 +205,23 @@ impl OASCalculator {
         self.tree_steps
     }
 
+    /// The parallel shift a duration is taken over: a quarter of the model's volatility, so
+    /// 25 bp at 1%.
+    #[must_use]
+    pub fn duration_shift(&self) -> f64 {
+        DURATION_SHIFT_PER_VOLATILITY * self.volatility()
+    }
+
+    /// The parallel shift a convexity is taken over: half the model's volatility, so 50 bp at 1%.
+    #[must_use]
+    pub fn convexity_shift(&self) -> f64 {
+        CONVEXITY_SHIFT_PER_VOLATILITY * self.volatility()
+    }
+
+    fn volatility(&self) -> f64 {
+        self.model.volatility(0.0)
+    }
+
     /// The OAS, to 0.0001 bp, at which the bond is worth `dirty_price` per 100 of face.
     ///
     /// # Errors
@@ -261,6 +279,12 @@ impl OASCalculator {
         curve: &dyn RateCurveDyn,
         settlement: Date,
     ) -> AnalyticsResult<BondTree> {
+        let volatility = self.volatility();
+        if !(volatility.is_finite() && volatility > 0.0) {
+            return Err(AnalyticsError::InvalidInput(format!(
+                "a tree needs a volatility above zero (got {volatility})"
+            )));
+        }
         let maturity = bond.maturity().ok_or_else(|| {
             AnalyticsError::InvalidInput("Bond has no maturity (perpetual)".to_string())
         })?;
@@ -302,8 +326,7 @@ impl OASCalculator {
             .collect::<AnalyticsResult<Vec<_>>>()?;
 
         let a = self.model.mean_reversion();
-        let sigma = self.model.volatility(0.0);
-        let tree = TrinomialTree::build_hull_white_on_grid(a, sigma, &times, &discounts);
+        let tree = TrinomialTree::build_hull_white_on_grid(a, volatility, &times, &discounts);
 
         let mut cash_at = vec![0.0_f64; dates.len()];
         for (date, amount) in &cash {
@@ -348,8 +371,8 @@ impl OASCalculator {
         })
     }
 
-    /// Effective duration: the price change for a 1 bp parallel shift of the curve's continuous
-    /// zero rates, at a constant OAS.
+    /// Effective duration: the slope of the price over a parallel shift of the curve's continuous
+    /// zero rates of [`Self::duration_shift`] either way, at a constant OAS.
     pub fn effective_duration(
         &self,
         bond: &CallableBond,
@@ -357,14 +380,14 @@ impl OASCalculator {
         oas: f64,
         settlement: Date,
     ) -> AnalyticsResult<f64> {
-        let shift = DURATION_SHIFT;
+        let shift = self.duration_shift();
         let ShiftedPrices { base, up, down } =
             self.prices_across_shift(bond, curve, oas, settlement, shift)?;
         Ok(duration_stencil(up, down, base, shift)?)
     }
 
-    /// Effective convexity: the curvature of the price over a 50 bp parallel shift of the curve's
-    /// continuous zero rates, at a constant OAS.
+    /// Effective convexity: the curvature of the price over a parallel shift of the curve's
+    /// continuous zero rates of [`Self::convexity_shift`] either way, at a constant OAS.
     pub fn effective_convexity(
         &self,
         bond: &CallableBond,
@@ -372,7 +395,7 @@ impl OASCalculator {
         oas: f64,
         settlement: Date,
     ) -> AnalyticsResult<f64> {
-        let shift = CONVEXITY_SHIFT;
+        let shift = self.convexity_shift();
         let ShiftedPrices { base, up, down } =
             self.prices_across_shift(bond, curve, oas, settlement, shift)?;
         Ok(convexity_stencil(up, down, base, shift)?)
@@ -413,7 +436,8 @@ impl OASCalculator {
         Ok(straight_price - price)
     }
 
-    /// OAS spread duration. Curve fixed, OAS shifts — tree reused across the 3 prices.
+    /// OAS spread duration over a shift of the OAS of [`Self::duration_shift`] either way, the
+    /// curve fixed. One tree gives the three prices.
     pub fn oas_duration(
         &self,
         bond: &CallableBond,
@@ -421,7 +445,7 @@ impl OASCalculator {
         oas: f64,
         settlement: Date,
     ) -> AnalyticsResult<f64> {
-        let shift = DURATION_SHIFT;
+        let shift = self.duration_shift();
         let tree = self.bond_tree(bond, curve, settlement)?;
         let (up, down) = (tree.price(oas + shift), tree.price(oas - shift));
         Ok(duration_stencil(up, down, tree.price(oas), shift)?)
@@ -536,6 +560,21 @@ mod tests {
 
         let dur = duration.unwrap();
         assert!(dur > 0.0 && dur < 15.0, "Duration {} is out of range", dur);
+    }
+
+    #[test]
+    fn a_tree_at_zero_volatility_is_an_error() {
+        let calc = OASCalculator::default_hull_white(0.0);
+        let price = calc.price_with_oas(
+            &create_callable_bond(),
+            &create_flat_curve(0.05),
+            0.005,
+            date(2024, 1, 17),
+        );
+        assert!(
+            matches!(price, Err(AnalyticsError::InvalidInput(_))),
+            "{price:?}"
+        );
     }
 
     #[test]

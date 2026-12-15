@@ -53,8 +53,8 @@ Convex: `OASCalculator` + `TrinomialTree::build_hull_white_on_grid`, exercised
 on every layer of the tree from the first call date. Call cap on the Convex side
 is dirty (`clean_price + accrued(call_date)`), beside any coupon paid that day,
 to match QL's `Callability(_, Clean, _)` semantics. A put is a
-dirty floor in the same way, on its own date on both sides. Effective duration, over 1 bp, and
-convexity, over 50 bp, are per unit of dirty price on both sides.
+dirty floor in the same way, on its own date on both sides. Effective duration, over a quarter of
+the volatility, and convexity, over half of it, are per unit of dirty price on both sides.
 
 Call sites: `hw1f_oas_rows` in `tools/reconcile_bench/src/main.rs` and in
 `reconciliation/ql_bench.py`.

@@ -2,7 +2,6 @@
   "schema_version": 1,
   "provenance": "Evaluated by tests/scripts/callable_bond_reference.py from the stated terms; no library import or output.",
   "mean_reversion": 0.03,
-  "volatility": 0.01,
   "cases": [
     {
       "id": "two-year",
@@ -14,9 +13,14 @@
       "rate": 0.04,
       "slope": 0.0,
       "oas_bps": 0,
+      "volatility": 0.01,
       "straight_price": 102.83638823,
       "callable_price": 101.877510126,
-      "puttable_price": 102.891112504
+      "puttable_price": 102.891112504,
+      "callable_duration": 0.866987799,
+      "callable_convexity": -23.198582,
+      "puttable_duration": 1.556910044,
+      "puttable_convexity": 26.426554
     },
     {
       "id": "ten-year",
@@ -28,9 +32,14 @@
       "rate": 0.04,
       "slope": 0.0,
       "oas_bps": 0,
+      "volatility": 0.01,
       "straight_price": 108.884523617,
       "callable_price": 103.897607586,
-      "puttable_price": 110.318562586
+      "puttable_price": 110.318562586,
+      "callable_duration": 5.347434161,
+      "callable_convexity": -32.820415,
+      "puttable_duration": 6.757296235,
+      "puttable_convexity": 119.154439
     },
     {
       "id": "ten-year-at-100-bp",
@@ -42,9 +51,14 @@
       "rate": 0.04,
       "slope": 0.0,
       "oas_bps": 100,
+      "volatility": 0.01,
       "straight_price": 100.727090721,
       "callable_price": 98.169243077,
-      "puttable_price": 103.509971797
+      "puttable_price": 103.509971797,
+      "callable_duration": 6.004528192,
+      "callable_convexity": -30.898765,
+      "puttable_duration": 5.972279983,
+      "puttable_convexity": 115.815061
     },
     {
       "id": "ten-year-at-minus-50-bp",
@@ -56,9 +70,14 @@
       "rate": 0.04,
       "slope": 0.0,
       "oas_bps": -50,
+      "volatility": 0.01,
       "straight_price": 113.247099161,
       "callable_price": 106.634615799,
-      "puttable_price": 114.210164373
+      "puttable_price": 114.210164373,
+      "callable_duration": 5.060675433,
+      "callable_convexity": -27.21113,
+      "puttable_duration": 7.101886212,
+      "puttable_convexity": 114.29597
     },
     {
       "id": "ten-year-from-a-coupon-date",
@@ -70,9 +89,14 @@
       "rate": 0.04,
       "slope": 0.0,
       "oas_bps": 0,
+      "volatility": 0.01,
       "straight_price": 107.475818195,
       "callable_price": 101.397855197,
-      "puttable_price": 108.752950062
+      "puttable_price": 108.752950062,
+      "callable_duration": 4.149842709,
+      "callable_convexity": -86.024044,
+      "puttable_duration": 6.471066567,
+      "puttable_convexity": 155.523609
     },
     {
       "id": "ten-year-exercised-between-coupons",
@@ -84,9 +108,14 @@
       "rate": 0.04,
       "slope": 0.0,
       "oas_bps": 0,
+      "volatility": 0.01,
       "straight_price": 108.884523617,
       "callable_price": 105.139436341,
-      "puttable_price": 110.925895465
+      "puttable_price": 110.925895465,
+      "callable_duration": 5.797669171,
+      "callable_convexity": -27.72741,
+      "puttable_duration": 6.500860527,
+      "puttable_convexity": 116.25284
     },
     {
       "id": "ten-year-on-a-sloped-curve",
@@ -98,9 +127,14 @@
       "rate": 0.03,
       "slope": 0.002,
       "oas_bps": 0,
+      "volatility": 0.01,
       "straight_price": 102.349898847,
       "callable_price": 100.964698171,
-      "puttable_price": 107.099227163
+      "puttable_price": 107.099227163,
+      "callable_duration": 6.590013226,
+      "callable_convexity": -14.095873,
+      "puttable_duration": 5.348836384,
+      "puttable_convexity": 98.42552
     },
     {
       "id": "ten-year-on-a-sloped-curve-three-months-old",
@@ -112,9 +146,14 @@
       "rate": 0.03,
       "slope": 0.002,
       "oas_bps": 0,
+      "volatility": 0.01,
       "straight_price": 101.575336205,
       "callable_price": 100.307805741,
-      "puttable_price": 106.53928945
+      "puttable_price": 106.53928945,
+      "callable_duration": 6.645826634,
+      "callable_convexity": -11.466155,
+      "puttable_duration": 5.280963456,
+      "puttable_convexity": 95.683502
     },
     {
       "id": "thirty-year",
@@ -126,9 +165,109 @@
       "rate": 0.04,
       "slope": 0.0,
       "oas_bps": 0,
+      "volatility": 0.01,
       "straight_price": 117.712716666,
       "callable_price": 104.523548373,
-      "puttable_price": 122.07369191
+      "puttable_price": 122.07369191,
+      "callable_duration": 10.373930664,
+      "callable_convexity": 14.297222,
+      "puttable_duration": 14.156891985,
+      "puttable_convexity": 425.797829
+    },
+    {
+      "id": "two-year-at-half-a-percent-volatility",
+      "maturity": "2027-01-15",
+      "exercise_date": "2026-01-15",
+      "exercise_price": 100.0,
+      "settlement": "2025-04-15",
+      "curve_date": "2025-04-15",
+      "rate": 0.04,
+      "slope": 0.0,
+      "oas_bps": 0,
+      "volatility": 0.005,
+      "straight_price": 102.83638823,
+      "callable_price": 101.930360211,
+      "puttable_price": 102.838262419,
+      "callable_duration": 0.753622392,
+      "callable_convexity": -6.982267,
+      "puttable_duration": 1.669629171,
+      "puttable_convexity": 10.378908
+    },
+    {
+      "id": "ten-year-at-half-a-percent-volatility",
+      "maturity": "2035-01-15",
+      "exercise_date": "2030-01-15",
+      "exercise_price": 100.0,
+      "settlement": "2025-04-15",
+      "curve_date": "2025-04-15",
+      "rate": 0.04,
+      "slope": 0.0,
+      "oas_bps": 0,
+      "volatility": 0.005,
+      "straight_price": 108.884523617,
+      "callable_price": 105.025541519,
+      "puttable_price": 109.190628653,
+      "callable_duration": 4.828501891,
+      "callable_convexity": -65.630456,
+      "puttable_duration": 7.27099759,
+      "puttable_convexity": 152.28283
+    },
+    {
+      "id": "two-year-at-two-percent-volatility",
+      "maturity": "2027-01-15",
+      "exercise_date": "2026-01-15",
+      "exercise_price": 100.0,
+      "settlement": "2025-04-15",
+      "curve_date": "2025-04-15",
+      "rate": 0.04,
+      "slope": 0.0,
+      "oas_bps": 0,
+      "volatility": 0.02,
+      "straight_price": 102.83638823,
+      "callable_price": 101.637027735,
+      "puttable_price": 103.131594895,
+      "callable_duration": 1.013835233,
+      "callable_convexity": -17.916827,
+      "puttable_duration": 1.410581938,
+      "puttable_convexity": 21.105626
+    },
+    {
+      "id": "ten-year-at-two-percent-volatility",
+      "maturity": "2035-01-15",
+      "exercise_date": "2030-01-15",
+      "exercise_price": 100.0,
+      "settlement": "2025-04-15",
+      "curve_date": "2025-04-15",
+      "rate": 0.04,
+      "slope": 0.0,
+      "oas_bps": 0,
+      "volatility": 0.02,
+      "straight_price": 108.884523617,
+      "callable_price": 101.205795893,
+      "puttable_price": 113.010374279,
+      "callable_duration": 5.64284705,
+      "callable_convexity": 1.371678,
+      "puttable_duration": 6.459159183,
+      "puttable_convexity": 84.913992
+    },
+    {
+      "id": "thirty-year-at-two-percent-volatility",
+      "maturity": "2055-01-15",
+      "exercise_date": "2035-01-15",
+      "exercise_price": 100.0,
+      "settlement": "2025-04-15",
+      "curve_date": "2025-04-15",
+      "rate": 0.04,
+      "slope": 0.0,
+      "oas_bps": 0,
+      "volatility": 0.02,
+      "straight_price": 117.712716666,
+      "callable_price": 97.187268357,
+      "puttable_price": 129.409971926,
+      "callable_duration": 10.557614169,
+      "callable_convexity": 91.254246,
+      "puttable_duration": 13.804488218,
+      "puttable_convexity": 344.674818
     }
   ]
 }

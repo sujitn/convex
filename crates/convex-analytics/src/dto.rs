@@ -616,10 +616,10 @@ pub struct SpreadResponse {
     /// where the calls are worth more, and negative where the puts are.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub option_value: Option<f64>,
-    /// OAS only: effective duration, over a 1 bp shift of the curve.
+    /// OAS only: effective duration, over a shift of the curve of a quarter of the volatility.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub effective_duration: Option<f64>,
-    /// OAS only: effective convexity, over a 50 bp shift of the curve.
+    /// OAS only: effective convexity, over a shift of the curve of half the volatility.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub effective_convexity: Option<f64>,
 }

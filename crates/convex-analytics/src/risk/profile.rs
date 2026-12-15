@@ -25,7 +25,7 @@ use crate::spreads::{OASCalculator, ZSpreadCalculator};
 /// pass their own slice into [`compute_position_risk`].
 pub const ADVISOR_KEY_RATE_TENORS: &[f64] = &[2.0, 5.0, 10.0, 30.0];
 
-/// Position-scaled partial DV01 from a +1bp shock at one tenor.
+/// Position-scaled partial DV01 at one tenor, per basis point.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
@@ -350,9 +350,11 @@ pub(crate) fn merge_key_rate_buckets(into: &mut Vec<KeyRateBucket>, from: &[KeyR
 /// Per-position risk for a [`CallableBond`] under an OAS spread mark.
 ///
 /// Routes the price through [`price_callable_from_mark`] (HW1F trinomial),
-/// then derives **effective** duration and convexity by reshocking the
-/// discount curve ±1bp at constant OAS via the same HW1F pricer. KRD: bump
-/// the curve at each tenor (triangular weight) and reprice — again, OAS
+/// then derives **effective** duration and convexity by shifting the
+/// discount curve at constant OAS via the same HW1F pricer, by
+/// [`OASCalculator::duration_shift`] and [`OASCalculator::convexity_shift`],
+/// which scale with the volatility. KRD: bump the curve at each tenor
+/// (triangular weight) by the duration's shift and reprice — again, OAS
 /// held constant. The reported `dv01` is the position-scaled effective
 /// DV01, not the bullet-cashflow YTM DV01.
 ///
@@ -406,12 +408,6 @@ pub fn compute_callable_position_risk(
         }
     };
 
-    if !volatility_decimal.is_finite() || volatility_decimal <= 0.0 {
-        return Err(AnalyticsError::InvalidInput(format!(
-            "OAS volatility must be finite and strictly positive (got {volatility_decimal})"
-        )));
-    }
-
     let freq = quote_frequency.unwrap_or_else(|| bond.frequency());
     let priced = price_callable_from_mark(
         bond,
@@ -459,10 +455,11 @@ pub fn compute_callable_position_risk(
     let dv01_per_100 = eff_duration * priced.dirty_price_per_100 * 1.0e-4;
     let dv01 = dv01_per_100 * face_scale;
 
-    // KRD: bump curve at each tenor, reprice via HW1F at the same OAS.
+    // Key-rate buckets: each tenor bumped by the duration's shift and repriced at the same OAS,
+    // per basis point.
     let tenors = key_rate_tenors.unwrap_or(STANDARD_KEY_RATE_TENORS);
     let base_inner = discount_curve.inner().clone();
-    let bump_bps = 1.0_f64;
+    let bump_bps = calculator.duration_shift() * 10_000.0;
     let mut buckets = Vec::with_capacity(tenors.len());
     for &tenor in tenors {
         let up = RateCurve::new(KeyRateBump::new(tenor, bump_bps).apply(&base_inner));
@@ -471,7 +468,7 @@ pub fn compute_callable_position_risk(
             calculator.price_with_oas(bond, &up as &dyn RateCurveDyn, oas_decimal, settlement)?;
         let dirty_dn =
             calculator.price_with_oas(bond, &dn as &dyn RateCurveDyn, oas_decimal, settlement)?;
-        let partial_per_100 = (dirty_dn - dirty_up) * 0.5;
+        let partial_per_100 = (dirty_dn - dirty_up) / (2.0 * bump_bps);
         let partial_dv01 = partial_per_100 * face_scale;
         if !partial_dv01.is_finite() {
             return Err(AnalyticsError::InvalidInput(
