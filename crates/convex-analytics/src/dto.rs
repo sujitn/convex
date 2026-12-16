@@ -777,8 +777,10 @@ pub enum ScenarioBumpSpec {
         #[serde(default = "default_pivot_tenor")]
         pivot_tenor: f64,
     },
-    /// A shift at `tenor` that falls to zero at its neighbours among the standard tenors 0.25,
-    /// 0.5, 1, 2, 3, 5, 7, 10, 15, 20, 25 and 30 years, flat beyond the first and last.
+    /// A shift at `tenor` that falls to zero at its neighbours: the scenario's other key-rate
+    /// tenors, and beyond its first and last, the standard tenors 0.25, 0.5, 1, 2, 3, 5, 7, 10,
+    /// 15, 20, 25 and 30 years, flat beyond those. So bumps of one size at 2, 5 and 10 years shift
+    /// every tenor between them alike, and a bump of 0 holds its tenor still.
     KeyRate {
         tenor: f64,
         shift_bps: f64,

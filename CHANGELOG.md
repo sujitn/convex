@@ -233,6 +233,17 @@ the changes that matter when you upgrade.
   calendar's coverage. A calendar-day lag tries the settlement and the closed days
   the convention moves onto it, however long the closure.
 
+### convex-curves
+
+- **Breaking: a scenario's key-rate bumps take their neighbours from each other,** and beyond the
+  first and last from the standard tenors, flat beyond those. They took them from the standard
+  tenors alone, so bumps of 10 bp at 2, 5 and 10 years left 3 and 7 years unshifted and 4 years
+  shifted by 5 bp; every tenor from 2 to 10 years now shifts by 10 bp. A bump alone is
+  unchanged, and a bump of 0 holds its tenor still. `ScenarioBump::KeyRate` loses `left_tenor`
+  and `right_tenor`: `Scenario::total_shift_at` finds a bump's neighbours, whatever order the
+  bumps were added in, and `ScenarioBump::shift_at` gives a bump alone. `convex_scenario` takes
+  the new rule.
+
 ### convex-bonds
 
 - **`Bond::accrual_periods`** gives a fixed-coupon bond's accrual left after a settlement
@@ -463,8 +474,6 @@ the changes that matter when you upgrade.
     Its residual DV01 is -15 of a DV01 of 7,795, where it was -1,588. **Breaking:** a position
     whose ladder lacks one of the contracts' tenors is refused; one of four tenors or more was
     accepted.
-  - **Not fixed:** a scenario's key-rate bumps take their neighbours from the standard tenors, so
-    a scenario of several leaves gaps between them where the standard tenors fall between theirs.
 - **Breaking: a risk profile's key-rate buckets shift the curve's continuous zero rates,** as a
   callable's effective duration does, whatever the curve's compounding. They shifted its rates in
   their own compounding, so on a curve of compounded zero rates a callable's buckets added up to
