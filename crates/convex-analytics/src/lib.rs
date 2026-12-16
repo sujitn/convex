@@ -9,7 +9,7 @@
 pub mod error;
 
 // Re-export the error type
-pub use error::{AnalyticsError, AnalyticsResult};
+pub use error::{AnalyticsError, AnalyticsErrorKind, AnalyticsResult};
 
 // ============================================================================
 // MODULES

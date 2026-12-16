@@ -13,7 +13,7 @@
 use rmcp::ErrorData as McpError;
 use thiserror::Error;
 
-use convex::AnalyticsError;
+use convex::{AnalyticsError, AnalyticsErrorKind};
 
 #[derive(Debug, Error)]
 #[allow(missing_docs)]
@@ -56,15 +56,12 @@ impl From<McpToolError> for McpError {
 
 impl From<AnalyticsError> for McpToolError {
     fn from(err: AnalyticsError) -> Self {
-        match err {
-            AnalyticsError::SolverConvergenceFailed { .. }
-            | AnalyticsError::YieldSolverFailed { .. } => Self::ConvergenceFailure(err.to_string()),
-            AnalyticsError::InvalidInput(msg) => Self::InvalidInput(msg),
-            AnalyticsError::InvalidSettlement {
-                settlement,
-                maturity,
-            } => Self::InvalidInput(format!("settlement {settlement} >= maturity {maturity}")),
-            other => Self::CalculationFailed(other.to_string()),
+        let kind = err.kind();
+        let message = err.into_message();
+        match kind {
+            AnalyticsErrorKind::InvalidInput => Self::InvalidInput(message),
+            AnalyticsErrorKind::ConvergenceFailure => Self::ConvergenceFailure(message),
+            AnalyticsErrorKind::CalculationFailed => Self::CalculationFailed(message),
         }
     }
 }

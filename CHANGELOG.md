@@ -411,8 +411,14 @@ the changes that matter when you upgrade.
 
 - **A bond's refusal of the caller's input is `AnalyticsError::InvalidInput`:** a specification,
   price or schedule it refuses, or a missing field. A settlement on or after maturity is
-  `InvalidSettlement`. They were `BondError`, or `CalculationFailed` from the `functions`
-  module, so MCP now gives them the code `invalid_input` where it gave `calculation_failed`.
+  `InvalidSettlement`, from the `functions` module's yield, price, duration, convexity and DV01
+  too. They were `BondError`, or `CalculationFailed` from the `functions` module, so MCP now gives
+  them the code `invalid_input` where it gave `calculation_failed`.
+- **`AnalyticsError::kind` says what an error puts the failure down to:** the caller's input, a
+  solver stopping short, or the calculation. MCP and the C ABI each give their code from it, and
+  `into_message` gives the message less the `invalid input: ` its kind says. An
+  `InvalidSettlement` reads `settlement … must be before maturity …` in both; MCP gave
+  `settlement … >= maturity …`, and both began `invalid settlement date: `.
 
 - **`OASCalculator` is corrected, and every callable's price, OAS and effective risk changes.**
   Prices are checked against a closed form for a bond callable once, which no library

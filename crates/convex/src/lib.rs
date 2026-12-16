@@ -80,7 +80,7 @@ pub use convex_bonds::traits::{Bond, BondCashFlow, FixedCouponBond};
 pub use convex_bonds::types::{CalendarId, CallEntry, CallSchedule, CallType};
 pub use convex_bonds::{BondError, BondResult};
 
-pub use convex_analytics::error::{AnalyticsError, AnalyticsResult};
+pub use convex_analytics::error::{AnalyticsError, AnalyticsErrorKind, AnalyticsResult};
 pub use convex_analytics::functions::{
     clean_price_from_yield, convexity, dirty_price_from_yield, dv01, macaulay_duration,
     modified_duration, yield_to_maturity,

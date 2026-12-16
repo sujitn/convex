@@ -20,7 +20,7 @@ use convex_analytics::dto::{
     RiskProfileRequest, RiskRequest, RiskResponse, ScenarioBumpSpec, ScenarioRequest,
     ScenarioResponse, ScenarioRow, SpreadRequest, SpreadResponse, YasRequest, YasResponse,
 };
-use convex_analytics::error::AnalyticsError;
+use convex_analytics::error::{AnalyticsError, AnalyticsErrorKind};
 use convex_analytics::pricing::price_from_mark;
 use convex_analytics::risk::{
     barbell_futures, cash_bond_pair, compare_hedges, compute_callable_position_risk,
@@ -78,13 +78,16 @@ impl DispatchError {
 }
 
 impl From<AnalyticsError> for DispatchError {
-    /// A caller's mistake, bad input or a settlement on or after maturity, is invalid input, as
-    /// MCP has it. Any other failure is an analytics error.
+    /// An error of the caller's input is invalid input, as MCP has it. Any other failure is an
+    /// analytics error.
     fn from(error: AnalyticsError) -> Self {
-        match error {
-            AnalyticsError::InvalidInput(message) => Self::input(message),
-            AnalyticsError::InvalidSettlement { .. } => Self::input(error.to_string()),
-            other => Self::analytics(other.to_string()),
+        let kind = error.kind();
+        let message = error.into_message();
+        match kind {
+            AnalyticsErrorKind::InvalidInput => Self::input(message),
+            AnalyticsErrorKind::ConvergenceFailure | AnalyticsErrorKind::CalculationFailed => {
+                Self::analytics(message)
+            }
         }
     }
 }
@@ -608,9 +611,9 @@ fn spread_fixed<B: Bond + FixedCouponBond>(
 
 /// Refuses a key-rate ladder out of order or out of range, as invalid input on `field`.
 fn validate_key_rate_tenors(tenors: &[f64], field: &'static str) -> Result<(), DispatchError> {
-    validate_key_rate_ladder(tenors).map_err(|error| match error {
-        AnalyticsError::InvalidInput(message) => DispatchError::input_field(field, message),
-        other => other.into(),
+    validate_key_rate_ladder(tenors).map_err(|error| match error.kind() {
+        AnalyticsErrorKind::InvalidInput => DispatchError::input_field(field, error.into_message()),
+        _ => error.into(),
     })
 }
 
