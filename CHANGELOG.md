@@ -440,6 +440,11 @@ the changes that matter when you upgrade.
   - **Breaking:** `TrinomialTree::price` takes an `ExercisePrices`, a call and a put, on each layer
     in place of a call price.
   - **Not fixed:** notice is ignored.
+- **`OASCalculator::analytics_at_price` gives the OAS at a price with its effective duration,
+  convexity and option value, and `effective_risk` the duration and convexity at an OAS, from one
+  unshifted tree.** `convex_spread` builds five trees for an OAS where it built eight, and
+  `compute_callable_position_risk` five for its effective risk where it built six. The numbers
+  are unchanged.
 - **Breaking: a risk profile's key-rate buckets are triangles between each tenor's neighbours in
   the ladder asked for,** flat beyond the first and last, so they add up to a parallel shift.
   `compute_position_risk` and `compute_callable_position_risk` took the neighbours from a fixed

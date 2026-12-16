@@ -598,26 +598,22 @@ fn spread_oas(req: &SpreadRequest, mark: &Mark) -> Result<SpreadResponse, Dispat
     })??;
 
     with_callable(req.bond, |cb| {
-        let calc = OASCalculator::default_hull_white(vol);
         let dirty_dec = Decimal::from_f64_retain(dirty)
             .ok_or_else(|| DispatchError::analytics("non-finite dirty price"))?;
-        let oas = calc.calculate(cb, dirty_dec, &typed_curve, req.settlement)?;
-        let oas_decimal = oas.as_decimal_f64()?;
-
-        let effective_duration =
-            calc.effective_duration(cb, &typed_curve, oas_decimal, req.settlement)?;
-        let effective_convexity =
-            calc.effective_convexity(cb, &typed_curve, oas_decimal, req.settlement)?;
-
-        let option_value = calc.option_value(cb, &typed_curve, oas_decimal, req.settlement)?;
+        let analytics = OASCalculator::default_hull_white(vol).analytics_at_price(
+            cb,
+            dirty_dec,
+            &typed_curve,
+            req.settlement,
+        )?;
 
         Ok::<SpreadResponse, DispatchError>(SpreadResponse {
-            spread_bps: dec_to_f64(oas.as_bps()),
+            spread_bps: dec_to_f64(analytics.oas.as_bps()),
             spread_dv01: None,
             spread_duration: None,
-            option_value: Some(option_value),
-            effective_duration: Some(effective_duration),
-            effective_convexity: Some(effective_convexity),
+            option_value: Some(analytics.option_value),
+            effective_duration: Some(analytics.effective_duration),
+            effective_convexity: Some(analytics.effective_convexity),
         })
     })?
 }

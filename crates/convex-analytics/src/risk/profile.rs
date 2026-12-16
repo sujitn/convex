@@ -461,10 +461,7 @@ pub fn compute_callable_position_risk(
     let calculator = OASCalculator::default_hull_white(volatility_decimal);
 
     // Effective duration / convexity at constant OAS via parallel curve shifts.
-    let eff_duration =
-        calculator.effective_duration(bond, discount_curve, oas_decimal, settlement)?;
-    let eff_convexity =
-        calculator.effective_convexity(bond, discount_curve, oas_decimal, settlement)?;
+    let effective = calculator.effective_risk(bond, discount_curve, oas_decimal, settlement)?;
 
     // Bullet (YTM-equivalent) Macaulay against the underlying cashflows. Not
     // strictly meaningful for instruments with embedded options, but a useful
@@ -480,7 +477,7 @@ pub fn compute_callable_position_risk(
     let bullet_macaulay = bullet_calc.all_metrics()?.macaulay_duration.as_f64();
 
     // DV01_per_100 = effective_duration * dirty_per_100 * 1bp.
-    let dv01_per_100 = eff_duration * priced.dirty_price_per_100 * 1.0e-4;
+    let dv01_per_100 = effective.duration * priced.dirty_price_per_100 * 1.0e-4;
     let dv01 = dv01_per_100 * face_scale;
 
     // Key-rate buckets over the duration's shift, at the same OAS.
@@ -502,9 +499,9 @@ pub fn compute_callable_position_risk(
         accrued_per_100: priced.accrued_per_100,
         market_value,
         ytm_decimal: priced.ytm_decimal,
-        modified_duration_years: eff_duration,
+        modified_duration_years: effective.duration,
         macaulay_duration_years: bullet_macaulay,
-        convexity: eff_convexity,
+        convexity: effective.convexity,
         dv01,
         key_rate_buckets: buckets,
         provenance: Provenance {

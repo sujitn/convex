@@ -116,6 +116,28 @@ struct ShiftedPrices {
     down: f64,
 }
 
+/// A callable's effective duration and convexity at one OAS.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct EffectiveRisk {
+    /// Effective duration, in years.
+    pub duration: f64,
+    /// Effective convexity.
+    pub convexity: f64,
+}
+
+/// The OAS a callable's price implies, with its effective risk and option value there.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct OasAnalytics {
+    /// The OAS, to 0.0001 bp.
+    pub oas: Spread,
+    /// Effective duration, in years.
+    pub effective_duration: f64,
+    /// Effective convexity.
+    pub effective_convexity: f64,
+    /// The price without the bond's calls and puts less its price with them, per 100 of face.
+    pub option_value: f64,
+}
+
 /// OAS calculator for callable and puttable bonds on a Hull-White trinomial tree.
 pub struct OASCalculator {
     model: Box<dyn ShortRateModel>,
@@ -133,6 +155,31 @@ struct BondTree {
 impl BondTree {
     fn price(&self, oas: f64) -> f64 {
         self.tree.price(oas, |i| self.cash[i], |i| self.exercise[i])
+    }
+
+    /// The OAS, to 0.0001 bp, at which the bond is worth `dirty_price` per 100 of face.
+    fn oas_at_price(&self, dirty_price: Decimal) -> AnalyticsResult<Spread> {
+        let target_price = dirty_price
+            .to_f64()
+            .ok_or_else(|| AnalyticsError::InvalidInput("dirty price conversion".into()))?;
+        let objective = |oas: f64| self.price(oas) - target_price;
+
+        // The price falls as the OAS rises.
+        if objective(-MAX_OAS) < 0.0 || objective(MAX_OAS) > 0.0 {
+            return Err(AnalyticsError::InvalidInput(format!(
+                "no OAS within {} bp of zero gives a dirty price of {dirty_price}",
+                MAX_OAS * 10_000.0
+            )));
+        }
+        let cfg = SolverConfig::new(1e-8, 100);
+        let result = brent(objective, -MAX_OAS, MAX_OAS, &cfg).map_err(|e| {
+            AnalyticsError::SolverConvergenceFailed {
+                solver: format!("OAS Brent: {e}"),
+                iterations: cfg.max_iterations,
+                residual: 0.0,
+            }
+        })?;
+        rounded_spread(result.root * 10_000.0, SpreadType::OAS)
     }
 }
 
@@ -171,6 +218,16 @@ fn layer_dates(settlement: Date, last_payment: Date, events: &[Date], steps: usi
             .collect();
     dates.dedup();
     dates
+}
+
+/// The bond's price without its calls and puts, per 100 of face, at a Z-spread of `oas`.
+fn straight_price(
+    bond: &CallableBond,
+    curve: &dyn RateCurveDyn,
+    oas: f64,
+    settlement: Date,
+) -> AnalyticsResult<f64> {
+    ZSpreadCalculator::new(curve).try_price_with_spread(bond.base_bond(), oas, settlement)
 }
 
 impl OASCalculator {
@@ -235,30 +292,36 @@ impl OASCalculator {
         curve: &dyn RateCurveDyn,
         settlement: Date,
     ) -> AnalyticsResult<Spread> {
-        let target_price = dirty_price
-            .to_f64()
-            .ok_or_else(|| AnalyticsError::InvalidInput("dirty price conversion".into()))?;
-
         // Tree depends only on curve+model — build once, Brent-solve OAS.
-        let tree = self.bond_tree(bond, curve, settlement)?;
-        let objective = |oas: f64| tree.price(oas) - target_price;
+        self.bond_tree(bond, curve, settlement)?
+            .oas_at_price(dirty_price)
+    }
 
-        // The price falls as the OAS rises.
-        if objective(-MAX_OAS) < 0.0 || objective(MAX_OAS) > 0.0 {
-            return Err(AnalyticsError::InvalidInput(format!(
-                "no OAS within {} bp of zero gives a dirty price of {dirty_price}",
-                MAX_OAS * 10_000.0
-            )));
-        }
-        let cfg = SolverConfig::new(1e-8, 100);
-        let result = brent(objective, -MAX_OAS, MAX_OAS, &cfg).map_err(|e| {
-            AnalyticsError::SolverConvergenceFailed {
-                solver: format!("OAS Brent: {e}"),
-                iterations: cfg.max_iterations,
-                residual: 0.0,
-            }
-        })?;
-        rounded_spread(result.root * 10_000.0, SpreadType::OAS)
+    /// The OAS at which the bond is worth `dirty_price` per 100 of face, with the effective
+    /// duration, convexity and option value there. One unshifted tree gives the OAS, the price
+    /// and the option value; the duration and convexity add a tree for each of their shifts.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::calculate`], or if a shifted price cannot be had.
+    pub fn analytics_at_price(
+        &self,
+        bond: &CallableBond,
+        dirty_price: Decimal,
+        curve: &dyn RateCurveDyn,
+        settlement: Date,
+    ) -> AnalyticsResult<OasAnalytics> {
+        let tree = self.bond_tree(bond, curve, settlement)?;
+        let oas = tree.oas_at_price(dirty_price)?;
+        let oas_decimal = oas.as_decimal_f64()?;
+        let price = tree.price(oas_decimal);
+        let risk = self.effective_risk_from(price, bond, curve, oas_decimal, settlement)?;
+        Ok(OasAnalytics {
+            oas,
+            effective_duration: risk.duration,
+            effective_convexity: risk.convexity,
+            option_value: straight_price(bond, curve, oas_decimal, settlement)? - price,
+        })
     }
 
     /// Price on an event-aligned HW1F trinomial tree. Rebuilds the tree
@@ -380,10 +443,8 @@ impl OASCalculator {
         oas: f64,
         settlement: Date,
     ) -> AnalyticsResult<f64> {
-        let shift = self.duration_shift();
-        let ShiftedPrices { base, up, down } =
-            self.prices_across_shift(bond, curve, oas, settlement, shift)?;
-        Ok(duration_stencil(up, down, base, shift)?)
+        let base = self.price_with_oas(bond, curve, oas, settlement)?;
+        self.duration_from(base, bond, curve, oas, settlement)
     }
 
     /// Effective convexity: the curvature of the price over a parallel shift of the curve's
@@ -395,14 +456,69 @@ impl OASCalculator {
         oas: f64,
         settlement: Date,
     ) -> AnalyticsResult<f64> {
+        let base = self.price_with_oas(bond, curve, oas, settlement)?;
+        self.convexity_from(base, bond, curve, oas, settlement)
+    }
+
+    /// Effective duration and convexity at one OAS, as [`Self::effective_duration`] and
+    /// [`Self::effective_convexity`] give them, over one unshifted tree.
+    pub fn effective_risk(
+        &self,
+        bond: &CallableBond,
+        curve: &dyn RateCurveDyn,
+        oas: f64,
+        settlement: Date,
+    ) -> AnalyticsResult<EffectiveRisk> {
+        let base = self.price_with_oas(bond, curve, oas, settlement)?;
+        self.effective_risk_from(base, bond, curve, oas, settlement)
+    }
+
+    fn effective_risk_from(
+        &self,
+        base: f64,
+        bond: &CallableBond,
+        curve: &dyn RateCurveDyn,
+        oas: f64,
+        settlement: Date,
+    ) -> AnalyticsResult<EffectiveRisk> {
+        Ok(EffectiveRisk {
+            duration: self.duration_from(base, bond, curve, oas, settlement)?,
+            convexity: self.convexity_from(base, bond, curve, oas, settlement)?,
+        })
+    }
+
+    fn duration_from(
+        &self,
+        base: f64,
+        bond: &CallableBond,
+        curve: &dyn RateCurveDyn,
+        oas: f64,
+        settlement: Date,
+    ) -> AnalyticsResult<f64> {
+        let shift = self.duration_shift();
+        let ShiftedPrices { base, up, down } =
+            self.prices_across_shift(base, bond, curve, oas, settlement, shift)?;
+        Ok(duration_stencil(up, down, base, shift)?)
+    }
+
+    fn convexity_from(
+        &self,
+        base: f64,
+        bond: &CallableBond,
+        curve: &dyn RateCurveDyn,
+        oas: f64,
+        settlement: Date,
+    ) -> AnalyticsResult<f64> {
         let shift = self.convexity_shift();
         let ShiftedPrices { base, up, down } =
-            self.prices_across_shift(bond, curve, oas, settlement, shift)?;
+            self.prices_across_shift(base, bond, curve, oas, settlement, shift)?;
         Ok(convexity_stencil(up, down, base, shift)?)
     }
 
+    /// The price at `base` and on the curve shifted `shift` either way, at one OAS.
     fn prices_across_shift(
         &self,
+        base: f64,
         bond: &CallableBond,
         curve: &dyn RateCurveDyn,
         oas: f64,
@@ -412,7 +528,7 @@ impl OASCalculator {
         let price =
             |shift| self.price_with_oas(bond, &ShiftedCurve::new(curve, shift), oas, settlement);
         Ok(ShiftedPrices {
-            base: self.price_with_oas(bond, curve, oas, settlement)?,
+            base,
             up: price(shift)?,
             down: price(-shift)?,
         })
@@ -428,12 +544,7 @@ impl OASCalculator {
         settlement: Date,
     ) -> AnalyticsResult<f64> {
         let price = self.price_with_oas(bond, curve, oas, settlement)?;
-        let straight_price = ZSpreadCalculator::new(curve).try_price_with_spread(
-            bond.base_bond(),
-            oas,
-            settlement,
-        )?;
-        Ok(straight_price - price)
+        Ok(straight_price(bond, curve, oas, settlement)? - price)
     }
 
     /// OAS spread duration over a shift of the OAS of [`Self::duration_shift`] either way, the
@@ -560,6 +671,46 @@ mod tests {
 
         let dur = duration.unwrap();
         assert!(dur > 0.0 && dur < 15.0, "Duration {} is out of range", dur);
+    }
+
+    /// The unshifted tree is built once for the OAS, its risk and its option value, and the
+    /// figures are those of the calls made one by one.
+    #[test]
+    fn analytics_at_a_price_are_those_of_the_separate_calls() {
+        let calc = OASCalculator::default_hull_white(0.01);
+        let bond = create_callable_bond();
+        let curve = create_flat_curve(0.05);
+        let settlement = date(2024, 1, 17);
+        let dirty_price = Decimal::new(101_25, 2);
+
+        let analytics = calc
+            .analytics_at_price(&bond, dirty_price, &curve, settlement)
+            .unwrap();
+        let oas = calc
+            .calculate(&bond, dirty_price, &curve, settlement)
+            .unwrap();
+        let oas_decimal = oas.as_decimal_f64().unwrap();
+        let separate = OasAnalytics {
+            oas,
+            effective_duration: calc
+                .effective_duration(&bond, &curve, oas_decimal, settlement)
+                .unwrap(),
+            effective_convexity: calc
+                .effective_convexity(&bond, &curve, oas_decimal, settlement)
+                .unwrap(),
+            option_value: calc
+                .option_value(&bond, &curve, oas_decimal, settlement)
+                .unwrap(),
+        };
+        assert_eq!(analytics, separate);
+        assert_eq!(
+            calc.effective_risk(&bond, &curve, oas_decimal, settlement)
+                .unwrap(),
+            EffectiveRisk {
+                duration: separate.effective_duration,
+                convexity: separate.effective_convexity,
+            }
+        );
     }
 
     #[test]
