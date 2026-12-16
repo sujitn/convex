@@ -903,6 +903,44 @@ fn a_key_rate_ladder_out_of_order_or_out_of_range_is_refused() {
     );
 }
 
+/// An error the analytics put down to the caller's input is `invalid_input`, as MCP has it, not
+/// an `analytics` failure.
+#[test]
+fn an_analytics_refusal_of_the_input_is_invalid_input() {
+    let (bond, curve) = unsafe {
+        (
+            build_handle(fixed_rate_5pct()),
+            build_curve(flat_curve(0.04)),
+        )
+    };
+    let mut position = unsafe { build_position_profile() };
+    position["currency"] = json!("JPY");
+    let refusals = [
+        (
+            convex_ffi::convex_risk as unsafe extern "C" fn(*const i8) -> *mut i8,
+            json!({"bond": bond, "settlement": "2035-06-15", "mark": "99.5C"}),
+            "settlement 2035-06-15 must be before maturity 2035-01-15",
+        ),
+        (
+            convex_ffi::convex_hedge,
+            json!({
+                "strategy": "key_rate_futures",
+                "position": position,
+                "curve": curve,
+                "curve_id": "USD.SOFR",
+                "settlement": "2025-04-15"
+            }),
+            "KeyRateFutures: no key-rate ladder defined for JPY",
+        ),
+    ];
+    for (entry, request, reason) in refusals {
+        let response = unsafe { rpc(entry, &request.to_string()) };
+        assert_eq!(response["error"]["code"], "invalid_input", "{response}");
+        let message = response["error"]["message"].as_str().unwrap();
+        assert!(message.contains(reason), "{response}");
+    }
+}
+
 /// Asserts that `response` refuses its request as invalid input on `field`.
 fn assert_refused(response: Value, field: &str) {
     assert_eq!(response["ok"], "false", "{response}");

@@ -77,12 +77,27 @@ impl DispatchError {
     }
 }
 
-impl<E: std::fmt::Display> From<E> for DispatchError {
-    /// Conversions from analytics errors (`AnalyticsError`, `BondError`, …)
-    /// flatten to `Analytics`. Use `DispatchError::handle` / `::input`
-    /// explicitly for the other arms.
-    fn from(e: E) -> Self {
-        Self::Analytics(e.to_string())
+impl From<AnalyticsError> for DispatchError {
+    /// A caller's mistake, bad input or a settlement on or after maturity, is invalid input, as
+    /// MCP has it. Any other failure is an analytics error.
+    fn from(error: AnalyticsError) -> Self {
+        match error {
+            AnalyticsError::InvalidInput(message) => Self::input(message),
+            AnalyticsError::InvalidSettlement { .. } => Self::input(error.to_string()),
+            other => Self::analytics(other.to_string()),
+        }
+    }
+}
+
+impl From<convex_core::error::ConvexError> for DispatchError {
+    fn from(error: convex_core::error::ConvexError) -> Self {
+        AnalyticsError::from(error).into()
+    }
+}
+
+impl From<convex_bonds::BondError> for DispatchError {
+    fn from(error: convex_bonds::BondError) -> Self {
+        AnalyticsError::from(error).into()
     }
 }
 
@@ -677,9 +692,7 @@ fn make_whole_inner(request: serde_json::Value) -> Result<MakeWholeResponse, Dis
                 "callable bond has no make-whole spread on its call schedule",
             )
         })?;
-        let price = cb
-            .make_whole_call_price(req.call_date, req.treasury_rate)
-            .map_err(|e| DispatchError::analytics(e.to_string()))?;
+        let price = cb.make_whole_call_price(req.call_date, req.treasury_rate)?;
         let price_f64 = dec_to_f64(price);
         let discount_rate = req.treasury_rate + spread_bps / 10_000.0;
         if !spread_bps.is_finite() || !discount_rate.is_finite() || !price_f64.is_finite() {
@@ -888,9 +901,7 @@ fn yas_inner(request: serde_json::Value) -> Result<YasResponse, DispatchError> {
         }
         calc = calc.with_frequency(req.quote_frequency.periods_per_year());
 
-        let r = calc
-            .analyze(bond, req.settlement.into(), clean)
-            .map_err(|e| DispatchError::analytics(format!("YAS: {e}")))?;
+        let r = calc.analyze(bond, req.settlement.into(), clean)?;
 
         Ok(YasResponse {
             clean_price: priced.clean_price_per_100,
