@@ -903,6 +903,20 @@ fn a_key_rate_ladder_out_of_order_or_out_of_range_is_refused() {
     );
 }
 
+/// A C ABI entry point: a JSON request in, a JSON envelope out.
+type Entry = unsafe extern "C" fn(*const i8) -> *mut i8;
+
+/// A KeyRateFutures hedge request for `position` on the curve under handle `curve`.
+fn key_rate_futures_request(position: &Value, curve: u64) -> Value {
+    json!({
+        "strategy": "key_rate_futures",
+        "position": position,
+        "curve": curve,
+        "curve_id": "USD.SOFR",
+        "settlement": "2025-04-15"
+    })
+}
+
 /// An error the analytics put down to the caller's input is `invalid_input`, as MCP has it, not
 /// an `analytics` failure.
 #[test]
@@ -915,21 +929,15 @@ fn an_analytics_refusal_of_the_input_is_invalid_input() {
     };
     let mut position = unsafe { build_position_profile() };
     position["currency"] = json!("JPY");
-    let refusals = [
+    let refusals: [(Entry, Value, &str); 2] = [
         (
-            convex_ffi::convex_risk as unsafe extern "C" fn(*const i8) -> *mut i8,
+            convex_ffi::convex_risk,
             json!({"bond": bond, "settlement": "2035-06-15", "mark": "99.5C"}),
             "settlement 2035-06-15 must be before maturity 2035-01-15",
         ),
         (
             convex_ffi::convex_hedge,
-            json!({
-                "strategy": "key_rate_futures",
-                "position": position,
-                "curve": curve,
-                "curve_id": "USD.SOFR",
-                "settlement": "2025-04-15"
-            }),
+            key_rate_futures_request(&position, curve),
             "KeyRateFutures: no key-rate ladder defined for JPY",
         ),
     ];
@@ -1636,15 +1644,6 @@ fn a_request_that_fails_to_decode_names_the_field() {
     bad_bucket["key_rate_buckets"][1]["tenor_years"] = json!("x");
     let mut no_dv01 = position.clone();
     no_dv01.as_object_mut().unwrap().remove("dv01");
-    let hedge = |position: Value| {
-        json!({
-            "strategy": "key_rate_futures",
-            "position": position,
-            "curve": curve,
-            "curve_id": "USD.SOFR",
-            "settlement": "2025-04-15"
-        })
-    };
     let scenario = |bump: Value| {
         json!({
             "bond": bond,
@@ -1654,7 +1653,6 @@ fn a_request_that_fails_to_decode_names_the_field() {
             "scenarios": [{"bumps": [bump]}]
         })
     };
-    type Entry = unsafe extern "C" fn(*const i8) -> *mut i8;
     let refusals: [(Entry, Value, &str); 7] = [
         (
             convex_ffi::convex_risk,
@@ -1673,10 +1671,14 @@ fn a_request_that_fails_to_decode_names_the_field() {
         ),
         (
             convex_ffi::convex_hedge,
-            hedge(bad_bucket),
+            key_rate_futures_request(&bad_bucket, curve),
             "position.key_rate_buckets.tenor_years",
         ),
-        (convex_ffi::convex_hedge, hedge(no_dv01), "position.dv01"),
+        (
+            convex_ffi::convex_hedge,
+            key_rate_futures_request(&no_dv01, curve),
+            "position.dv01",
+        ),
         (
             convex_ffi::convex_scenario,
             scenario(json!({"kind": "twist", "shift_bps": 1})),

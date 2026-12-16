@@ -2,7 +2,7 @@
 //! `tests/scripts/callable_bond_reference.py`, and where no reference is needed.
 use convex_analytics::pricing::price_callable_from_mark;
 use convex_analytics::risk::compute_callable_position_risk;
-use convex_analytics::spreads::{OASCalculator, ZSpreadCalculator};
+use convex_analytics::spreads::{EffectiveRisk, OASCalculator, ZSpreadCalculator};
 use convex_analytics::AnalyticsError;
 use convex_bonds::instruments::{CallableBond, FixedRateBond};
 use convex_bonds::options::HullWhite;
@@ -224,8 +224,11 @@ fn an_effective_duration_and_convexity_are_the_closed_forms() {
         let calculator = OASCalculator::new(model(&reference, row), 200);
         for (kind, bond) in case.bonds(dec!(100)) {
             let id = format!("{} {kind}", row["id"]);
-            let duration = calculator
-                .effective_duration(&bond, &case.curve, case.oas, case.settlement)
+            let EffectiveRisk {
+                duration,
+                convexity,
+            } = calculator
+                .effective_risk(&bond, &case.curve, case.oas, case.settlement)
                 .unwrap();
             let reference_duration = number(row, &format!("{kind}_duration"));
             let error = duration / reference_duration - 1.0;
@@ -233,9 +236,6 @@ fn an_effective_duration_and_convexity_are_the_closed_forms() {
                 error.abs() < 0.005,
                 "{id} duration: {duration} against {reference_duration}"
             );
-            let convexity = calculator
-                .effective_convexity(&bond, &case.curve, case.oas, case.settlement)
-                .unwrap();
             let reference_convexity = number(row, &format!("{kind}_convexity"));
             let error = convexity - reference_convexity;
             assert!(
@@ -297,8 +297,9 @@ fn a_puttable_bonds_oas_is_quantlibs() {
             "{oas} against {quantlib_oas}"
         );
         let convexity = calculator
-            .effective_convexity(&bond, &curve, oas / 10_000.0, settlement)
-            .unwrap();
+            .effective_risk(&bond, &curve, oas / 10_000.0, settlement)
+            .unwrap()
+            .convexity;
         assert!(
             (convexity / quantlib_convexity - 1.0).abs() < 0.1,
             "{convexity} against {quantlib_convexity}"
@@ -670,8 +671,9 @@ fn an_effective_convexity_is_the_one_a_finer_tree_gives() {
         );
         let convexity = |steps: usize| {
             OASCalculator::new(HullWhite::new(0.03, 0.01), steps)
-                .effective_convexity(&bond, &curve, 0.005, settlement)
+                .effective_risk(&bond, &curve, 0.005, settlement)
                 .unwrap()
+                .convexity
         };
         let (at_200, at_1000) = (convexity(200), convexity(1000));
         assert!(

@@ -454,8 +454,9 @@ the changes that matter when you upgrade.
 - **`OASCalculator::analytics_at_price` gives the OAS at a price with its effective duration,
   convexity and option value, and `effective_risk` the duration and convexity at an OAS, from one
   unshifted tree.** `convex_spread` builds five trees for an OAS where it built eight, and
-  `compute_callable_position_risk` five for its effective risk where it built six. The numbers
-  are unchanged.
+  `compute_callable_position_risk` four for its effective risk, about the price it already has,
+  where it built six. The numbers are unchanged. **Breaking:** `effective_duration` and
+  `effective_convexity` are gone; `effective_risk` gives both.
 - **Breaking: a risk profile's key-rate buckets are triangles between each tenor's neighbours in
   the ladder asked for,** flat beyond the first and last, so they add up to a parallel shift.
   `compute_position_risk` and `compute_callable_position_risk` took the neighbours from a fixed
@@ -733,7 +734,8 @@ the changes that matter when you upgrade.
   numbers** (see convex-ffi). **Breaking:** the make-whole price is without accrued interest.
 - `par_call_date` on an inline bond is the date its make-whole period ends.
 - `propose_hedges` and `propose_book_hedges`, refusing a call in which no strategy produced a
-  proposal, give the reason each strategy was skipped. They gave the names alone.
+  proposal, give the reason each strategy was skipped, in the message and as
+  `skipped_strategies` in the error's `data`. They gave the names alone.
 - **Server tools, behind the `server-tools` feature.** Started with `--server-url`, the server
   also reads market data from a Convex server and proposes overrides to it:
   `curve_definition`, `market_data_set`, `active_overrides` and `propose_override`.

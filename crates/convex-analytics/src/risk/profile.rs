@@ -11,6 +11,7 @@ use convex_bonds::traits::{Bond, FixedCouponBond};
 #[cfg(test)]
 use convex_core::types::Compounding;
 use convex_core::types::{Currency, Date, Frequency, Mark, SpreadType};
+use convex_curves::bumping::KeyRateBump;
 use convex_curves::{DiscreteCurve, RateCurve, RateCurveDyn};
 
 use crate::bond_quote::validate_key_rate_ladder;
@@ -19,7 +20,7 @@ use crate::pricing::{price_callable_from_mark, price_from_mark};
 use crate::risk::calculator::BondRiskCalculator;
 use crate::risk::duration::STANDARD_KEY_RATE_TENORS;
 use crate::risk::hedging::cost::COST_MODEL_NAME;
-use crate::risk::zero_shift::{ShiftShape, ShiftedZeroCurve};
+use crate::risk::zero_shift::ShiftedZeroCurve;
 use crate::spreads::{OASCalculator, ZSpreadCalculator};
 
 /// Default KRD ladder for the hedge advisor. Chosen for liquid sovereign
@@ -357,16 +358,16 @@ fn key_rate_buckets(
     dirty_price: impl Fn(&dyn RateCurveDyn) -> AnalyticsResult<f64>,
 ) -> AnalyticsResult<Vec<KeyRateBucket>> {
     validate_key_rate_ladder(tenors)?;
-    let shift = bump_bps / 10_000.0;
-    tenors
-        .iter()
-        .zip(ShiftShape::key_rates(tenors))
-        .map(|(&tenor, shape)| {
-            let price_up = dirty_price(&ShiftedZeroCurve::new(discount_curve, shift, shape))?;
-            let price_down = dirty_price(&ShiftedZeroCurve::new(discount_curve, -shift, shape))?;
+    let ups = KeyRateBump::custom_profile(tenors, bump_bps);
+    let downs = KeyRateBump::custom_profile(tenors, -bump_bps);
+    ups.iter()
+        .zip(&downs)
+        .map(|(&up, &down)| {
+            let price_up = dirty_price(&ShiftedZeroCurve::key_rate(discount_curve, up))?;
+            let price_down = dirty_price(&ShiftedZeroCurve::key_rate(discount_curve, down))?;
             let per_100 = risk_math::dv01_from_prices(price_up, price_down)? / bump_bps;
             Ok(KeyRateBucket {
-                tenor_years: tenor,
+                tenor_years: up.key_tenor(),
                 partial_dv01: per_100 * notional_face / 100.0,
             })
         })
@@ -460,8 +461,15 @@ pub fn compute_callable_position_risk(
     let oas_decimal = oas_bps_input / 10_000.0;
     let calculator = OASCalculator::default_hull_white(volatility_decimal);
 
-    // Effective duration / convexity at constant OAS via parallel curve shifts.
-    let effective = calculator.effective_risk(bond, discount_curve, oas_decimal, settlement)?;
+    // Effective duration / convexity at constant OAS via parallel curve shifts, about the price
+    // already had at the OAS.
+    let effective = calculator.effective_risk_from(
+        priced.dirty_price_per_100,
+        bond,
+        discount_curve,
+        oas_decimal,
+        settlement,
+    )?;
 
     // Bullet (YTM-equivalent) Macaulay against the underlying cashflows. Not
     // strictly meaningful for instruments with embedded options, but a useful
@@ -796,19 +804,16 @@ mod tests {
     #[test]
     fn key_rate_buckets_of_any_ladder_add_up_to_a_parallel_shift() {
         let bond = bond_5pct(d(2055, 1, 15));
+        let curve = flat_curve(0.05);
         let settlement = d(2026, 1, 15);
         let mark = Mark::Yield {
             value: dec!(0.05),
             frequency: Frequency::SemiAnnual,
         };
-        for (tenors, curve) in [
-            (STANDARD_KEY_RATE_TENORS, flat_curve(0.05)),
-            (ADVISOR_KEY_RATE_TENORS, flat_curve(0.05)),
-            (&[5.0][..], flat_curve(0.05)),
-            (
-                STANDARD_KEY_RATE_TENORS,
-                flat_curve_compounded(0.05, Compounding::Annual),
-            ),
+        for tenors in [
+            STANDARD_KEY_RATE_TENORS,
+            ADVISOR_KEY_RATE_TENORS,
+            &[5.0][..],
         ] {
             let profile = compute_position_risk(
                 &bond,

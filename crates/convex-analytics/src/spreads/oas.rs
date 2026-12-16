@@ -53,13 +53,6 @@ const MAX_OAS: f64 = 0.5;
 /// What a bond pays at maturity per 100 of face, beside its last coupon.
 const REDEMPTION: f64 = 100.0;
 
-/// Prices at one OAS with the curve as it is and shifted up and down.
-struct ShiftedPrices {
-    base: f64,
-    up: f64,
-    down: f64,
-}
-
 /// A callable's effective duration and convexity at one OAS.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct EffectiveRisk {
@@ -74,10 +67,8 @@ pub struct EffectiveRisk {
 pub struct OasAnalytics {
     /// The OAS, to 0.0001 bp.
     pub oas: Spread,
-    /// Effective duration, in years.
-    pub effective_duration: f64,
-    /// Effective convexity.
-    pub effective_convexity: f64,
+    /// Effective duration and convexity at the OAS.
+    pub effective: EffectiveRisk,
     /// The price without the bond's calls and puts less its price with them, per 100 of face.
     pub option_value: f64,
 }
@@ -259,11 +250,9 @@ impl OASCalculator {
         let oas = tree.oas_at_price(dirty_price)?;
         let oas_decimal = oas.as_decimal_f64()?;
         let price = tree.price(oas_decimal);
-        let risk = self.effective_risk_from(price, bond, curve, oas_decimal, settlement)?;
         Ok(OasAnalytics {
             oas,
-            effective_duration: risk.duration,
-            effective_convexity: risk.convexity,
+            effective: self.effective_risk_from(price, bond, curve, oas_decimal, settlement)?,
             option_value: straight_price(bond, curve, oas_decimal, settlement)? - price,
         })
     }
@@ -378,34 +367,9 @@ impl OASCalculator {
         })
     }
 
-    /// Effective duration: the slope of the price over a parallel shift of the curve's continuous
-    /// zero rates of [`Self::duration_shift`] either way, at a constant OAS.
-    pub fn effective_duration(
-        &self,
-        bond: &CallableBond,
-        curve: &dyn RateCurveDyn,
-        oas: f64,
-        settlement: Date,
-    ) -> AnalyticsResult<f64> {
-        let base = self.price_with_oas(bond, curve, oas, settlement)?;
-        self.duration_from(base, bond, curve, oas, settlement)
-    }
-
-    /// Effective convexity: the curvature of the price over a parallel shift of the curve's
-    /// continuous zero rates of [`Self::convexity_shift`] either way, at a constant OAS.
-    pub fn effective_convexity(
-        &self,
-        bond: &CallableBond,
-        curve: &dyn RateCurveDyn,
-        oas: f64,
-        settlement: Date,
-    ) -> AnalyticsResult<f64> {
-        let base = self.price_with_oas(bond, curve, oas, settlement)?;
-        self.convexity_from(base, bond, curve, oas, settlement)
-    }
-
-    /// Effective duration and convexity at one OAS, as [`Self::effective_duration`] and
-    /// [`Self::effective_convexity`] give them, over one unshifted tree.
+    /// Effective duration and convexity at one OAS: the slope and curvature of the price over
+    /// parallel shifts of the curve's continuous zero rates of [`Self::duration_shift`] and
+    /// [`Self::convexity_shift`] either way.
     pub fn effective_risk(
         &self,
         bond: &CallableBond,
@@ -413,63 +377,20 @@ impl OASCalculator {
         oas: f64,
         settlement: Date,
     ) -> AnalyticsResult<EffectiveRisk> {
-        let base = self.price_with_oas(bond, curve, oas, settlement)?;
-        self.effective_risk_from(base, bond, curve, oas, settlement)
+        let price = self.price_with_oas(bond, curve, oas, settlement)?;
+        self.effective_risk_from(price, bond, curve, oas, settlement)
     }
 
-    fn effective_risk_from(
+    /// [`Self::effective_risk`] about `price`, the bond's price at `oas` on `curve`.
+    pub(crate) fn effective_risk_from(
         &self,
-        base: f64,
+        price: f64,
         bond: &CallableBond,
         curve: &dyn RateCurveDyn,
         oas: f64,
         settlement: Date,
     ) -> AnalyticsResult<EffectiveRisk> {
-        Ok(EffectiveRisk {
-            duration: self.duration_from(base, bond, curve, oas, settlement)?,
-            convexity: self.convexity_from(base, bond, curve, oas, settlement)?,
-        })
-    }
-
-    fn duration_from(
-        &self,
-        base: f64,
-        bond: &CallableBond,
-        curve: &dyn RateCurveDyn,
-        oas: f64,
-        settlement: Date,
-    ) -> AnalyticsResult<f64> {
-        let shift = self.duration_shift();
-        let ShiftedPrices { base, up, down } =
-            self.prices_across_shift(base, bond, curve, oas, settlement, shift)?;
-        Ok(duration_stencil(up, down, base, shift)?)
-    }
-
-    fn convexity_from(
-        &self,
-        base: f64,
-        bond: &CallableBond,
-        curve: &dyn RateCurveDyn,
-        oas: f64,
-        settlement: Date,
-    ) -> AnalyticsResult<f64> {
-        let shift = self.convexity_shift();
-        let ShiftedPrices { base, up, down } =
-            self.prices_across_shift(base, bond, curve, oas, settlement, shift)?;
-        Ok(convexity_stencil(up, down, base, shift)?)
-    }
-
-    /// The price at `base` and on the curve shifted `shift` either way, at one OAS.
-    fn prices_across_shift(
-        &self,
-        base: f64,
-        bond: &CallableBond,
-        curve: &dyn RateCurveDyn,
-        oas: f64,
-        settlement: Date,
-        shift: f64,
-    ) -> AnalyticsResult<ShiftedPrices> {
-        let price = |shift| {
+        let shifted = |shift| {
             self.price_with_oas(
                 bond,
                 &ShiftedZeroCurve::parallel(curve, shift),
@@ -477,10 +398,15 @@ impl OASCalculator {
                 settlement,
             )
         };
-        Ok(ShiftedPrices {
-            base,
-            up: price(shift)?,
-            down: price(-shift)?,
+        let (duration, convexity) = (self.duration_shift(), self.convexity_shift());
+        Ok(EffectiveRisk {
+            duration: duration_stencil(shifted(duration)?, shifted(-duration)?, price, duration)?,
+            convexity: convexity_stencil(
+                shifted(convexity)?,
+                shifted(-convexity)?,
+                price,
+                convexity,
+            )?,
         })
     }
 
@@ -616,10 +542,10 @@ mod tests {
         let curve = create_flat_curve(0.05);
         let settlement = date(2024, 1, 17);
 
-        let duration = calc.effective_duration(&bond, &curve, 0.005, settlement);
-        assert!(duration.is_ok());
-
-        let dur = duration.unwrap();
+        let dur = calc
+            .effective_risk(&bond, &curve, 0.005, settlement)
+            .unwrap()
+            .duration;
         assert!(dur > 0.0 && dur < 15.0, "Duration {} is out of range", dur);
     }
 
@@ -631,7 +557,7 @@ mod tests {
         let bond = create_callable_bond();
         let curve = create_flat_curve(0.05);
         let settlement = date(2024, 1, 17);
-        let dirty_price = Decimal::new(101_25, 2);
+        let dirty_price = Decimal::new(10_125, 2);
 
         let analytics = calc
             .analytics_at_price(&bond, dirty_price, &curve, settlement)
@@ -642,25 +568,14 @@ mod tests {
         let oas_decimal = oas.as_decimal_f64().unwrap();
         let separate = OasAnalytics {
             oas,
-            effective_duration: calc
-                .effective_duration(&bond, &curve, oas_decimal, settlement)
-                .unwrap(),
-            effective_convexity: calc
-                .effective_convexity(&bond, &curve, oas_decimal, settlement)
+            effective: calc
+                .effective_risk(&bond, &curve, oas_decimal, settlement)
                 .unwrap(),
             option_value: calc
                 .option_value(&bond, &curve, oas_decimal, settlement)
                 .unwrap(),
         };
         assert_eq!(analytics, separate);
-        assert_eq!(
-            calc.effective_risk(&bond, &curve, oas_decimal, settlement)
-                .unwrap(),
-            EffectiveRisk {
-                duration: separate.effective_duration,
-                convexity: separate.effective_convexity,
-            }
-        );
     }
 
     #[test]

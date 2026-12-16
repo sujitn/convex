@@ -659,8 +659,8 @@ fn spread_oas(req: &SpreadRequest, mark: &Mark) -> Result<SpreadResponse, Dispat
             spread_dv01: None,
             spread_duration: None,
             option_value: Some(analytics.option_value),
-            effective_duration: Some(analytics.effective_duration),
-            effective_convexity: Some(analytics.effective_convexity),
+            effective_duration: Some(analytics.effective.duration),
+            effective_convexity: Some(analytics.effective.convexity),
         })
     })?
 }
@@ -859,12 +859,10 @@ fn hedge_inner(request: serde_json::Value) -> Result<HedgeProposal, DispatchErro
 
 /// Compare proposals against a position. Response is a `CompareResponse`.
 pub fn compare(request_json: &str) -> String {
-    to_envelope(compare_inner(request_json))
+    with_resolved_refs(request_json, &[], compare_inner)
 }
 
-fn compare_inner(request_json: &str) -> Result<CompareResponse, DispatchError> {
-    let request: serde_json::Value = serde_json::from_str(request_json)
-        .map_err(|e| DispatchError::input(format!("CompareRequest: {e}")))?;
+fn compare_inner(request: serde_json::Value) -> Result<CompareResponse, DispatchError> {
     let req: CompareRequest = decode(request, "CompareRequest")?;
     let report = compare_hedges(&req.position, &req.proposals, &req.constraints)?;
     let narrative = if req.narrate {

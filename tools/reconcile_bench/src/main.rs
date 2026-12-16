@@ -400,14 +400,14 @@ fn hw1f_oas_rows(
     rows.push(("oas_bps_at_market".to_string(), oas_bps));
 
     let oas_dec = oas_bps / 10_000.0;
-    let eff_dur = calc
-        .effective_duration(bond, sofr_curve, oas_dec, valuation)
-        .context("effective_duration")?;
-    let eff_cvx = calc
-        .effective_convexity(bond, sofr_curve, oas_dec, valuation)
-        .context("effective_convexity")?;
-    rows.push(("effective_duration_at_oas".to_string(), eff_dur));
-    rows.push(("effective_convexity_at_oas".to_string(), eff_cvx));
+    let effective = calc
+        .effective_risk(bond, sofr_curve, oas_dec, valuation)
+        .context("effective_risk")?;
+    rows.push(("effective_duration_at_oas".to_string(), effective.duration));
+    rows.push((
+        "effective_convexity_at_oas".to_string(),
+        effective.convexity,
+    ));
 
     let helpers: Vec<CoterminalSwaptionHelper> = params
         .helpers

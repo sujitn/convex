@@ -19,7 +19,7 @@ use std::sync::Arc;
 
 use convex_core::types::Date;
 
-use super::key_rate::STANDARD_KEY_TENORS;
+use super::key_rate::{KeyRateBump, STANDARD_KEY_TENORS};
 use crate::term_structure::TermStructure;
 use crate::value_type::ValueType;
 
@@ -188,9 +188,9 @@ impl ScenarioBump {
         self.shift_among(t, &[])
     }
 
-    /// The shift at `t`, a key-rate bump's neighbours taken from `key_tenors` and beyond them from
-    /// the standard tenors.
-    fn shift_among(&self, t: f64, key_tenors: &[f64]) -> f64 {
+    /// The shift at `t` among the bumps of a scenario: a key-rate bump's neighbours are their
+    /// key-rate tenors, and beyond them the standard tenors.
+    fn shift_among(&self, t: f64, scenario_bumps: &[ScenarioBump]) -> f64 {
         match self {
             ScenarioBump::Parallel { shift_bps } => shift_bps / 10_000.0,
 
@@ -239,9 +239,19 @@ impl ScenarioBump {
             }
 
             ScenarioBump::KeyRate { tenor, shift_bps } => {
-                let left = neighbour(key_tenors, |k| k < *tenor, f64::max);
-                let right = neighbour(key_tenors, |k| k > *tenor, f64::min);
-                key_rate_weight(t, *tenor, left, right) * shift_bps / 10_000.0
+                let key_tenors = || {
+                    scenario_bumps.iter().filter_map(|bump| match bump {
+                        ScenarioBump::KeyRate { tenor, .. } => Some(*tenor),
+                        _ => None,
+                    })
+                };
+                let standard = || STANDARD_KEY_TENORS.iter().copied();
+                let left = (key_tenors().filter(|k| k < tenor).reduce(f64::max))
+                    .or_else(|| standard().filter(|k| k < tenor).reduce(f64::max));
+                let right = (key_tenors().filter(|k| k > tenor).reduce(f64::min))
+                    .or_else(|| standard().filter(|k| k > tenor).reduce(f64::min));
+                let bump = KeyRateBump::with_neighbors(*tenor, *shift_bps, left, right);
+                bump.weight_at(t) * shift_bps / 10_000.0
             }
 
             ScenarioBump::CreditSpread { shift_bps } => shift_bps / 10_000.0,
@@ -301,49 +311,10 @@ impl ScenarioBump {
     }
 }
 
-/// A key-rate bump's neighbour on one side: of the `key_tenors` that `is_on_side` keeps, the one
-/// `nearest` picks, or failing them, of the standard tenors.
-fn neighbour(
-    key_tenors: &[f64],
-    is_on_side: impl Fn(f64) -> bool,
-    nearest: fn(f64, f64) -> f64,
-) -> Option<f64> {
-    let on_side = |tenors: &[f64]| {
-        tenors
-            .iter()
-            .copied()
-            .filter(|&tenor| is_on_side(tenor))
-            .reduce(nearest)
-    };
-    on_side(key_tenors).or_else(|| on_side(STANDARD_KEY_TENORS))
-}
-
-/// Computes triangular key-rate weight.
-fn key_rate_weight(t: f64, key_tenor: f64, left: Option<f64>, right: Option<f64>) -> f64 {
-    if (t - key_tenor).abs() < 1e-10 {
-        return 1.0;
-    }
-
-    if t < key_tenor {
-        match left {
-            Some(l) if t >= l => (t - l) / (key_tenor - l),
-            Some(l) if t < l => 0.0,
-            None => 1.0,
-            _ => 0.0,
-        }
-    } else {
-        match right {
-            Some(r) if t <= r => (r - t) / (r - key_tenor),
-            Some(r) if t > r => 0.0,
-            None => 1.0,
-            _ => 0.0,
-        }
-    }
-}
-
 /// A scenario consisting of multiple bumps.
 ///
-/// Bumps are applied additively.
+/// Bumps are applied additively, a key-rate bump's triangle running to the scenario's other
+/// key-rate tenors.
 #[derive(Debug, Clone)]
 pub struct Scenario {
     /// Name of the scenario.
@@ -392,17 +363,9 @@ impl Scenario {
     /// scenario's other key-rate tenors, whatever order the bumps were added in.
     #[must_use]
     pub fn total_shift_at(&self, t: f64) -> f64 {
-        let key_tenors: Vec<f64> = self
-            .bumps
-            .iter()
-            .filter_map(|bump| match bump {
-                ScenarioBump::KeyRate { tenor, .. } => Some(*tenor),
-                _ => None,
-            })
-            .collect();
         self.bumps
             .iter()
-            .map(|b| b.shift_among(t, &key_tenors))
+            .map(|b| b.shift_among(t, &self.bumps))
             .sum()
     }
 

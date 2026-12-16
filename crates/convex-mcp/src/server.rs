@@ -516,13 +516,13 @@ pub struct SkippedStrategy {
 }
 
 /// The refusal of a call in which no strategy produced a proposal, with the reason each one that
-/// ran was skipped.
+/// ran was skipped: in the message, and as `skipped_strategies` in the error's `data`.
 fn no_proposal(call: &str, constraints: &Constraints, skipped: &[SkippedStrategy]) -> McpError {
     let reasons: Vec<String> = skipped
         .iter()
         .map(|s| format!("{} ({})", s.strategy, s.reason))
         .collect();
-    McpToolError::InvalidInput(format!(
+    let mut refusal: McpError = McpToolError::InvalidInput(format!(
         "{call}: no strategy produced a proposal (allowed_strategies = {:?}; skipped: {})",
         constraints.allowed_strategies,
         if reasons.is_empty() {
@@ -531,7 +531,11 @@ fn no_proposal(call: &str, constraints: &Constraints, skipped: &[SkippedStrategy
             reasons.join("; ")
         }
     ))
-    .into()
+    .into();
+    if let Some(serde_json::Value::Object(data)) = refusal.data.as_mut() {
+        data.insert("skipped_strategies".into(), serde_json::json!(skipped));
+    }
+    refusal
 }
 
 /// `propose_hedges` output.
@@ -2140,6 +2144,15 @@ mod tests {
                 refused.message
             );
         }
+        let data = refused.data.unwrap();
+        assert_eq!(data["code"], "invalid_input");
+        let skipped = data["skipped_strategies"].as_array().unwrap();
+        assert_eq!(skipped.len(), 5);
+        assert_eq!(skipped[2]["strategy"], "KeyRateFutures");
+        assert_eq!(
+            skipped[2]["reason"],
+            "invalid input: KeyRateFutures: no key-rate ladder defined for JPY"
+        );
     }
 
     #[tokio::test]
