@@ -48,7 +48,7 @@ enum DispatchError {
     /// Bad JSON shape, missing required field, or wrong bond/curve type.
     InvalidInput {
         message: String,
-        field: Option<&'static str>,
+        field: Option<String>,
     },
     /// Handle not in the registry, or wrong kind for the requested op.
     InvalidHandle(String),
@@ -66,7 +66,7 @@ impl DispatchError {
     fn input_field(field: &'static str, message: impl Into<String>) -> Self {
         Self::InvalidInput {
             message: message.into(),
-            field: Some(field),
+            field: Some(field.to_owned()),
         }
     }
     fn handle(message: impl Into<String>) -> Self {
@@ -101,11 +101,46 @@ impl From<convex_bonds::BondError> for DispatchError {
     }
 }
 
+/// Decodes a `kind` request, naming the field refused as a dotted path, as ingress does: an
+/// array's elements take the array's path. Within a variant chosen by a tag, such as a scenario
+/// bump's `kind`, the path stops at the variant.
+fn decode<T: serde::de::DeserializeOwned>(
+    request: serde_json::Value,
+    kind: &str,
+) -> Result<T, DispatchError> {
+    use serde_path_to_error::Segment;
+    serde_path_to_error::deserialize(request).map_err(|error| {
+        let message = error.inner().to_string();
+        let mut path: Vec<&str> = error
+            .path()
+            .iter()
+            .take_while(|segment| !matches!(segment, Segment::Unknown))
+            .filter_map(|segment| match segment {
+                Segment::Map { key } => Some(key.as_str()),
+                Segment::Enum { variant } => Some(variant.as_str()),
+                _ => None,
+            })
+            .collect();
+        path.extend(missing_field(&message));
+        let field = path.join(".");
+        DispatchError::InvalidInput {
+            message: format!("{kind}: {message}"),
+            field: (!field.is_empty()).then_some(field),
+        }
+    })
+}
+
+/// The field a decode error says is missing. Serde names it in the message alone, the path
+/// ending at the object it is missing from.
+fn missing_field(message: &str) -> Option<&str> {
+    message.strip_prefix("missing field `")?.split('`').next()
+}
+
 fn to_envelope<T: serde::Serialize>(r: Result<T, DispatchError>) -> String {
     match r {
         Ok(v) => crate::ok_envelope(&v),
         Err(DispatchError::InvalidInput { message, field }) => {
-            crate::err_envelope_field("invalid_input", &message, field)
+            crate::err_envelope_field("invalid_input", &message, field.as_deref())
         }
         Err(DispatchError::InvalidHandle(m)) => crate::err_envelope("invalid_handle", &m),
         Err(DispatchError::Analytics(m)) => crate::err_envelope("analytics", &m),
@@ -282,8 +317,7 @@ pub fn price(request_json: &str) -> String {
 }
 
 fn price_inner(request: serde_json::Value) -> Result<PricingResponse, DispatchError> {
-    let req: PricingRequest = serde_json::from_value(request)
-        .map_err(|e| DispatchError::input(format!("PricingRequest: {e}")))?;
+    let req: PricingRequest = decode(request, "PricingRequest")?;
     let mark = parse_mark(&req.mark)?;
 
     match registry::kind_of(req.bond) {
@@ -347,8 +381,7 @@ pub fn risk(request_json: &str) -> String {
 }
 
 fn risk_inner(request: serde_json::Value) -> Result<RiskResponse, DispatchError> {
-    let req: RiskRequest = serde_json::from_value(request)
-        .map_err(|e| DispatchError::input(format!("RiskRequest: {e}")))?;
+    let req: RiskRequest = decode(request, "RiskRequest")?;
     let mark = parse_mark(&req.mark)?;
     validate_key_rate_tenors(&req.key_rate_tenors, "key_rate_tenors")?;
 
@@ -470,8 +503,7 @@ pub fn spread(request_json: &str) -> String {
 }
 
 fn spread_inner(request: serde_json::Value) -> Result<SpreadResponse, DispatchError> {
-    let req: SpreadRequest = serde_json::from_value(request)
-        .map_err(|e| DispatchError::input(format!("SpreadRequest: {e}")))?;
+    let req: SpreadRequest = decode(request, "SpreadRequest")?;
     let mark = parse_mark(&req.mark)?;
 
     match (req.spread_type, registry::kind_of(req.bond)) {
@@ -644,8 +676,7 @@ pub fn cashflows(request_json: &str) -> String {
 }
 
 fn cashflows_inner(request: serde_json::Value) -> Result<CashflowResponse, DispatchError> {
-    let req: CashflowRequest = serde_json::from_value(request)
-        .map_err(|e| DispatchError::input(format!("CashflowRequest: {e}")))?;
+    let req: CashflowRequest = decode(request, "CashflowRequest")?;
 
     let to_entries = |bond: &dyn Bond| -> Result<CashflowResponse, DispatchError> {
         Ok(CashflowResponse {
@@ -675,8 +706,7 @@ pub fn make_whole(request_json: &str) -> String {
 }
 
 fn make_whole_inner(request: serde_json::Value) -> Result<MakeWholeResponse, DispatchError> {
-    let req: MakeWholeRequest = serde_json::from_value(request)
-        .map_err(|e| DispatchError::input(format!("MakeWholeRequest: {e}")))?;
+    let req: MakeWholeRequest = decode(request, "MakeWholeRequest")?;
 
     if !req.treasury_rate.is_finite() {
         return Err(DispatchError::input_field(
@@ -716,8 +746,7 @@ pub fn risk_profile(request_json: &str) -> String {
 }
 
 fn risk_profile_inner(request: serde_json::Value) -> Result<RiskProfile, DispatchError> {
-    let req: RiskProfileRequest = serde_json::from_value(request)
-        .map_err(|e| DispatchError::input(format!("RiskProfileRequest: {e}")))?;
+    let req: RiskProfileRequest = decode(request, "RiskProfileRequest")?;
     let mark = parse_mark(&req.mark)?;
     let curve = clone_typed_curve(req.curve)?;
     validate_key_rate_tenors(&req.key_rate_tenors, "key_rate_tenors")?;
@@ -776,8 +805,7 @@ pub fn hedge(request_json: &str) -> String {
 }
 
 fn hedge_inner(request: serde_json::Value) -> Result<HedgeProposal, DispatchError> {
-    let req: HedgeRequest = serde_json::from_value(request)
-        .map_err(|e| DispatchError::input(format!("HedgeRequest: {e}")))?;
+    let req: HedgeRequest = decode(request, "HedgeRequest")?;
     validate_key_rate_tenors(&req.position.key_rate_tenors(), "position.key_rate_buckets")?;
     let curve = clone_typed_curve(req.curve)?;
     // cost_feed = None → strategies fall back to the built-in heuristic model.
@@ -835,8 +863,9 @@ pub fn compare(request_json: &str) -> String {
 }
 
 fn compare_inner(request_json: &str) -> Result<CompareResponse, DispatchError> {
-    let req: CompareRequest = serde_json::from_str(request_json)
+    let request: serde_json::Value = serde_json::from_str(request_json)
         .map_err(|e| DispatchError::input(format!("CompareRequest: {e}")))?;
+    let req: CompareRequest = decode(request, "CompareRequest")?;
     let report = compare_hedges(&req.position, &req.proposals, &req.constraints)?;
     let narrative = if req.narrate {
         Some(narrate(&report))
@@ -860,8 +889,7 @@ pub fn yas(request_json: &str) -> String {
 fn yas_inner(request: serde_json::Value) -> Result<YasResponse, DispatchError> {
     use convex_analytics::yas::YASCalculator;
 
-    let req: YasRequest = serde_json::from_value(request)
-        .map_err(|e| DispatchError::input(format!("YasRequest: {e}")))?;
+    let req: YasRequest = decode(request, "YasRequest")?;
     let mark = parse_mark(&req.mark)?;
 
     // This convenience request cannot bind government benchmark securities.
@@ -934,8 +962,7 @@ pub fn scenario(request_json: &str) -> String {
 fn scenario_inner(request: serde_json::Value) -> Result<ScenarioResponse, DispatchError> {
     use convex_curves::bumping::{Scenario, ScenarioBump};
 
-    let req: ScenarioRequest = serde_json::from_value(request)
-        .map_err(|e| DispatchError::input(format!("ScenarioRequest: {e}")))?;
+    let req: ScenarioRequest = decode(request, "ScenarioRequest")?;
     if req.scenarios.is_empty() {
         return Err(DispatchError::input_field(
             "scenarios",
@@ -1041,8 +1068,7 @@ pub fn curve_query(request_json: &str) -> String {
 }
 
 fn curve_query_inner(request: serde_json::Value) -> Result<CurveQueryResponse, DispatchError> {
-    let req: CurveQueryRequest = serde_json::from_value(request)
-        .map_err(|e| DispatchError::input(format!("CurveQueryRequest: {e}")))?;
+    let req: CurveQueryRequest = decode(request, "CurveQueryRequest")?;
 
     let result = registry::with_object::<RateCurve<DiscreteCurve>, _, _>(req.curve, |c| match req
         .query

@@ -671,6 +671,10 @@ the changes that matter when you upgrade.
   `params.volatility`: a number out of range, an array over its field's item limit, or a bad date.
   Such refusals had no field. A request over the parser's own limits (size, depth, 4,096 items,
   a duplicate key) still has none.
+- **A request that fails to decode names the field refused,** as a dotted path such as
+  `position.key_rate_buckets.tenor_years`: a field unknown, missing or of the wrong type. Such
+  refusals had no field. Within a scenario bump, whose `kind` chooses its fields, the path stops
+  at `scenarios.bumps`.
 - **An error the analytics put down to the caller's input is `invalid_input`,** as in MCP: an
   invalid input, such as a `key_rate_futures` hedge in a currency without a futures ladder, or a
   settlement on or after maturity. It was `analytics`, so Excel now shows `#VALUE!` for it where

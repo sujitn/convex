@@ -1620,3 +1620,75 @@ fn idempotency_hash_ignores_json_field_order() {
         convex_ffi::convex_release(h1);
     }
 }
+
+/// A request that fails to decode names the field refused, as a dotted path. Within a scenario
+/// bump, whose `kind` chooses its fields, the path stops at the bump.
+#[test]
+fn a_request_that_fails_to_decode_names_the_field() {
+    let (bond, curve) = unsafe {
+        (
+            build_handle(fixed_rate_5pct()),
+            build_curve(flat_curve(0.04)),
+        )
+    };
+    let position = unsafe { build_position_profile() };
+    let mut bad_bucket = position.clone();
+    bad_bucket["key_rate_buckets"][1]["tenor_years"] = json!("x");
+    let mut no_dv01 = position.clone();
+    no_dv01.as_object_mut().unwrap().remove("dv01");
+    let hedge = |position: Value| {
+        json!({
+            "strategy": "key_rate_futures",
+            "position": position,
+            "curve": curve,
+            "curve_id": "USD.SOFR",
+            "settlement": "2025-04-15"
+        })
+    };
+    let scenario = |bump: Value| {
+        json!({
+            "bond": bond,
+            "curve": curve,
+            "settlement": "2025-04-15",
+            "mark": "99.5C",
+            "scenarios": [{"bumps": [bump]}]
+        })
+    };
+    type Entry = unsafe extern "C" fn(*const i8) -> *mut i8;
+    let refusals: [(Entry, Value, &str); 7] = [
+        (
+            convex_ffi::convex_risk,
+            json!({"bond": bond, "settlement": "2025-04-15", "mark": "99.5C", "spot": 1}),
+            "spot",
+        ),
+        (
+            convex_ffi::convex_risk,
+            json!({"bond": bond, "mark": "99.5C"}),
+            "settlement",
+        ),
+        (
+            convex_ffi::convex_risk,
+            json!({"bond": bond, "settlement": 5, "mark": "99.5C"}),
+            "settlement",
+        ),
+        (
+            convex_ffi::convex_hedge,
+            hedge(bad_bucket),
+            "position.key_rate_buckets.tenor_years",
+        ),
+        (convex_ffi::convex_hedge, hedge(no_dv01), "position.dv01"),
+        (
+            convex_ffi::convex_scenario,
+            scenario(json!({"kind": "twist", "shift_bps": 1})),
+            "scenarios.bumps.kind",
+        ),
+        (
+            convex_ffi::convex_scenario,
+            scenario(json!({"kind": "parallel", "shift_bps": "x"})),
+            "scenarios.bumps",
+        ),
+    ];
+    for (entry, request, field) in refusals {
+        assert_refused(unsafe { rpc(entry, &request.to_string()) }, field);
+    }
+}
