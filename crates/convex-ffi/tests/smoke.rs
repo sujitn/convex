@@ -1719,4 +1719,19 @@ fn a_request_that_fails_to_decode_names_the_field() {
     for (entry, request, field) in refusals {
         assert_refused(unsafe { rpc(entry, &request.to_string()) }, field);
     }
+
+    let mut no_dv01_proposal = json!({"position": position, "proposals": [{}]});
+    no_dv01_proposal["position"]
+        .as_object_mut()
+        .unwrap()
+        .remove("dv01");
+    assert_refused(
+        unsafe { rpc(convex_ffi::convex_compare, &no_dv01_proposal.to_string()) },
+        "position.dv01",
+    );
+    let compare = json!({"position": position, "proposals": []}).to_string();
+    for malformed in [&compare[..compare.len() - 1], &format!("{compare} 1")] {
+        let response = unsafe { rpc(convex_ffi::convex_compare, malformed) };
+        assert_eq!(response["error"]["code"], "invalid_input", "{response}");
+    }
 }

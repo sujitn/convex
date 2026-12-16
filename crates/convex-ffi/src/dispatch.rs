@@ -104,8 +104,8 @@ impl From<convex_bonds::BondError> for DispatchError {
 /// Decodes a `kind` request, naming the field refused as a dotted path, as ingress does: an
 /// array's elements take the array's path. Within a variant chosen by a tag, such as a scenario
 /// bump's `kind`, the path stops at the variant.
-fn decode<T: serde::de::DeserializeOwned>(
-    request: serde_json::Value,
+fn decode<'de, T: serde::Deserialize<'de>, D: serde::Deserializer<'de>>(
+    request: D,
     kind: &str,
 ) -> Result<T, DispatchError> {
     use serde_path_to_error::Segment;
@@ -859,11 +859,17 @@ fn hedge_inner(request: serde_json::Value) -> Result<HedgeProposal, DispatchErro
 
 /// Compare proposals against a position. Response is a `CompareResponse`.
 pub fn compare(request_json: &str) -> String {
-    with_resolved_refs(request_json, &[], compare_inner)
+    to_envelope(compare_inner(request_json))
 }
 
-fn compare_inner(request: serde_json::Value) -> Result<CompareResponse, DispatchError> {
-    let req: CompareRequest = decode(request, "CompareRequest")?;
+/// Compares the proposals of a request that names no bond or curve, so it is decoded as it is
+/// read, in one pass.
+fn compare_inner(request_json: &str) -> Result<CompareResponse, DispatchError> {
+    let mut request = serde_json::Deserializer::from_str(request_json);
+    let req: CompareRequest = decode(&mut request, "CompareRequest")?;
+    request
+        .end()
+        .map_err(|e| DispatchError::input(format!("CompareRequest: {e}")))?;
     let report = compare_hedges(&req.position, &req.proposals, &req.constraints)?;
     let narrative = if req.narrate {
         Some(narrate(&report))
