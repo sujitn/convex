@@ -709,6 +709,8 @@ the changes that matter when you upgrade.
 - **A callable priced or risked from an OAS, and `make_whole_call_price`, return corrected
   numbers** (see convex-ffi). **Breaking:** the make-whole price is without accrued interest.
 - `par_call_date` on an inline bond is the date its make-whole period ends.
+- `propose_hedges` and `propose_book_hedges`, refusing a call in which no strategy produced a
+  proposal, give the reason each strategy was skipped. They gave the names alone.
 - **Server tools, behind the `server-tools` feature.** Started with `--server-url`, the server
   also reads market data from a Convex server and proposes overrides to it:
   `curve_definition`, `market_data_set`, `active_overrides` and `propose_override`.

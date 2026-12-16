@@ -515,6 +515,25 @@ pub struct SkippedStrategy {
     pub reason: String,
 }
 
+/// The refusal of a call in which no strategy produced a proposal, with the reason each one that
+/// ran was skipped.
+fn no_proposal(call: &str, constraints: &Constraints, skipped: &[SkippedStrategy]) -> McpError {
+    let reasons: Vec<String> = skipped
+        .iter()
+        .map(|s| format!("{} ({})", s.strategy, s.reason))
+        .collect();
+    McpToolError::InvalidInput(format!(
+        "{call}: no strategy produced a proposal (allowed_strategies = {:?}; skipped: {})",
+        constraints.allowed_strategies,
+        if reasons.is_empty() {
+            "none".to_string()
+        } else {
+            reasons.join("; ")
+        }
+    ))
+    .into()
+}
+
 /// `propose_hedges` output.
 #[derive(Debug, Serialize, Deserialize)]
 #[allow(missing_docs)]
@@ -1355,13 +1374,7 @@ impl ConvexMcpServer {
             &params.basket_overrides,
         )?;
         if proposals.is_empty() {
-            return Err(McpToolError::InvalidInput(format!(
-                "propose_hedges: no strategy produced a proposal (allowed_strategies = {:?}, \
-                 skipped = {:?})",
-                constraints.allowed_strategies,
-                skipped.iter().map(|s| &s.strategy).collect::<Vec<_>>()
-            ))
-            .into());
+            return Err(no_proposal("propose_hedges", &constraints, &skipped));
         }
         Self::json_result(&ProposeHedgesOutput {
             proposals,
@@ -1513,14 +1526,11 @@ impl ConvexMcpServer {
                 &group.basket_overrides,
             )?;
             if proposals.is_empty() {
-                return Err(McpToolError::InvalidInput(format!(
-                    "propose_book_hedges: group '{}' produced no proposals \
-                     (allowed_strategies = {:?}, skipped = {:?})",
-                    group.name,
-                    constraints.allowed_strategies,
-                    skipped.iter().map(|s| &s.strategy).collect::<Vec<_>>(),
-                ))
-                .into());
+                return Err(no_proposal(
+                    &format!("propose_book_hedges: group '{}'", group.name),
+                    &constraints,
+                    &skipped,
+                ));
             }
             out_groups.push(GroupProposals {
                 group_name: group.name.clone(),
@@ -2022,14 +2032,9 @@ mod tests {
         assert!(none_allowed.is_err());
     }
 
-    #[tokio::test]
-    async fn propose_hedges_skips_failing_strategy_silently_when_unrequested() {
-        // A position with no key-rate ladder breaks both BarbellFutures and
-        // KeyRateFutures. Without explicit `allowed_strategies`, the call
-        // should still succeed with the other three proposals; the two
-        // KRD-dependent strategies go into `skipped_strategies` with their
-        // errors.
-        let profile = RiskProfile {
+    /// A long USD position of 10mm face without key-rate buckets.
+    fn position_without_key_rates() -> RiskProfile {
+        RiskProfile {
             position_id: None,
             currency: Currency::USD,
             settlement: Date::from_ymd(2026, 1, 15).unwrap(),
@@ -2050,7 +2055,17 @@ mod tests {
                 advisor_version: env!("CARGO_PKG_VERSION").into(),
                 oas_volatility: None,
             },
-        };
+        }
+    }
+
+    #[tokio::test]
+    async fn propose_hedges_skips_failing_strategy_silently_when_unrequested() {
+        // A position with no key-rate ladder breaks both BarbellFutures and
+        // KeyRateFutures. Without explicit `allowed_strategies`, the call
+        // should still succeed with the other three proposals; the two
+        // KRD-dependent strategies go into `skipped_strategies` with their
+        // errors.
+        let profile = position_without_key_rates();
 
         let server = ConvexMcpServer::new();
         let result = server
@@ -2097,6 +2112,34 @@ mod tests {
             }))
             .await;
         assert!(explicit.is_err());
+    }
+
+    #[tokio::test]
+    async fn propose_hedges_with_no_proposal_gives_each_reason() {
+        let mut profile = position_without_key_rates();
+        profile.currency = Currency::JPY;
+        let refused = ConvexMcpServer::new()
+            .propose_hedges(Parameters(ProposeHedgesParams {
+                risk: profile,
+                curve: CurveRef::Spec(flat_curve_spec(4.5)),
+                constraints: None,
+                basket_overrides: vec![],
+            }))
+            .await
+            .unwrap_err();
+        for reason in [
+            "DurationFutures (invalid input: DurationFutures: no benchmark contract for JPY)",
+            "BarbellFutures (invalid input: BarbellFutures requires a key-rate ladder",
+            "KeyRateFutures (invalid input: KeyRateFutures: no key-rate ladder defined for JPY)",
+            "CashBondPair (invalid input: synthetic sovereign: no preset for currency JPY)",
+            "InterestRateSwap (invalid input: InterestRateSwap: no swap conventions for JPY)",
+        ] {
+            assert!(
+                refused.message.contains(reason),
+                "{reason} missing from {}",
+                refused.message
+            );
+        }
     }
 
     #[tokio::test]
