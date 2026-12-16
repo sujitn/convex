@@ -454,14 +454,15 @@ the changes that matter when you upgrade.
   only longer bonds move. On a sparser ladder every bond moves: on [2, 5, 10, 30] a 10-year bond's
   buckets now add up to 7,994, where they added up to 7,088. A ladder out of order, or with a
   tenor at or beyond 150 years, is refused.
-  - **`key_rate_futures` buckets the futures on the position's ladder.** It bucketed them on the
-    tenors it targets, which under these triangles are other buckets than the position's. On the
-    default ladder the hedge of a 10-year bond is -0.35, -0.12, -82.4 and -11.1 contracts, where
-    it was -86.8 for the 10-year contract and -7.2 for the long one. Its residual DV01 is -1,994
-    of a DV01 of 7,795, where it was -1,588, and its buckets now show where: -656 at 20 years and
-    -1,359 at 30, the long contract's, which no bucket held before.
-  - **Not fixed:** four contracts pin the four largest buckets, so on a wider ladder the long
-    contract's exposure beyond them stays open.
+  - **`key_rate_futures` hedges every bucket.** It folds the position's buckets, and the
+    futures' on the position's ladder, onto the contracts' tenors of 2, 5, 10 and 30 years and
+    pins those, so the futures' buckets add up to minus the position's. It pinned the four largest
+    buckets, and bucketed the futures on the tenors it targeted, which under these triangles are
+    other buckets than the position's. On the default ladder a 10-year bond's hedge is -0.66, -1.97,
+    -85.7 and +0.55 contracts, as on [2, 5, 10, 30], where it was -0.35, -0.12, -86.8 and -7.2.
+    Its residual DV01 is -15 of a DV01 of 7,795, where it was -1,588. **Breaking:** a position
+    whose ladder lacks one of the contracts' tenors is refused; one of four tenors or more was
+    accepted.
   - **Not fixed:** a scenario's key-rate bumps take their neighbours from the standard tenors, so
     a scenario of several leaves gaps between them where the standard tenors fall between theirs.
 - **Breaking: a risk profile's key-rate buckets shift the curve's continuous zero rates,** as a

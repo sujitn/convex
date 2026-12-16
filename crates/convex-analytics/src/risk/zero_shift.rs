@@ -37,7 +37,7 @@ impl ShiftShape {
     }
 
     /// The share of the shift at `tenor`.
-    fn weight_at(&self, tenor: f64) -> f64 {
+    pub(crate) fn weight_at(&self, tenor: f64) -> f64 {
         let Self::KeyRate {
             left_tenor,
             key_tenor,
