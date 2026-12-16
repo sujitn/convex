@@ -398,14 +398,19 @@ impl OASCalculator {
                 settlement,
             )
         };
-        let (duration, convexity) = (self.duration_shift(), self.convexity_shift());
+        let (duration_shift, convexity_shift) = (self.duration_shift(), self.convexity_shift());
         Ok(EffectiveRisk {
-            duration: duration_stencil(shifted(duration)?, shifted(-duration)?, price, duration)?,
-            convexity: convexity_stencil(
-                shifted(convexity)?,
-                shifted(-convexity)?,
+            duration: duration_stencil(
+                shifted(duration_shift)?,
+                shifted(-duration_shift)?,
                 price,
-                convexity,
+                duration_shift,
+            )?,
+            convexity: convexity_stencil(
+                shifted(convexity_shift)?,
+                shifted(-convexity_shift)?,
+                price,
+                convexity_shift,
             )?,
         })
     }

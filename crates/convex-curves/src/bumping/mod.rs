@@ -3,9 +3,13 @@
 //! This module provides zero-copy curve bumping for efficient
 //! calculation of risk sensitivities:
 //!
-//! - [`ParallelBump`]: Uniform shift of entire curve (DV01, PV01)
-//! - [`KeyRateBump`]: Localized bump at specific tenor (key-rate duration)
+//! - [`ParallelBump`]: Uniform shift of entire curve
+//! - [`KeyRateBump`]: Localized bump at specific tenor, in a triangle between its neighbours
 //! - [`Scenario`]: Multiple simultaneous bumps (stress testing)
+//!
+//! These shift the curve's values in their own kind and compounding. The analytics' DV01 and
+//! key-rate buckets shift its continuous zero rates instead, taking only a [`KeyRateBump`]'s
+//! triangle, so that one curve has one risk however its rates are quoted.
 //!
 //! # Design
 //!

@@ -519,8 +519,8 @@ fn a_sinkers_cash_flows_settled_before_issue_are_refused_not_a_panic() {
         assert_eq!(issued["ok"], "true", "{issued}");
         let before = flows("2024-12-31");
         assert_eq!(before["ok"], "false", "{before}");
-        // An analytics error, where a contained panic would have the code "panic".
-        assert_eq!(before["error"]["code"], "analytics", "{before}");
+        // Invalid input, where a contained panic would have the code "panic".
+        assert_eq!(before["error"]["code"], "invalid_input", "{before}");
     }
 }
 
@@ -927,9 +927,25 @@ fn an_analytics_refusal_of_the_input_is_invalid_input() {
             build_curve(flat_curve(0.04)),
         )
     };
+    let make_whole = unsafe {
+        build_handle(json!({
+            "type": "callable",
+            "name": uid("MW"),
+            "coupon_rate": 0.06798,
+            "frequency": "SemiAnnual",
+            "maturity": "2028-11-07",
+            "issue": "2023-11-07",
+            "day_count": "Thirty360US",
+            "currency": "USD",
+            "face_value": 100,
+            "call_style": "make_whole",
+            "make_whole_spread_bps": 35.0,
+            "call_schedule": [{"date": "2028-10-07", "price": 100.0}]
+        }))
+    };
     let mut position = unsafe { build_position_profile() };
     position["currency"] = json!("JPY");
-    let refusals: [(Entry, Value, &str); 2] = [
+    let refusals: [(Entry, Value, &str); 4] = [
         (
             convex_ffi::convex_risk,
             json!({"bond": bond, "settlement": "2035-06-15", "mark": "99.5C"}),
@@ -939,6 +955,16 @@ fn an_analytics_refusal_of_the_input_is_invalid_input() {
             convex_ffi::convex_hedge,
             key_rate_futures_request(&position, curve),
             "KeyRateFutures: no key-rate ladder defined for JPY",
+        ),
+        (
+            convex_ffi::convex_price,
+            json!({"bond": bond, "settlement": "2025-04-15", "mark": "-5C"}),
+            "dirty price must be positive",
+        ),
+        (
+            convex_ffi::convex_make_whole,
+            json!({"bond": make_whole, "call_date": "2029-10-15", "treasury_rate": 0.04}),
+            "call_date must be before the bond is redeemed",
         ),
     ];
     for (entry, request, reason) in refusals {

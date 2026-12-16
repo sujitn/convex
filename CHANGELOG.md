@@ -409,6 +409,11 @@ the changes that matter when you upgrade.
 
 ### convex-analytics
 
+- **A bond's refusal of the caller's input is `AnalyticsError::InvalidInput`:** a specification,
+  price or schedule it refuses, or a missing field. A settlement on or after maturity is
+  `InvalidSettlement`. They were `BondError`, or `CalculationFailed` from the `functions`
+  module, so MCP now gives them the code `invalid_input` where it gave `calculation_failed`.
+
 - **`OASCalculator` is corrected, and every callable's price, OAS and effective risk changes.**
   Prices are checked against a closed form for a bond callable once, which no library
   evaluates, and against QuantLib 1.40.
@@ -691,10 +696,11 @@ the changes that matter when you upgrade.
   refusals had no field. Within a scenario bump, whose `kind` chooses its fields, the path stops
   at `scenarios.bumps`.
 - **An error the analytics put down to the caller's input is `invalid_input`,** as in MCP: an
-  invalid input, such as a `key_rate_futures` hedge in a currency without a futures ladder, or a
-  settlement on or after maturity. It was `analytics`, so Excel now shows `#VALUE!` for it where
-  it showed `#NUM!`. Its message no longer starts `invalid input:`, and a `convex_yas` error no
-  longer starts `YAS:`.
+  invalid input, such as a `key_rate_futures` hedge in a currency without a futures ladder, a
+  settlement on or after maturity, a price the bond refuses, or a make-whole call date in its
+  call protection. It was `analytics`, so Excel now shows `#VALUE!` for it where it showed
+  `#NUM!`. Its message no longer starts `invalid input:`, and a `convex_yas` error no longer
+  starts `YAS:`.
 - `convex_risk` and `convex_risk_profile` refuse a key-rate ladder out of order or out of range,
   as `invalid_input` on `key_rate_tenors`, and `convex_hedge` a position whose buckets are out of
   order, on `position.key_rate_buckets`. `convex_risk` gave an `analytics` error, and the others

@@ -76,13 +76,13 @@ impl ShortDateCalculator {
     ) -> AnalyticsResult<Decimal> {
         self.inner
             .money_market_yield(price, face, days)
-            .map_err(super::money_market::bill_error)
+            .map_err(Into::into)
     }
     /// Preserve the established analytics bill error vocabulary and exact units.
     pub fn bond_equivalent_yield(&self, rate: Decimal, days: i64) -> AnalyticsResult<Decimal> {
         self.inner
             .bond_equivalent_yield(rate, days)
-            .map_err(super::money_market::bill_error)
+            .map_err(Into::into)
     }
     /// Native checked remaining ACT/365F time.
     pub fn years_to_maturity(settlement: Date, maturity: Date) -> AnalyticsResult<f64> {

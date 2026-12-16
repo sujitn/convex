@@ -152,25 +152,12 @@ pub fn cd_equivalent_yield(
     ))
 }
 
-pub(super) fn bill_error(error: convex_bonds::BondError) -> AnalyticsError {
-    match error {
-        convex_bonds::BondError::InvalidSpec { reason }
-        | convex_bonds::BondError::InvalidPrice { reason } => AnalyticsError::InvalidInput(reason),
-        convex_bonds::BondError::PricingFailed { reason } => {
-            AnalyticsError::CalculationFailed(reason)
-        }
-        other => AnalyticsError::BondError(other.to_string()),
-    }
-}
-
 fn bill_percent(rate: convex_bonds::BondResult<Decimal>) -> AnalyticsResult<Decimal> {
-    rate.map_err(bill_error)?
-        .checked_mul(dec!(100))
-        .ok_or_else(|| {
-            AnalyticsError::CalculationFailed(
-                "bill percent rate exceeds Decimal arithmetic domain".into(),
-            )
-        })
+    rate?.checked_mul(dec!(100)).ok_or_else(|| {
+        AnalyticsError::CalculationFailed(
+            "bill percent rate exceeds Decimal arithmetic domain".into(),
+        )
+    })
 }
 
 // ============================================================================

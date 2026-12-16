@@ -1032,7 +1032,7 @@ mod tests {
 
     /// A $10mm 10-year 5% corporate bucketed on `key_rate_tenors`, and its curve.
     /// KeyRateFutures on `position` with no constraints, basket or cost feed.
-    fn krf(
+    fn key_rate_futures_hedge(
         position: &RiskProfile,
         curve: &RateCurve<DiscreteCurve>,
     ) -> AnalyticsResult<HedgeProposal> {
@@ -1423,7 +1423,7 @@ mod tests {
     #[test]
     fn key_rate_futures_pins_every_target_bucket() {
         let (pos, curve) = long_10y_corporate();
-        let p = krf(&pos, &curve).unwrap();
+        let p = key_rate_futures_hedge(&pos, &curve).unwrap();
         // 4-leg ladder.
         assert_eq!(p.trades.len(), 4);
         let codes: Vec<&str> = p
@@ -1461,7 +1461,7 @@ mod tests {
     fn key_rate_futures_on_a_wider_ladder_hedge_every_bucket() {
         let hedge = |ladder: Option<&[f64]>| {
             let (position, curve) = long_10y_corporate_on(ladder);
-            let proposal = krf(&position, &curve).unwrap();
+            let proposal = key_rate_futures_hedge(&position, &curve).unwrap();
             (position, proposal)
         };
         let (_, on_contract_tenors) = hedge(Some(crate::risk::ADVISOR_KEY_RATE_TENORS));
@@ -1501,7 +1501,7 @@ mod tests {
         // and the futures are from the sums of their buckets. A few percent on
         // a 10Y position.
         let (pos, curve) = long_10y_corporate();
-        let p = krf(&pos, &curve).unwrap();
+        let p = key_rate_futures_hedge(&pos, &curve).unwrap();
         let resid_pct = p.residual.residual_dv01.abs() / pos.dv01.abs();
         assert!(
             resid_pct < 0.05,
@@ -1516,7 +1516,7 @@ mod tests {
         // Pinning every key tenor should leave a smaller residual KRD L1 norm
         // than a single-tenor parallel hedge — that's the whole point.
         let (pos, curve) = long_10y_corporate();
-        let krf = krf(&pos, &curve).unwrap();
+        let krf = key_rate_futures_hedge(&pos, &curve).unwrap();
         let df = duration_futures(
             &pos,
             &Constraints::default(),
@@ -1544,7 +1544,7 @@ mod tests {
             &[1.0, 3.0, 7.0, 20.0, 30.0],
         ] {
             let (position, curve) = long_10y_corporate_on(Some(ladder));
-            let refused = krf(&position, &curve);
+            let refused = key_rate_futures_hedge(&position, &curve);
             assert!(
                 matches!(&refused, Err(AnalyticsError::InvalidInput(message))
                     if message.contains("to hold the contracts' tenors [2.0, 5.0, 10.0, 30.0]")),
@@ -1557,7 +1557,7 @@ mod tests {
     fn key_rate_futures_errors_for_unsupported_currency() {
         let (mut pos, curve) = long_10y_corporate();
         pos.currency = Currency::JPY;
-        let err = krf(&pos, &curve);
+        let err = key_rate_futures_hedge(&pos, &curve);
         assert!(matches!(err, Err(AnalyticsError::InvalidInput(_))));
     }
 

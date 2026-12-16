@@ -103,8 +103,27 @@ impl From<convex_curves::CurveError> for AnalyticsError {
 }
 
 impl From<convex_bonds::BondError> for AnalyticsError {
+    /// A bond's refusal of the caller's input, its specification, a price or a settlement on or
+    /// after maturity, is invalid input; a pricing failure is a failed calculation.
     fn from(err: convex_bonds::BondError) -> Self {
-        AnalyticsError::BondError(err.to_string())
+        use convex_bonds::BondError;
+        match err {
+            BondError::InvalidSpec { reason } | BondError::InvalidPrice { reason } => {
+                AnalyticsError::InvalidInput(reason)
+            }
+            BondError::MissingField { .. } | BondError::InvalidSchedule { .. } => {
+                AnalyticsError::InvalidInput(err.to_string())
+            }
+            BondError::SettlementAfterMaturity {
+                settlement,
+                maturity,
+            } => AnalyticsError::InvalidSettlement {
+                settlement,
+                maturity,
+            },
+            BondError::PricingFailed { reason } => AnalyticsError::CalculationFailed(reason),
+            other => AnalyticsError::BondError(other.to_string()),
+        }
     }
 }
 
