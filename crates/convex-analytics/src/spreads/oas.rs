@@ -19,7 +19,6 @@
 //! Use [`crate::optional_bond`] for declared model inputs, notice and exercise cash, and
 //! numerical diagnostics.
 
-use convex_math::portable;
 use rust_decimal::prelude::ToPrimitive;
 use rust_decimal::Decimal;
 
@@ -32,67 +31,12 @@ use convex_bonds::traits::{Bond, EmbeddedOptionBond};
 use convex_bonds::types::{CallSchedule, PutSchedule};
 use convex_core::types::{Date, Spread, SpreadType};
 use convex_curves::RateCurveDyn;
-use convex_curves::{Compounding, CurveResult};
 use convex_math::solvers::{brent, SolverConfig};
 
 use crate::error::{AnalyticsError, AnalyticsResult};
+use crate::risk::zero_shift::ShiftedZeroCurve;
 use crate::spreads::discounting::{discount_from_settlement, years_from};
 use crate::spreads::{rounded_spread, ZSpreadCalculator};
-
-/// A wrapper curve that applies a parallel shift to all rates.
-struct ShiftedCurve<'a> {
-    base: &'a dyn RateCurveDyn,
-    shift: f64,
-}
-
-impl<'a> ShiftedCurve<'a> {
-    fn new(base: &'a dyn RateCurveDyn, shift: f64) -> Self {
-        Self { base, shift }
-    }
-}
-
-impl RateCurveDyn for ShiftedCurve<'_> {
-    fn discount_factor(&self, t: f64) -> CurveResult<f64> {
-        let base_df = self.base.discount_factor(t)?;
-
-        if t <= 0.0 {
-            return Ok(base_df);
-        }
-
-        let base_rate = -portable::log(base_df) / t;
-        let shifted_rate = base_rate + self.shift;
-        let shifted_df = portable::exp(-shifted_rate * t);
-
-        Ok(shifted_df)
-    }
-
-    fn reference_date(&self) -> Date {
-        self.base.reference_date()
-    }
-
-    fn date_to_tenor(&self, date: Date) -> CurveResult<f64> {
-        self.base.date_to_tenor(date)
-    }
-
-    fn max_date(&self) -> Date {
-        self.base.max_date()
-    }
-
-    fn zero_rate(&self, t: f64, compounding: Compounding) -> CurveResult<f64> {
-        let base_rate = self.base.zero_rate(t, compounding)?;
-        Ok(base_rate + self.shift)
-    }
-
-    fn forward_rate(&self, t1: f64, t2: f64) -> CurveResult<f64> {
-        let base_fwd = self.base.forward_rate(t1, t2)?;
-        Ok(base_fwd + self.shift)
-    }
-
-    fn instantaneous_forward(&self, t: f64) -> CurveResult<f64> {
-        let base_inst_fwd = self.base.instantaneous_forward(t)?;
-        Ok(base_inst_fwd + self.shift)
-    }
-}
 
 /// The parallel shift a duration is taken over, per unit of the model's volatility. The tree's
 /// price kinks wherever exercise moves from one node to the next, so a smaller shift measures the
@@ -525,8 +469,14 @@ impl OASCalculator {
         settlement: Date,
         shift: f64,
     ) -> AnalyticsResult<ShiftedPrices> {
-        let price =
-            |shift| self.price_with_oas(bond, &ShiftedCurve::new(curve, shift), oas, settlement);
+        let price = |shift| {
+            self.price_with_oas(
+                bond,
+                &ShiftedZeroCurve::parallel(curve, shift),
+                oas,
+                settlement,
+            )
+        };
         Ok(ShiftedPrices {
             base,
             up: price(shift)?,

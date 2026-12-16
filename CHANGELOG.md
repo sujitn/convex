@@ -462,12 +462,16 @@ the changes that matter when you upgrade.
     -1,359 at 30, the long contract's, which no bucket held before.
   - **Not fixed:** four contracts pin the four largest buckets, so on a wider ladder the long
     contract's exposure beyond them stays open.
-  - **Not fixed:** the bumps shift the curve's rates in its own compounding, and a callable's DV01
-    shifts its continuous zero rates, so on a curve of compounded zero rates a callable's buckets
-    add up to about 1/(1 + r/m) of its DV01: 97.6% on semiannual rates and 95.3% on annual, on a
-    flat 5% curve.
   - **Not fixed:** a scenario's key-rate bumps take their neighbours from the standard tenors, so
     a scenario of several leaves gaps between them where the standard tenors fall between theirs.
+- **Breaking: a risk profile's key-rate buckets shift the curve's continuous zero rates,** as a
+  callable's effective duration does, whatever the curve's compounding. They shifted its rates in
+  their own compounding, so on a curve of compounded zero rates a callable's buckets added up to
+  about 1/(1 + r/m) of its DV01: on a flat 5% curve, 97.6% on semiannual rates and 95.3% on
+  annual, and now 100.0% on both. On such a curve a bond's buckets grow by 1 + r/m, 2.5% on
+  semiannual rates of 5%, as do those of the futures, swaps and bonds the hedges are sized from.
+  On a curve of continuous zero rates or of discount factors they are unchanged. `curve_risk` and
+  `OASCalculator`'s effective risk take the same shift.
 - **Discount margins are corrected for some curves, notes and calls.**
   - Each curve is read on its own day count. Both were read as if on ACT/365.
   - A margin to a call inside a coupon period counts the interest accrued to the day.

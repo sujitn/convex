@@ -9,6 +9,7 @@ pub mod dv01;
 pub mod hedging;
 pub mod profile;
 pub mod var;
+pub(crate) mod zero_shift;
 
 pub use calculator::{
     BondRiskCalculator, BondRiskMetrics, EffectiveDurationCalculator, KeyRateDurationCalculator,
