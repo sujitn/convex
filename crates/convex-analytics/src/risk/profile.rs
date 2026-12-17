@@ -11,7 +11,7 @@ use convex_bonds::traits::{Bond, FixedCouponBond};
 #[cfg(test)]
 use convex_core::types::Compounding;
 use convex_core::types::{Currency, Date, Frequency, Mark, SpreadType};
-use convex_curves::bumping::KeyRateBump;
+use convex_curves::bumping::{KeyRateBump, ShiftedZeroCurve};
 use convex_curves::{DiscreteCurve, RateCurve, RateCurveDyn};
 
 use crate::bond_quote::validate_key_rate_ladder;
@@ -20,7 +20,6 @@ use crate::pricing::{price_callable_from_mark, price_from_mark};
 use crate::risk::calculator::BondRiskCalculator;
 use crate::risk::duration::STANDARD_KEY_RATE_TENORS;
 use crate::risk::hedging::cost::COST_MODEL_NAME;
-use crate::risk::zero_shift::ShiftedZeroCurve;
 use crate::spreads::{OASCalculator, ZSpreadCalculator};
 
 /// Default KRD ladder for the hedge advisor. Chosen for liquid sovereign
@@ -363,8 +362,8 @@ fn key_rate_buckets(
     ups.iter()
         .zip(&downs)
         .map(|(&up, &down)| {
-            let price_up = dirty_price(&ShiftedZeroCurve::key_rate(discount_curve, up))?;
-            let price_down = dirty_price(&ShiftedZeroCurve::key_rate(discount_curve, down))?;
+            let price_up = dirty_price(&ShiftedZeroCurve::new(discount_curve, up))?;
+            let price_down = dirty_price(&ShiftedZeroCurve::new(discount_curve, down))?;
             let per_100 = risk_math::dv01_from_prices(price_up, price_down)? / bump_bps;
             Ok(KeyRateBucket {
                 tenor_years: up.key_tenor(),
@@ -527,6 +526,7 @@ mod tests {
     use approx::assert_relative_eq;
     use convex_bonds::instruments::FixedRateBond;
     use convex_core::daycounts::DayCountConvention;
+    use convex_curves::bumping::ParallelBump;
     use convex_curves::{InterpolationMethod, ValueType};
     use rust_decimal_macros::dec;
 
@@ -790,7 +790,7 @@ mod tests {
             .as_decimal_f64()
             .unwrap();
         let price = |bps: f64| {
-            let shifted = ShiftedZeroCurve::parallel(curve, bps / 10_000.0);
+            let shifted = ShiftedZeroCurve::new(curve, ParallelBump::new(bps));
             ZSpreadCalculator::new(&shifted)
                 .try_price_with_spread(bond, z, settlement)
                 .unwrap()

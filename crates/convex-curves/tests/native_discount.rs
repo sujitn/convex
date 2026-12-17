@@ -119,31 +119,23 @@ fn core_decimal_adapter_rejects_erased_nonzero_discount_values() {
     assert!(YieldCurve::discount_factor(&tiny, date).is_err());
 }
 
+/// A shifted curve reads the base curve's discount factors, so it keeps the base's extrapolation
+/// beyond its last tenor and passes on its refusals.
 #[test]
-fn bumped_views_preserve_base_tail_policy_and_checked_errors() {
-    use convex_curves::bumping::{KeyRateBump, ParallelBump, Scenario, ScenarioBump};
-    use convex_curves::{DiscreteCurve, InterpolationMethod};
-    fn check<T: TermStructure>(base: Arc<T>, rejected: bool) {
-        let parallel = ParallelBump::new(1.0);
-        let key_rate = KeyRateBump::new(5.0, 1.0);
+fn shifted_views_keep_the_base_tail_policy_and_checked_errors() {
+    use convex_curves::bumping::{
+        KeyRateBump, ParallelBump, Scenario, ScenarioBump, ShiftedZeroCurve,
+    };
+    use convex_curves::{DiscreteCurve, InterpolationMethod, RateCurveDyn};
+    fn check(base: &dyn RateCurveDyn, rejected: bool) {
         let scenario = Scenario::new("supplied").with_bump(ScenarioBump::parallel(1.0));
-        let borrowed_parallel = parallel.apply(base.as_ref());
-        let owned_parallel = parallel.apply_arc(base.clone());
-        let borrowed_key_rate = key_rate.apply(base.as_ref());
-        let owned_key_rate = key_rate.apply_arc(base.clone());
-        let borrowed_scenario = scenario.apply(base.as_ref());
-        let owned_scenario = scenario.clone().apply_arc(base.clone());
-        let views: [&dyn TermStructure; 6] = [
-            &borrowed_parallel,
-            &owned_parallel,
-            &borrowed_key_rate,
-            &owned_key_rate,
-            &borrowed_scenario,
-            &owned_scenario,
-        ];
+        let parallel = ShiftedZeroCurve::new(base, ParallelBump::new(1.0));
+        let key_rate = ShiftedZeroCurve::new(base, KeyRateBump::new(5.0, 1.0));
+        let stressed = ShiftedZeroCurve::new(base, &scenario);
+        let views: [&dyn RateCurveDyn; 3] = [&parallel, &key_rate, &stressed];
         for view in views {
             for tenor in [0.25, 30.0] {
-                let result = RateCurve::new(view).discount_factor_at_tenor(tenor);
+                let result = view.discount_factor(tenor);
                 if rejected {
                     assert!(result
                         .unwrap_err()
@@ -166,9 +158,9 @@ fn bumped_views_preserve_base_tail_policy_and_checked_errors() {
         InterpolationMethod::Linear,
     )
     .unwrap();
-    check(Arc::new(base), false);
+    check(&RateCurve::new(base), false);
     check(
-        Arc::new(Supplied {
+        &RateCurve::new(Supplied {
             reject: true,
             ..stored(0.95)
         }),

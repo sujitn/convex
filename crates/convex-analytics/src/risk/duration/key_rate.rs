@@ -9,19 +9,7 @@ use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 
-/// Standard key rate tenors
-pub const STANDARD_KEY_RATE_TENORS: &[f64] = &[
-    0.25, // 3 months
-    0.5,  // 6 months
-    1.0,  // 1 year
-    2.0,  // 2 years
-    3.0,  // 3 years
-    5.0,  // 5 years
-    7.0,  // 7 years
-    10.0, // 10 years
-    20.0, // 20 years
-    30.0, // 30 years
-];
+pub use convex_curves::bumping::STANDARD_KEY_RATE_TENORS;
 
 /// Key rate duration for a specific tenor point
 #[derive(Debug, Clone, Serialize, Deserialize)]

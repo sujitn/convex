@@ -778,9 +778,10 @@ pub enum ScenarioBumpSpec {
         pivot_tenor: f64,
     },
     /// A shift at `tenor` that falls to zero at its neighbours: the scenario's other key-rate
-    /// tenors, and beyond its first and last, the standard tenors 0.25, 0.5, 1, 2, 3, 5, 7, 10,
-    /// 15, 20, 25 and 30 years, flat beyond those. So bumps of one size at 2, 5 and 10 years shift
-    /// every tenor between them alike, and a bump of 0 holds its tenor still.
+    /// tenors, and beyond its first and last, the standard key-rate tenors 0.25, 0.5, 1, 2, 3, 5,
+    /// 7, 10, 20 and 30 years, flat beyond those. So bumps of one size at 2, 5 and 10 years shift
+    /// every tenor between them alike, a bump of 0 holds its tenor still, and a bump alone at a
+    /// standard tenor is that tenor's key-rate bucket's shift.
     KeyRate {
         tenor: f64,
         shift_bps: f64,
@@ -805,8 +806,9 @@ pub struct ScenarioSpec {
 }
 
 /// Run N curve scenarios against one bond in a single call. Methodology:
-/// the mark implies a Z-spread over the base curve; each scenario bumps the
-/// curve and reprices holding that Z-spread fixed.
+/// the mark implies a Z-spread over the base curve; each scenario shifts the
+/// curve's continuous zero rates, whatever its compounding, and reprices
+/// holding that Z-spread fixed.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]

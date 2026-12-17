@@ -967,7 +967,7 @@ pub fn scenario(request_json: &str) -> String {
 /// One base pricing + Z solve, then one reprice per scenario against the
 /// bumped curve holding Z fixed (the KRD methodology, generalized).
 fn scenario_inner(request: serde_json::Value) -> Result<ScenarioResponse, DispatchError> {
-    use convex_curves::bumping::{Scenario, ScenarioBump};
+    use convex_curves::bumping::{Scenario, ScenarioBump, ShiftedZeroCurve};
 
     let req: ScenarioRequest = decode(request, "ScenarioRequest")?;
     if req.scenarios.is_empty() {
@@ -977,10 +977,11 @@ fn scenario_inner(request: serde_json::Value) -> Result<ScenarioResponse, Dispat
         ));
     }
     let mark = parse_mark(&req.mark)?;
-    let base_inner =
-        registry::with_object::<RateCurve<DiscreteCurve>, _, _>(req.curve, |c| c.inner().clone())
-            .ok_or_else(|| DispatchError::handle(format!("curve handle {} not found", req.curve)))?;
-    let base_wrapper = RateCurve::new(base_inner.clone());
+    let base_wrapper =
+        registry::with_object::<RateCurve<DiscreteCurve>, _, _>(req.curve, |c| c.clone())
+            .ok_or_else(|| {
+                DispatchError::handle(format!("curve handle {} not found", req.curve))
+            })?;
 
     with_fixed_bond!(req.bond, bond, {
         let priced = price_from_mark(
@@ -1033,7 +1034,7 @@ fn scenario_inner(request: serde_json::Value) -> Result<ScenarioResponse, Dispat
                     }
                 });
             }
-            let bumped = RateCurve::new(sc.apply(&base_inner));
+            let bumped = ShiftedZeroCurve::new(&base_wrapper, &sc);
             let dirty_s =
                 ZSpreadCalculator::new(&bumped).price_with_spread(bond, z_decimal, req.settlement)
                     + basis;

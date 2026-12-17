@@ -1467,6 +1467,62 @@ fn scenario_ladder_reprices_under_bumps() {
     }
 }
 
+/// A scenario shifts the curve's continuous zero rates, so one curve's scenario prices do not
+/// depend on how its rates are quoted. They shifted the rates in their own compounding.
+#[test]
+fn a_scenario_does_not_depend_on_how_its_curve_is_quoted() {
+    let bond = unsafe { build_handle(fixed_rate_5pct()) };
+    let growth: f64 = 1.0 + 0.05 / 2.0;
+    let quotings = [
+        ("Continuous", 2.0 * growth.ln()),
+        ("SemiAnnual", 0.05),
+        ("Annual", growth * growth - 1.0),
+    ];
+    let scenarios = json!([
+        {"bumps": [{"kind": "parallel", "shift_bps": 50.0}]},
+        {"bumps": [{"kind": "key_rate", "tenor": 5.0, "shift_bps": 25.0}]},
+        {"bumps": [{"kind": "steepener", "short_shift_bps": 25.0, "long_shift_bps": 25.0, "pivot_tenor": 5.0}]}
+    ]);
+    let prices = quotings.map(|(compounding, rate)| {
+        let curve = unsafe {
+            build_curve(json!({
+                "type": "discrete",
+                "ref_date": "2025-01-15",
+                "tenors": [0.5, 1.0, 2.0, 5.0, 10.0, 30.0],
+                "values": [rate, rate, rate, rate, rate, rate],
+                "value_kind": "zero_rate",
+                "interpolation": "linear",
+                "day_count": "Act365Fixed",
+                "compounding": compounding
+            }))
+        };
+        let result = ok_result(
+            convex_ffi::convex_scenario,
+            &json!({
+                "bond": bond,
+                "curve": curve,
+                "settlement": "2025-04-15",
+                "mark": "99.5C",
+                "scenarios": scenarios
+            }),
+        );
+        result["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| row["dirty_price"].as_f64().unwrap())
+            .collect::<Vec<_>>()
+    });
+    for (quoting, other) in quotings.iter().zip(&prices).skip(1) {
+        for (expected, price) in prices[0].iter().zip(other) {
+            assert!(
+                (price / expected - 1.0).abs() < 1e-12,
+                "{quoting:?}: {price} against {expected}"
+            );
+        }
+    }
+}
+
 // A G-spread mark must price against the supplied government curve, not the
 // spot curve (the quote's benchmark is the govt curve).
 // CX.YAS backing verb: one call returns yields, spreads, risk and invoice.

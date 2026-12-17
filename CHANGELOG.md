@@ -235,14 +235,36 @@ the changes that matter when you upgrade.
 
 ### convex-curves
 
+- **Breaking: every bump shifts the curve's continuous zero rates,** whatever the curve's value
+  kind and compounding, through one `ShiftedZeroCurve` over any `RateCurveDyn`. A
+  `ParallelBump`, `KeyRateBump` or `Scenario` is the shape of a shift, a `ZeroRateShift`, and
+  `ShiftedZeroCurve::new(&curve, shift)` applies it. They shifted the curve's values in their
+  own kind and compounding, so on a curve of compounded zero rates a scenario moved other rates
+  than a key-rate bucket did. Risk took the shift from convex-analytics' own copy. `convex_scenario`
+  takes it: on a curve of continuous zero rates or of discount factors its prices are unchanged,
+  and on a curve of compounded rates they no longer depend on how the rates are quoted (on a flat
+  5% semiannual curve, +50 bp moved a 10-year 5% bond 0.1 points less than on the same curve
+  quoted continuously). The base curve's extrapolation and refusals are kept.
+  - Removed: `BumpedCurve`, `ArcBumpedCurve`, `KeyRateBumpedCurve`, `ArcKeyRateBumpedCurve`,
+    `ScenarioCurve`, `ArcScenarioCurve`, `key_rate_profile`, the bumps' `apply` and
+    `apply_arc`, and `ParallelBump::one_bp_up`, `one_bp_down`, `symmetric` and its `Default`.
+    `ParallelBump::from_decimal` is new.
+- **Breaking: scenarios and risk share one standard key-rate ladder,** `STANDARD_KEY_RATE_TENORS`:
+  0.25, 0.5, 1, 2, 3, 5, 7, 10, 20 and 30 years. `STANDARD_KEY_TENORS`, which also held 15 and 25
+  years, is gone; convex-analytics re-exports the one constant. A lone scenario bump at a
+  standard tenor is now that tenor's key-rate bucket's shift. A lone bump at 10, 20 or 30 years,
+  or between 10 and 30 years off the ladder, is wider: at 10 years it runs to 7 and 20 years,
+  where it ran to 7 and 15. Bumps at 7 years and shorter, and at exactly 15 or 25, keep their
+  shape. `KeyRateBump::new` and `standard_profile` take the same ladder.
 - **Breaking: a scenario's key-rate bumps take their neighbours from each other,** and beyond the
   first and last from the standard tenors, flat beyond those. They took them from the standard
   tenors alone, so bumps of 10 bp at 2, 5 and 10 years left 3 and 7 years unshifted and 4 years
-  shifted by 5 bp; every tenor from 2 to 10 years now shifts by 10 bp. A bump alone is
-  unchanged, and a bump of 0 holds its tenor still. `ScenarioBump::KeyRate` loses `left_tenor`
-  and `right_tenor`: `Scenario::total_shift_at` finds a bump's neighbours, whatever order the
-  bumps were added in, and `ScenarioBump::shift_at` gives a bump alone. `convex_scenario` takes
-  the new rule.
+  shifted by 5 bp; every tenor from 2 to 10 years now shifts by 10 bp. A bump of 0 holds its
+  tenor still, and bumps at one tenor add. `ScenarioBump::KeyRate` loses `left_tenor` and
+  `right_tenor`: a `Scenario` finds its bumps' neighbours once, as they are added, whatever their
+  order, and `ScenarioBump::shift_at` gives a bump alone.
+- A key-rate bump's whole weight is at its key tenor alone, however close its neighbours: it was
+  any tenor within 1e-10 years, so two buckets of a ladder that close both took a cash flow.
 
 ### convex-bonds
 

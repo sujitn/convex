@@ -30,11 +30,11 @@ use convex_bonds::pricing::risk_math::{convexity_stencil, duration_stencil};
 use convex_bonds::traits::{Bond, EmbeddedOptionBond};
 use convex_bonds::types::{CallSchedule, PutSchedule};
 use convex_core::types::{Date, Spread, SpreadType};
+use convex_curves::bumping::{ParallelBump, ShiftedZeroCurve};
 use convex_curves::RateCurveDyn;
 use convex_math::solvers::{brent, SolverConfig};
 
 use crate::error::{AnalyticsError, AnalyticsResult};
-use crate::risk::zero_shift::ShiftedZeroCurve;
 use crate::spreads::discounting::{discount_from_settlement, years_from};
 use crate::spreads::{rounded_spread, ZSpreadCalculator};
 
@@ -393,7 +393,7 @@ impl OASCalculator {
         let shifted = |shift| {
             self.price_with_oas(
                 bond,
-                &ShiftedZeroCurve::parallel(curve, shift),
+                &ShiftedZeroCurve::new(curve, ParallelBump::from_decimal(shift)),
                 oas,
                 settlement,
             )

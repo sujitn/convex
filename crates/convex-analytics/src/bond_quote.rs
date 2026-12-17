@@ -11,7 +11,8 @@ use convex_core::{
     contracts::{ErrorCode, StructuredError},
     types::{Compounding, Currency, Date, Frequency, Mark, Price, Spread, Yield},
 };
-use convex_curves::{bumping::KeyRateBump, RateCurveDyn};
+use convex_curves::bumping::{KeyRateBump, ParallelBump, ShiftedZeroCurve};
+use convex_curves::RateCurveDyn;
 use convex_math::decimal::BoundedDecimal;
 use rust_decimal::{prelude::ToPrimitive, Decimal};
 
@@ -19,7 +20,6 @@ use crate::{
     error::{AnalyticsError, AnalyticsResult},
     functions,
     pricing::{price_from_mark, PricingResult},
-    risk::zero_shift::ShiftedZeroCurve,
     spreads::{
         g_spread_over, GSpreadCalculator, GovernmentCurve, ISpreadCalculator, ParParAssetSwap,
         ZSpreadCalculator,
@@ -516,16 +516,22 @@ pub fn curve_risk<B: Bond + FixedCouponBond>(
         ZSpreadCalculator::new(c).try_price_with_spread(bond, spread, settlement)
     };
     let base = price(curve, z)?;
-    let up = price(&ShiftedZeroCurve::parallel(curve, h), z)?;
-    let down = price(&ShiftedZeroCurve::parallel(curve, -h), z)?;
+    let up = price(
+        &ShiftedZeroCurve::new(curve, ParallelBump::from_decimal(h)),
+        z,
+    )?;
+    let down = price(
+        &ShiftedZeroCurve::new(curve, ParallelBump::from_decimal(-h)),
+        z,
+    )?;
     let z_up = price(curve, z + h)?;
     let z_down = price(curve, z - h)?;
     let mut keys = Vec::with_capacity(tenors.len());
     let ups = KeyRateBump::custom_profile(tenors, bump_bps);
     let downs = KeyRateBump::custom_profile(tenors, -bump_bps);
     for (&up, &down) in ups.iter().zip(&downs) {
-        let ku = price(&ShiftedZeroCurve::key_rate(curve, up), z)?;
-        let kd = price(&ShiftedZeroCurve::key_rate(curve, down), z)?;
+        let ku = price(&ShiftedZeroCurve::new(curve, up), z)?;
+        let kd = price(&ShiftedZeroCurve::new(curve, down), z)?;
         keys.push((up.key_tenor(), finite((kd - ku) / (2.0 * h * base))?));
     }
     Ok(CurveRisk {
