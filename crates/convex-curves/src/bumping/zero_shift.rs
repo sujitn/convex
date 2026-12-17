@@ -86,7 +86,22 @@ impl<S: ZeroRateShift> RateCurveDyn for ShiftedZeroCurve<'_, S> {
     }
 
     fn zero_rate(&self, t: f64, compounding: Compounding) -> CurveResult<f64> {
-        ValueConverter::df_to_zero(self.discount_factor(t)?, t, compounding)
+        if t != 0.0 {
+            return ValueConverter::df_to_zero(self.discount_factor(t)?, t, compounding);
+        }
+        // At the origin the rate is the base curve's limit plus the shift there. A simple rate has
+        // the continuous limit, and a periodic rate's conversion does not depend on the horizon.
+        let continuous =
+            self.base.zero_rate(0.0, Compounding::Continuous)? + self.shift.shift_at(0.0);
+        match compounding {
+            Compounding::Continuous | Compounding::Simple => Ok(continuous),
+            _ => ValueConverter::convert_compounding(
+                continuous,
+                1.0,
+                Compounding::Continuous,
+                compounding,
+            ),
+        }
     }
 
     fn forward_rate(&self, t1: f64, t2: f64) -> CurveResult<f64> {
@@ -99,8 +114,20 @@ impl<S: ZeroRateShift> RateCurveDyn for ShiftedZeroCurve<'_, S> {
         )
     }
 
+    /// The base curve's instantaneous forward plus the slope of `shift(t) · t`. The slope is taken
+    /// from the shift alone, which is defined at every tenor, so the curve is never asked beyond
+    /// its end.
     fn instantaneous_forward(&self, t: f64) -> CurveResult<f64> {
-        self.forward_rate(t, t + 1e-5)
+        const STEP: f64 = 1e-5;
+        let base = self.base.instantaneous_forward(t)?;
+        let carried = |t: f64| self.shift.shift_at(t) * t;
+        let forward = base + (carried(t + STEP) - carried(t)) / STEP;
+        if !forward.is_finite() {
+            return Err(CurveError::invalid_value(
+                "a shifted instantaneous forward must be finite",
+            ));
+        }
+        Ok(forward)
     }
 
     fn reference_date(&self) -> Date {
@@ -121,7 +148,7 @@ mod tests {
     use super::*;
     use crate::bumping::ParallelBump;
     use crate::curves::DiscreteCurve;
-    use crate::{InterpolationMethod, RateCurve, ValueType};
+    use crate::{ExtrapolationMethod, InterpolationMethod, RateCurve, ValueType};
     use approx::assert_relative_eq;
     use convex_core::daycounts::DayCountConvention;
 
@@ -176,6 +203,78 @@ mod tests {
                 assert_eq!(bumped.max_date(), curve.max_date());
             }
         }
+    }
+
+    /// At the origin the shifted zero rate is the base curve's limit plus the shift, in any
+    /// compounding.
+    #[test]
+    fn the_zero_rate_at_the_origin_is_the_base_limit_plus_the_shift() {
+        let curve = RateCurve::new(
+            DiscreteCurve::new(
+                Date::from_ymd(2024, 1, 1).unwrap(),
+                vec![0.0, 1.0],
+                vec![0.04, 0.04],
+                ValueType::ZeroRate {
+                    compounding: Compounding::Continuous,
+                    day_count: DayCountConvention::Act365Fixed,
+                },
+                InterpolationMethod::Linear,
+            )
+            .unwrap(),
+        );
+        let base: &dyn RateCurveDyn = &curve;
+        for compounding in [
+            Compounding::Continuous,
+            Compounding::Simple,
+            Compounding::SemiAnnual,
+        ] {
+            let unmoved = ShiftedZeroCurve::new(base, ParallelBump::new(0.0));
+            assert_eq!(
+                unmoved.zero_rate(0.0, compounding).unwrap(),
+                base.zero_rate(0.0, compounding).unwrap()
+            );
+        }
+        let up = ShiftedZeroCurve::new(base, ParallelBump::new(10.0));
+        assert_relative_eq!(
+            up.zero_rate(0.0, Compounding::Continuous).unwrap(),
+            0.041,
+            epsilon = 1e-15
+        );
+        assert_relative_eq!(
+            up.zero_rate(0.0, Compounding::SemiAnnual).unwrap(),
+            2.0 * ((0.041_f64 / 2.0).exp() - 1.0),
+            epsilon = 1e-15
+        );
+    }
+
+    /// At the curve's last tenor, with no extrapolation, the shifted instantaneous forward is the
+    /// base curve's plus the shift, not a refusal for asking beyond the curve.
+    #[test]
+    fn the_instantaneous_forward_at_the_last_tenor_stays_on_the_curve() {
+        let curve = RateCurve::new(
+            DiscreteCurve::with_extrapolation(
+                Date::from_ymd(2024, 1, 1).unwrap(),
+                vec![1.0, 10.0],
+                vec![0.04, 0.05],
+                ValueType::ZeroRate {
+                    compounding: Compounding::Continuous,
+                    day_count: DayCountConvention::Act365Fixed,
+                },
+                InterpolationMethod::Linear,
+                ExtrapolationMethod::None,
+            )
+            .unwrap(),
+        );
+        let base: &dyn RateCurveDyn = &curve;
+        let forward = base.instantaneous_forward(10.0).unwrap();
+        let unmoved = ShiftedZeroCurve::new(base, ParallelBump::new(0.0));
+        assert_eq!(unmoved.instantaneous_forward(10.0).unwrap(), forward);
+        let up = ShiftedZeroCurve::new(base, ParallelBump::new(10.0));
+        assert_relative_eq!(
+            up.instantaneous_forward(10.0).unwrap(),
+            forward + 0.001,
+            epsilon = 1e-9
+        );
     }
 
     #[test]
