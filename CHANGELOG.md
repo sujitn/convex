@@ -268,6 +268,9 @@ the changes that matter when you upgrade.
 
 ### convex-bonds
 
+- **A bond refuses a settlement on or after its maturity as `SettlementAfterMaturity`** when its
+  yield cash is asked for: it was an invalid specification of a schedule with no cash. The
+  message reads `settlement … must be before maturity …`. A perpetual has no maturity to pass.
 - **`Bond::accrual_periods`** gives a fixed-coupon bond's accrual left after a settlement
   date, each `AccrualPeriod` with its dates, payment date, year fraction and face
   outstanding, cut at each sink. A long stub under ACT/ACT ICMA is split at its regular
@@ -432,10 +435,11 @@ the changes that matter when you upgrade.
 ### convex-analytics
 
 - **A bond's refusal of the caller's input is `AnalyticsError::InvalidInput`:** a specification,
-  price or schedule it refuses, or a missing field. A settlement on or after maturity is
-  `InvalidSettlement`, from the `functions` module's yield, price, duration, convexity and DV01
-  too. They were `BondError`, or `CalculationFailed` from the `functions` module, so MCP now gives
-  them the code `invalid_input` where it gave `calculation_failed`.
+  price or schedule it refuses, or a missing field, and a settlement on or after maturity is
+  `InvalidSettlement`, the `functions` module's yield, price, duration, convexity and DV01
+  included. They were `BondError`, or `CalculationFailed` from the `functions` module, so MCP now
+  gives them the code `invalid_input` where it gave `calculation_failed`, and so does
+  `make_whole_call_price` for a call date the bond refuses.
 - **`AnalyticsError::kind` says what an error puts the failure down to:** the caller's input, a
   solver stopping short, or the calculation. MCP and the C ABI each give their code from it, and
   `into_message` gives the message less the `invalid input: ` its kind says. An

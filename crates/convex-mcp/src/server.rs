@@ -1017,7 +1017,7 @@ impl ConvexMcpServer {
         })?;
         let price = callable
             .make_whole_call_price(call_date, params.treasury_rate)
-            .map_err(|e| McpToolError::CalculationFailed(e.to_string()))?;
+            .map_err(|e| McpToolError::from(convex::AnalyticsError::from(e)))?;
         let price_f64 = price.to_string().parse::<f64>().unwrap_or(f64::NAN);
 
         Self::json_result(&MakeWholeOutput {
@@ -1665,6 +1665,25 @@ mod tests {
         };
         assert!(price(date(2034, 10, 14)) > Decimal::ONE_HUNDRED);
         assert_eq!(price(date(2034, 10, 15)), Decimal::ONE_HUNDRED);
+    }
+
+    #[tokio::test]
+    async fn a_make_whole_call_date_past_redemption_is_invalid_input() {
+        let mut spec = ust_10y_spec();
+        spec.par_call_date = Some(date(2034, 10, 15));
+        spec.make_whole_spread_bps = Some(35.0);
+        let refused = ConvexMcpServer::new()
+            .make_whole_call_price(Parameters(MakeWholeParams {
+                bond: BondRef::Spec(spec),
+                call_date: date(2035, 6, 15),
+                treasury_rate: 0.04,
+            }))
+            .await
+            .unwrap_err();
+        assert_eq!(refused.data.unwrap()["code"], "invalid_input");
+        assert!(refused
+            .message
+            .contains("call_date must be before the bond is redeemed"));
     }
 
     #[test]

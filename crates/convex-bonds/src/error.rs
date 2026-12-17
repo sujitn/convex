@@ -106,8 +106,8 @@ pub enum BondError {
         reason: String,
     },
 
-    /// Settlement date is after maturity.
-    #[error("Settlement date {settlement} is after maturity {maturity}")]
+    /// Settlement date is on or after maturity.
+    #[error("settlement {settlement} must be before maturity {maturity}")]
     SettlementAfterMaturity {
         /// Settlement date.
         settlement: String,

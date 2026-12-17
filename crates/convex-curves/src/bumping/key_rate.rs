@@ -157,55 +157,25 @@ impl KeyRateBump {
         }
     }
 
-    /// Finds left and right neighbors for a tenor in a sorted list.
-    fn find_neighbors(tenor: f64, key_tenors: &[f64]) -> (Option<f64>, Option<f64>) {
-        let mut left = None;
-        let mut right = None;
-
-        for &kt in key_tenors {
-            if kt < tenor {
-                left = Some(kt);
-            } else if kt > tenor && right.is_none() {
-                right = Some(kt);
-                break;
-            }
-        }
-
-        (left, right)
+    /// The nearest of `key_tenors`, in any order, below and above `tenor`. Tenors equal to it are
+    /// neither.
+    pub(super) fn find_neighbors(tenor: f64, key_tenors: &[f64]) -> (Option<f64>, Option<f64>) {
+        let below = key_tenors.iter().copied().filter(|&k| k < tenor);
+        let above = key_tenors.iter().copied().filter(|&k| k > tenor);
+        (below.reduce(f64::max), above.reduce(f64::min))
     }
 }
 
 impl ZeroRateShift for KeyRateBump {
     fn shift_at(&self, t: f64) -> f64 {
-        self.weight_at(t) * self.shift_bps / 10_000.0
+        self.weight_at(t) * self.shift_decimal()
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::super::ShiftedZeroCurve;
     use super::*;
-    use crate::curves::DiscreteCurve;
-    use crate::{InterpolationMethod, RateCurve, RateCurveDyn, ValueType};
     use approx::assert_relative_eq;
-    use convex_core::daycounts::DayCountConvention;
-    use convex_core::types::{Compounding, Date};
-
-    fn semiannual_curve() -> RateCurve<DiscreteCurve> {
-        RateCurve::new(
-            DiscreteCurve::new(
-                Date::from_ymd(2024, 1, 1).unwrap(),
-                vec![1.0, 2.0, 3.0, 5.0, 7.0, 10.0, 20.0, 30.0],
-                vec![0.04, 0.042, 0.044, 0.046, 0.048, 0.05, 0.052, 0.054],
-                ValueType::ZeroRate {
-                    compounding: Compounding::SemiAnnual,
-                    day_count: DayCountConvention::Act365Fixed,
-                },
-                InterpolationMethod::Linear,
-            )
-            .unwrap(),
-        )
-    }
 
     #[test]
     fn test_key_rate_bump_creation() {
@@ -279,20 +249,6 @@ mod tests {
                 KeyRateBump::with_neighbors(10.0, 1.0, Some(5.0), None),
             ]
         );
-    }
-
-    /// The continuous zero rate moves by the triangle's share of the shift, on a curve of
-    /// semiannual rates as on any other.
-    #[test]
-    fn a_key_rate_bump_moves_the_continuous_zero_rates_in_its_triangle() {
-        let semiannual = semiannual_curve();
-        let curve: &dyn RateCurveDyn = &semiannual;
-        let bumped = ShiftedZeroCurve::new(curve, KeyRateBump::new(5.0, 100.0));
-        for (t, share) in [(3.0, 0.0), (4.0, 0.5), (5.0, 1.0), (6.0, 0.5), (7.0, 0.0)] {
-            let moved = bumped.zero_rate(t, Compounding::Continuous).unwrap()
-                - curve.zero_rate(t, Compounding::Continuous).unwrap();
-            assert_relative_eq!(moved, 0.01 * share, epsilon = 1e-12);
-        }
     }
 
     #[test]

@@ -492,6 +492,7 @@ impl FixedRateBond {
     ) -> BondResult<crate::pricing::discount_time::PreparedDatedCash> {
         use crate::pricing::discount_time::{DatedYieldCash, DiscountTimeBasis, PreparedDatedCash};
         use rust_decimal::prelude::ToPrimitive;
+        crate::traits::require_before_maturity(settlement, Some(self.maturity))?;
         if frequency.is_zero() {
             return Err(BondError::invalid_spec("zero yield frequency"));
         }
@@ -1237,6 +1238,29 @@ mod tests {
             last_payment(builder.redemption_value(dec!(1020))),
             dec!(1045)
         );
+    }
+
+    /// A settlement on or after maturity leaves no cash to yield, and is refused as such, not as
+    /// a schedule with no cash in it.
+    #[test]
+    fn a_settlement_on_or_after_maturity_is_refused_as_one() {
+        let bond = FixedRateBond::builder()
+            .cusip_unchecked("MATURED")
+            .coupon_rate(dec!(0.05))
+            .maturity(date(2035, 1, 15))
+            .issue_date(date(2025, 1, 15))
+            .us_corporate()
+            .build()
+            .unwrap();
+        for settlement in [date(2035, 1, 15), date(2035, 6, 15)] {
+            assert!(matches!(
+                bond.yield_cash_flows(settlement, Frequency::SemiAnnual),
+                Err(BondError::SettlementAfterMaturity { .. })
+            ));
+        }
+        assert!(bond
+            .yield_cash_flows(date(2034, 12, 15), Frequency::SemiAnnual)
+            .is_ok());
     }
 
     #[test]

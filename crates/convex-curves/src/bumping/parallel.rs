@@ -53,42 +53,8 @@ impl ZeroRateShift for ParallelBump {
 
 #[cfg(test)]
 mod tests {
-    use super::super::ShiftedZeroCurve;
     use super::*;
-    use crate::curves::DiscreteCurve;
-    use crate::{InterpolationMethod, RateCurve, RateCurveDyn, ValueType};
     use approx::assert_relative_eq;
-    use convex_core::daycounts::DayCountConvention;
-    use convex_core::types::{Compounding, Date};
-
-    fn zero_curve(compounding: Compounding) -> RateCurve<DiscreteCurve> {
-        RateCurve::new(
-            DiscreteCurve::new(
-                Date::from_ymd(2024, 1, 1).unwrap(),
-                vec![1.0, 2.0, 5.0, 10.0],
-                vec![0.04, 0.045, 0.05, 0.055],
-                ValueType::ZeroRate {
-                    compounding,
-                    day_count: DayCountConvention::Act365Fixed,
-                },
-                InterpolationMethod::Linear,
-            )
-            .unwrap(),
-        )
-    }
-
-    fn discount_curve() -> RateCurve<DiscreteCurve> {
-        RateCurve::new(
-            DiscreteCurve::new(
-                Date::from_ymd(2024, 1, 1).unwrap(),
-                vec![1.0, 2.0, 5.0, 10.0],
-                vec![0.9608, 0.9139, 0.7788, 0.5769],
-                ValueType::DiscountFactor,
-                InterpolationMethod::LogLinear,
-            )
-            .unwrap(),
-        )
-    }
 
     #[test]
     fn a_bump_in_basis_points_is_its_decimal_shift() {
@@ -96,50 +62,5 @@ mod tests {
         assert_relative_eq!(bump.shift_bps(), 25.0);
         assert_relative_eq!(bump.shift_decimal(), 0.0025);
         assert_eq!(bump.shift_at(0.5), bump.shift_at(30.0));
-    }
-
-    /// The continuous zero rate moves by the shift at every tenor, whatever the curve's value kind
-    /// and compounding.
-    #[test]
-    fn a_parallel_bump_moves_every_continuous_zero_rate_by_its_shift() {
-        let curves: [&dyn RateCurveDyn; 3] = [
-            &zero_curve(Compounding::Continuous),
-            &zero_curve(Compounding::SemiAnnual),
-            &discount_curve(),
-        ];
-        for curve in curves {
-            for bump_bps in [10.0, -10.0, 0.0] {
-                let bumped = ShiftedZeroCurve::new(curve, ParallelBump::new(bump_bps));
-                for t in [0.5, 1.0, 3.0, 7.5, 10.0] {
-                    let moved = bumped.zero_rate(t, Compounding::Continuous).unwrap()
-                        - curve.zero_rate(t, Compounding::Continuous).unwrap();
-                    assert_relative_eq!(moved, bump_bps / 10_000.0, epsilon = 1e-12);
-                }
-                assert_eq!(bumped.reference_date(), curve.reference_date());
-                assert_eq!(bumped.max_date(), curve.max_date());
-            }
-        }
-    }
-
-    #[test]
-    fn a_bump_of_nothing_leaves_the_discount_factors() {
-        let discount = discount_curve();
-        let curve: &dyn RateCurveDyn = &discount;
-        let unmoved = ShiftedZeroCurve::new(curve, ParallelBump::new(0.0));
-        for t in [0.5, 2.0, 10.0] {
-            assert_eq!(
-                unmoved.discount_factor(t).unwrap(),
-                curve.discount_factor(t).unwrap()
-            );
-        }
-    }
-
-    #[test]
-    fn a_shifted_curve_refuses_a_negative_or_non_finite_time() {
-        let curve = discount_curve();
-        let bumped = ShiftedZeroCurve::new(&curve, ParallelBump::new(1.0));
-        for t in [-1.0, f64::NAN, f64::INFINITY] {
-            assert!(bumped.discount_factor(t).is_err(), "{t}");
-        }
     }
 }

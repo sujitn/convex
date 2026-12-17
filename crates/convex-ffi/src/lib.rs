@@ -572,13 +572,17 @@ where
     f(unsafe { read_input(ptr) }?)
 }
 
-unsafe fn rpc(request_json: *const c_char, handler: fn(&str) -> String) -> *mut c_char {
+/// Reads and parses a request once, at ingress, and hands the parsed request to `handler`.
+unsafe fn rpc(
+    request_json: *const c_char,
+    handler: fn(serde_json::Value) -> String,
+) -> *mut c_char {
     guard_envelope(|| {
         // SAFETY: caller retains the request allocation through this call.
         let response = match unsafe { read_input(request_json) } {
             Err(error) => err_envelope("invalid_input", &error),
             Ok(s) => match ingress::parse(s) {
-                Ok(_) => handler(s),
+                Ok(request) => handler(request),
                 Err(error) => {
                     err_envelope_field("invalid_input", &error.message, error.field.as_deref())
                 }

@@ -17,7 +17,7 @@ use convex_math::decimal::BoundedDecimal;
 use rust_decimal::{prelude::ToPrimitive, Decimal};
 
 use crate::{
-    error::{AnalyticsError, AnalyticsResult},
+    error::{AnalyticsError, AnalyticsErrorKind, AnalyticsResult},
     functions,
     pricing::{price_from_mark, PricingResult},
     spreads::{
@@ -234,9 +234,10 @@ fn capture<T>(
                 ErrorCode::MissingMarketData
             } else {
                 match &error {
-                    AnalyticsError::YieldSolverFailed { .. }
-                    | AnalyticsError::SolverConvergenceFailed { .. } => ErrorCode::SolverLimit,
                     AnalyticsError::BenchmarkNotFound(_) => ErrorCode::MissingReference,
+                    _ if error.kind() == AnalyticsErrorKind::ConvergenceFailure => {
+                        ErrorCode::SolverLimit
+                    }
                     _ => ErrorCode::InvalidInput,
                 }
             };
@@ -517,11 +518,11 @@ pub fn curve_risk<B: Bond + FixedCouponBond>(
     };
     let base = price(curve, z)?;
     let up = price(
-        &ShiftedZeroCurve::new(curve, ParallelBump::from_decimal(h)),
+        &ShiftedZeroCurve::new(curve, ParallelBump::new(bump_bps)),
         z,
     )?;
     let down = price(
-        &ShiftedZeroCurve::new(curve, ParallelBump::from_decimal(-h)),
+        &ShiftedZeroCurve::new(curve, ParallelBump::new(-bump_bps)),
         z,
     )?;
     let z_up = price(curve, z + h)?;

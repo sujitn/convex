@@ -18,18 +18,6 @@ use convex_core::types::{Date, Frequency};
 use crate::error::{AnalyticsError, AnalyticsResult};
 use crate::yields::YieldResult;
 
-/// Refuses a settlement on or after the bond's maturity as [`AnalyticsError::InvalidSettlement`],
-/// which the bond itself would refuse only as a schedule with no cash left to pay.
-fn before_maturity(bond: &dyn Bond, settlement: Date) -> AnalyticsResult<()> {
-    match bond.maturity() {
-        Some(maturity) if settlement >= maturity => Err(AnalyticsError::InvalidSettlement {
-            settlement: settlement.to_string(),
-            maturity: maturity.to_string(),
-        }),
-        _ => Ok(()),
-    }
-}
-
 // ============================================================================
 // YIELD
 // ============================================================================
@@ -41,7 +29,6 @@ pub fn yield_to_maturity(
     clean_price: Decimal,
     frequency: Frequency,
 ) -> AnalyticsResult<YieldResult> {
-    before_maturity(bond, settlement)?;
     bond.yield_to_maturity(settlement, clean_price, frequency)
         .map_err(AnalyticsError::from)
 }
@@ -54,7 +41,6 @@ pub fn yield_to_maturity_with_convention(
     frequency: Frequency,
     convention: YieldConvention,
 ) -> AnalyticsResult<YieldResult> {
-    before_maturity(bond, settlement)?;
     bond.yield_to_maturity_with_convention(settlement, clean_price, frequency, convention)
         .map_err(AnalyticsError::from)
 }
@@ -70,7 +56,6 @@ pub fn dirty_price_from_yield(
     ytm: f64,
     frequency: Frequency,
 ) -> AnalyticsResult<f64> {
-    before_maturity(bond, settlement)?;
     bond.dirty_price_from_yield(settlement, ytm, frequency)
         .map_err(AnalyticsError::from)
 }
@@ -82,7 +67,6 @@ pub fn clean_price_from_yield(
     ytm: f64,
     frequency: Frequency,
 ) -> AnalyticsResult<f64> {
-    before_maturity(bond, settlement)?;
     bond.clean_price_from_yield(settlement, ytm, frequency)
         .map_err(AnalyticsError::from)
 }
@@ -98,7 +82,6 @@ pub fn macaulay_duration(
     ytm: f64,
     frequency: Frequency,
 ) -> AnalyticsResult<f64> {
-    before_maturity(bond, settlement)?;
     bond.macaulay_duration(settlement, ytm, frequency)
         .map_err(AnalyticsError::from)
 }
@@ -110,7 +93,6 @@ pub fn modified_duration(
     ytm: f64,
     frequency: Frequency,
 ) -> AnalyticsResult<f64> {
-    before_maturity(bond, settlement)?;
     bond.modified_duration(settlement, ytm, frequency)
         .map_err(AnalyticsError::from)
 }
@@ -123,7 +105,6 @@ pub fn effective_duration(
     frequency: Frequency,
     bump_bps: f64,
 ) -> AnalyticsResult<f64> {
-    before_maturity(bond, settlement)?;
     bond.effective_duration(settlement, ytm, frequency, bump_bps)
         .map_err(AnalyticsError::from)
 }
@@ -139,7 +120,6 @@ pub fn convexity(
     ytm: f64,
     frequency: Frequency,
 ) -> AnalyticsResult<f64> {
-    before_maturity(bond, settlement)?;
     bond.convexity(settlement, ytm, frequency)
         .map_err(AnalyticsError::from)
 }
@@ -152,7 +132,6 @@ pub fn effective_convexity(
     frequency: Frequency,
     bump_bps: f64,
 ) -> AnalyticsResult<f64> {
-    before_maturity(bond, settlement)?;
     bond.effective_convexity(settlement, ytm, frequency, bump_bps)
         .map_err(AnalyticsError::from)
 }
@@ -169,7 +148,6 @@ pub fn dv01(
     dirty_price: f64,
     frequency: Frequency,
 ) -> AnalyticsResult<f64> {
-    before_maturity(bond, settlement)?;
     bond.dv01(settlement, ytm, dirty_price, frequency)
         .map_err(AnalyticsError::from)
 }
@@ -183,7 +161,6 @@ pub fn dv01_notional(
     notional: f64,
     frequency: Frequency,
 ) -> AnalyticsResult<f64> {
-    before_maturity(bond, settlement)?;
     bond.dv01_notional(settlement, ytm, dirty_price, notional, frequency)
         .map_err(AnalyticsError::from)
 }
@@ -201,7 +178,6 @@ pub fn estimate_price_change(
     yield_change: f64,
     frequency: Frequency,
 ) -> AnalyticsResult<f64> {
-    before_maturity(bond, settlement)?;
     bond.estimate_price_change(settlement, ytm, dirty_price, yield_change, frequency)
         .map_err(AnalyticsError::from)
 }

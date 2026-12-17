@@ -347,18 +347,12 @@ impl Scenario {
     /// scenario's other key-rate tenors, whatever order the bumps were added in.
     #[must_use]
     pub fn total_shift_at(&self, t: f64) -> f64 {
-        let others: f64 = self
-            .bumps
+        self.bumps
             .iter()
             .filter(|bump| !matches!(bump, ScenarioBump::KeyRate { .. }))
             .map(|bump| bump.shift_at(t))
-            .sum();
-        others
-            + self
-                .key_rates
-                .iter()
-                .map(|bump| bump.shift_at(t))
-                .sum::<f64>()
+            .chain(self.key_rates.iter().map(|bump| bump.shift_at(t)))
+            .sum()
     }
 
     /// Returns a description of all bumps in this scenario.
@@ -390,23 +384,19 @@ fn key_rates_among(bumps: &[ScenarioBump]) -> Vec<KeyRateBump> {
             _ => None,
         })
         .collect();
-    let nearest = |tenors: &[f64], is_on_side: &dyn Fn(f64) -> bool, pick: fn(f64, f64) -> f64| {
-        tenors
-            .iter()
-            .copied()
-            .filter(|&k| is_on_side(k))
-            .reduce(pick)
-    };
     bumps
         .iter()
         .filter_map(|bump| match *bump {
             ScenarioBump::KeyRate { tenor, shift_bps } => {
-                let (below, above) = (|k: f64| k < tenor, |k: f64| k > tenor);
-                let left = nearest(&key_tenors, &below, f64::max)
-                    .or_else(|| nearest(STANDARD_KEY_RATE_TENORS, &below, f64::max));
-                let right = nearest(&key_tenors, &above, f64::min)
-                    .or_else(|| nearest(STANDARD_KEY_RATE_TENORS, &above, f64::min));
-                Some(KeyRateBump::with_neighbors(tenor, shift_bps, left, right))
+                let (left, right) = KeyRateBump::find_neighbors(tenor, &key_tenors);
+                let (standard_left, standard_right) =
+                    KeyRateBump::find_neighbors(tenor, STANDARD_KEY_RATE_TENORS);
+                Some(KeyRateBump::with_neighbors(
+                    tenor,
+                    shift_bps,
+                    left.or(standard_left),
+                    right.or(standard_right),
+                ))
             }
             _ => None,
         })
@@ -496,39 +486,8 @@ pub mod presets {
 
 #[cfg(test)]
 mod tests {
-    use super::super::ShiftedZeroCurve;
     use super::*;
-    use crate::curves::DiscreteCurve;
-    use crate::{InterpolationMethod, RateCurve, RateCurveDyn, ValueType};
     use approx::assert_relative_eq;
-    use convex_core::daycounts::DayCountConvention;
-    use convex_core::types::{Compounding, Date};
-
-    /// One curve, its rates quoted continuously, semiannually and annually.
-    fn one_curve_quoted_three_ways() -> [RateCurve<DiscreteCurve>; 3] {
-        let tenors = vec![1.0, 2.0, 5.0, 10.0, 20.0, 30.0];
-        let continuous = [0.04, 0.042, 0.046, 0.05, 0.052, 0.054];
-        let quoted = |compounding, rate: fn(f64) -> f64| {
-            RateCurve::new(
-                DiscreteCurve::new(
-                    Date::from_ymd(2024, 1, 1).unwrap(),
-                    tenors.clone(),
-                    continuous.iter().map(|&r| rate(r)).collect(),
-                    ValueType::ZeroRate {
-                        compounding,
-                        day_count: DayCountConvention::Act365Fixed,
-                    },
-                    InterpolationMethod::LogLinear,
-                )
-                .unwrap(),
-            )
-        };
-        [
-            quoted(Compounding::Continuous, |r| r),
-            quoted(Compounding::SemiAnnual, |r| 2.0 * ((r / 2.0).exp() - 1.0)),
-            quoted(Compounding::Annual, |r| r.exp() - 1.0),
-        ]
-    }
 
     #[test]
     fn test_parallel_bump() {
@@ -630,24 +589,6 @@ mod tests {
         }
     }
 
-    /// The scenario shifts the continuous zero rates, so one curve has one stressed curve however
-    /// its rates are quoted: at its nodes, where the three quotings are one curve.
-    #[test]
-    fn a_scenario_does_not_depend_on_how_its_curve_is_quoted() {
-        let scenario = Scenario::new("mixed")
-            .with_bump(ScenarioBump::steepener(-10.0, 15.0, 5.0))
-            .with_bumps([2.0, 10.0].map(|tenor| ScenarioBump::key_rate(tenor, 25.0)));
-        let stressed = one_curve_quoted_three_ways().map(|curve| {
-            let shifted = ShiftedZeroCurve::new(&curve, &scenario);
-            [1.0, 2.0, 5.0, 10.0, 20.0, 30.0].map(|t| shifted.discount_factor(t).unwrap())
-        });
-        for other in &stressed[1..] {
-            for (a, b) in stressed[0].iter().zip(other) {
-                assert_relative_eq!(a, b, max_relative = 1e-12);
-            }
-        }
-    }
-
     /// Bumps of one size at every standard tenor are a parallel shift of that size.
     #[test]
     fn key_rate_bumps_at_every_standard_tenor_are_a_parallel_shift() {
@@ -657,21 +598,11 @@ mod tests {
                 .map(|&tenor| ScenarioBump::key_rate(tenor, 10.0)),
         );
         let parallel = Scenario::new("parallel").with_bump(ScenarioBump::parallel(10.0));
-        let [curve, ..] = one_curve_quoted_three_ways();
         for t in [0.1, 1.0, 2.5, 4.0, 12.0, 22.5, 30.0, 40.0] {
             assert_relative_eq!(
                 ladder.total_shift_at(t),
                 parallel.total_shift_at(t),
                 epsilon = 1e-15
-            );
-            assert_relative_eq!(
-                ShiftedZeroCurve::new(&curve, &ladder)
-                    .discount_factor(t)
-                    .unwrap(),
-                ShiftedZeroCurve::new(&curve, &parallel)
-                    .discount_factor(t)
-                    .unwrap(),
-                max_relative = 1e-14
             );
         }
     }

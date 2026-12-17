@@ -237,6 +237,7 @@ pub trait Bond {
         frequency: Frequency,
     ) -> crate::BondResult<crate::pricing::discount_time::PreparedDatedCash> {
         use rust_decimal::prelude::ToPrimitive;
+        require_before_maturity(settlement, self.maturity())?;
         let face = self
             .face_value()
             .to_f64()
@@ -328,6 +329,23 @@ pub trait Bond {
     /// Returns true if this bond type requires a pricing model.
     fn requires_model(&self) -> bool {
         self.bond_type().requires_model()
+    }
+}
+
+/// Refuses a settlement on or after `maturity`, from which the bond has no cash left to yield.
+/// A perpetual, with no maturity, passes.
+pub(crate) fn require_before_maturity(
+    settlement: Date,
+    maturity: Option<Date>,
+) -> crate::BondResult<()> {
+    match maturity {
+        Some(maturity) if settlement >= maturity => {
+            Err(crate::BondError::SettlementAfterMaturity {
+                settlement: settlement.to_string(),
+                maturity: maturity.to_string(),
+            })
+        }
+        _ => Ok(()),
     }
 }
 
