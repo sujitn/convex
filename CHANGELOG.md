@@ -193,11 +193,17 @@ the changes that matter when you upgrade.
 
 - **Breaking: a payment lag counts from the adjusted accrual end,** as QuantLib counts it, not
   from the contractual end, in every `CouponSchedule`. `DateRules::payment_date`, which took
-  the contractual end, is no longer public. Where an accrual end moves off a weekend or holiday, a lagged
-  payment moves later: a SOFR period ending Saturday 15 June 2030 paid on Tuesday the 18th, and
-  now pays on Thursday the 20th, two business days after Monday the 17th, with Juneteenth
-  skipped. A leg or bond that accrues unadjusted, as bonds do, does not move. Principal already
-  counted from its adjusted dates, and now agrees with the coupons.
+  the contractual end, is no longer public. Where an accrual end moves off a weekend or
+  holiday, a lagged payment moves with it, later or earlier:
+  - A SOFR period ending Saturday 15 June 2030 paid on Tuesday the 18th, and now pays on
+    Thursday the 20th, two business days after Monday the 17th, with Juneteenth skipped.
+  - Under modified following, an end moved back within its month pays earlier. An end on
+    Thursday 29 February 2024, an accrual holiday, adjusts back to Wednesday the 28th. With a
+    two-day lag and Friday 1 March a payment holiday, it paid on Tuesday 5 March and now pays
+    on Monday the 4th.
+
+  A leg or bond that accrues unadjusted, as bonds do, does not move. Principal already counted
+  from its adjusted dates, and now agrees with the coupons.
 - **An overnight schedule can be compounded from one rate over its window.**
   `OvernightSchedule::tiled_window` is the weighted window when each observation's rate runs
   over exactly its weight, from its observation date to the next business day. A lookback
@@ -467,8 +473,8 @@ the changes that matter when you upgrade.
   - `SwapContract::cashflows` and `fixing_requirements` still forecast each observation, since
     their forecast need not come from a curve. The basis pricer prices each leg with
     `price_swap`.
-- **A lagged payment moves later where an accrual end moves off a weekend or holiday** (see
-  convex-core).
+- **A lagged payment moves with an accrual end adjusted off a weekend or holiday,** later or
+  earlier (see convex-core).
 
 ### convex-analytics
 
