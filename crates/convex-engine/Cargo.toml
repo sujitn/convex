@@ -30,7 +30,7 @@ dashmap = "6"
 tracing = "0.1"
 parking_lot = "0.13"
 # Stage timings: a facade, a no-op until the server installs a recorder
-metrics = "0.24"
+metrics = "0.25"
 
 # Core dependencies
 rust_decimal = { workspace = true }
