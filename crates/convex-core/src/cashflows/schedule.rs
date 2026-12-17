@@ -239,7 +239,7 @@ pub struct DateRules {
     pub accrual_adjustment: BusinessDayConvention,
     /// Adjustment applied to payment dates after payment delay.
     pub payment_adjustment: BusinessDayConvention,
-    /// Nonnegative lag from unadjusted coupon end, before payment adjustment.
+    /// Nonnegative lag from the adjusted accrual end, before payment adjustment.
     pub payment_delay: DateOffset,
     /// Offset from accrual start for term fixing dates.
     pub fixing_offset: Option<DateOffset>,
@@ -263,10 +263,11 @@ impl Default for DateRules {
 }
 
 impl DateRules {
-    /// Compute a principal or coupon payment date without changing the effective date.
-    pub fn payment_date(
+    /// A principal or coupon payment date: the lag counted from the accrual end,
+    /// already adjusted by the accrual rule, then the payment adjustment.
+    pub(crate) fn payment_date(
         &self,
-        contractual: Date,
+        accrual_end: Date,
         calendar: &dyn Calendar,
     ) -> Result<Date, CashflowError> {
         let days = match self.payment_delay {
@@ -276,7 +277,7 @@ impl DateRules {
             return Err(CashflowError::terms("payment_delay", "must be nonnegative"));
         }
         let result = calendar.adjust(
-            self.payment_delay.apply(contractual, calendar)?,
+            self.payment_delay.apply(accrual_end, calendar)?,
             self.payment_adjustment,
         )?;
         validate_date(result)?;
@@ -622,7 +623,7 @@ impl CouponSchedule {
                 .accrual
                 .adjust(pair[1], rules.accrual_adjustment)?;
             validate_span(accrual_start, accrual_end)?;
-            let payment_date = rules.payment_date(pair[1], calendars.payment)?;
+            let payment_date = rules.payment_date(accrual_end, calendars.payment)?;
             if payment_date < accrual_start {
                 return Err(CashflowError::terms(
                     "payment_date",

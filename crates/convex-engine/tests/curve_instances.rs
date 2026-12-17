@@ -1265,15 +1265,15 @@ fn a_swap_sits_at_its_last_payment() {
     // 12th and pays on the 14th.
     assert_eq!(pillars(&rates, curve.clone())[0], "2027-10-14");
 
-    // Broken dates ending that Saturday: the lag counts from it, as the library pays, so the
-    // second business day after it is the 13th.
+    // Broken dates ending that Saturday accrue to Tuesday the 12th, and the lag counts from
+    // there, as QuantLib pays, so the second business day after it is the 14th.
     let key = MarketDataKey::new("ois:USD.SOFR:1Y").unwrap();
     let broken = Some(ObservableSchedule::Explicit {
         start: BusinessDate::parse("2026-10-09").unwrap(),
         end: BusinessDate::parse("2027-10-09").unwrap(),
     });
     rates.observables.get_mut(&key).unwrap().schedule = broken.clone();
-    assert_eq!(pillars(&rates, curve.clone())[0], "2027-10-13");
+    assert_eq!(pillars(&rates, curve.clone())[0], "2027-10-14");
 
     // With no lag, a preceding leg pays on the business day before.
     let mut rates = Rates::new();

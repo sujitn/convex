@@ -5,7 +5,7 @@
   "engine": "Python datetime and Decimal, 60 digits; literal independently pinned timelines; no native library imports",
   "source": {
     "path": "crates/convex-rates/tests/fixtures/swaps.json",
-    "sha256": "825544e22ada59b6e8f5742fd2f41d7adb5b843f9d5b0cdd832221c86fd6bf20"
+    "sha256": "777a21158557255f7b4dfde4fccf9cf5f90e1b3c13d53535cd802c7034aeefaa"
   },
   "tolerances": {
     "money_absolute": "1e-7",

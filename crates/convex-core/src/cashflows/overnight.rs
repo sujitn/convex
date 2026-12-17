@@ -45,6 +45,7 @@ pub struct OvernightSchedule {
     end: Date,
     day_count: DayCountConvention,
     observations: Vec<OvernightObservation>,
+    tiled_window: Option<(Date, Date)>,
 }
 
 /// One rate actually consumed in a compounded result, with its day weighting.
@@ -76,6 +77,30 @@ pub struct CompoundedCoupon {
     pub annualized_rate: Decimal,
     /// Every known/projected observation, including reused lockout rates.
     pub observations: Vec<ResolvedOvernightObservation>,
+}
+
+/// An overnight period compounded from one rate projected over its whole
+/// weighted window. Only a schedule whose observations tile their weights has
+/// one: the daily product of rates forecast from one curve then telescopes to
+/// the curve's discount ratio across the window, which this rate carries.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct TelescopedCoupon {
+    /// First weighted day: the period's start, shifted with its observations.
+    pub window_start: Date,
+    /// End of the last weighted day.
+    pub window_end: Date,
+    /// Simple annualized rate over the window, on the period's day count.
+    #[serde(serialize_with = "rust_decimal::serde::str::serialize")]
+    pub window_rate: Decimal,
+    /// 1 + window rate × window year fraction: the whole compound product.
+    #[serde(serialize_with = "rust_decimal::serde::str::serialize")]
+    pub period_factor: Decimal,
+    /// Unshifted interest-period year fraction, for spread/gearing composition.
+    #[serde(serialize_with = "rust_decimal::serde::str::serialize")]
+    pub period_year_fraction: Decimal,
+    /// (period_factor - 1) / period_year_fraction, in decimal annualized units.
+    #[serde(serialize_with = "rust_decimal::serde::str::serialize")]
+    pub annualized_rate: Decimal,
 }
 
 impl CompoundedCoupon {
@@ -189,12 +214,12 @@ impl OvernightSchedule {
                 o
             })
             .collect();
-        Ok(Self {
-            start: self.start,
-            end: accrual_end,
-            day_count: self.day_count,
+        Ok(Self::new(
+            self.start,
+            accrual_end,
+            self.day_count,
             observations,
-        })
+        ))
     }
 
     /// Generate actual business-day weights, including a partial initial weekend.
@@ -288,17 +313,81 @@ impl OvernightSchedule {
                 observation.rate_end = frozen_end;
             }
         }
-        Ok(Self {
+        Ok(Self::new(start, end, day_count, observations))
+    }
+
+    fn new(
+        start: Date,
+        end: Date,
+        day_count: DayCountConvention,
+        observations: Vec<OvernightObservation>,
+    ) -> Self {
+        let tiles = observations
+            .iter()
+            .all(|o| o.observation_date == o.weight_start && o.rate_end == o.weight_end);
+        let tiled_window = match (observations.first(), observations.last()) {
+            (Some(first), Some(last)) if tiles => Some((first.weight_start, last.weight_end)),
+            _ => None,
+        };
+        Self {
             start,
             end,
             day_count,
             observations,
-        })
+            tiled_window,
+        }
     }
 
     /// Explicit weights and dates for requirements discovery or audit.
     pub fn observations(&self) -> &[OvernightObservation] {
         &self.observations
+    }
+
+    /// The weighted window, when each observation's rate runs over exactly its
+    /// weight: from its observation date to the next business day. A lookback
+    /// without shift, a lockout, or a start or end off the observation calendar
+    /// breaks the tiling. An observation shift keeps it, over the shifted window.
+    pub fn tiled_window(&self) -> Option<(Date, Date)> {
+        self.tiled_window
+    }
+
+    /// Compound a tiled schedule from one rate forecast over its whole window.
+    /// Equal to `compound` over daily rates only when the forecast is one
+    /// curve's discount ratio; the caller owns that, and that no observation
+    /// is due.
+    pub fn telescope(&self, window_rate: Decimal) -> Result<TelescopedCoupon, CashflowError> {
+        let (window_start, window_end) = self.tiled_window.ok_or_else(|| {
+            CashflowError::terms("telescope", "observations must tile their weights")
+        })?;
+        crate::fixings::validate_rate(window_rate)?;
+        let day_count = self.day_count.to_day_count();
+        let period_factor = compound_step(
+            Decimal::ONE,
+            window_rate,
+            day_count.year_fraction(window_start, window_end),
+        )?;
+        let (period_year_fraction, annualized_rate) = self.annualize(period_factor)?;
+        Ok(TelescopedCoupon {
+            window_start,
+            window_end,
+            window_rate,
+            period_factor,
+            period_year_fraction,
+            annualized_rate,
+        })
+    }
+
+    /// The unshifted period's year fraction and the factor's annualized rate.
+    fn annualize(&self, factor: Decimal) -> Result<(Decimal, Decimal), CashflowError> {
+        let period_year_fraction = self
+            .day_count
+            .to_day_count()
+            .year_fraction(self.start, self.end);
+        let annualized_rate = factor
+            .checked_sub(Decimal::ONE)
+            .and_then(|x| x.checked_div(period_year_fraction))
+            .ok_or(CashflowError::Arithmetic("overnight annualization"))?;
+        Ok((period_year_fraction, annualized_rate))
     }
 
     /// Unique required observations, in chronological order. Publication instants
@@ -377,11 +466,7 @@ impl OvernightSchedule {
                 origin: rate.origin.clone(),
             });
         }
-        let period_year_fraction = day_count.year_fraction(self.start, self.end);
-        let annualized_rate = factor
-            .checked_sub(Decimal::ONE)
-            .and_then(|x| x.checked_div(period_year_fraction))
-            .ok_or(CashflowError::Arithmetic("overnight annualization"))?;
+        let (period_year_fraction, annualized_rate) = self.annualize(factor)?;
         Ok(CompoundedCoupon {
             period_factor: factor,
             period_year_fraction,

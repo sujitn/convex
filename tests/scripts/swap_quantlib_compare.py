@@ -87,6 +87,10 @@ def inputs(data=None):
     return fixture
 
 
+def days(start, end):
+    return (dt.date.fromisoformat(end) - dt.date.fromisoformat(start)).days
+
+
 def decimal(value):
     require(isinstance(value, str) and 0 < len(value) <= 96, 'output numbers must be finite decimal strings')
     try:
@@ -387,15 +391,36 @@ def compare(native, reference):
                 for key, bound in [('year_fraction', 'year_fraction_abs'), ('amount', 'currency_abs'),
                                    ('discount_ratio', 'discount_ratio_abs'), ('pv', 'currency_abs')]:
                     close(a[key], e[key], bound, f'{identity}/{leg}/{n}/{key}')
-        require(0 < len(actual['rates']) == len(expected['rates']) <= 4096, f'{identity}: observation count mismatch')
+        require(0 < len(actual['rates']) and len(expected['rates']) <= 4096, f'{identity}: observation count mismatch')
         seen = set()
-        for a, e in zip(actual['rates'], expected['rates'], strict=True):
+        dailies = iter(expected['rates'])
+        for a in actual['rates']:
+            e = next(dailies, None)
+            require(e is not None, f'{identity}: observation count mismatch')
             require(a.keys() == e.keys() == rate_keys, f'{identity}: observation fields mismatch')
-            require(all(a[k] == e[k] for k in rate_keys - {'rate'}), f'{identity}: observation/quotation/origin mismatch')
             key = (a['index'], a['observation'])
             require(key not in seen, f'{identity}: duplicate consumed observation')
             seen.add(key)
-            close(a['rate'], e['rate'], 'rate_abs', f'{identity}/rates/{key}')
+            if a['rate_end'] <= e['rate_end']:
+                require(all(a[k] == e[k] for k in rate_keys - {'rate'}), f'{identity}: observation/quotation/origin mismatch')
+                close(a['rate'], e['rate'], 'rate_abs', f'{identity}/rates/{key}')
+                continue
+            # A native rate over a window stands for QuantLib's projected dailies
+            # that tile it, compounded on the leg's ACT/360.
+            require(source['terms']['floating']['kind'] == 'overnight'
+                    and source['terms']['floating']['leg']['day_count'] == 'Act360'
+                    and a['origin'] == 'Projected' and a['revision'] is None
+                    and a['observation'] == a['rate_start'], f'{identity}: window/quotation/origin mismatch')
+            factor, end = Decimal(1), a['rate_start']
+            while e is not None and end < a['rate_end']:
+                require(e['index'] == a['index'] and e['origin'] == 'Projected' and e['rate_start'] == end
+                        and e['observation'] == e['rate_start'], f'{identity}: window does not tile dailies')
+                factor *= 1 + decimal(e['rate']) * days(end, e['rate_end']) / 360
+                end = e['rate_end']
+                e = next(dailies, None) if end < a['rate_end'] else e
+            require(end == a['rate_end'], f'{identity}: window does not tile dailies')
+            close(a['rate'], str((factor - 1) * 360 / days(a['rate_start'], end)), 'rate_abs', f'{identity}/rates/{key}')
+        require(next(dailies, None) is None, f'{identity}: observation count mismatch')
     return dict(status='matched_numerics' if not errors else 'numerical_mismatch', cases=len(CASE_IDS),
                 compared_values=compared, maxima={k: str(v) for k, v in maxima.items()},
                 tolerances=BOUNDS, errors=errors, certified=False)

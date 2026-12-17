@@ -16,7 +16,7 @@ pub use amounts::{
 };
 pub use overnight::{
     CompoundedCoupon, OvernightConvention, OvernightObservation, OvernightSchedule,
-    ResolvedOvernightObservation,
+    ResolvedOvernightObservation, TelescopedCoupon,
 };
 pub use profiles::{BoundarySide, DatedProfile, DatedValue, PrincipalChange, ProfileKind};
 pub use schedule::{

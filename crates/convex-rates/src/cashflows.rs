@@ -1,7 +1,10 @@
 //! Expected signed cash over immutable supplied history and explicit forecasts.
 
 use convex_core::{
-    cashflows::{CashflowError, CompoundedCoupon, CouponPeriod, PaymentDateEntitlement},
+    cashflows::{
+        CashflowError, CompoundedCoupon, CouponPeriod, OvernightSchedule, PaymentDateEntitlement,
+        TelescopedCoupon,
+    },
     contracts::{IndexId, UtcTimestamp},
     daycounts::DayCountConvention,
     fixings::{
@@ -15,8 +18,8 @@ use rust_decimal::Decimal;
 use std::collections::BTreeMap;
 
 use crate::{
-    contract::calculation, date, invalid, CollateralTerms, ResetSlice, SwapContract, SwapError,
-    SwapTerms, MAX_SWAP_TERMS,
+    contract::calculation, date, invalid, CollateralTerms, FloatingCouponPlan, ResetSlice,
+    SwapContract, SwapError, SwapTerms, MAX_SWAP_TERMS,
 };
 
 /// Supplied time, eligibility and same-day payment ownership. Cash before the
@@ -38,7 +41,8 @@ pub struct ProjectionRequest {
     pub requirement: FixingRequirement,
     /// Full index value-date interval start.
     pub rate_start: Date,
-    /// Full index value-date interval end, including a holiday span.
+    /// Full index value-date interval end, including a holiday span. An
+    /// overnight interval is one business day, or a telescoped period's window.
     pub rate_end: Date,
     /// Simple annualized decimal quotation day count.
     pub day_count: DayCountConvention,
@@ -91,6 +95,29 @@ pub enum CouponEvidence {
     Term(Vec<ResolvedResetSlice>),
     /// Every actual weighted overnight observation and compound factor.
     Overnight(CompoundedCoupon),
+    /// A period wholly after valuation compounded from one curve forecast
+    /// over its window, equal to the daily product on that curve.
+    TelescopedOvernight(TelescopedCoupon),
+}
+
+/// How an overnight period with no observation due is forecast.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum OvernightForecast {
+    /// One forecast per observation, for any supplied forecast.
+    Daily,
+    /// One forecast over a tiled period's window. Exact only when every
+    /// forecast is one curve's discount ratio, as `price_swap`'s are.
+    Telescoped,
+}
+
+impl OvernightForecast {
+    /// The window a plan's period is forecast over at once, if any.
+    fn window(self, plan: &FloatingCouponPlan, valuation_date: Date) -> Option<(Date, Date)> {
+        match self {
+            Self::Daily => None,
+            Self::Telescoped => plan.telescoped_window(valuation_date),
+        }
+    }
 }
 
 /// One expected coupon in absolute contract-currency units. Negative rates may
@@ -202,7 +229,7 @@ impl SwapContract {
         P: FnMut(&IndexId, Date) -> Result<UtcTimestamp, CashflowError>,
     {
         Ok(self
-            .requests(context, publication)?
+            .requests(context, publication, OvernightForecast::Daily)?
             .into_values()
             .map(|r| r.requirement)
             .collect())
@@ -223,7 +250,28 @@ impl SwapContract {
         P: FnMut(&IndexId, Date) -> Result<UtcTimestamp, CashflowError>,
         F: FnMut(&ProjectionRequest) -> Result<ForecastRate, CashflowError>,
     {
-        let requests = self.requests(context, publication)?;
+        self.projected_cashflows(
+            context,
+            history,
+            publication,
+            forecast,
+            OvernightForecast::Daily,
+        )
+    }
+
+    pub(crate) fn projected_cashflows<P, F>(
+        &self,
+        context: CashflowContext,
+        history: &FixingSeries,
+        publication: P,
+        forecast: F,
+        overnight: OvernightForecast,
+    ) -> Result<SwapCashflows, SwapError>
+    where
+        P: FnMut(&IndexId, Date) -> Result<UtcTimestamp, CashflowError>,
+        F: FnMut(&ProjectionRequest) -> Result<ForecastRate, CashflowError>,
+    {
+        let requests = self.requests(context, publication, overnight)?;
         let uses = resolve_rates(&requests, context, history, forecast)?;
         let fixed_sign = self.terms.side.fixed_sign();
         let mut fixed = Vec::new();
@@ -250,7 +298,14 @@ impl SwapContract {
             .iter()
             .filter(|p| outstanding(&p.period, context))
         {
-            floating.push(self.floating_coupon(plan, context, history, &uses, -fixed_sign)?);
+            floating.push(self.floating_coupon(
+                plan,
+                context,
+                history,
+                &uses,
+                -fixed_sign,
+                overnight,
+            )?);
         }
         Ok(SwapCashflows {
             terms: self.terms.clone(),
@@ -265,41 +320,36 @@ impl SwapContract {
 
     fn floating_coupon(
         &self,
-        plan: &crate::FloatingCouponPlan,
+        plan: &FloatingCouponPlan,
         context: CashflowContext,
         history: &FixingSeries,
         uses: &BTreeMap<Date, RateUse>,
         sign: Decimal,
+        overnight: OvernightForecast,
     ) -> Result<CouponCashflow, SwapError> {
         let leg = self.terms.floating.leg();
         let mut amount = Decimal::ZERO;
         let evidence = if let Some(schedule) = &plan.overnight {
-            // Reuse the single core compounding implementation with the
-            // already frozen eligible resolutions. This invokes no new forecast.
-            let coupon = schedule.compound(
-                self.terms.floating.index_id(),
-                history,
-                context.fixings,
-                |at| {
-                    Ok(uses
-                        .get(&at)
-                        .ok_or_else(|| cf_invalid("observation", "missing publication"))?
-                        .request
-                        .requirement
-                        .expected_publication)
-                },
-                |at, _| {
-                    Ok(uses
-                        .get(&at)
-                        .ok_or_else(|| cf_invalid("observation", "missing resolved rate"))?
-                        .resolved
-                        .rate)
-                },
-            )?;
-            let mut c = calculation(leg, coupon.annualized_rate);
+            let (rate, evidence) = match overnight.window(plan, context.fixings.valuation_date) {
+                Some((window_start, _)) => {
+                    let rate = uses
+                        .get(&window_start)
+                        .ok_or_else(|| invalid("observation", "missing telescoped window rate"))?;
+                    let coupon = schedule.telescope(rate.resolved.rate)?;
+                    (
+                        coupon.annualized_rate,
+                        CouponEvidence::TelescopedOvernight(coupon),
+                    )
+                }
+                None => {
+                    let coupon = self.compound(schedule, context, history, uses)?;
+                    (coupon.annualized_rate, CouponEvidence::Overnight(coupon))
+                }
+            };
+            let mut c = calculation(leg, rate);
             c.rounding = convex_core::cashflows::CashRounding::Unrounded;
             amount = self.floating_profiles.coupon_amount(&plan.period, c)?;
-            CouponEvidence::Overnight(coupon)
+            evidence
         } else {
             let mut slices = Vec::with_capacity(plan.resets.len());
             for reset in &plan.resets {
@@ -330,10 +380,42 @@ impl SwapContract {
         cashflow(&plan.period, amount, sign, leg, evidence)
     }
 
+    /// Compound a period's daily observations with the already frozen eligible
+    /// resolutions, through the single core implementation. No new forecast.
+    fn compound(
+        &self,
+        schedule: &OvernightSchedule,
+        context: CashflowContext,
+        history: &FixingSeries,
+        uses: &BTreeMap<Date, RateUse>,
+    ) -> Result<CompoundedCoupon, SwapError> {
+        Ok(schedule.compound(
+            self.terms.floating.index_id(),
+            history,
+            context.fixings,
+            |at| {
+                Ok(uses
+                    .get(&at)
+                    .ok_or_else(|| cf_invalid("observation", "missing publication"))?
+                    .request
+                    .requirement
+                    .expected_publication)
+            },
+            |at, _| {
+                Ok(uses
+                    .get(&at)
+                    .ok_or_else(|| cf_invalid("observation", "missing resolved rate"))?
+                    .resolved
+                    .rate)
+            },
+        )?)
+    }
+
     fn requests<P>(
         &self,
         context: CashflowContext,
         mut publication: P,
+        overnight: OvernightForecast,
     ) -> Result<BTreeMap<Date, ProjectionRequest>, SwapError>
     where
         P: FnMut(&IndexId, Date) -> Result<UtcTimestamp, CashflowError>,
@@ -364,7 +446,9 @@ impl SwapContract {
                     Some(r.tenor_months),
                 ));
             }
-            if let Some(s) = &plan.overnight {
+            if let Some((start, end)) = overnight.window(plan, context.fixings.valuation_date) {
+                intervals.push((start, start, end, self.terms.floating.leg().day_count, None));
+            } else if let Some(s) = &plan.overnight {
                 for o in s.observations() {
                     intervals.push((
                         o.observation_date,
