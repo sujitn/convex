@@ -2,8 +2,8 @@
 //! No par-floater shortcut or inferred projection/discount mapping is used.
 
 use crate::{
-    contract::calculation, invalid, CashflowContext, CouponEvidence, ForecastRate, LegTerms,
-    ProjectionRequest, SwapCashflows, SwapContract, SwapError,
+    cashflows::OvernightForecast, contract::calculation, invalid, CashflowContext, CouponEvidence,
+    ForecastRate, LegTerms, ProjectionRequest, SwapCashflows, SwapContract, SwapError,
 };
 use convex_core::{
     cashflows::{
@@ -99,6 +99,56 @@ pub struct SwapValuation {
     pub consumed_curves: Vec<CurveRecipe>,
 }
 
+/// Every outstanding coupon's expected cash, each rate not yet due forecast from
+/// its projection curve: the cash `price_swap` discounts.
+pub fn expected_cashflows<P>(
+    contract: &SwapContract,
+    inputs: &SwapValuationInputs<'_>,
+    context: CashflowContext,
+    publication: P,
+) -> Result<SwapCashflows, SwapError>
+where
+    P: FnMut(&IndexId, Date) -> Result<UtcTimestamp, CashflowError>,
+{
+    curve_cashflows(contract, inputs, context, publication, &mut Vec::new())
+}
+
+/// `expected_cashflows`, recording each projection query. Every forecast is the
+/// projection curve's discount ratio, so a tiled overnight period wholly after
+/// valuation is forecast over its window.
+fn curve_cashflows<P>(
+    contract: &SwapContract,
+    inputs: &SwapValuationInputs<'_>,
+    context: CashflowContext,
+    publication: P,
+    projection_queries: &mut Vec<CurveQueryValue>,
+) -> Result<SwapCashflows, SwapError>
+where
+    P: FnMut(&IndexId, Date) -> Result<UtcTimestamp, CashflowError>,
+{
+    let mut projection_error = None;
+    let cash = contract.projected_cashflows(
+        context,
+        inputs.fixings,
+        publication,
+        |request| match forecast_from_curve(request, contract.terms().currency, inputs.curves) {
+            Ok((rate, query)) => {
+                projection_queries.push(query);
+                Ok(rate)
+            }
+            Err(error) => {
+                projection_error = Some(error);
+                Err(CashflowError::InvalidTerms {
+                    field: "projection_curve",
+                    reason: "exact projection query failed".into(),
+                })
+            }
+        },
+        OvernightForecast::Telescoped,
+    );
+    cash.map_err(|error| projection_error.unwrap_or(error))
+}
+
 /// Value every outstanding contractual coupon on separate exact discount/index
 /// roles. The whole required history is checked before any curve projection.
 /// Fully paid/mature projection has zero PV without invented market inputs.
@@ -112,30 +162,13 @@ where
     P: FnMut(&IndexId, Date) -> Result<UtcTimestamp, CashflowError>,
 {
     let mut projection_queries = Vec::new();
-    let mut projection_error = None;
-    let cash =
-        contract.cashflows(
-            context,
-            inputs.fixings,
-            publication,
-            |request| match forecast_from_curve(request, contract.terms().currency, inputs.curves) {
-                Ok((rate, query)) => {
-                    projection_queries.push(query);
-                    Ok(rate)
-                }
-                Err(error) => {
-                    projection_error = Some(error);
-                    Err(CashflowError::InvalidTerms {
-                        field: "projection_curve",
-                        reason: "exact projection query failed".into(),
-                    })
-                }
-            },
-        );
-    let cash = match cash {
-        Ok(value) => value,
-        Err(error) => return Err(projection_error.unwrap_or(error)),
-    };
+    let cash = curve_cashflows(
+        contract,
+        inputs,
+        context,
+        publication,
+        &mut projection_queries,
+    )?;
     let currency = contract.terms().currency;
     let mut fixed = Vec::new();
     let mut floating = Vec::new();
@@ -502,6 +535,10 @@ fn accrued(contract: &SwapContract, cash: &SwapCashflows, fixed: bool) -> Result
                                 )?,
                         )
                         .ok_or(CashflowError::Arithmetic("overnight accrued spread"))?
+                }
+                // Its first observation is after valuation, so its accrual has not begun.
+                CouponEvidence::TelescopedOvernight(_) => {
+                    return Err(invalid("accrued", "a telescoped period has not begun"))
                 }
             }
         };

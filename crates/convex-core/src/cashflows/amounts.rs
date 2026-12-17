@@ -332,6 +332,7 @@ pub fn principal_cashflows(
         };
         cashflows.push(PrincipalCashflow {
             effective_date: date,
+            // A notional profile's dates are its accrual dates, already adjusted.
             payment_date: rules.payment_date(date, calendar)?,
             principal,
             amount: rounding.apply(amount)?,

@@ -1685,3 +1685,75 @@ fn ac3_typed_wire_inputs_cannot_hide_unknown_or_invalid_terms() {
     let entries:Vec<DatedValue>=serde_json::from_str(r#"[{"start":"2024-01-01","end":"2024-07-01","value":"0.05"},{"start":"2024-06-01","end":"2025-01-01","value":"0.06"}]"#).unwrap();
     assert!(DatedProfile::new(ProfileKind::Coupon, entries).is_err());
 }
+
+#[test]
+fn a_schedule_telescopes_only_where_its_observations_tile_their_weights() {
+    let convention = |lookback, observation_shift, lockout| OvernightConvention {
+        lookback_business_days: lookback,
+        observation_shift,
+        lockout_business_days: lockout,
+    };
+    // Wednesday to Wednesday, over a weekend.
+    let plain = overnight("2024-04-03", "2024-04-10", flat());
+    assert_eq!(
+        plain.tiled_window(),
+        Some((d("2024-04-03"), d("2024-04-10")))
+    );
+    let shifted = overnight("2024-04-03", "2024-04-10", convention(2, true, 0));
+    assert_eq!(
+        shifted.tiled_window(),
+        Some((d("2024-04-01"), d("2024-04-08")))
+    );
+    for broken in [
+        overnight("2024-04-03", "2024-04-10", convention(2, false, 0)),
+        overnight("2024-04-03", "2024-04-10", convention(2, false, 2)),
+        // A Saturday start weighs Friday's rate from the Saturday; a Saturday end clips it.
+        overnight("2024-04-06", "2024-04-10", flat()),
+        overnight("2024-04-03", "2024-04-06", flat()),
+    ] {
+        assert_eq!(broken.tiled_window(), None);
+        assert!(broken.telescope(dec!(0.05)).is_err());
+    }
+
+    // Unshifted, the window is the period, so the annualized rate is the window's.
+    let coupon = plain.telescope(dec!(0.05)).unwrap();
+    assert_eq!(
+        coupon.period_factor,
+        dec!(1) + dec!(0.05) * dec!(7) / dec!(360)
+    );
+    assert_eq!(coupon.period_year_fraction, dec!(7) / dec!(360));
+    close(coupon.annualized_rate, dec!(0.05));
+    // Shifted, the window's fraction weighs the rate and the period's annualizes it.
+    let coupon = shifted.telescope(dec!(0.05)).unwrap();
+    assert_eq!(
+        (coupon.window_start, coupon.window_end),
+        (d("2024-04-01"), d("2024-04-08"))
+    );
+    assert_eq!(
+        coupon.period_factor,
+        dec!(1) + dec!(0.05) * dec!(7) / dec!(360)
+    );
+
+    // Over rates that are one curve's discount ratios, the daily product is the window's.
+    let discount = |at: Date| {
+        Decimal::ONE
+            / (Decimal::ONE + dec!(0.0001) * Decimal::from(at.days_between(&d("2024-01-01")).abs()))
+    };
+    let forward = |start: Date, end: Date| {
+        (discount(start) / discount(end) - Decimal::ONE) * dec!(360)
+            / Decimal::from(start.days_between(&end))
+    };
+    let daily = plain
+        .compound(
+            &index(),
+            &FixingSeries::default(),
+            context("2024-04-02", "2024-04-02T16:00:00Z"),
+            publication,
+            |start, end| Ok(forward(start, end)),
+        )
+        .unwrap();
+    let telescoped = plain
+        .telescope(forward(d("2024-04-03"), d("2024-04-10")))
+        .unwrap();
+    assert!((daily.period_factor - telescoped.period_factor).abs() < dec!(0.000000000000000000001));
+}

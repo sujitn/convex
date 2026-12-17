@@ -29,8 +29,8 @@ use convex::rates::{
 };
 use convex_core::calendars::{BusinessDayConvention, Calendar};
 use convex_core::cashflows::{
-    CashRounding, DateOffset, DateRules, DatedValue, NegativeCouponPolicy, OvernightConvention,
-    PaymentDateEntitlement, ScheduleSpec, StubType,
+    CashRounding, CouponSchedule, DateOffset, DateRules, DatedValue, NegativeCouponPolicy,
+    OvernightConvention, PaymentDateEntitlement, ScheduleSpec, StubType,
 };
 use convex_core::contracts::{
     CurveId, ExactDecimal, IndexId, InputVersion, ReferenceDataId, TradeId, Version,
@@ -950,7 +950,8 @@ fn date_rules(leg: &LegConvention) -> DateRules {
     }
 }
 
-/// The later of a swap's two last payments.
+/// The later of a swap's two last payments, read from each leg's generated
+/// schedule, so a pillar pays when the swap does.
 fn last_payment(
     one: &LegConvention,
     other: &LegConvention,
@@ -959,11 +960,27 @@ fn last_payment(
 ) -> Result<Date, CurveInstanceError> {
     let paid = |leg: &LegConvention| {
         let calendar = dates::resolved_calendar(&leg.calendar_id, request)?;
-        date_rules(leg)
-            .payment_date(instrument.end, &calendar)
-            .map_err(|error| CurveInstanceError::Swap(error.into()))
+        CouponSchedule::generate(&leg_schedule(leg, instrument), &date_rules(leg), &calendar)
+            .map_err(|error| CurveInstanceError::Swap(error.into()))?
+            .periods()
+            .last()
+            .map(|period| period.payment_date())
+            .ok_or(CurveInstanceError::Invalid("a swap's leg has a coupon"))
     };
     Ok(paid(one)?.max(paid(other)?))
+}
+
+/// A leg's coupon schedule over the instrument's dates.
+fn leg_schedule(leg: &LegConvention, instrument: dates::InstrumentDates) -> ScheduleSpec {
+    ScheduleSpec {
+        start_date: instrument.start,
+        end_date: instrument.end,
+        frequency: leg.frequency,
+        stub_type: stub_type(leg.stub),
+        end_of_month: leg.end_of_month,
+        first_regular_date: None,
+        penultimate_date: None,
+    }
 }
 
 fn stub_type(stub: BondStub) -> StubType {
@@ -1000,15 +1017,7 @@ fn leg_terms(
             .map_err(dates::calendar_error)
     };
     Ok(LegTerms {
-        schedule: ScheduleSpec {
-            start_date: instrument.start,
-            end_date: instrument.end,
-            frequency: leg.frequency,
-            stub_type: stub_type(leg.stub),
-            end_of_month: leg.end_of_month,
-            first_regular_date: None,
-            penultimate_date: None,
-        },
+        schedule: leg_schedule(leg, instrument),
         dates: date_rules(leg),
         calendars: LegCalendarPins {
             accrual: pin.clone(),

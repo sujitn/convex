@@ -46,15 +46,16 @@ fn causal_book() -> Value {
         .clone()
 }
 
-fn market_only_book() -> Value {
+/// The causal book's market and model phases: a full report under the HTTP response limit.
+fn market_and_model_book() -> Value {
     use convex::library::{CausalPnlCounterfactual, LibraryOperation, LibraryRequest};
     let mut request: LibraryRequest = serde_json::from_value(causal_book()).unwrap();
     let LibraryOperation::BookPnl { input } = &mut request.operation else {
         panic!("retained case must be a causal book");
     };
     let input = input.as_mut();
-    input.steps.truncate(1);
-    input.standalone.truncate(1);
+    input.steps.truncate(2);
+    input.standalone.truncate(2);
     let mut bindings: Vec<_> = std::iter::once(&mut input.before)
         .chain(input.steps.iter_mut().map(|s| &mut s.after))
         .chain(input.standalone.iter_mut().filter_map(|s| match s {
@@ -62,7 +63,7 @@ fn market_only_book() -> Value {
             _ => None,
         }))
         .collect();
-    // Retain complete original bundles used by this one original phase. This
+    // Retain complete original bundles used by these two original phases. This
     // changes no product terms, financial answer or bound in the retained pack.
     let used: std::collections::BTreeSet<_> = bindings
         .iter()
@@ -140,10 +141,25 @@ async fn supplied_prices_and_errors_are_byte_identical_to_native_dispatch() {
     );
 }
 
+/// A mixed scenario whose native report, at 5.7 MB, is over the HTTP response limit.
+fn large_scenario() -> Value {
+    let cases: Value = serde_json::from_str(include_str!(
+        "../../../tests/fixtures/library/mixed-scenario-api-01.json"
+    ))
+    .unwrap();
+    cases["cases"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["id"] == "mixed.full.foreign_fx")
+        .unwrap()["request"]
+        .clone()
+}
+
 #[tokio::test]
 async fn large_native_reports_respect_the_http_response_limit() {
     let (_s, router) = app(AccessControl::local_development()).await;
-    let (status, body) = raw(router, serde_json::to_vec(&causal_book()).unwrap()).await;
+    let (status, body) = raw(router, serde_json::to_vec(&large_scenario()).unwrap()).await;
     assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
     assert_eq!(
         serde_json::from_slice::<Value>(&body).unwrap(),
@@ -208,7 +224,7 @@ async fn supplied_analytics_require_explicit_calculate_data_and_wildcard_grants(
         serde_json::from_str(&convex::library::execute_json(&price().to_string())).unwrap();
     assert_eq!(actual, native);
     assert_eq!(actual["ok"], "true");
-    let book = market_only_book();
+    let book = market_and_model_book();
     let native: Value =
         serde_json::from_str(&convex::library::execute_json(&book.to_string())).unwrap();
     assert_eq!(native["ok"], "true");

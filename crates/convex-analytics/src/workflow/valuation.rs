@@ -141,26 +141,13 @@ pub fn cashflows(input: &ValuationInputs<'_>) -> WorkflowResult<ExpectedCashflow
             Ok(ExpectedCashflows::Bond(prepared.cashflows().clone()))
         }
         ValuationInputs::Swap { contract, context, market } => {
-            let mut projection_error = None;
+            let inputs = convex_rates::pricing::SwapValuationInputs {
+                curves: market.curves,
+                fixings: market.fixings,
+            };
             let value = with_publications(market.publications, |p| {
-                contract.cashflows(*context, market.fixings, p, |r| {
-                    match convex_rates::pricing::forecast_from_curve(
-                        r, contract.terms().currency, market.curves,
-                    ) {
-                        Ok((v, _)) => Ok(v),
-                        Err(e) => {
-                            projection_error = Some(e);
-                            Err(CashflowError::InvalidTerms {
-                                field: "projection",
-                                reason: "native projection query failed".into(),
-                            })
-                        }
-                    }
-                })
+                convex_rates::pricing::expected_cashflows(contract, &inputs, *context, p)
             });
-            if let Some(e) = projection_error {
-                return Err(e.into());
-            }
             Ok(ExpectedCashflows::Swap(Box::new(value?)))
         }
         ValuationInputs::Cds { contract, context, curves } => {

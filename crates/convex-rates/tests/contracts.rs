@@ -269,6 +269,9 @@ fn pinned_independent_stub_eom_calendar_reset_and_cash_contracts() {
                         }
                     }
                     CouponEvidence::Fixed => (),
+                    CouponEvidence::TelescopedOvernight(_) => {
+                        panic!("{}: the cash flows forecast each observation", c.id)
+                    }
                 }
             }
         }
@@ -944,7 +947,9 @@ fn shared_generator_keeps_all_five_calendar_transformations_independent() {
     let c = &fixture()[0];
     let cal = calendars(c);
     let observation = Holidays(BTreeSet::from([d("2024-01-30")]));
-    let ex = Holidays(BTreeSet::from([d("2024-03-04")]));
+    // One business day before the Monday 4 March payment: the Friday on weekends alone,
+    // the Thursday on the payment calendar, the Wednesday only on its own calendar.
+    let ex = Holidays(BTreeSet::from([d("2024-02-29"), d("2024-03-01")]));
     let rules = DateRules {
         accrual_adjustment: Bdc::ModifiedFollowing,
         payment_adjustment: Bdc::Following,
@@ -972,7 +977,7 @@ fn shared_generator_keeps_all_five_calendar_transformations_independent() {
     let p = &schedule.periods()[0];
     assert_eq!(p.contractual_dates(), (d("2024-01-31"), d("2024-02-29")));
     assert_eq!(p.accrual_dates(), (d("2024-01-31"), d("2024-02-28")));
-    assert_eq!(p.payment_date(), d("2024-03-05"));
+    assert_eq!(p.payment_date(), d("2024-03-04"));
     assert_eq!(p.fixing_date(), Some(d("2024-01-26")));
     assert_eq!(
         p.observation_dates(),
@@ -980,7 +985,7 @@ fn shared_generator_keeps_all_five_calendar_transformations_independent() {
     );
     assert_eq!(
         p.ex_coupon(),
-        Some((d("2024-03-01"), ExCouponBoundary::OnDate))
+        Some((d("2024-02-28"), ExCouponBoundary::OnDate))
     );
 }
 

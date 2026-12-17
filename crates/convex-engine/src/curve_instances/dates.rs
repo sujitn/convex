@@ -23,7 +23,7 @@ use super::{tolerance, CurveInstanceError, InstanceRequest, Member, ResolvedNode
 pub(super) struct InstrumentDates {
     /// Accrual start.
     pub start: Date,
-    /// Accrual end, adjusted.
+    /// Accrual end: adjusted for a tenor, as given for explicit dates.
     pub end: Date,
 }
 

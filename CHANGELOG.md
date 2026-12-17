@@ -191,6 +191,28 @@ the changes that matter when you upgrade.
 
 ### convex-core
 
+- **Breaking: a payment lag counts from the adjusted accrual end,** as QuantLib counts it, not
+  from the contractual end, in every `CouponSchedule`. `DateRules::payment_date`, which took
+  the contractual end, is no longer public. Where an accrual end moves off a weekend or
+  holiday, a lagged payment moves with it, later or earlier:
+  - A SOFR period ending Saturday 15 June 2030 paid on Tuesday the 18th, and now pays on
+    Thursday the 20th, two business days after Monday the 17th, with Juneteenth skipped.
+  - Under modified following, an end moved back within its month pays earlier. An end on
+    Thursday 29 February 2024, an accrual holiday, adjusts back to Wednesday the 28th. With a
+    two-day lag and Friday 1 March a payment holiday, it paid on Tuesday 5 March and now pays
+    on Monday the 4th.
+
+  A leg or bond that accrues unadjusted, as bonds do, does not move. Principal already counted
+  from its adjusted dates, and now agrees with the coupons.
+- **An overnight schedule can be compounded from one rate over its window.**
+  `OvernightSchedule::tiled_window` is the weighted window when each observation's rate runs
+  over exactly its weight, from its observation date to the next business day. A lookback
+  without shift, a lockout, or a start or end off the observation calendar's business days
+  breaks it; an observation shift keeps it, over the shifted window.
+  `OvernightSchedule::telescope` compounds such a schedule from one rate over that window, as a
+  `TelescopedCoupon`. It equals `compound` over daily rates when each rate is one curve's
+  discount ratio, the caller's to ensure.
+
 - **A client tier's factor on a two-way quote's width.** `WidthFactor` is a unit-free
   factor from 0 to 10 (`MAX_WIDTH_FACTOR`), an exact decimal string on the wire.
   `QuoteWidth::scaled` multiplies a width by it exactly and keeps its unit: one keeps it,
@@ -432,8 +454,34 @@ the changes that matter when you upgrade.
 - **Breaking:** `BondTerms` has a `redemption` field, and `build` refuses a
   perpetual. A struct literal adds `redemption: BondRedemption::Dated`.
 
+### convex-rates
+
+- **`price_swap` prices an overnight period wholly after valuation from two curve points.**
+  Where its observations tile their weights (`OvernightSchedule::tiled_window`), the daily
+  product of the curve's forwards is the curve's discount ratio across the window, so one
+  forward query over the window replaces one per day. A ten-year SOFR swap prices in about
+  22 µs with 10 projection queries, where it took 3.4 ms and 2,559 queries. Values move only in
+  their last bits.
+  - **Breaking:** the coupon's evidence is `CouponEvidence::TelescopedOvernight`, and
+    `SwapCashflows::rates` holds one rate per such period, keyed by its first observation,
+    whose interval is the window. `projection_queries` and the consumed curves list that one
+    query.
+  - A period being observed, or whose first observation is on the valuation date, is
+    compounded daily, as is every period that does not tile.
+  - New `pricing::expected_cashflows` gives the cash `price_swap` discounts, forecast the same
+    way. The workflow's swap cashflows use it, so they list the rates the valuation holds.
+  - `SwapContract::cashflows` and `fixing_requirements` still forecast each observation, since
+    their forecast need not come from a curve. The basis pricer prices each leg with
+    `price_swap`.
+- **A lagged payment moves with an accrual end adjusted off a weekend or holiday,** later or
+  earlier (see convex-core).
+
 ### convex-analytics
 
+- **Breaking: a swap's expected cashflows list the rates its valuation holds.** `workflow::cashflows`
+  goes through `convex_rates::pricing::expected_cashflows`. An overnight period wholly after valuation
+  is now one window rate with `CouponEvidence::TelescopedOvernight`, where it was one rate per
+  observation (see convex-rates).
 - **A bond's refusal of the caller's input is `AnalyticsError::InvalidInput`:** a specification,
   price or schedule it refuses, or a missing field, and a settlement on or after maturity is
   `InvalidSettlement`, the `functions` module's yield, price, duration, convexity and DV01
@@ -1352,6 +1400,11 @@ the changes that matter when you upgrade.
   published for a bullet whose rule names a set it matures within.
 
 ### convex-engine
+
+- **A calibrated swap's pillar is its last payment as the swap pays it,** read from each leg's
+  generated schedule. Broken dates were lagged from their unadjusted end, so with the lag now
+  counted from the adjusted end such a swap paid after its pillar and was refused: dates ending
+  Saturday 9 October 2027, with Monday a SIFMA holiday, pay on Thursday the 14th.
 
 - **`ResolvedCalendar::holidays_in`** reads one calendar version's weekend days and holidays
   in a year, over the dates of the year it covers, as pricing reads them.

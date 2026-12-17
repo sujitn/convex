@@ -58,6 +58,15 @@ impl FloatingCouponPlan {
     pub fn overnight_schedule(&self) -> Option<&OvernightSchedule> {
         self.overnight.as_ref()
     }
+
+    /// The tiled window to forecast at once: its first observation, the
+    /// window's start, falls after the valuation date, so none is due.
+    pub(crate) fn telescoped_window(&self, valuation_date: Date) -> Option<(Date, Date)> {
+        self.overnight
+            .as_ref()?
+            .tiled_window()
+            .filter(|(start, _)| *start > valuation_date)
+    }
 }
 
 /// Immutable admitted contract. Serialize the original terms and rebuild with
