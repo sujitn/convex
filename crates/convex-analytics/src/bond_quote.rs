@@ -11,12 +11,13 @@ use convex_core::{
     contracts::{ErrorCode, StructuredError},
     types::{Compounding, Currency, Date, Frequency, Mark, Price, Spread, Yield},
 };
-use convex_curves::{CurveError, CurveResult, RateCurveDyn};
-use convex_math::{decimal::BoundedDecimal, portable};
+use convex_curves::bumping::{KeyRateBump, ParallelBump, ShiftedZeroCurve};
+use convex_curves::RateCurveDyn;
+use convex_math::decimal::BoundedDecimal;
 use rust_decimal::{prelude::ToPrimitive, Decimal};
 
 use crate::{
-    error::{AnalyticsError, AnalyticsResult},
+    error::{AnalyticsError, AnalyticsErrorKind, AnalyticsResult},
     functions,
     pricing::{price_from_mark, PricingResult},
     spreads::{
@@ -233,9 +234,10 @@ fn capture<T>(
                 ErrorCode::MissingMarketData
             } else {
                 match &error {
-                    AnalyticsError::YieldSolverFailed { .. }
-                    | AnalyticsError::SolverConvergenceFailed { .. } => ErrorCode::SolverLimit,
                     AnalyticsError::BenchmarkNotFound(_) => ErrorCode::MissingReference,
+                    _ if error.kind() == AnalyticsErrorKind::ConvergenceFailure => {
+                        ErrorCode::SolverLimit
+                    }
                     _ => ErrorCode::InvalidInput,
                 }
             };
@@ -499,62 +501,6 @@ pub fn quote_fixed<B: Bond + FixedCouponBond>(
     })
 }
 
-/// Exact bounded shifts of supplied DFs. This preserves the original interpolation
-/// function and settlement normalization; no curve-node resampling occurs.
-struct Shift<'a> {
-    base: &'a dyn RateCurveDyn,
-    bump: f64,
-    key: Option<[f64; 3]>,
-}
-impl RateCurveDyn for Shift<'_> {
-    fn discount_factor(&self, t: f64) -> CurveResult<f64> {
-        if !t.is_finite() || !(0.0..=150.0).contains(&t) {
-            return Err(CurveError::invalid_value("shift time outside domain"));
-        }
-        let weight = match self.key {
-            None => 1.0,
-            Some([left, center, right]) => {
-                if (left == 0.0 && t <= center) || (right == 150.0 && t >= center) {
-                    1.0
-                } else if t <= left || t >= right {
-                    0.0
-                } else if t <= center {
-                    (t - left) / (center - left)
-                } else {
-                    (right - t) / (right - center)
-                }
-            }
-        };
-        let value = self.base.discount_factor(t)? * portable::exp(-self.bump * weight * t);
-        if !value.is_finite() || value <= 0.0 {
-            return Err(CurveError::invalid_value("invalid shifted DF"));
-        }
-        Ok(value)
-    }
-    fn zero_rate(&self, t: f64, compounding: Compounding) -> CurveResult<f64> {
-        convex_curves::contracts::rate_from_discount(self.discount_factor(t)?, t, compounding)
-            .map_err(|e| CurveError::invalid_value(e.to_string()))
-    }
-    fn forward_rate(&self, a: f64, b: f64) -> CurveResult<f64> {
-        if b <= a {
-            return Err(CurveError::invalid_value("invalid forward interval"));
-        }
-        Ok(portable::log(self.discount_factor(a)? / self.discount_factor(b)?) / (b - a))
-    }
-    fn instantaneous_forward(&self, t: f64) -> CurveResult<f64> {
-        self.forward_rate(t, t + 1e-5)
-    }
-    fn reference_date(&self) -> Date {
-        self.base.reference_date()
-    }
-    fn max_date(&self) -> Date {
-        self.base.max_date()
-    }
-    fn date_to_tenor(&self, date: Date) -> CurveResult<f64> {
-        self.base.date_to_tenor(date)
-    }
-}
-
 /// Diagnostic zero/Z-spread central differences at frozen continuous Z-spread.
 /// These are per-100 sensitivities, not monetary position or recalibrated quote risk.
 pub fn curve_risk<B: Bond + FixedCouponBond>(
@@ -572,47 +518,22 @@ pub fn curve_risk<B: Bond + FixedCouponBond>(
     };
     let base = price(curve, z)?;
     let up = price(
-        &Shift {
-            base: curve,
-            bump: h,
-            key: None,
-        },
+        &ShiftedZeroCurve::new(curve, ParallelBump::new(bump_bps)),
         z,
     )?;
     let down = price(
-        &Shift {
-            base: curve,
-            bump: -h,
-            key: None,
-        },
+        &ShiftedZeroCurve::new(curve, ParallelBump::new(-bump_bps)),
         z,
     )?;
     let z_up = price(curve, z + h)?;
     let z_down = price(curve, z - h)?;
     let mut keys = Vec::with_capacity(tenors.len());
-    for (index, &center) in tenors.iter().enumerate() {
-        let key = Some([
-            if index == 0 { 0.0 } else { tenors[index - 1] },
-            center,
-            tenors.get(index + 1).copied().unwrap_or(150.0),
-        ]);
-        let ku = price(
-            &Shift {
-                base: curve,
-                bump: h,
-                key,
-            },
-            z,
-        )?;
-        let kd = price(
-            &Shift {
-                base: curve,
-                bump: -h,
-                key,
-            },
-            z,
-        )?;
-        keys.push((center, finite((kd - ku) / (2.0 * h * base))?));
+    let ups = KeyRateBump::custom_profile(tenors, bump_bps);
+    let downs = KeyRateBump::custom_profile(tenors, -bump_bps);
+    for (&up, &down) in ups.iter().zip(&downs) {
+        let ku = price(&ShiftedZeroCurve::new(curve, up), z)?;
+        let kd = price(&ShiftedZeroCurve::new(curve, down), z)?;
+        keys.push((up.key_tenor(), finite((kd - ku) / (2.0 * h * base))?));
     }
     Ok(CurveRisk {
         zero_pv01_signed: finite((up - down) / (2.0 * bump_bps))?,

@@ -5,6 +5,7 @@ use rust_decimal::prelude::ToPrimitive;
 use rust_decimal::Decimal;
 
 use convex_core::types::{Compounding, Currency, Date, Frequency};
+use convex_curves::bumping::KeyRateBump;
 use convex_curves::{DiscreteCurve, RateCurve, RateCurveDyn};
 
 use crate::error::{AnalyticsError, AnalyticsResult};
@@ -459,18 +460,17 @@ pub fn interest_rate_swap(
     })
 }
 
-/// N-leg key-rate hedge: solve an N×N system to neutralize each of the
-/// position's KRD buckets simultaneously, not just parallel DV01.
+/// N-leg key-rate hedge: one future at each key tenor of a currency's ladder (USD: TU/FV/TY/US,
+/// EUR: SCH/OE/RX/BUXL, at 2, 5, 10 and 30 years), sized to neutralize the position's key-rate
+/// risk at those tenors, not just its parallel DV01.
 ///
-/// For currency `c` we pick a benchmark ladder of N futures spanning the
-/// curve (USD: TU/FV/TY/US, EUR: SCH/OE/RX/BUXL). Let `K_ij = krd_j(t_i)`
-/// be the j-th future's partial DV01 at the i-th tenor and `b_i = -position.krd(t_i)`.
-/// We solve `K · n = b` via LU; `n_j` is the contract count for future j.
-/// The parallel-DV01 constraint is implicit (sum of `K_ij` over `i` ≈ `dv01_j`
-/// for each leg).
+/// The position's buckets, and each future's on the position's ladder, are folded onto the key
+/// tenors (see `fold_buckets`). Let `K_ij` be the j-th future's folded bucket at the i-th key
+/// tenor and `b_i` minus the position's; `K · n = b` is solved via LU, and `n_j` is the contract
+/// count for future j. Folding keeps every bucket's risk, so the futures' buckets add up to minus
+/// the position's, and the residual DV01 is how far the DV01s are from the sums of the buckets.
 ///
-/// Errors if the position has fewer KRD tenors than ladder legs (under-determined),
-/// or if the system is near-singular.
+/// Errors if the position's ladder lacks a key tenor, or if the system is near-singular.
 ///
 pub fn key_rate_futures(
     position: &RiskProfile,
@@ -484,36 +484,35 @@ pub fn key_rate_futures(
     let heuristic = HeuristicCostFeed;
     let cost_feed = cost_feed.unwrap_or(&heuristic);
     check_no_duplicate_keys(basket_overrides)?;
-    let ladder = pick_key_rate_ladder(
-        position.currency,
-        discount_curve,
-        settlement,
-        basket_overrides,
-    )?;
-    let n = ladder.len();
-
-    if position.key_rate_buckets.len() < n {
+    let contracts = key_rate_contracts(position.currency)?;
+    let contract_tenors: Vec<f64> = contracts.iter().map(|(_, tenor)| *tenor).collect();
+    let key_rate_tenors = position.key_rate_tenors();
+    if !contract_tenors.iter().all(|key| {
+        key_rate_tenors
+            .iter()
+            .any(|tenor| (tenor - key).abs() < 1e-9)
+    }) {
         return Err(AnalyticsError::InvalidInput(format!(
-            "KeyRateFutures requires at least {n} KRD buckets on the position (got {}); \
-             pass `key_rate_tenors` covering the ladder",
-            position.key_rate_buckets.len()
+            "KeyRateFutures needs the position's key-rate ladder to hold the contracts' tenors \
+             {contract_tenors:?} (got {key_rate_tenors:?}); pass `key_rate_tenors` with them"
         )));
     }
-
-    // Pick the N largest |KRD| tenors as targets so the algorithm zeroes the
-    // most material exposures even when the ladder is wider than the position.
-    let target_tenors = pick_target_tenors(position, n);
-    let target_buckets: Vec<KeyRateBucket> = target_tenors
+    let ladder = contracts
         .iter()
-        .map(|&t| KeyRateBucket {
-            tenor_years: t,
-            partial_dv01: krd_at(&position.key_rate_buckets, t),
+        .map(|(code, tenor)| {
+            make_default_future(
+                code,
+                *tenor,
+                position.currency,
+                discount_curve,
+                settlement,
+                basket_overrides,
+            )
         })
-        .collect();
+        .collect::<AnalyticsResult<Vec<_>>>()?;
+    let n = ladder.len();
 
-    // Each future's KRD profile on the position's ladder, so that its bucket at
-    // a target tenor is the same triangle as the position's.
-    let key_rate_tenors = position.key_rate_tenors();
+    // Each future's KRD profile on the position's ladder, folded with the position's.
     let mut leg_risks: Vec<BondFutureRisk> = Vec::with_capacity(n);
     for spec in &ladder {
         leg_risks.push(bond_future_risk(
@@ -524,13 +523,18 @@ pub fn key_rate_futures(
             Some(&key_rate_tenors),
         )?);
     }
+    let target = fold_buckets(&position.key_rate_buckets, &contract_tenors);
+    let legs: Vec<Vec<f64>> = leg_risks
+        .iter()
+        .map(|risk| fold_buckets(&risk.buckets_per_contract, &contract_tenors))
+        .collect();
 
-    let contracts = solve_key_rate_system(&leg_risks, &target_buckets, &ladder)?;
+    let quantities = solve_key_rate_system(&legs, &target, &ladder)?;
 
     let trades: Vec<HedgeTrade> = ladder
         .iter()
         .zip(leg_risks.iter())
-        .zip(contracts.iter())
+        .zip(quantities.iter())
         .map(|((spec, risk), &qty)| scale_future_trade(spec, risk, qty))
         .collect();
 
@@ -542,7 +546,8 @@ pub fn key_rate_futures(
     let mut tradeoffs = TradeoffNotes {
         strengths: vec![
             format!(
-                "{n}-leg ladder ({}) — solves N×N to pin every targeted KRD",
+                "{n}-leg ladder ({}) — pins the position's KRD folded onto the contracts' \
+                 tenors, so the sum of its buckets is hedged",
                 leg_codes.join("+")
             ),
             "Smallest curvature residual of the futures-only strategies".into(),
@@ -566,72 +571,47 @@ pub fn key_rate_futures(
     })
 }
 
-/// Currency-specific liquid futures ladder.
-fn pick_key_rate_ladder(
-    currency: Currency,
-    discount_curve: &RateCurve<DiscreteCurve>,
-    settlement: Date,
-    basket_overrides: &[BondFuture],
-) -> AnalyticsResult<Vec<BondFuture>> {
-    let pairs: &[(&str, f64)] = match currency {
-        Currency::USD => &[("TU", 2.0), ("FV", 5.0), ("TY", 10.0), ("US", 30.0)],
-        Currency::EUR => &[("SCH", 2.0), ("OE", 5.0), ("RX", 10.0), ("BUXL", 30.0)],
-        other => {
-            return Err(AnalyticsError::InvalidInput(format!(
-                "KeyRateFutures: no key-rate ladder defined for {other:?}"
-            )))
-        }
-    };
-    pairs
+/// A currency's liquid futures ladder: each contract's code and the key tenor it hedges, in
+/// years, increasing.
+fn key_rate_contracts(currency: Currency) -> AnalyticsResult<&'static [(&'static str, f64)]> {
+    match currency {
+        Currency::USD => Ok(&[("TU", 2.0), ("FV", 5.0), ("TY", 10.0), ("US", 30.0)]),
+        Currency::EUR => Ok(&[("SCH", 2.0), ("OE", 5.0), ("RX", 10.0), ("BUXL", 30.0)]),
+        other => Err(AnalyticsError::InvalidInput(format!(
+            "KeyRateFutures: no key-rate ladder defined for {other:?}"
+        ))),
+    }
+}
+
+/// The partial DV01s of `buckets` folded onto `key_tenors`: each bucket shared among the key
+/// tenors by the triangles a key-rate shift takes there. On a ladder holding the key tenors, a
+/// folded bucket is the one a shift at its key tenor alone would give, since each triangle there
+/// is a weighted sum of the ladder's.
+fn fold_buckets(buckets: &[KeyRateBucket], key_tenors: &[f64]) -> Vec<f64> {
+    KeyRateBump::custom_profile(key_tenors, 1.0)
         .iter()
-        .map(|(code, tenor)| {
-            make_default_future(
-                code,
-                *tenor,
-                currency,
-                discount_curve,
-                settlement,
-                basket_overrides,
-            )
+        .map(|key| {
+            buckets
+                .iter()
+                .map(|bucket| bucket.partial_dv01 * key.weight_at(bucket.tenor_years))
+                .sum()
         })
         .collect()
 }
 
-/// Pick N tenors closest to the ladder while preferring the position's
-/// largest |KRD| buckets — keeps the algorithm aligned with the most material
-/// exposures even when the position has more buckets than ladder legs.
-fn pick_target_tenors(position: &RiskProfile, n: usize) -> Vec<f64> {
-    let mut buckets = position.key_rate_buckets.clone();
-    buckets.sort_by(|a, b| {
-        b.partial_dv01
-            .abs()
-            .partial_cmp(&a.partial_dv01.abs())
-            .unwrap_or(std::cmp::Ordering::Equal)
-    });
-    let mut tenors: Vec<f64> = buckets.iter().take(n).map(|b| b.tenor_years).collect();
-    tenors.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-    tenors
-}
-
-/// Solve `K · n = -k_pos` where `K[i,j] = leg_risks[j].krd(t_i)` and
-/// `k_pos[i] = position.krd(t_i)`. Returns `n` (one contract count per leg).
+/// Solve `K · n = -k_pos` where `K[i,j] = legs[j][i]` and `k_pos[i] = target[i]`, all on the
+/// same tenors. Returns `n` (one contract count per leg).
 fn solve_key_rate_system(
-    leg_risks: &[BondFutureRisk],
-    target_buckets: &[KeyRateBucket],
+    legs: &[Vec<f64>],
+    target: &[f64],
     ladder: &[BondFuture],
 ) -> AnalyticsResult<Vec<f64>> {
     use convex_math::linear_algebra::solve_linear_system;
     use nalgebra::{DMatrix, DVector};
 
-    let n = leg_risks.len();
-    let mut matrix = DMatrix::<f64>::zeros(n, n);
-    let mut rhs = DVector::<f64>::zeros(n);
-    for (i, target) in target_buckets.iter().enumerate() {
-        for (j, leg) in leg_risks.iter().enumerate() {
-            matrix[(i, j)] = krd_at(&leg.buckets_per_contract, target.tenor_years);
-        }
-        rhs[i] = -target.partial_dv01;
-    }
+    let n = legs.len();
+    let matrix = DMatrix::from_fn(n, n, |i, j| legs[j][i]);
+    let rhs = DVector::from_iterator(n, target.iter().map(|dv01| -dv01));
     let solution = solve_linear_system(&matrix, &rhs).map_err(|e| {
         let codes: Vec<&str> = ladder.iter().map(|f| f.contract_code.as_str()).collect();
         AnalyticsError::CalculationFailed(format!(
@@ -1051,6 +1031,22 @@ mod tests {
     }
 
     /// A $10mm 10-year 5% corporate bucketed on `key_rate_tenors`, and its curve.
+    /// KeyRateFutures on `position` with no constraints, basket or cost feed.
+    fn key_rate_futures_hedge(
+        position: &RiskProfile,
+        curve: &RateCurve<DiscreteCurve>,
+    ) -> AnalyticsResult<HedgeProposal> {
+        key_rate_futures(
+            position,
+            &Constraints::default(),
+            curve,
+            "c",
+            d(2026, 1, 15),
+            &[],
+            None,
+        )
+    }
+
     fn long_10y_corporate_on(
         key_rate_tenors: Option<&[f64]>,
     ) -> (RiskProfile, RateCurve<DiscreteCurve>) {
@@ -1427,16 +1423,7 @@ mod tests {
     #[test]
     fn key_rate_futures_pins_every_target_bucket() {
         let (pos, curve) = long_10y_corporate();
-        let p = key_rate_futures(
-            &pos,
-            &Constraints::default(),
-            &curve,
-            "c",
-            d(2026, 1, 15),
-            &[],
-            None,
-        )
-        .unwrap();
+        let p = key_rate_futures_hedge(&pos, &curve).unwrap();
         // 4-leg ladder.
         assert_eq!(p.trades.len(), 4);
         let codes: Vec<&str> = p
@@ -1467,48 +1454,54 @@ mod tests {
         }
     }
 
-    /// A future's bucket at a tenor is the same triangle as the position's only on the same
-    /// ladder, so the futures are bucketed on the position's ladder, not on the tenors targeted.
+    /// On a ladder holding the contracts' tenors, a folded bucket is the one a shift at its
+    /// tenor alone would give, so a wider ladder sizes the futures as the contracts' own does,
+    /// and the whole of the buckets is hedged: those beyond the four largest too.
     #[test]
-    fn key_rate_futures_are_bucketed_on_the_position_ladder() {
-        let (position, curve) = long_10y_corporate_on(None);
-        let proposal = key_rate_futures(
-            &position,
-            &Constraints::default(),
-            &curve,
-            "c",
-            d(2026, 1, 15),
-            &[],
-            None,
-        )
-        .unwrap();
+    fn key_rate_futures_on_a_wider_ladder_hedge_every_bucket() {
+        let hedge = |ladder: Option<&[f64]>| {
+            let (position, curve) = long_10y_corporate_on(ladder);
+            let proposal = key_rate_futures_hedge(&position, &curve).unwrap();
+            (position, proposal)
+        };
+        let (_, on_contract_tenors) = hedge(Some(crate::risk::ADVISOR_KEY_RATE_TENORS));
+        let (position, proposal) = hedge(None);
         assert!(proposal.trades.len() < position.key_rate_buckets.len());
-        for trade in &proposal.trades {
-            let trade_tenors: Vec<f64> = trade
+        for (wide, narrow) in proposal.trades.iter().zip(&on_contract_tenors.trades) {
+            approx::assert_relative_eq!(wide.quantity, narrow.quantity, max_relative = 1e-3);
+            let trade_tenors: Vec<f64> = wide
                 .key_rate_buckets
                 .iter()
                 .map(|b| b.tenor_years)
                 .collect();
             assert_eq!(trade_tenors, position.key_rate_tenors());
         }
+        let bucket_sum: f64 = proposal
+            .residual
+            .residual_buckets
+            .iter()
+            .map(|b| b.partial_dv01)
+            .sum();
+        assert!(
+            bucket_sum.abs() < 1e-6 * position.dv01,
+            "residual buckets add up to {bucket_sum}"
+        );
+        assert!(
+            proposal.residual.residual_dv01.abs() < 0.01 * position.dv01,
+            "residual DV01 {} on a DV01 of {}",
+            proposal.residual.residual_dv01,
+            position.dv01
+        );
     }
 
     #[test]
     fn key_rate_futures_residual_dv01_is_bounded() {
-        // KRF pins each KRD bucket, not the parallel DV01, so the residual
-        // is how far the DV01s of the position and the futures are from the
-        // sums of their buckets. A few percent on a 10Y position.
+        // KRF pins the buckets folded onto the contracts' tenors, not the
+        // parallel DV01, so the residual is how far the DV01s of the position
+        // and the futures are from the sums of their buckets. A few percent on
+        // a 10Y position.
         let (pos, curve) = long_10y_corporate();
-        let p = key_rate_futures(
-            &pos,
-            &Constraints::default(),
-            &curve,
-            "c",
-            d(2026, 1, 15),
-            &[],
-            None,
-        )
-        .unwrap();
+        let p = key_rate_futures_hedge(&pos, &curve).unwrap();
         let resid_pct = p.residual.residual_dv01.abs() / pos.dv01.abs();
         assert!(
             resid_pct < 0.05,
@@ -1523,16 +1516,7 @@ mod tests {
         // Pinning every key tenor should leave a smaller residual KRD L1 norm
         // than a single-tenor parallel hedge — that's the whole point.
         let (pos, curve) = long_10y_corporate();
-        let krf = key_rate_futures(
-            &pos,
-            &Constraints::default(),
-            &curve,
-            "c",
-            d(2026, 1, 15),
-            &[],
-            None,
-        )
-        .unwrap();
+        let krf = key_rate_futures_hedge(&pos, &curve).unwrap();
         let df = duration_futures(
             &pos,
             &Constraints::default(),
@@ -1551,36 +1535,29 @@ mod tests {
         );
     }
 
+    /// The buckets are folded exactly only onto tenors of their ladder.
     #[test]
-    fn key_rate_futures_errors_when_position_has_too_few_buckets() {
-        let (mut pos, curve) = long_10y_corporate();
-        // Strip down to two buckets — under the 4-leg ladder.
-        pos.key_rate_buckets.truncate(2);
-        let err = key_rate_futures(
-            &pos,
-            &Constraints::default(),
-            &curve,
-            "c",
-            d(2026, 1, 15),
-            &[],
-            None,
-        );
-        assert!(matches!(err, Err(AnalyticsError::InvalidInput(_))));
+    fn key_rate_futures_need_the_contracts_tenors_on_the_ladder() {
+        for ladder in [
+            &[5.0][..],
+            &[2.0, 5.0, 10.0, 20.0],
+            &[1.0, 3.0, 7.0, 20.0, 30.0],
+        ] {
+            let (position, curve) = long_10y_corporate_on(Some(ladder));
+            let refused = key_rate_futures_hedge(&position, &curve);
+            assert!(
+                matches!(&refused, Err(AnalyticsError::InvalidInput(message))
+                    if message.contains("to hold the contracts' tenors [2.0, 5.0, 10.0, 30.0]")),
+                "{ladder:?}: {refused:?}"
+            );
+        }
     }
 
     #[test]
     fn key_rate_futures_errors_for_unsupported_currency() {
         let (mut pos, curve) = long_10y_corporate();
         pos.currency = Currency::JPY;
-        let err = key_rate_futures(
-            &pos,
-            &Constraints::default(),
-            &curve,
-            "c",
-            d(2026, 1, 15),
-            &[],
-            None,
-        );
+        let err = key_rate_futures_hedge(&pos, &curve);
         assert!(matches!(err, Err(AnalyticsError::InvalidInput(_))));
     }
 

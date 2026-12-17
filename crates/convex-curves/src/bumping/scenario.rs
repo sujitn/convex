@@ -6,21 +6,19 @@
 //! # Example
 //!
 //! ```rust,ignore
-//! use convex_curves::bumping::{Scenario, ScenarioBump};
+//! use convex_curves::bumping::{Scenario, ScenarioBump, ShiftedZeroCurve};
 //!
 //! let scenario = Scenario::new("Rates +100bp, Credit +50bp")
 //!     .with_bump(ScenarioBump::parallel(100.0))
 //!     .with_bump(ScenarioBump::credit_spread(50.0));
 //!
-//! let bumped = scenario.apply(&curve);
+//! let stressed = ShiftedZeroCurve::new(&curve, &scenario);
 //! ```
 
 use std::sync::Arc;
 
-use convex_core::types::Date;
-
-use crate::term_structure::TermStructure;
-use crate::value_type::ValueType;
+use super::key_rate::{KeyRateBump, STANDARD_KEY_RATE_TENORS};
+use super::zero_shift::ZeroRateShift;
 
 /// A single bump component within a scenario.
 #[derive(Clone)]
@@ -51,16 +49,14 @@ pub enum ScenarioBump {
         pivot_tenor: f64,
     },
 
-    /// Key-rate bump at a specific tenor.
+    /// Key-rate bump at a specific tenor: a triangle that falls to nothing at its neighbours. In
+    /// a [`Scenario`] they are the scenario's other key-rate tenors, and beyond its first and last
+    /// the [`STANDARD_KEY_RATE_TENORS`]; alone, the standard tenors.
     KeyRate {
         /// Key tenor (years).
         tenor: f64,
         /// Shift in basis points.
         shift_bps: f64,
-        /// Left neighbor tenor (optional).
-        left_tenor: Option<f64>,
-        /// Right neighbor tenor (optional).
-        right_tenor: Option<f64>,
     },
 
     /// Credit spread widening/tightening.
@@ -105,17 +101,10 @@ impl std::fmt::Debug for ScenarioBump {
                 .field("long_shift_bps", long_shift_bps)
                 .field("pivot_tenor", pivot_tenor)
                 .finish(),
-            ScenarioBump::KeyRate {
-                tenor,
-                shift_bps,
-                left_tenor,
-                right_tenor,
-            } => f
+            ScenarioBump::KeyRate { tenor, shift_bps } => f
                 .debug_struct("KeyRate")
                 .field("tenor", tenor)
                 .field("shift_bps", shift_bps)
-                .field("left_tenor", left_tenor)
-                .field("right_tenor", right_tenor)
                 .finish(),
             ScenarioBump::CreditSpread { shift_bps } => f
                 .debug_struct("CreditSpread")
@@ -166,31 +155,11 @@ impl ScenarioBump {
         }
     }
 
-    /// Creates a key-rate bump: a triangle between the neighbors of `tenor` in
-    /// [`STANDARD_KEY_TENORS`](super::key_rate::STANDARD_KEY_TENORS), so one
-    /// bump alone has a shape, flat beyond the first and last.
+    /// Creates a key-rate bump at `tenor`, shaped by its neighbours as
+    /// [`ScenarioBump::KeyRate`] says.
     #[must_use]
     pub fn key_rate(tenor: f64, shift_bps: f64) -> Self {
-        use super::key_rate::STANDARD_KEY_TENORS;
-
-        // Find neighbors
-        let mut left = None;
-        let mut right = None;
-        for &kt in STANDARD_KEY_TENORS {
-            if kt < tenor {
-                left = Some(kt);
-            } else if kt > tenor && right.is_none() {
-                right = Some(kt);
-                break;
-            }
-        }
-
-        ScenarioBump::KeyRate {
-            tenor,
-            shift_bps,
-            left_tenor: left,
-            right_tenor: right,
-        }
+        ScenarioBump::KeyRate { tenor, shift_bps }
     }
 
     /// Creates a credit spread bump.
@@ -211,7 +180,7 @@ impl ScenarioBump {
         }
     }
 
-    /// Computes the shift at a given tenor.
+    /// Computes the shift at a given tenor, of this bump alone.
     pub fn shift_at(&self, t: f64) -> f64 {
         match self {
             ScenarioBump::Parallel { shift_bps } => shift_bps / 10_000.0,
@@ -260,14 +229,8 @@ impl ScenarioBump {
                 shift / 10_000.0
             }
 
-            ScenarioBump::KeyRate {
-                tenor,
-                shift_bps,
-                left_tenor,
-                right_tenor,
-            } => {
-                let weight = key_rate_weight(t, *tenor, *left_tenor, *right_tenor);
-                weight * shift_bps / 10_000.0
+            ScenarioBump::KeyRate { tenor, shift_bps } => {
+                KeyRateBump::new(*tenor, *shift_bps).shift_at(t)
             }
 
             ScenarioBump::CreditSpread { shift_bps } => shift_bps / 10_000.0,
@@ -307,9 +270,7 @@ impl ScenarioBump {
                     short_shift_bps, pivot_tenor, long_shift_bps
                 )
             }
-            ScenarioBump::KeyRate {
-                tenor, shift_bps, ..
-            } => {
+            ScenarioBump::KeyRate { tenor, shift_bps } => {
                 format!(
                     "KR{:.0}Y {}{:.0}bp",
                     tenor,
@@ -329,38 +290,20 @@ impl ScenarioBump {
     }
 }
 
-/// Computes triangular key-rate weight.
-fn key_rate_weight(t: f64, key_tenor: f64, left: Option<f64>, right: Option<f64>) -> f64 {
-    if (t - key_tenor).abs() < 1e-10 {
-        return 1.0;
-    }
-
-    if t < key_tenor {
-        match left {
-            Some(l) if t >= l => (t - l) / (key_tenor - l),
-            Some(l) if t < l => 0.0,
-            None => 1.0,
-            _ => 0.0,
-        }
-    } else {
-        match right {
-            Some(r) if t <= r => (r - t) / (r - key_tenor),
-            Some(r) if t > r => 0.0,
-            None => 1.0,
-            _ => 0.0,
-        }
-    }
-}
-
-/// A scenario consisting of multiple bumps.
+/// A scenario consisting of multiple bumps, applied with
+/// [`ShiftedZeroCurve::new`](super::ShiftedZeroCurve::new).
 ///
-/// Bumps are applied additively.
+/// Bumps are applied additively, a key-rate bump's triangle running to the scenario's other
+/// key-rate tenors.
 #[derive(Debug, Clone)]
 pub struct Scenario {
     /// Name of the scenario.
     name: String,
     /// Bumps to apply.
     bumps: Vec<ScenarioBump>,
+    /// The key-rate bumps, each with its neighbours among the others, found as the bumps are
+    /// added.
+    key_rates: Vec<KeyRateBump>,
 }
 
 impl Scenario {
@@ -370,20 +313,21 @@ impl Scenario {
         Self {
             name: name.into(),
             bumps: Vec::new(),
+            key_rates: Vec::new(),
         }
     }
 
     /// Adds a bump to the scenario.
     #[must_use]
-    pub fn with_bump(mut self, bump: ScenarioBump) -> Self {
-        self.bumps.push(bump);
-        self
+    pub fn with_bump(self, bump: ScenarioBump) -> Self {
+        self.with_bumps([bump])
     }
 
     /// Adds multiple bumps to the scenario.
     #[must_use]
     pub fn with_bumps(mut self, bumps: impl IntoIterator<Item = ScenarioBump>) -> Self {
         self.bumps.extend(bumps);
+        self.key_rates = key_rates_among(&self.bumps);
         self
     }
 
@@ -399,28 +343,16 @@ impl Scenario {
         &self.bumps
     }
 
-    /// Computes the total shift at a given tenor.
+    /// Computes the total shift at a given tenor. A key-rate bump's neighbours are the
+    /// scenario's other key-rate tenors, whatever order the bumps were added in.
     #[must_use]
     pub fn total_shift_at(&self, t: f64) -> f64 {
-        self.bumps.iter().map(|b| b.shift_at(t)).sum()
-    }
-
-    /// Applies the scenario to a curve.
-    #[must_use]
-    pub fn apply<'a, T: TermStructure>(&'a self, curve: &'a T) -> ScenarioCurve<'a, T> {
-        ScenarioCurve {
-            base: curve,
-            scenario: self,
-        }
-    }
-
-    /// Applies the scenario to an Arc-wrapped curve.
-    #[must_use]
-    pub fn apply_arc<T: TermStructure>(self, curve: Arc<T>) -> ArcScenarioCurve<T> {
-        ArcScenarioCurve {
-            base: curve,
-            scenario: Arc::new(self),
-        }
+        self.bumps
+            .iter()
+            .filter(|bump| !matches!(bump, ScenarioBump::KeyRate { .. }))
+            .map(|bump| bump.shift_at(t))
+            .chain(self.key_rates.iter().map(|bump| bump.shift_at(t)))
+            .sum()
     }
 
     /// Returns a description of all bumps in this scenario.
@@ -433,6 +365,42 @@ impl Scenario {
             format!("{}: {}", self.name, bump_descs.join(", "))
         }
     }
+}
+
+impl ZeroRateShift for Scenario {
+    fn shift_at(&self, t: f64) -> f64 {
+        self.total_shift_at(t)
+    }
+}
+
+/// The key-rate bumps among `bumps`, each falling to nothing at the nearest other key-rate tenor
+/// either side, or failing one, the nearest standard tenor. Bumps at one tenor share their
+/// neighbours, and so add.
+fn key_rates_among(bumps: &[ScenarioBump]) -> Vec<KeyRateBump> {
+    let key_tenors: Vec<f64> = bumps
+        .iter()
+        .filter_map(|bump| match bump {
+            ScenarioBump::KeyRate { tenor, .. } => Some(*tenor),
+            _ => None,
+        })
+        .collect();
+    bumps
+        .iter()
+        .filter_map(|bump| match *bump {
+            ScenarioBump::KeyRate { tenor, shift_bps } => {
+                let (left, right) = KeyRateBump::find_neighbors(tenor, &key_tenors);
+                let (standard_left, standard_right) =
+                    KeyRateBump::find_neighbors(tenor, STANDARD_KEY_RATE_TENORS);
+                Some(KeyRateBump::with_neighbors(
+                    tenor,
+                    shift_bps,
+                    left.or(standard_left),
+                    right.or(standard_right),
+                ))
+            }
+            _ => None,
+        })
+        .collect()
 }
 
 /// Pre-built common scenarios.
@@ -516,161 +484,10 @@ pub mod presets {
     }
 }
 
-/// A curve with a scenario applied.
-#[derive(Debug)]
-pub struct ScenarioCurve<'a, T: TermStructure> {
-    /// The base curve.
-    base: &'a T,
-    /// The scenario being applied.
-    scenario: &'a Scenario,
-}
-
-impl<'a, T: TermStructure> ScenarioCurve<'a, T> {
-    /// Returns a reference to the base curve.
-    #[must_use]
-    pub fn base(&self) -> &T {
-        self.base
-    }
-
-    /// Returns the scenario being applied.
-    #[must_use]
-    pub fn scenario(&self) -> &Scenario {
-        self.scenario
-    }
-}
-
-impl<T: TermStructure> TermStructure for ScenarioCurve<'_, T> {
-    fn reference_date(&self) -> Date {
-        self.base.reference_date()
-    }
-
-    fn value_at(&self, t: f64) -> f64 {
-        super::shift_value(
-            &self.base.value_type(),
-            self.base.value_at(t),
-            self.scenario.total_shift_at(t),
-            t,
-        )
-    }
-
-    fn try_value_at(&self, t: f64) -> crate::error::CurveResult<f64> {
-        let value = self.base.try_value_at(t)?;
-        super::checked_shift_value(
-            &self.base.value_type(),
-            value,
-            self.scenario.total_shift_at(t),
-            t,
-        )
-    }
-
-    fn tenor_bounds(&self) -> (f64, f64) {
-        self.base.tenor_bounds()
-    }
-
-    fn value_type(&self) -> ValueType {
-        self.base.value_type()
-    }
-
-    fn derivative_at(&self, _t: f64) -> Option<f64> {
-        // Complex scenario shifts affect derivative in non-trivial ways
-        None
-    }
-
-    fn max_date(&self) -> Date {
-        self.base.max_date()
-    }
-}
-
-/// Arc-owned scenario curve.
-#[derive(Debug, Clone)]
-pub struct ArcScenarioCurve<T: TermStructure> {
-    /// The base curve (Arc-owned).
-    base: Arc<T>,
-    /// The scenario (Arc-owned).
-    scenario: Arc<Scenario>,
-}
-
-impl<T: TermStructure> ArcScenarioCurve<T> {
-    /// Returns a reference to the base curve.
-    #[must_use]
-    pub fn base(&self) -> &T {
-        &self.base
-    }
-
-    /// Returns the scenario being applied.
-    #[must_use]
-    pub fn scenario(&self) -> &Scenario {
-        &self.scenario
-    }
-}
-
-impl<T: TermStructure> TermStructure for ArcScenarioCurve<T> {
-    fn reference_date(&self) -> Date {
-        self.base.reference_date()
-    }
-
-    fn value_at(&self, t: f64) -> f64 {
-        super::shift_value(
-            &self.base.value_type(),
-            self.base.value_at(t),
-            self.scenario.total_shift_at(t),
-            t,
-        )
-    }
-
-    fn try_value_at(&self, t: f64) -> crate::error::CurveResult<f64> {
-        let value = self.base.try_value_at(t)?;
-        super::checked_shift_value(
-            &self.base.value_type(),
-            value,
-            self.scenario.total_shift_at(t),
-            t,
-        )
-    }
-
-    fn tenor_bounds(&self) -> (f64, f64) {
-        self.base.tenor_bounds()
-    }
-
-    fn value_type(&self) -> ValueType {
-        self.base.value_type()
-    }
-
-    fn derivative_at(&self, _t: f64) -> Option<f64> {
-        None
-    }
-
-    fn max_date(&self) -> Date {
-        self.base.max_date()
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::curves::DiscreteCurve;
-    use crate::InterpolationMethod;
     use approx::assert_relative_eq;
-    use convex_core::daycounts::DayCountConvention;
-    use convex_core::types::Compounding;
-
-    fn sample_zero_curve() -> DiscreteCurve {
-        let today = Date::from_ymd(2024, 1, 1).unwrap();
-        let tenors = vec![1.0, 2.0, 5.0, 10.0, 20.0, 30.0];
-        let rates = vec![0.04, 0.042, 0.046, 0.05, 0.052, 0.054];
-
-        DiscreteCurve::new(
-            today,
-            tenors,
-            rates,
-            ValueType::ZeroRate {
-                compounding: Compounding::Continuous,
-                day_count: DayCountConvention::Act365Fixed,
-            },
-            InterpolationMethod::Linear,
-        )
-        .unwrap()
-    }
 
     #[test]
     fn test_parallel_bump() {
@@ -719,6 +536,106 @@ mod tests {
         assert_relative_eq!(bump.shift_at(7.0), 0.0, epsilon = 1e-10);
     }
 
+    /// A key-rate bump alone falls to nothing at its neighbours among the standard tenors.
+    #[test]
+    fn a_lone_key_rate_bump_runs_to_the_standard_tenors() {
+        let bump = ScenarioBump::key_rate(5.0, 10.0);
+        let alone = Scenario::new("5y").with_bump(bump.clone());
+        let tenors = [2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0];
+        assert_eq!(
+            tenors.map(|t| alone.total_shift_at(t)),
+            [0.0, 0.0, 0.0005, 0.001, 0.0005, 0.0, 0.0]
+        );
+        assert_eq!(
+            tenors.map(|t| bump.shift_at(t)),
+            tenors.map(|t| alone.total_shift_at(t))
+        );
+    }
+
+    /// Key-rate bumps take their neighbours from each other, so bumps of one size at 2, 5 and 10
+    /// years shift every tenor between them by that size, falling to nothing at the standard
+    /// tenors beyond them, 1 and 20 years.
+    #[test]
+    fn key_rate_bumps_run_to_each_other() {
+        let scenario = Scenario::new("2/5/10")
+            .with_bumps([2.0, 5.0, 10.0].map(|tenor| ScenarioBump::key_rate(tenor, 10.0)));
+        for t in [2.0, 3.0, 4.0, 7.0, 10.0] {
+            assert_relative_eq!(scenario.total_shift_at(t), 0.001, epsilon = 1e-15);
+        }
+        assert_relative_eq!(scenario.total_shift_at(1.5), 0.0005, epsilon = 1e-15);
+        assert_relative_eq!(scenario.total_shift_at(15.0), 0.0005, epsilon = 1e-15);
+        for t in [0.5, 1.0, 20.0, 25.0] {
+            assert_eq!(scenario.total_shift_at(t), 0.0, "at {t}");
+        }
+    }
+
+    /// A lone +1 bp bump at a standard tenor is that tenor's key-rate bucket's shift, so a
+    /// scenario at a tenor moves the price by its bucket.
+    #[test]
+    fn a_lone_bump_at_a_standard_tenor_is_its_buckets_shift() {
+        let ladder = KeyRateBump::custom_profile(STANDARD_KEY_RATE_TENORS, 1.0);
+        for bucket in ladder {
+            let scenario = Scenario::new("one tenor")
+                .with_bump(ScenarioBump::key_rate(bucket.key_tenor(), 1.0));
+            for t in [
+                0.0, 0.3, 0.75, 1.5, 4.0, 6.0, 8.5, 12.0, 15.0, 25.0, 30.0, 45.0,
+            ] {
+                assert_eq!(
+                    scenario.total_shift_at(t),
+                    bucket.shift_at(t),
+                    "{bucket:?} at {t}"
+                );
+            }
+        }
+    }
+
+    /// Bumps of one size at every standard tenor are a parallel shift of that size.
+    #[test]
+    fn key_rate_bumps_at_every_standard_tenor_are_a_parallel_shift() {
+        let ladder = Scenario::new("ladder").with_bumps(
+            STANDARD_KEY_RATE_TENORS
+                .iter()
+                .map(|&tenor| ScenarioBump::key_rate(tenor, 10.0)),
+        );
+        let parallel = Scenario::new("parallel").with_bump(ScenarioBump::parallel(10.0));
+        for t in [0.1, 1.0, 2.5, 4.0, 12.0, 22.5, 30.0, 40.0] {
+            assert_relative_eq!(
+                ladder.total_shift_at(t),
+                parallel.total_shift_at(t),
+                epsilon = 1e-15
+            );
+        }
+    }
+
+    /// A bump of nothing is a neighbour too, so it holds its tenor still; two bumps at one tenor
+    /// add; and the order the bumps come in does not matter.
+    #[test]
+    fn key_rate_neighbours_count_a_bump_of_nothing_and_ignore_order() {
+        let pinned = [(2.0, 10.0), (5.0, 0.0), (10.0, 10.0)];
+        let scenario = |bumps: &[(f64, f64)]| {
+            Scenario::new("key rates").with_bumps(
+                bumps
+                    .iter()
+                    .map(|&(tenor, shift_bps)| ScenarioBump::key_rate(tenor, shift_bps)),
+            )
+        };
+        let forward = scenario(&pinned);
+        assert_eq!(forward.total_shift_at(5.0), 0.0);
+        assert_relative_eq!(forward.total_shift_at(3.5), 0.0005, epsilon = 1e-15);
+        let mut reversed = pinned;
+        reversed.reverse();
+        let reversed = scenario(&reversed);
+        for t in [1.0, 2.5, 3.5, 5.0, 7.5, 12.0] {
+            assert_relative_eq!(
+                forward.total_shift_at(t),
+                reversed.total_shift_at(t),
+                epsilon = 1e-18
+            );
+        }
+        let doubled = scenario(&[(5.0, 10.0), (10.0, 10.0), (5.0, 10.0)]);
+        assert_relative_eq!(doubled.total_shift_at(5.0), 0.002, epsilon = 1e-15);
+    }
+
     #[test]
     fn test_scenario_creation() {
         let scenario = Scenario::new("Test Scenario")
@@ -738,19 +655,6 @@ mod tests {
         // Total should be 75bp at all tenors
         assert_relative_eq!(scenario.total_shift_at(5.0), 0.0075, epsilon = 1e-10);
         assert_relative_eq!(scenario.total_shift_at(10.0), 0.0075, epsilon = 1e-10);
-    }
-
-    #[test]
-    fn test_scenario_apply() {
-        let curve = sample_zero_curve();
-        let scenario = Scenario::new("Parallel +100bp").with_bump(ScenarioBump::parallel(100.0));
-
-        let bumped = scenario.apply(&curve);
-
-        let base_rate = curve.value_at(5.0);
-        let bumped_rate = bumped.value_at(5.0);
-
-        assert_relative_eq!(bumped_rate - base_rate, 0.01, epsilon = 1e-10);
     }
 
     #[test]
@@ -824,28 +728,5 @@ mod tests {
         let shift_long = bump.shift_at(10.0);
         assert!(shift_short < shift_5y);
         assert!(shift_long < shift_5y);
-    }
-
-    #[test]
-    fn test_preserves_curve_properties() {
-        let curve = sample_zero_curve();
-        let scenario = presets::parallel_up_100bp();
-        let bumped = scenario.apply(&curve);
-
-        assert_eq!(curve.reference_date(), bumped.reference_date());
-        assert_eq!(curve.tenor_bounds(), bumped.tenor_bounds());
-        assert_eq!(curve.value_type(), bumped.value_type());
-    }
-
-    #[test]
-    fn test_arc_scenario_curve() {
-        let curve = Arc::new(sample_zero_curve());
-        let scenario = presets::parallel_up_50bp();
-        let bumped = scenario.apply_arc(curve.clone());
-
-        let base_rate = curve.value_at(5.0);
-        let bumped_rate = bumped.value_at(5.0);
-
-        assert_relative_eq!(bumped_rate - base_rate, 0.005, epsilon = 1e-10);
     }
 }

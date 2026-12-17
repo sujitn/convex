@@ -11,7 +11,7 @@ use convex_bonds::traits::{Bond, FixedCouponBond};
 #[cfg(test)]
 use convex_core::types::Compounding;
 use convex_core::types::{Currency, Date, Frequency, Mark, SpreadType};
-use convex_curves::bumping::KeyRateBump;
+use convex_curves::bumping::{KeyRateBump, ShiftedZeroCurve};
 use convex_curves::{DiscreteCurve, RateCurve, RateCurveDyn};
 
 use crate::bond_quote::validate_key_rate_ladder;
@@ -103,9 +103,9 @@ impl RiskProfile {
 }
 
 /// Per-position risk: price the bond, derive analytical metrics via
-/// [`BondRiskCalculator`], then bucket DV01 with 1 bp bumps at each
-/// `key_rate_tenor`, triangles between its neighbours in the ladder, holding
-/// the implied Z-spread fixed.
+/// [`BondRiskCalculator`], then bucket DV01 with 1 bp bumps of the curve's
+/// continuous zero rates at each `key_rate_tenor`, triangles between its
+/// neighbours in the ladder, holding the implied Z-spread fixed.
 #[allow(clippy::too_many_arguments)]
 pub fn compute_position_risk<B>(
     bond: &B,
@@ -345,25 +345,25 @@ pub(crate) fn merge_key_rate_buckets(into: &mut Vec<KeyRateBucket>, from: &[KeyR
 }
 
 /// The partial DV01 of a position of `notional_face` at each tenor of `tenors`, per basis point.
-/// The curve is bumped by `bump_bps` either way at each tenor, in a triangle between its
-/// neighbours in the ladder and flat beyond the first and last, so the bumps add up to a parallel
-/// shift. `dirty_price` prices the bond per 100 on a bumped curve, at the spread held fixed.
+/// The curve's continuous zero rates are bumped by `bump_bps` either way at each tenor, in a
+/// triangle between its neighbours in the ladder and flat beyond the first and last, so the bumps
+/// add up to a parallel shift of them, whatever the curve's own compounding. `dirty_price` prices
+/// the bond per 100 on a bumped curve, at the spread held fixed.
 fn key_rate_buckets(
-    discount_curve: &RateCurve<DiscreteCurve>,
+    discount_curve: &dyn RateCurveDyn,
     tenors: &[f64],
     bump_bps: f64,
     notional_face: f64,
     dirty_price: impl Fn(&dyn RateCurveDyn) -> AnalyticsResult<f64>,
 ) -> AnalyticsResult<Vec<KeyRateBucket>> {
     validate_key_rate_ladder(tenors)?;
-    let curve = discount_curve.inner();
     let ups = KeyRateBump::custom_profile(tenors, bump_bps);
     let downs = KeyRateBump::custom_profile(tenors, -bump_bps);
     ups.iter()
         .zip(&downs)
-        .map(|(up, down)| {
-            let price_up = dirty_price(&RateCurve::new(up.apply(curve)))?;
-            let price_down = dirty_price(&RateCurve::new(down.apply(curve)))?;
+        .map(|(&up, &down)| {
+            let price_up = dirty_price(&ShiftedZeroCurve::new(discount_curve, up))?;
+            let price_down = dirty_price(&ShiftedZeroCurve::new(discount_curve, down))?;
             let per_100 = risk_math::dv01_from_prices(price_up, price_down)? / bump_bps;
             Ok(KeyRateBucket {
                 tenor_years: up.key_tenor(),
@@ -382,9 +382,9 @@ fn key_rate_buckets(
 /// which scale with the volatility. KRD: bump the curve at each tenor
 /// (a triangle between its neighbours in the ladder) by the duration's
 /// shift and reprice — again, OAS held constant. The reported `dv01` is the
-/// position-scaled effective DV01, not the bullet-cashflow YTM DV01. The
-/// buckets add up to it on a curve of continuous zero rates; on compounded
-/// rates to less, as the bumps shift the curve's own rates.
+/// position-scaled effective DV01, not the bullet-cashflow YTM DV01. Both
+/// shift the curve's continuous zero rates, so the buckets add up to it but
+/// for the tree's kinks, whatever the curve's compounding.
 ///
 /// `volatility_decimal` is the annual normal vol (decimal, `0.01` = 1%) and
 /// is required. Non-OAS marks forward to the generic [`compute_position_risk`]
@@ -460,11 +460,15 @@ pub fn compute_callable_position_risk(
     let oas_decimal = oas_bps_input / 10_000.0;
     let calculator = OASCalculator::default_hull_white(volatility_decimal);
 
-    // Effective duration / convexity at constant OAS via parallel curve shifts.
-    let eff_duration =
-        calculator.effective_duration(bond, discount_curve, oas_decimal, settlement)?;
-    let eff_convexity =
-        calculator.effective_convexity(bond, discount_curve, oas_decimal, settlement)?;
+    // Effective duration / convexity at constant OAS via parallel curve shifts, about the price
+    // already had at the OAS.
+    let effective = calculator.effective_risk_from(
+        priced.dirty_price_per_100,
+        bond,
+        discount_curve,
+        oas_decimal,
+        settlement,
+    )?;
 
     // Bullet (YTM-equivalent) Macaulay against the underlying cashflows. Not
     // strictly meaningful for instruments with embedded options, but a useful
@@ -480,7 +484,7 @@ pub fn compute_callable_position_risk(
     let bullet_macaulay = bullet_calc.all_metrics()?.macaulay_duration.as_f64();
 
     // DV01_per_100 = effective_duration * dirty_per_100 * 1bp.
-    let dv01_per_100 = eff_duration * priced.dirty_price_per_100 * 1.0e-4;
+    let dv01_per_100 = effective.duration * priced.dirty_price_per_100 * 1.0e-4;
     let dv01 = dv01_per_100 * face_scale;
 
     // Key-rate buckets over the duration's shift, at the same OAS.
@@ -502,9 +506,9 @@ pub fn compute_callable_position_risk(
         accrued_per_100: priced.accrued_per_100,
         market_value,
         ytm_decimal: priced.ytm_decimal,
-        modified_duration_years: eff_duration,
+        modified_duration_years: effective.duration,
         macaulay_duration_years: bullet_macaulay,
-        convexity: eff_convexity,
+        convexity: effective.convexity,
         dv01,
         key_rate_buckets: buckets,
         provenance: Provenance {
@@ -550,18 +554,43 @@ mod tests {
     }
 
     fn flat_curve(rate: f64) -> RateCurve<DiscreteCurve> {
+        flat_curve_compounded(rate, Compounding::Continuous)
+    }
+
+    fn flat_curve_compounded(rate: f64, compounding: Compounding) -> RateCurve<DiscreteCurve> {
         let dc = DiscreteCurve::new(
             d(2025, 1, 15),
             vec![0.25, 0.5, 1.0, 2.0, 5.0, 10.0, 20.0, 30.0],
             vec![rate; 8],
             ValueType::ZeroRate {
-                compounding: Compounding::Continuous,
+                compounding,
                 day_count: DayCountConvention::Act365Fixed,
             },
             InterpolationMethod::Linear,
         )
         .unwrap();
         RateCurve::new(dc)
+    }
+
+    /// A flat curve of 5% semiannual zero rates, quoted continuously, semiannually and annually.
+    fn one_curve_quoted_three_ways() -> [RateCurve<DiscreteCurve>; 3] {
+        let semiannual = 0.05_f64;
+        let growth = 1.0 + semiannual / 2.0;
+        [
+            flat_curve_compounded(2.0 * growth.ln(), Compounding::Continuous),
+            flat_curve_compounded(semiannual, Compounding::SemiAnnual),
+            flat_curve_compounded(growth * growth - 1.0, Compounding::Annual),
+        ]
+    }
+
+    /// Asserts that two profiles have one DV01 and the same buckets, but for rounding.
+    fn assert_same_risk(left: &RiskProfile, right: &RiskProfile) {
+        assert_relative_eq!(left.dv01, right.dv01, max_relative = 1e-9);
+        assert_eq!(left.key_rate_buckets.len(), right.key_rate_buckets.len());
+        for (l, r) in left.key_rate_buckets.iter().zip(&right.key_rate_buckets) {
+            assert_eq!(l.tenor_years, r.tenor_years);
+            assert_relative_eq!(l.partial_dv01, r.partial_dv01, max_relative = 1e-9);
+        }
     }
 
     fn sample() -> RiskProfile {
@@ -761,7 +790,7 @@ mod tests {
             .as_decimal_f64()
             .unwrap();
         let price = |bps: f64| {
-            let shifted = RateCurve::new(ParallelBump::new(bps).apply(curve.inner()));
+            let shifted = ShiftedZeroCurve::new(curve, ParallelBump::new(bps));
             ZSpreadCalculator::new(&shifted)
                 .try_price_with_spread(bond, z, settlement)
                 .unwrap()
@@ -770,7 +799,8 @@ mod tests {
     }
 
     /// Each tenor's bump runs to its neighbours in the ladder, so the bumps of any ladder add up
-    /// to a parallel shift, and their buckets to its DV01.
+    /// to a parallel shift of the continuous zero rates, and their buckets to its DV01, on a curve
+    /// of compounded rates too.
     #[test]
     fn key_rate_buckets_of_any_ladder_add_up_to_a_parallel_shift() {
         let bond = bond_5pct(d(2055, 1, 15));
@@ -814,6 +844,33 @@ mod tests {
                 "{tenors:?}: {sum} against {parallel}"
             );
         }
+    }
+
+    /// The buckets shift the continuous zero rates, so one curve has one set of buckets however
+    /// its rates are quoted.
+    #[test]
+    fn a_bonds_buckets_do_not_depend_on_how_its_curve_is_quoted() {
+        let bond = bond_5pct(d(2055, 1, 15));
+        let mark = Mark::Yield {
+            value: dec!(0.05),
+            frequency: Frequency::SemiAnnual,
+        };
+        let [continuous, semiannual, annual] = one_curve_quoted_three_ways().map(|curve| {
+            compute_position_risk(
+                &bond,
+                d(2026, 1, 15),
+                &mark,
+                dec!(1_000_000),
+                &curve,
+                "c",
+                None,
+                None,
+                None,
+            )
+            .unwrap()
+        });
+        assert_same_risk(&continuous, &semiannual);
+        assert_same_risk(&continuous, &annual);
     }
 
     #[test]
@@ -1082,9 +1139,9 @@ mod tests {
 
     #[test]
     fn callable_key_rate_buckets_sum_close_to_effective_dv01() {
-        // The bumps add up to a parallel shift of the continuous zero rates of
-        // this curve, so the buckets add up to the effective DV01 but for the
-        // tree's kinks, which each bump moves differently.
+        // The bumps add up to a parallel shift of the continuous zero rates,
+        // so the buckets add up to the effective DV01 but for the tree's
+        // kinks, which each bump moves differently.
         let bond = callable_5pct_5y();
         let curve = flat_curve(0.04);
         let mark = oas_mark(50.0);
@@ -1112,6 +1169,31 @@ mod tests {
             "bucket_sum/dv01 = {ratio} (sum={sum}, dv01={})",
             profile.dv01,
         );
+    }
+
+    /// The buckets and the effective DV01 both shift the continuous zero rates, so a callable's
+    /// buckets add up to its DV01 on a curve of compounded rates as on one of continuous rates,
+    /// and one curve has one set of buckets however its rates are quoted.
+    #[test]
+    fn a_callables_buckets_do_not_depend_on_how_its_curve_is_quoted() {
+        let bond = callable_5pct_5y();
+        let [continuous, semiannual, annual] = one_curve_quoted_three_ways().map(|curve| {
+            compute_callable_position_risk(
+                &bond,
+                d(2025, 4, 15),
+                &oas_mark(50.0),
+                dec!(1_000_000),
+                &curve,
+                "c",
+                None,
+                None,
+                None,
+                0.01,
+            )
+            .unwrap()
+        });
+        assert_same_risk(&continuous, &semiannual);
+        assert_same_risk(&continuous, &annual);
     }
 
     #[test]

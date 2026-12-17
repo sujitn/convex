@@ -89,9 +89,8 @@ pub use calibration::{
 
 // Re-export bumping types
 pub use bumping::{
-    key_rate_profile, ArcBumpedCurve, ArcKeyRateBumpedCurve, ArcScenarioCurve, BumpedCurve,
-    KeyRateBump, KeyRateBumpedCurve, ParallelBump, Scenario, ScenarioBump, ScenarioCurve,
-    STANDARD_KEY_TENORS,
+    KeyRateBump, ParallelBump, Scenario, ScenarioBump, ShiftedZeroCurve, ZeroRateShift,
+    STANDARD_KEY_RATE_TENORS,
 };
 
 // Re-export multicurve types

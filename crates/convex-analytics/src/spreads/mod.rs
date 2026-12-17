@@ -46,7 +46,7 @@ pub use discount_margin::{simple_margin, z_discount_margin, DiscountMarginCalcul
 pub use government_curve::{GovernmentBenchmark, GovernmentCurve};
 pub use gspread::{g_spread, g_spread_over, g_spread_with_benchmark, GSpreadCalculator};
 pub use ispread::{i_spread, ISpreadCalculator};
-pub use oas::OASCalculator;
+pub use oas::{EffectiveRisk, OASCalculator, OasAnalytics};
 pub use sovereign::{Sovereign, SupranationalIssuer};
 pub use zspread::{z_spread, z_spread_from_curve, ZSpreadCalculator};
 

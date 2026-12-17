@@ -20,7 +20,7 @@ use convex_analytics::dto::{
     RiskProfileRequest, RiskRequest, RiskResponse, ScenarioBumpSpec, ScenarioRequest,
     ScenarioResponse, ScenarioRow, SpreadRequest, SpreadResponse, YasRequest, YasResponse,
 };
-use convex_analytics::error::AnalyticsError;
+use convex_analytics::error::{AnalyticsError, AnalyticsErrorKind};
 use convex_analytics::pricing::price_from_mark;
 use convex_analytics::risk::{
     barbell_futures, cash_bond_pair, compare_hedges, compute_callable_position_risk,
@@ -48,11 +48,11 @@ enum DispatchError {
     /// Bad JSON shape, missing required field, or wrong bond/curve type.
     InvalidInput {
         message: String,
-        field: Option<&'static str>,
+        field: Option<String>,
     },
     /// Handle not in the registry, or wrong kind for the requested op.
     InvalidHandle(String),
-    /// Analytics call failed (solver did not converge, settle ≥ maturity, …).
+    /// Analytics call failed (a solver did not converge, a calculation failed, …).
     Analytics(String),
 }
 
@@ -66,7 +66,7 @@ impl DispatchError {
     fn input_field(field: &'static str, message: impl Into<String>) -> Self {
         Self::InvalidInput {
             message: message.into(),
-            field: Some(field),
+            field: Some(field.to_owned()),
         }
     }
     fn handle(message: impl Into<String>) -> Self {
@@ -77,20 +77,73 @@ impl DispatchError {
     }
 }
 
-impl<E: std::fmt::Display> From<E> for DispatchError {
-    /// Conversions from analytics errors (`AnalyticsError`, `BondError`, …)
-    /// flatten to `Analytics`. Use `DispatchError::handle` / `::input`
-    /// explicitly for the other arms.
-    fn from(e: E) -> Self {
-        Self::Analytics(e.to_string())
+impl From<AnalyticsError> for DispatchError {
+    /// An error of the caller's input is invalid input, as MCP has it. Any other failure is an
+    /// analytics error.
+    fn from(error: AnalyticsError) -> Self {
+        let kind = error.kind();
+        let message = error.into_message();
+        match kind {
+            AnalyticsErrorKind::InvalidInput => Self::input(message),
+            AnalyticsErrorKind::ConvergenceFailure | AnalyticsErrorKind::CalculationFailed => {
+                Self::analytics(message)
+            }
+        }
     }
+}
+
+impl From<convex_core::error::ConvexError> for DispatchError {
+    fn from(error: convex_core::error::ConvexError) -> Self {
+        AnalyticsError::from(error).into()
+    }
+}
+
+impl From<convex_bonds::BondError> for DispatchError {
+    fn from(error: convex_bonds::BondError) -> Self {
+        AnalyticsError::from(error).into()
+    }
+}
+
+/// Decodes a `kind` request, naming the field refused as a dotted path, as ingress does: an
+/// array's elements take the array's path. Within a variant chosen by a tag, such as a scenario
+/// bump's `kind`, the path stops at the variant.
+fn decode<T: serde::de::DeserializeOwned>(
+    request: serde_json::Value,
+    kind: &str,
+) -> Result<T, DispatchError> {
+    use serde_path_to_error::Segment;
+    serde_path_to_error::deserialize(request).map_err(|error| {
+        let message = error.inner().to_string();
+        let mut path: Vec<&str> = error
+            .path()
+            .iter()
+            .take_while(|segment| !matches!(segment, Segment::Unknown))
+            .filter_map(|segment| match segment {
+                Segment::Map { key } => Some(key.as_str()),
+                Segment::Enum { variant } => Some(variant.as_str()),
+                _ => None,
+            })
+            .collect();
+        path.extend(missing_field(&message));
+        let field = path.join(".");
+        DispatchError::InvalidInput {
+            message: format!("{kind}: {message}"),
+            field: (!field.is_empty()).then_some(field),
+        }
+    })
+}
+
+/// The field a decode error says is missing. Serde names it in the message alone, the path
+/// ending at the object it is missing from.
+fn missing_field(message: &str) -> Option<&str> {
+    message.strip_prefix("missing field `")?.split('`').next()
 }
 
 fn to_envelope<T: serde::Serialize>(r: Result<T, DispatchError>) -> String {
     match r {
         Ok(v) => crate::ok_envelope(&v),
         Err(DispatchError::InvalidInput { message, field }) => {
-            crate::err_envelope_field("invalid_input", &message, field)
+            crate::err_envelope_field("invalid_input", &message, field.as_deref())
         }
         Err(DispatchError::InvalidHandle(m)) => crate::err_envelope("invalid_handle", &m),
         Err(DispatchError::Analytics(m)) => crate::err_envelope("analytics", &m),
@@ -144,12 +197,12 @@ fn field_mut<'a>(
     Some(cur)
 }
 
-/// Parse the request once, rewriting string references at `paths` to
-/// resolved handles; the value feeds the handler via `from_value`, so a
-/// request costs one parse.
-fn resolve_refs(request_json: &str, paths: &[&[&str]]) -> Result<serde_json::Value, DispatchError> {
-    let mut v: serde_json::Value = serde_json::from_str(request_json)
-        .map_err(|e| DispatchError::input(format!("request: {e}")))?;
+/// Rewrites the string references at `paths` of the request ingress parsed to resolved handles.
+/// The value feeds the handler via `decode`, so a request costs one parse.
+fn resolve_refs(
+    mut v: serde_json::Value,
+    paths: &[&[&str]],
+) -> Result<serde_json::Value, DispatchError> {
     for path in paths {
         if let Some(slot) = field_mut(&mut v, path) {
             if let serde_json::Value::String(name) = &*slot {
@@ -169,11 +222,11 @@ fn resolve_refs(request_json: &str, paths: &[&[&str]]) -> Result<serde_json::Val
 }
 
 fn with_resolved_refs<T: serde::Serialize>(
-    request_json: &str,
+    request: serde_json::Value,
     paths: &[&[&str]],
     inner: impl FnOnce(serde_json::Value) -> Result<T, DispatchError>,
 ) -> String {
-    to_envelope(resolve_refs(request_json, paths).and_then(inner))
+    to_envelope(resolve_refs(request, paths).and_then(inner))
 }
 
 // ---- describe ------------------------------------------------------------
@@ -262,13 +315,12 @@ fn extend_fixed(payload: &mut serde_json::Value, b: &FixedRateBond) {
 
 // ---- price ---------------------------------------------------------------
 
-pub fn price(request_json: &str) -> String {
-    with_resolved_refs(request_json, PRICE_REFS, price_inner)
+pub fn price(request: serde_json::Value) -> String {
+    with_resolved_refs(request, PRICE_REFS, price_inner)
 }
 
 fn price_inner(request: serde_json::Value) -> Result<PricingResponse, DispatchError> {
-    let req: PricingRequest = serde_json::from_value(request)
-        .map_err(|e| DispatchError::input(format!("PricingRequest: {e}")))?;
+    let req: PricingRequest = decode(request, "PricingRequest")?;
     let mark = parse_mark(&req.mark)?;
 
     match registry::kind_of(req.bond) {
@@ -327,13 +379,12 @@ fn price_zero(req: &PricingRequest, mark: &Mark) -> Result<PricingResponse, Disp
 
 // ---- risk ----------------------------------------------------------------
 
-pub fn risk(request_json: &str) -> String {
-    with_resolved_refs(request_json, RISK_REFS, risk_inner)
+pub fn risk(request: serde_json::Value) -> String {
+    with_resolved_refs(request, RISK_REFS, risk_inner)
 }
 
 fn risk_inner(request: serde_json::Value) -> Result<RiskResponse, DispatchError> {
-    let req: RiskRequest = serde_json::from_value(request)
-        .map_err(|e| DispatchError::input(format!("RiskRequest: {e}")))?;
+    let req: RiskRequest = decode(request, "RiskRequest")?;
     let mark = parse_mark(&req.mark)?;
     validate_key_rate_tenors(&req.key_rate_tenors, "key_rate_tenors")?;
 
@@ -450,13 +501,12 @@ fn compute_krd<B: Bond + FixedCouponBond>(
 
 // ---- spread --------------------------------------------------------------
 
-pub fn spread(request_json: &str) -> String {
-    with_resolved_refs(request_json, SPREAD_REFS, spread_inner)
+pub fn spread(request: serde_json::Value) -> String {
+    with_resolved_refs(request, SPREAD_REFS, spread_inner)
 }
 
 fn spread_inner(request: serde_json::Value) -> Result<SpreadResponse, DispatchError> {
-    let req: SpreadRequest = serde_json::from_value(request)
-        .map_err(|e| DispatchError::input(format!("SpreadRequest: {e}")))?;
+    let req: SpreadRequest = decode(request, "SpreadRequest")?;
     let mark = parse_mark(&req.mark)?;
 
     match (req.spread_type, registry::kind_of(req.bond)) {
@@ -561,10 +611,8 @@ fn spread_fixed<B: Bond + FixedCouponBond>(
 
 /// Refuses a key-rate ladder out of order or out of range, as invalid input on `field`.
 fn validate_key_rate_tenors(tenors: &[f64], field: &'static str) -> Result<(), DispatchError> {
-    validate_key_rate_ladder(tenors).map_err(|error| match error {
-        AnalyticsError::InvalidInput(message) => DispatchError::input_field(field, message),
-        other => other.into(),
-    })
+    validate_key_rate_ladder(tenors)
+        .map_err(|error| DispatchError::input_field(field, error.into_message()))
 }
 
 /// The short-rate volatility a callable is priced at, which its tree needs above zero.
@@ -598,26 +646,22 @@ fn spread_oas(req: &SpreadRequest, mark: &Mark) -> Result<SpreadResponse, Dispat
     })??;
 
     with_callable(req.bond, |cb| {
-        let calc = OASCalculator::default_hull_white(vol);
         let dirty_dec = Decimal::from_f64_retain(dirty)
             .ok_or_else(|| DispatchError::analytics("non-finite dirty price"))?;
-        let oas = calc.calculate(cb, dirty_dec, &typed_curve, req.settlement)?;
-        let oas_decimal = oas.as_decimal_f64()?;
-
-        let effective_duration =
-            calc.effective_duration(cb, &typed_curve, oas_decimal, req.settlement)?;
-        let effective_convexity =
-            calc.effective_convexity(cb, &typed_curve, oas_decimal, req.settlement)?;
-
-        let option_value = calc.option_value(cb, &typed_curve, oas_decimal, req.settlement)?;
+        let analytics = OASCalculator::default_hull_white(vol).analytics_at_price(
+            cb,
+            dirty_dec,
+            &typed_curve,
+            req.settlement,
+        )?;
 
         Ok::<SpreadResponse, DispatchError>(SpreadResponse {
-            spread_bps: dec_to_f64(oas.as_bps()),
+            spread_bps: dec_to_f64(analytics.oas.as_bps()),
             spread_dv01: None,
             spread_duration: None,
-            option_value: Some(option_value),
-            effective_duration: Some(effective_duration),
-            effective_convexity: Some(effective_convexity),
+            option_value: Some(analytics.option_value),
+            effective_duration: Some(analytics.effective.duration),
+            effective_convexity: Some(analytics.effective.convexity),
         })
     })?
 }
@@ -628,13 +672,12 @@ fn spread_dm(_req: &SpreadRequest) -> Result<SpreadResponse, DispatchError> {
 
 // ---- cashflows -----------------------------------------------------------
 
-pub fn cashflows(request_json: &str) -> String {
-    with_resolved_refs(request_json, CASHFLOWS_REFS, cashflows_inner)
+pub fn cashflows(request: serde_json::Value) -> String {
+    with_resolved_refs(request, CASHFLOWS_REFS, cashflows_inner)
 }
 
 fn cashflows_inner(request: serde_json::Value) -> Result<CashflowResponse, DispatchError> {
-    let req: CashflowRequest = serde_json::from_value(request)
-        .map_err(|e| DispatchError::input(format!("CashflowRequest: {e}")))?;
+    let req: CashflowRequest = decode(request, "CashflowRequest")?;
 
     let to_entries = |bond: &dyn Bond| -> Result<CashflowResponse, DispatchError> {
         Ok(CashflowResponse {
@@ -659,13 +702,12 @@ fn cashflows_inner(request: serde_json::Value) -> Result<CashflowResponse, Dispa
 
 // ---- make_whole ---------------------------------------------------------
 
-pub fn make_whole(request_json: &str) -> String {
-    with_resolved_refs(request_json, MAKE_WHOLE_REFS, make_whole_inner)
+pub fn make_whole(request: serde_json::Value) -> String {
+    with_resolved_refs(request, MAKE_WHOLE_REFS, make_whole_inner)
 }
 
 fn make_whole_inner(request: serde_json::Value) -> Result<MakeWholeResponse, DispatchError> {
-    let req: MakeWholeRequest = serde_json::from_value(request)
-        .map_err(|e| DispatchError::input(format!("MakeWholeRequest: {e}")))?;
+    let req: MakeWholeRequest = decode(request, "MakeWholeRequest")?;
 
     if !req.treasury_rate.is_finite() {
         return Err(DispatchError::input_field(
@@ -681,9 +723,7 @@ fn make_whole_inner(request: serde_json::Value) -> Result<MakeWholeResponse, Dis
                 "callable bond has no make-whole spread on its call schedule",
             )
         })?;
-        let price = cb
-            .make_whole_call_price(req.call_date, req.treasury_rate)
-            .map_err(|e| DispatchError::analytics(e.to_string()))?;
+        let price = cb.make_whole_call_price(req.call_date, req.treasury_rate)?;
         let price_f64 = dec_to_f64(price);
         let discount_rate = req.treasury_rate + spread_bps / 10_000.0;
         if !spread_bps.is_finite() || !discount_rate.is_finite() || !price_f64.is_finite() {
@@ -702,13 +742,12 @@ fn make_whole_inner(request: serde_json::Value) -> Result<MakeWholeResponse, Dis
 // ---- risk profile / hedge advisor ----------------------------------------
 
 /// Build a position `RiskProfile`. Response is the profile JSON itself.
-pub fn risk_profile(request_json: &str) -> String {
-    with_resolved_refs(request_json, RISK_PROFILE_REFS, risk_profile_inner)
+pub fn risk_profile(request: serde_json::Value) -> String {
+    with_resolved_refs(request, RISK_PROFILE_REFS, risk_profile_inner)
 }
 
 fn risk_profile_inner(request: serde_json::Value) -> Result<RiskProfile, DispatchError> {
-    let req: RiskProfileRequest = serde_json::from_value(request)
-        .map_err(|e| DispatchError::input(format!("RiskProfileRequest: {e}")))?;
+    let req: RiskProfileRequest = decode(request, "RiskProfileRequest")?;
     let mark = parse_mark(&req.mark)?;
     let curve = clone_typed_curve(req.curve)?;
     validate_key_rate_tenors(&req.key_rate_tenors, "key_rate_tenors")?;
@@ -762,13 +801,12 @@ fn risk_profile_inner(request: serde_json::Value) -> Result<RiskProfile, Dispatc
 }
 
 /// Propose a hedge for a position profile. Response is a `HedgeProposal`.
-pub fn hedge(request_json: &str) -> String {
-    with_resolved_refs(request_json, HEDGE_REFS, hedge_inner)
+pub fn hedge(request: serde_json::Value) -> String {
+    with_resolved_refs(request, HEDGE_REFS, hedge_inner)
 }
 
 fn hedge_inner(request: serde_json::Value) -> Result<HedgeProposal, DispatchError> {
-    let req: HedgeRequest = serde_json::from_value(request)
-        .map_err(|e| DispatchError::input(format!("HedgeRequest: {e}")))?;
+    let req: HedgeRequest = decode(request, "HedgeRequest")?;
     validate_key_rate_tenors(&req.position.key_rate_tenors(), "position.key_rate_buckets")?;
     let curve = clone_typed_curve(req.curve)?;
     // cost_feed = None → strategies fall back to the built-in heuristic model.
@@ -821,13 +859,12 @@ fn hedge_inner(request: serde_json::Value) -> Result<HedgeProposal, DispatchErro
 }
 
 /// Compare proposals against a position. Response is a `CompareResponse`.
-pub fn compare(request_json: &str) -> String {
-    to_envelope(compare_inner(request_json))
+pub fn compare(request: serde_json::Value) -> String {
+    to_envelope(compare_inner(request))
 }
 
-fn compare_inner(request_json: &str) -> Result<CompareResponse, DispatchError> {
-    let req: CompareRequest = serde_json::from_str(request_json)
-        .map_err(|e| DispatchError::input(format!("CompareRequest: {e}")))?;
+fn compare_inner(request: serde_json::Value) -> Result<CompareResponse, DispatchError> {
+    let req: CompareRequest = decode(request, "CompareRequest")?;
     let report = compare_hedges(&req.position, &req.proposals, &req.constraints)?;
     let narrative = if req.narrate {
         Some(narrate(&report))
@@ -841,8 +878,8 @@ fn compare_inner(request_json: &str) -> Result<CompareResponse, DispatchError> {
 
 // ---- YAS -------------------------------------------------------------------
 
-pub fn yas(request_json: &str) -> String {
-    with_resolved_refs(request_json, YAS_REFS, yas_inner)
+pub fn yas(request: serde_json::Value) -> String {
+    with_resolved_refs(request, YAS_REFS, yas_inner)
 }
 
 /// One-call YAS analysis: the mark resolves to a clean price via the same
@@ -851,8 +888,7 @@ pub fn yas(request_json: &str) -> String {
 fn yas_inner(request: serde_json::Value) -> Result<YasResponse, DispatchError> {
     use convex_analytics::yas::YASCalculator;
 
-    let req: YasRequest = serde_json::from_value(request)
-        .map_err(|e| DispatchError::input(format!("YasRequest: {e}")))?;
+    let req: YasRequest = decode(request, "YasRequest")?;
     let mark = parse_mark(&req.mark)?;
 
     // This convenience request cannot bind government benchmark securities.
@@ -892,9 +928,7 @@ fn yas_inner(request: serde_json::Value) -> Result<YasResponse, DispatchError> {
         }
         calc = calc.with_frequency(req.quote_frequency.periods_per_year());
 
-        let r = calc
-            .analyze(bond, req.settlement.into(), clean)
-            .map_err(|e| DispatchError::analytics(format!("YAS: {e}")))?;
+        let r = calc.analyze(bond, req.settlement.into(), clean)?;
 
         Ok(YasResponse {
             clean_price: priced.clean_price_per_100,
@@ -918,17 +952,16 @@ fn yas_inner(request: serde_json::Value) -> Result<YasResponse, DispatchError> {
 
 // ---- Scenarios --------------------------------------------------------------
 
-pub fn scenario(request_json: &str) -> String {
-    with_resolved_refs(request_json, SCENARIO_REFS, scenario_inner)
+pub fn scenario(request: serde_json::Value) -> String {
+    with_resolved_refs(request, SCENARIO_REFS, scenario_inner)
 }
 
 /// One base pricing + Z solve, then one reprice per scenario against the
 /// bumped curve holding Z fixed (the KRD methodology, generalized).
 fn scenario_inner(request: serde_json::Value) -> Result<ScenarioResponse, DispatchError> {
-    use convex_curves::bumping::{Scenario, ScenarioBump};
+    use convex_curves::bumping::{Scenario, ScenarioBump, ShiftedZeroCurve};
 
-    let req: ScenarioRequest = serde_json::from_value(request)
-        .map_err(|e| DispatchError::input(format!("ScenarioRequest: {e}")))?;
+    let req: ScenarioRequest = decode(request, "ScenarioRequest")?;
     if req.scenarios.is_empty() {
         return Err(DispatchError::input_field(
             "scenarios",
@@ -936,63 +969,55 @@ fn scenario_inner(request: serde_json::Value) -> Result<ScenarioResponse, Dispat
         ));
     }
     let mark = parse_mark(&req.mark)?;
-    let base_inner =
-        registry::with_object::<RateCurve<DiscreteCurve>, _, _>(req.curve, |c| c.inner().clone())
-            .ok_or_else(|| DispatchError::handle(format!("curve handle {} not found", req.curve)))?;
-    let base_wrapper = RateCurve::new(base_inner.clone());
+    let base_curve = clone_typed_curve(req.curve)?;
 
     with_fixed_bond!(req.bond, bond, {
         let priced = price_from_mark(
             bond,
             req.settlement,
             &mark,
-            Some(&base_wrapper),
+            Some(&base_curve),
             req.quote_frequency,
         )?;
         let dirty = Decimal::from_f64_retain(priced.dirty_price_per_100)
             .ok_or_else(|| DispatchError::analytics("non-finite dirty price"))?;
-        let z = ZSpreadCalculator::new(&base_wrapper).calculate(bond, dirty, req.settlement)?;
+        let z = ZSpreadCalculator::new(&base_curve).calculate(bond, dirty, req.settlement)?;
         let z_decimal = z.as_decimal_f64()?;
         let accrued = priced.dirty_price_per_100 - priced.clean_price_per_100;
 
         // Anchor the ladder at the mark: absorb the sub-cent Z-solve residual
         // so the zero-shift row reproduces the marked price exactly.
-        let dirty0 = ZSpreadCalculator::new(&base_wrapper).price_with_spread(
-            bond,
-            z_decimal,
-            req.settlement,
-        );
+        let dirty0 =
+            ZSpreadCalculator::new(&base_curve).price_with_spread(bond, z_decimal, req.settlement);
         let basis = priced.dirty_price_per_100 - dirty0;
 
         let mut rows = Vec::with_capacity(req.scenarios.len());
         for (i, spec) in req.scenarios.iter().enumerate() {
-            let mut sc = Scenario::new(
+            let sc = Scenario::new(
                 spec.name
                     .clone()
                     .unwrap_or_else(|| format!("scenario {}", i + 1)),
-            );
-            for b in &spec.bumps {
-                sc = sc.with_bump(match *b {
-                    ScenarioBumpSpec::Parallel { shift_bps } => ScenarioBump::parallel(shift_bps),
-                    ScenarioBumpSpec::Steepener {
-                        short_shift_bps,
-                        long_shift_bps,
-                        pivot_tenor,
-                    } => ScenarioBump::steepener(short_shift_bps, long_shift_bps, pivot_tenor),
-                    ScenarioBumpSpec::Flattener {
-                        short_shift_bps,
-                        long_shift_bps,
-                        pivot_tenor,
-                    } => ScenarioBump::flattener(short_shift_bps, long_shift_bps, pivot_tenor),
-                    ScenarioBumpSpec::KeyRate { tenor, shift_bps } => {
-                        ScenarioBump::key_rate(tenor, shift_bps)
-                    }
-                    ScenarioBumpSpec::CreditSpread { shift_bps } => {
-                        ScenarioBump::credit_spread(shift_bps)
-                    }
-                });
-            }
-            let bumped = RateCurve::new(sc.apply(&base_inner));
+            )
+            .with_bumps(spec.bumps.iter().map(|bump| match *bump {
+                ScenarioBumpSpec::Parallel { shift_bps } => ScenarioBump::parallel(shift_bps),
+                ScenarioBumpSpec::Steepener {
+                    short_shift_bps,
+                    long_shift_bps,
+                    pivot_tenor,
+                } => ScenarioBump::steepener(short_shift_bps, long_shift_bps, pivot_tenor),
+                ScenarioBumpSpec::Flattener {
+                    short_shift_bps,
+                    long_shift_bps,
+                    pivot_tenor,
+                } => ScenarioBump::flattener(short_shift_bps, long_shift_bps, pivot_tenor),
+                ScenarioBumpSpec::KeyRate { tenor, shift_bps } => {
+                    ScenarioBump::key_rate(tenor, shift_bps)
+                }
+                ScenarioBumpSpec::CreditSpread { shift_bps } => {
+                    ScenarioBump::credit_spread(shift_bps)
+                }
+            }));
+            let bumped = ShiftedZeroCurve::new(&base_curve, &sc);
             let dirty_s =
                 ZSpreadCalculator::new(&bumped).price_with_spread(bond, z_decimal, req.settlement)
                     + basis;
@@ -1029,13 +1054,12 @@ fn scenario_inner(request: serde_json::Value) -> Result<ScenarioResponse, Dispat
     })
 }
 
-pub fn curve_query(request_json: &str) -> String {
-    with_resolved_refs(request_json, CURVE_QUERY_REFS, curve_query_inner)
+pub fn curve_query(request: serde_json::Value) -> String {
+    with_resolved_refs(request, CURVE_QUERY_REFS, curve_query_inner)
 }
 
 fn curve_query_inner(request: serde_json::Value) -> Result<CurveQueryResponse, DispatchError> {
-    let req: CurveQueryRequest = serde_json::from_value(request)
-        .map_err(|e| DispatchError::input(format!("CurveQueryRequest: {e}")))?;
+    let req: CurveQueryRequest = decode(request, "CurveQueryRequest")?;
 
     let result = registry::with_object::<RateCurve<DiscreteCurve>, _, _>(req.curve, |c| match req
         .query

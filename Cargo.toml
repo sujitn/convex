@@ -75,6 +75,7 @@ rust_decimal = { version = "1.42", features = ["serde", "serde-float", "maths", 
 rust_decimal_macros = "1.40"
 serde = { version = "1.0", features = ["derive", "rc"] }
 serde_json = { version = "1.0", features = ["float_roundtrip"] }
+serde_path_to_error = "0.1"
 thiserror = "2.0"
 anyhow = "1.0"
 

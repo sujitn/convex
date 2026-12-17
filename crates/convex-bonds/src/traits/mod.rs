@@ -14,6 +14,7 @@ mod bond;
 mod extensions;
 
 pub use analytics::BondAnalytics;
+pub(crate) use bond::require_before_maturity;
 pub use bond::{AccrualPeriod, Bond, BondCashFlow, CashFlowType};
 pub use extensions::{
     EmbeddedOptionBond, FixedCouponBond, FloatingCouponBond, InflationLinkedBond,

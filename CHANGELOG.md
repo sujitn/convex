@@ -233,8 +233,44 @@ the changes that matter when you upgrade.
   calendar's coverage. A calendar-day lag tries the settlement and the closed days
   the convention moves onto it, however long the closure.
 
+### convex-curves
+
+- **Breaking: every bump shifts the curve's continuous zero rates,** whatever the curve's value
+  kind and compounding, through one `ShiftedZeroCurve` over any `RateCurveDyn`. A
+  `ParallelBump`, `KeyRateBump` or `Scenario` is the shape of a shift, a `ZeroRateShift`, and
+  `ShiftedZeroCurve::new(&curve, shift)` applies it. They shifted the curve's values in their
+  own kind and compounding, so on a curve of compounded zero rates a scenario moved other rates
+  than a key-rate bucket did. Risk took the shift from convex-analytics' own copy. `convex_scenario`
+  takes it: on a curve of continuous zero rates or of discount factors its prices are unchanged,
+  and on a curve of compounded rates they no longer depend on how the rates are quoted (on a flat
+  5% semiannual curve, +50 bp moved a 10-year 5% bond 0.1 points less than on the same curve
+  quoted continuously). The base curve's extrapolation and refusals are kept.
+  - Removed: `BumpedCurve`, `ArcBumpedCurve`, `KeyRateBumpedCurve`, `ArcKeyRateBumpedCurve`,
+    `ScenarioCurve`, `ArcScenarioCurve`, `key_rate_profile`, the bumps' `apply` and
+    `apply_arc`, and `ParallelBump::one_bp_up`, `one_bp_down`, `symmetric` and its `Default`.
+    `ParallelBump::from_decimal` is new.
+- **Breaking: scenarios and risk share one standard key-rate ladder,** `STANDARD_KEY_RATE_TENORS`:
+  0.25, 0.5, 1, 2, 3, 5, 7, 10, 20 and 30 years. `STANDARD_KEY_TENORS`, which also held 15 and 25
+  years, is gone; convex-analytics re-exports the one constant. A lone scenario bump at a
+  standard tenor is now that tenor's key-rate bucket's shift. A lone bump at 10, 20 or 30 years,
+  or between 10 and 30 years off the ladder, is wider: at 10 years it runs to 7 and 20 years,
+  where it ran to 7 and 15. Bumps at 7 years and shorter, and at exactly 15 or 25, keep their
+  shape. `KeyRateBump::new` and `standard_profile` take the same ladder.
+- **Breaking: a scenario's key-rate bumps take their neighbours from each other,** and beyond the
+  first and last from the standard tenors, flat beyond those. They took them from the standard
+  tenors alone, so bumps of 10 bp at 2, 5 and 10 years left 3 and 7 years unshifted and 4 years
+  shifted by 5 bp; every tenor from 2 to 10 years now shifts by 10 bp. A bump of 0 holds its
+  tenor still, and bumps at one tenor add. `ScenarioBump::KeyRate` loses `left_tenor` and
+  `right_tenor`: a `Scenario` finds its bumps' neighbours once, as they are added, whatever their
+  order, and `ScenarioBump::shift_at` gives a bump alone.
+- A key-rate bump's whole weight is at its key tenor alone, however close its neighbours: it was
+  any tenor within 1e-10 years, so two buckets of a ladder that close both took a cash flow.
+
 ### convex-bonds
 
+- **A bond refuses a settlement on or after its maturity as `SettlementAfterMaturity`** when its
+  yield cash is asked for: it was an invalid specification of a schedule with no cash. The
+  message reads `settlement … must be before maturity …`. A perpetual has no maturity to pass.
 - **`Bond::accrual_periods`** gives a fixed-coupon bond's accrual left after a settlement
   date, each `AccrualPeriod` with its dates, payment date, year fraction and face
   outstanding, cut at each sink. A long stub under ACT/ACT ICMA is split at its regular
@@ -398,6 +434,18 @@ the changes that matter when you upgrade.
 
 ### convex-analytics
 
+- **A bond's refusal of the caller's input is `AnalyticsError::InvalidInput`:** a specification,
+  price or schedule it refuses, or a missing field, and a settlement on or after maturity is
+  `InvalidSettlement`, the `functions` module's yield, price, duration, convexity and DV01
+  included. They were `BondError`, or `CalculationFailed` from the `functions` module, so MCP now
+  gives them the code `invalid_input` where it gave `calculation_failed`, and so does
+  `make_whole_call_price` for a call date the bond refuses.
+- **`AnalyticsError::kind` says what an error puts the failure down to:** the caller's input, a
+  solver stopping short, or the calculation. MCP and the C ABI each give their code from it, and
+  `into_message` gives the message less the `invalid input: ` its kind says. An
+  `InvalidSettlement` reads `settlement … must be before maturity …` in both; MCP gave
+  `settlement … >= maturity …`, and both began `invalid settlement date: `.
+
 - **`OASCalculator` is corrected, and every callable's price, OAS and effective risk changes.**
   Prices are checked against a closed form for a bond callable once, which no library
   evaluates, and against QuantLib 1.40.
@@ -440,6 +488,12 @@ the changes that matter when you upgrade.
   - **Breaking:** `TrinomialTree::price` takes an `ExercisePrices`, a call and a put, on each layer
     in place of a call price.
   - **Not fixed:** notice is ignored.
+- **`OASCalculator::analytics_at_price` gives the OAS at a price with its effective duration,
+  convexity and option value, and `effective_risk` the duration and convexity at an OAS, from one
+  unshifted tree.** `convex_spread` builds five trees for an OAS where it built eight, and
+  `compute_callable_position_risk` four for its effective risk, about the price it already has,
+  where it built six. The numbers are unchanged. **Breaking:** `effective_duration` and
+  `effective_convexity` are gone; `effective_risk` gives both.
 - **Breaking: a risk profile's key-rate buckets are triangles between each tenor's neighbours in
   the ladder asked for,** flat beyond the first and last, so they add up to a parallel shift.
   `compute_position_risk` and `compute_callable_position_risk` took the neighbours from a fixed
@@ -449,20 +503,23 @@ the changes that matter when you upgrade.
   only longer bonds move. On a sparser ladder every bond moves: on [2, 5, 10, 30] a 10-year bond's
   buckets now add up to 7,994, where they added up to 7,088. A ladder out of order, or with a
   tenor at or beyond 150 years, is refused.
-  - **`key_rate_futures` buckets the futures on the position's ladder.** It bucketed them on the
-    tenors it targets, which under these triangles are other buckets than the position's. On the
-    default ladder the hedge of a 10-year bond is -0.35, -0.12, -82.4 and -11.1 contracts, where
-    it was -86.8 for the 10-year contract and -7.2 for the long one. Its residual DV01 is -1,994
-    of a DV01 of 7,795, where it was -1,588, and its buckets now show where: -656 at 20 years and
-    -1,359 at 30, the long contract's, which no bucket held before.
-  - **Not fixed:** four contracts pin the four largest buckets, so on a wider ladder the long
-    contract's exposure beyond them stays open.
-  - **Not fixed:** the bumps shift the curve's rates in its own compounding, and a callable's DV01
-    shifts its continuous zero rates, so on a curve of compounded zero rates a callable's buckets
-    add up to about 1/(1 + r/m) of its DV01: 97.6% on semiannual rates and 95.3% on annual, on a
-    flat 5% curve.
-  - **Not fixed:** a scenario's key-rate bumps take their neighbours from the standard tenors, so
-    a scenario of several leaves gaps between them where the standard tenors fall between theirs.
+  - **`key_rate_futures` hedges every bucket.** It folds the position's buckets, and the
+    futures' on the position's ladder, onto the contracts' tenors of 2, 5, 10 and 30 years and
+    pins those, so the futures' buckets add up to minus the position's. It pinned the four largest
+    buckets, and bucketed the futures on the tenors it targeted, which under these triangles are
+    other buckets than the position's. On the default ladder a 10-year bond's hedge is -0.66, -1.97,
+    -85.7 and +0.55 contracts, as on [2, 5, 10, 30], where it was -0.35, -0.12, -86.8 and -7.2.
+    Its residual DV01 is -15 of a DV01 of 7,795, where it was -1,588. **Breaking:** a position
+    whose ladder lacks one of the contracts' tenors is refused; one of four tenors or more was
+    accepted.
+- **Breaking: a risk profile's key-rate buckets shift the curve's continuous zero rates,** as a
+  callable's effective duration does, whatever the curve's compounding. They shifted its rates in
+  their own compounding, so on a curve of compounded zero rates a callable's buckets added up to
+  about 1/(1 + r/m) of its DV01: on a flat 5% curve, 97.6% on semiannual rates and 95.3% on
+  annual, and now 100.0% on both. On such a curve a bond's buckets grow by 1 + r/m, 2.5% on
+  semiannual rates of 5%, as do those of the futures, swaps and bonds the hedges are sized from.
+  On a curve of continuous zero rates or of discount factors they are unchanged. `curve_risk` and
+  `OASCalculator`'s effective risk take the same shift.
 - **Discount margins are corrected for some curves, notes and calls.**
   - Each curve is read on its own day count. Both were read as if on ACT/365.
   - A margin to a call inside a coupon period counts the interest accrued to the day.
@@ -666,6 +723,16 @@ the changes that matter when you upgrade.
   `params.volatility`: a number out of range, an array over its field's item limit, or a bad date.
   Such refusals had no field. A request over the parser's own limits (size, depth, 4,096 items,
   a duplicate key) still has none.
+- **A request that fails to decode names the field refused,** as a dotted path such as
+  `position.key_rate_buckets.tenor_years`: a field unknown, missing or of the wrong type. Such
+  refusals had no field. Within a scenario bump, whose `kind` chooses its fields, the path stops
+  at `scenarios.bumps`.
+- **An error the analytics put down to the caller's input is `invalid_input`,** as in MCP: an
+  invalid input, such as a `key_rate_futures` hedge in a currency without a futures ladder, a
+  settlement on or after maturity, a price the bond refuses, or a make-whole call date in its
+  call protection. It was `analytics`, so Excel now shows `#VALUE!` for it where it showed
+  `#NUM!`. Its message no longer starts `invalid input:`, and a `convex_yas` error no longer
+  starts `YAS:`.
 - `convex_risk` and `convex_risk_profile` refuse a key-rate ladder out of order or out of range,
   as `invalid_input` on `key_rate_tenors`, and `convex_hedge` a position whose buckets are out of
   order, on `position.key_rate_buckets`. `convex_risk` gave an `analytics` error, and the others
@@ -704,6 +771,9 @@ the changes that matter when you upgrade.
 - **A callable priced or risked from an OAS, and `make_whole_call_price`, return corrected
   numbers** (see convex-ffi). **Breaking:** the make-whole price is without accrued interest.
 - `par_call_date` on an inline bond is the date its make-whole period ends.
+- `propose_hedges` and `propose_book_hedges`, refusing a call in which no strategy produced a
+  proposal, give the reason each strategy was skipped, in the message and as
+  `skipped_strategies` in the error's `data`. They gave the names alone.
 - **Server tools, behind the `server-tools` feature.** Started with `--server-url`, the server
   also reads market data from a Convex server and proposes overrides to it:
   `curve_definition`, `market_data_set`, `active_overrides` and `propose_override`.

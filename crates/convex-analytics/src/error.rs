@@ -32,7 +32,7 @@ pub enum AnalyticsError {
     },
 
     /// Settlement date is on or after maturity.
-    #[error("invalid settlement date: settlement {settlement} must be before maturity {maturity}")]
+    #[error("settlement {settlement} must be before maturity {maturity}")]
     InvalidSettlement {
         /// The settlement date that was provided.
         settlement: String,
@@ -84,6 +84,42 @@ pub enum AnalyticsError {
 /// Result type alias for analytics operations.
 pub type AnalyticsResult<T> = Result<T, AnalyticsError>;
 
+/// What an [`AnalyticsError`] puts a failure down to, by which each transport gives its code.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AnalyticsErrorKind {
+    /// The caller's input: a corrected call may succeed.
+    InvalidInput,
+    /// A numerical solver stopped short of a root.
+    ConvergenceFailure,
+    /// Any other failure of the calculation.
+    CalculationFailed,
+}
+
+impl AnalyticsError {
+    /// What the error puts the failure down to.
+    #[must_use]
+    pub fn kind(&self) -> AnalyticsErrorKind {
+        match self {
+            Self::InvalidInput(_) | Self::InvalidSettlement { .. } => {
+                AnalyticsErrorKind::InvalidInput
+            }
+            Self::SolverConvergenceFailed { .. } | Self::YieldSolverFailed { .. } => {
+                AnalyticsErrorKind::ConvergenceFailure
+            }
+            _ => AnalyticsErrorKind::CalculationFailed,
+        }
+    }
+
+    /// The error's message, less the `invalid input: ` that its kind already says.
+    #[must_use]
+    pub fn into_message(self) -> String {
+        match self {
+            Self::InvalidInput(message) => message,
+            other => other.to_string(),
+        }
+    }
+}
+
 impl From<convex_core::error::ConvexError> for AnalyticsError {
     fn from(err: convex_core::error::ConvexError) -> Self {
         AnalyticsError::MathError(err.to_string())
@@ -103,8 +139,27 @@ impl From<convex_curves::CurveError> for AnalyticsError {
 }
 
 impl From<convex_bonds::BondError> for AnalyticsError {
+    /// A bond's refusal of the caller's input, its specification, a price or a settlement on or
+    /// after maturity, is invalid input; a pricing failure is a failed calculation.
     fn from(err: convex_bonds::BondError) -> Self {
-        AnalyticsError::BondError(err.to_string())
+        use convex_bonds::BondError;
+        match err {
+            BondError::InvalidSpec { reason } | BondError::InvalidPrice { reason } => {
+                AnalyticsError::InvalidInput(reason)
+            }
+            BondError::MissingField { .. } | BondError::InvalidSchedule { .. } => {
+                AnalyticsError::InvalidInput(err.to_string())
+            }
+            BondError::SettlementAfterMaturity {
+                settlement,
+                maturity,
+            } => AnalyticsError::InvalidSettlement {
+                settlement,
+                maturity,
+            },
+            BondError::PricingFailed { reason } => AnalyticsError::CalculationFailed(reason),
+            other => AnalyticsError::BondError(other.to_string()),
+        }
     }
 }
 
@@ -125,5 +180,40 @@ mod tests {
             maturity: "2024-01-01".to_string(),
         };
         assert!(err.to_string().contains("settlement"));
+    }
+
+    #[test]
+    fn a_caller_fault_is_invalid_input_and_a_solver_stopping_short_is_convergence() {
+        for (error, kind) in [
+            (
+                AnalyticsError::InvalidInput("x".into()),
+                AnalyticsErrorKind::InvalidInput,
+            ),
+            (
+                AnalyticsError::InvalidSettlement {
+                    settlement: "2025-01-01".into(),
+                    maturity: "2024-01-01".into(),
+                },
+                AnalyticsErrorKind::InvalidInput,
+            ),
+            (
+                AnalyticsError::SolverConvergenceFailed {
+                    solver: "Brent".into(),
+                    iterations: 100,
+                    residual: 1.0,
+                },
+                AnalyticsErrorKind::ConvergenceFailure,
+            ),
+            (
+                AnalyticsError::CurveError("x".into()),
+                AnalyticsErrorKind::CalculationFailed,
+            ),
+        ] {
+            assert_eq!(error.kind(), kind, "{error}");
+        }
+        assert_eq!(
+            AnalyticsError::InvalidInput("no ladder".into()).into_message(),
+            "no ladder"
+        );
     }
 }

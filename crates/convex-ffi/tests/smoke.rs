@@ -519,8 +519,8 @@ fn a_sinkers_cash_flows_settled_before_issue_are_refused_not_a_panic() {
         assert_eq!(issued["ok"], "true", "{issued}");
         let before = flows("2024-12-31");
         assert_eq!(before["ok"], "false", "{before}");
-        // An analytics error, where a contained panic would have the code "panic".
-        assert_eq!(before["error"]["code"], "analytics", "{before}");
+        // Invalid input, where a contained panic would have the code "panic".
+        assert_eq!(before["error"]["code"], "invalid_input", "{before}");
     }
 }
 
@@ -901,6 +901,78 @@ fn a_key_rate_ladder_out_of_order_or_out_of_range_is_refused() {
         unsafe { rpc(convex_ffi::convex_hedge, &hedge.to_string()) },
         "position.key_rate_buckets",
     );
+}
+
+/// A C ABI entry point: a JSON request in, a JSON envelope out.
+type Entry = unsafe extern "C" fn(*const i8) -> *mut i8;
+
+/// A KeyRateFutures hedge request for `position` on the curve under handle `curve`.
+fn key_rate_futures_request(position: &Value, curve: u64) -> Value {
+    json!({
+        "strategy": "key_rate_futures",
+        "position": position,
+        "curve": curve,
+        "curve_id": "USD.SOFR",
+        "settlement": "2025-04-15"
+    })
+}
+
+/// An error the analytics put down to the caller's input is `invalid_input`, as MCP has it, not
+/// an `analytics` failure.
+#[test]
+fn an_analytics_refusal_of_the_input_is_invalid_input() {
+    let (bond, curve) = unsafe {
+        (
+            build_handle(fixed_rate_5pct()),
+            build_curve(flat_curve(0.04)),
+        )
+    };
+    let make_whole = unsafe {
+        build_handle(json!({
+            "type": "callable",
+            "name": uid("MW"),
+            "coupon_rate": 0.06798,
+            "frequency": "SemiAnnual",
+            "maturity": "2028-11-07",
+            "issue": "2023-11-07",
+            "day_count": "Thirty360US",
+            "currency": "USD",
+            "face_value": 100,
+            "call_style": "make_whole",
+            "make_whole_spread_bps": 35.0,
+            "call_schedule": [{"date": "2028-10-07", "price": 100.0}]
+        }))
+    };
+    let mut position = unsafe { build_position_profile() };
+    position["currency"] = json!("JPY");
+    let refusals: [(Entry, Value, &str); 4] = [
+        (
+            convex_ffi::convex_risk,
+            json!({"bond": bond, "settlement": "2035-06-15", "mark": "99.5C"}),
+            "settlement 2035-06-15 must be before maturity 2035-01-15",
+        ),
+        (
+            convex_ffi::convex_hedge,
+            key_rate_futures_request(&position, curve),
+            "KeyRateFutures: no key-rate ladder defined for JPY",
+        ),
+        (
+            convex_ffi::convex_price,
+            json!({"bond": bond, "settlement": "2025-04-15", "mark": "-5C"}),
+            "dirty price must be positive",
+        ),
+        (
+            convex_ffi::convex_make_whole,
+            json!({"bond": make_whole, "call_date": "2029-10-15", "treasury_rate": 0.04}),
+            "call_date must be before the bond is redeemed",
+        ),
+    ];
+    for (entry, request, reason) in refusals {
+        let response = unsafe { rpc(entry, &request.to_string()) };
+        assert_eq!(response["error"]["code"], "invalid_input", "{response}");
+        let message = response["error"]["message"].as_str().unwrap();
+        assert!(message.contains(reason), "{response}");
+    }
 }
 
 /// Asserts that `response` refuses its request as invalid input on `field`.
@@ -1395,6 +1467,62 @@ fn scenario_ladder_reprices_under_bumps() {
     }
 }
 
+/// A scenario shifts the curve's continuous zero rates, so one curve's scenario prices do not
+/// depend on how its rates are quoted. They shifted the rates in their own compounding.
+#[test]
+fn a_scenario_does_not_depend_on_how_its_curve_is_quoted() {
+    let bond = unsafe { build_handle(fixed_rate_5pct()) };
+    let growth: f64 = 1.0 + 0.05 / 2.0;
+    let quotings = [
+        ("Continuous", 2.0 * growth.ln()),
+        ("SemiAnnual", 0.05),
+        ("Annual", growth * growth - 1.0),
+    ];
+    let scenarios = json!([
+        {"bumps": [{"kind": "parallel", "shift_bps": 50.0}]},
+        {"bumps": [{"kind": "key_rate", "tenor": 5.0, "shift_bps": 25.0}]},
+        {"bumps": [{"kind": "steepener", "short_shift_bps": 25.0, "long_shift_bps": 25.0, "pivot_tenor": 5.0}]}
+    ]);
+    let prices = quotings.map(|(compounding, rate)| {
+        let curve = unsafe {
+            build_curve(json!({
+                "type": "discrete",
+                "ref_date": "2025-01-15",
+                "tenors": [0.5, 1.0, 2.0, 5.0, 10.0, 30.0],
+                "values": [rate, rate, rate, rate, rate, rate],
+                "value_kind": "zero_rate",
+                "interpolation": "linear",
+                "day_count": "Act365Fixed",
+                "compounding": compounding
+            }))
+        };
+        let result = ok_result(
+            convex_ffi::convex_scenario,
+            &json!({
+                "bond": bond,
+                "curve": curve,
+                "settlement": "2025-04-15",
+                "mark": "99.5C",
+                "scenarios": scenarios
+            }),
+        );
+        result["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| row["dirty_price"].as_f64().unwrap())
+            .collect::<Vec<_>>()
+    });
+    for (quoting, other) in quotings.iter().zip(&prices).skip(1) {
+        for (expected, price) in prices[0].iter().zip(other) {
+            assert!(
+                (price / expected - 1.0).abs() < 1e-12,
+                "{quoting:?}: {price} against {expected}"
+            );
+        }
+    }
+}
+
 // A G-spread mark must price against the supplied government curve, not the
 // spot curve (the quote's benchmark is the govt curve).
 // CX.YAS backing verb: one call returns yields, spreads, risk and invoice.
@@ -1580,5 +1708,86 @@ fn idempotency_hash_ignores_json_field_order() {
         assert_ne!(h1, convex_ffi::INVALID_HANDLE);
         assert_eq!(h1, h2, "reordered fields must hash identically");
         convex_ffi::convex_release(h1);
+    }
+}
+
+/// A request that fails to decode names the field refused, as a dotted path. Within a scenario
+/// bump, whose `kind` chooses its fields, the path stops at the bump.
+#[test]
+fn a_request_that_fails_to_decode_names_the_field() {
+    let (bond, curve) = unsafe {
+        (
+            build_handle(fixed_rate_5pct()),
+            build_curve(flat_curve(0.04)),
+        )
+    };
+    let position = unsafe { build_position_profile() };
+    let mut bad_bucket = position.clone();
+    bad_bucket["key_rate_buckets"][1]["tenor_years"] = json!("x");
+    let mut no_dv01 = position.clone();
+    no_dv01.as_object_mut().unwrap().remove("dv01");
+    let scenario = |bump: Value| {
+        json!({
+            "bond": bond,
+            "curve": curve,
+            "settlement": "2025-04-15",
+            "mark": "99.5C",
+            "scenarios": [{"bumps": [bump]}]
+        })
+    };
+    let refusals: [(Entry, Value, &str); 7] = [
+        (
+            convex_ffi::convex_risk,
+            json!({"bond": bond, "settlement": "2025-04-15", "mark": "99.5C", "spot": 1}),
+            "spot",
+        ),
+        (
+            convex_ffi::convex_risk,
+            json!({"bond": bond, "mark": "99.5C"}),
+            "settlement",
+        ),
+        (
+            convex_ffi::convex_risk,
+            json!({"bond": bond, "settlement": 5, "mark": "99.5C"}),
+            "settlement",
+        ),
+        (
+            convex_ffi::convex_hedge,
+            key_rate_futures_request(&bad_bucket, curve),
+            "position.key_rate_buckets.tenor_years",
+        ),
+        (
+            convex_ffi::convex_hedge,
+            key_rate_futures_request(&no_dv01, curve),
+            "position.dv01",
+        ),
+        (
+            convex_ffi::convex_scenario,
+            scenario(json!({"kind": "twist", "shift_bps": 1})),
+            "scenarios.bumps.kind",
+        ),
+        (
+            convex_ffi::convex_scenario,
+            scenario(json!({"kind": "parallel", "shift_bps": "x"})),
+            "scenarios.bumps",
+        ),
+    ];
+    for (entry, request, field) in refusals {
+        assert_refused(unsafe { rpc(entry, &request.to_string()) }, field);
+    }
+
+    let mut no_dv01_proposal = json!({"position": position, "proposals": [{}]});
+    no_dv01_proposal["position"]
+        .as_object_mut()
+        .unwrap()
+        .remove("dv01");
+    assert_refused(
+        unsafe { rpc(convex_ffi::convex_compare, &no_dv01_proposal.to_string()) },
+        "position.dv01",
+    );
+    let compare = json!({"position": position, "proposals": []}).to_string();
+    for malformed in [&compare[..compare.len() - 1], &format!("{compare} 1")] {
+        let response = unsafe { rpc(convex_ffi::convex_compare, malformed) };
+        assert_eq!(response["error"]["code"], "invalid_input", "{response}");
     }
 }
