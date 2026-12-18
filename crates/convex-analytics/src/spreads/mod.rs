@@ -8,6 +8,7 @@
 //! - **OAS**: Option-adjusted spread for callable bonds
 //! - **Discount Margin**: Spread for floating rate notes
 //! - **ASW**: Asset swap spreads (par and proceeds)
+//! - **Yield-yield ASW**: A bond's yield against a dated swap's par rate
 //!
 //! # Overview
 //!
@@ -21,6 +22,7 @@
 //! | OAS | What spread after adjusting for embedded options? | Callable bond analysis |
 //! | DM | What spread for floating rate notes? | FRN valuation |
 //! | ASW | What spread in an asset swap package? | Swap-based hedging |
+//! | Yield-yield ASW | How far is the bond's yield over a swap to its maturity? | Swap-relative value |
 
 mod benchmark;
 mod discount_margin;
@@ -30,6 +32,7 @@ mod gspread;
 mod ispread;
 mod oas;
 mod sovereign;
+mod yield_yield;
 mod zspread;
 
 pub mod asw;
@@ -48,6 +51,7 @@ pub use gspread::{g_spread, g_spread_over, g_spread_with_benchmark, GSpreadCalcu
 pub use ispread::{i_spread, ISpreadCalculator};
 pub use oas::{EffectiveRisk, OASCalculator, OasAnalytics};
 pub use sovereign::{Sovereign, SupranationalIssuer};
+pub use yield_yield::{DatedSwapRate, FixedLegPeriod, YieldYieldAssetSwap};
 pub use zspread::{z_spread, z_spread_from_curve, ZSpreadCalculator};
 
 // Re-export ASW types

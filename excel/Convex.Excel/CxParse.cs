@@ -160,7 +160,8 @@ namespace Convex.Excel
             };
         }
 
-        // Spread type (canonical names match `SpreadType` Rust enum).
+        // Spread type (canonical names match `SpreadType` Rust enum). A yield-yield asset swap
+        // spread has no token: it is taken against a dated swap, which the C ABI refuses.
         public static string AsSpreadType(string s)
         {
             return s.Trim().ToUpperInvariant() switch

@@ -490,112 +490,156 @@ impl FixedRateBond {
         frequency: Frequency,
         cash: &[BondCashFlow],
     ) -> BondResult<crate::pricing::discount_time::PreparedDatedCash> {
-        use crate::pricing::discount_time::{DatedYieldCash, DiscountTimeBasis, PreparedDatedCash};
         use rust_decimal::prelude::ToPrimitive;
         crate::traits::require_before_maturity(settlement, Some(self.maturity))?;
         if frequency.is_zero() {
             return Err(BondError::invalid_spec("zero yield frequency"));
         }
-        let schedule = self.try_schedule()?;
-        if cash.is_empty()
-            || cash.len() > convex_core::cashflows::MAX_SCHEDULE_PERIODS
-            || cash.windows(2).any(|pair| pair[0].date > pair[1].date)
-        {
+        if cash.is_empty() || cash.len() > convex_core::cashflows::MAX_SCHEDULE_PERIODS {
             return Err(BondError::invalid_spec(
                 "bounded sorted future cash required",
             ));
         }
+        // The bond's own cash is never after its last payment, which only ICMA's coupon
+        // periods run past.
+        let last_payment = self
+            .try_schedule()?
+            .coupon_periods()
+            .last()
+            .map(|period| period.payment_date());
+        if self.day_count != DayCountConvention::ActActIcma
+            && cash.last().map(|flow| flow.date) > last_payment
+        {
+            return Err(BondError::invalid_spec("no future yield cash"));
+        }
+        let dates: Vec<Date> = cash.iter().map(|flow| flow.date).collect();
+        let times = self.yield_discount_times(settlement, &dates)?;
+        let prepared = cash
+            .iter()
+            .zip(times)
+            .map(|(flow, time)| {
+                let amount = flow
+                    .amount
+                    .checked_div(self.face_value)
+                    .and_then(|v| v.checked_mul(Decimal::ONE_HUNDRED))
+                    .ok_or_else(|| BondError::invalid_spec("cashflow normalization overflow"))?
+                    .to_f64()
+                    .filter(|amount| amount.is_finite())
+                    .ok_or_else(|| BondError::invalid_spec("cashflow conversion"))?;
+                Ok((time, amount))
+            })
+            .collect::<BondResult<Vec<_>>>()?;
+        Ok(crate::pricing::discount_time::PreparedDatedCash::from_validated_dates(prepared))
+    }
+
+    /// The time, in years from `settlement`, by which this bond's yield discounts a payment
+    /// on each of `dates`: the clock [`Bond::yield_cash_flows`] prices the bond's own cash
+    /// on, so a payment on a coupon date is discounted exactly as the bond's coupon is.
+    ///
+    /// An ACT/ACT ICMA bond counts coupon periods, which run on past maturity by whole
+    /// periods. Any other day count is summed period by period from each period's start,
+    /// which keeps 30/360's month-end rules; past the last payment, the last period's clock
+    /// runs on.
+    ///
+    /// # Errors
+    ///
+    /// When settlement is not before maturity, or `dates` are not sorted, after settlement
+    /// and at most [`MAX_SCHEDULE_PERIODS`](convex_core::cashflows::MAX_SCHEDULE_PERIODS).
+    pub fn yield_discount_times(&self, settlement: Date, dates: &[Date]) -> BondResult<Vec<f64>> {
+        use crate::pricing::discount_time::{interval, DatedYieldCash, DiscountTimeBasis};
+        use rust_decimal::prelude::ToPrimitive;
+        crate::traits::require_before_maturity(settlement, Some(self.maturity))?;
+        let schedule = self.try_schedule()?;
+        if dates.is_empty()
+            || dates.len() > convex_core::cashflows::MAX_SCHEDULE_PERIODS
+            || dates.windows(2).any(|pair| pair[0] > pair[1])
+        {
+            return Err(BondError::invalid_spec(
+                "bounded sorted future dates required",
+            ));
+        }
         if self.day_count == DayCountConvention::ActActIcma {
-            let last = cash
-                .last()
-                .ok_or_else(|| BondError::invalid_spec("no future yield cash"))?;
+            let last = dates[dates.len() - 1];
             let spec = schedule.spec();
             let reference_periods = convex_core::cashflows::generate_icma_reference_periods(
                 spec,
                 spec.start_date.min(settlement),
-                spec.end_date.max(last.date),
+                spec.end_date.max(last),
             )
             .map_err(|error| BondError::invalid_spec(error.to_string()))?;
-            let dated = cash
+            let unit: Vec<_> = dates
                 .iter()
-                .map(|flow| {
-                    let amount = flow
-                        .amount
-                        .checked_div(self.face_value)
-                        .and_then(|v| v.checked_mul(Decimal::ONE_HUNDRED))
-                        .ok_or_else(|| {
-                            BondError::invalid_spec("cashflow normalization overflow")
-                        })?;
-                    Ok(DatedYieldCash {
-                        date: flow.date,
-                        amount: convex_core::contracts::ExactDecimal::new(amount),
-                    })
+                .map(|&date| DatedYieldCash {
+                    date,
+                    amount: convex_core::contracts::ExactDecimal::new(Decimal::ONE),
                 })
-                .collect::<BondResult<Vec<_>>>()?;
-            return PreparedDatedCash::new(
-                &dated,
+                .collect();
+            let timed = crate::pricing::discount_time::prepare_dated_cash(
+                &unit,
                 settlement,
                 &DiscountTimeBasis::Icma {
                     schedule: spec.clone(),
                     reference_periods,
                 },
-            );
+            )?;
+            return Ok(timed.into_iter().map(|(time, _)| time).collect());
         }
-        let periods = schedule.coupon_periods();
-        let mut out = Vec::with_capacity(cash.len());
+        let fraction = |a: Date, b: Date| self.day_count.to_day_count().year_fraction(a, b);
+        let overflow = || BondError::invalid_spec("yield time overflow");
+        let mut times = Vec::with_capacity(dates.len());
+        // The time at `last`, which is settlement or the latest payment, and the start of
+        // the period it fell in.
         let mut time = Decimal::ZERO;
         let mut last = settlement;
-        let mut index = 0;
-        for period in periods {
+        let mut last_start = settlement;
+        let mut remaining = dates;
+        let mut push = |time: Decimal, start: Date, elapsed: Decimal, date: Date| {
+            interval(settlement, date, false)?;
+            // Subtraction preserves non-additive 30/360 boundary rules.
+            let offset = fraction(start, date)
+                .checked_sub(elapsed)
+                .ok_or_else(overflow)?;
+            let at = time.checked_add(offset).ok_or_else(overflow)?;
+            if at < Decimal::ZERO {
+                return Err(BondError::invalid_spec("negative yield time"));
+            }
+            times.push(
+                at.to_f64()
+                    .ok_or_else(|| BondError::invalid_spec("yield time conversion"))?,
+            );
+            Ok(())
+        };
+        for period in schedule.coupon_periods() {
             let payment = period.payment_date();
             if payment <= settlement {
                 continue;
             }
-            crate::pricing::discount_time::interval(settlement, payment, false)?;
+            interval(settlement, payment, false)?;
             let (start, _) = period.accrual_dates();
-            let fraction = |a: Date, b: Date| -> BondResult<Decimal> {
-                Ok(self.day_count.to_day_count().year_fraction(a, b))
-            };
-            // Subtraction preserves non-additive 30/360 boundary rules.
-            let elapsed = fraction(start, last)?;
-            let step = fraction(start, payment)?
-                .checked_sub(elapsed)
-                .ok_or_else(|| BondError::invalid_spec("yield time overflow"))?;
-            while let Some(flow) = cash.get(index).filter(|flow| flow.date <= payment) {
-                crate::pricing::discount_time::interval(settlement, flow.date, false)?;
-                let offset = fraction(start, flow.date)?
-                    .checked_sub(elapsed)
-                    .ok_or_else(|| BondError::invalid_spec("yield time overflow"))?;
-                let flow_time = time
-                    .checked_add(offset)
-                    .ok_or_else(|| BondError::invalid_spec("yield time overflow"))?;
-                if flow_time < Decimal::ZERO {
-                    return Err(BondError::invalid_spec("negative yield time"));
-                }
-                let amount = flow
-                    .amount
-                    .checked_div(self.face_value)
-                    .and_then(|v| v.checked_mul(Decimal::ONE_HUNDRED))
-                    .ok_or_else(|| BondError::invalid_spec("cashflow normalization overflow"))?;
-                out.push((
-                    flow_time
-                        .to_f64()
-                        .ok_or_else(|| BondError::invalid_spec("yield time conversion"))?,
-                    amount
-                        .to_f64()
-                        .ok_or_else(|| BondError::invalid_spec("cashflow conversion"))?,
-                ));
-                index += 1;
+            let elapsed = fraction(start, last);
+            let within = remaining.partition_point(|date| *date <= payment);
+            for &date in &remaining[..within] {
+                push(time, start, elapsed, date)?;
             }
+            remaining = &remaining[within..];
             time = time
-                .checked_add(step)
-                .ok_or_else(|| BondError::invalid_spec("yield time overflow"))?;
+                .checked_add(
+                    fraction(start, payment)
+                        .checked_sub(elapsed)
+                        .ok_or_else(overflow)?,
+                )
+                .ok_or_else(overflow)?;
             last = payment;
+            last_start = start;
         }
-        if out.is_empty() || index != cash.len() {
+        if last == settlement {
             return Err(BondError::invalid_spec("no future yield cash"));
         }
-        Ok(PreparedDatedCash::from_validated_dates(out))
+        let elapsed = fraction(last_start, last);
+        for &date in remaining {
+            push(time, last_start, elapsed, date)?;
+        }
+        Ok(times)
     }
 }
 
@@ -1238,6 +1282,61 @@ mod tests {
             last_payment(builder.redemption_value(dec!(1020))),
             dec!(1045)
         );
+    }
+
+    /// The yield's clock at any date is the clock its own cash is priced on, and runs on past
+    /// maturity: by the last period's day count, or for ICMA by whole coupon periods.
+    #[test]
+    fn the_yield_clock_at_the_bonds_cash_dates_is_its_own_and_runs_on_past_maturity() {
+        let settlement = date(2026, 12, 18);
+        for (day_count, past_maturity) in [
+            // 30/360 from Sunday 15 June 2031 to Monday the 16th.
+            (DayCountConvention::Thirty360US, 1.0 / 360.0),
+            // One day of the coupon period from 15 June to 15 December 2031, 183 days long,
+            // at two periods a year.
+            (DayCountConvention::ActActIcma, 1.0 / 183.0 / 2.0),
+        ] {
+            let bond = FixedRateBond::builder()
+                .cusip_unchecked("YIELDCLOCK")
+                .coupon_rate(dec!(0.045))
+                .maturity(date(2031, 6, 15))
+                .issue_date(date(2021, 6, 15))
+                .us_corporate()
+                .day_count(day_count)
+                .business_day_convention(BusinessDayConvention::Unadjusted)
+                .build()
+                .unwrap();
+            let own = bond
+                .yield_cash_flows(settlement, Frequency::SemiAnnual)
+                .unwrap();
+            let dates: Vec<Date> = bond
+                .try_cash_flows(settlement)
+                .unwrap()
+                .iter()
+                .map(|flow| flow.date)
+                .collect();
+            let times = bond.yield_discount_times(settlement, &dates).unwrap();
+            assert_eq!(
+                times,
+                own.discount_cash()
+                    .iter()
+                    .map(|(time, _)| *time)
+                    .collect::<Vec<_>>()
+            );
+            let beyond = bond
+                .yield_discount_times(settlement, &[date(2031, 6, 15), date(2031, 6, 16)])
+                .unwrap();
+            assert!(
+                (beyond[1] - beyond[0] - past_maturity).abs() < 1e-15,
+                "{day_count:?}"
+            );
+            assert!(bond
+                .yield_discount_times(settlement, &[date(2031, 6, 16), date(2031, 6, 15)])
+                .is_err());
+            assert!(bond
+                .yield_discount_times(settlement, &[settlement])
+                .is_err());
+        }
     }
 
     /// A settlement on or after maturity leaves no cash to yield, and is refused as such, not as
