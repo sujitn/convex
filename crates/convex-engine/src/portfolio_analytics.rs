@@ -151,7 +151,9 @@ fn envelope_quote(
                 "accrued_interest" | "dv01_mid" | "pv01_mid" | "cs01_mid",
                 MeasureValue::ModelPrice(p),
             ) => model(p.value().get()),
-            ("ytm_mid" | "ytw_mid", MeasureValue::ModelRate(p)) => model(p.value().get()),
+            ("ytm_mid" | "ytw_mid" | "dated_swap_rate_mid", MeasureValue::ModelRate(p)) => {
+                model(p.value().get())
+            }
             (
                 "modified_duration_mid"
                 | "macaulay_duration_mid"
@@ -168,6 +170,7 @@ fn envelope_quote(
                 | crate::snapshot::G_SPREAD_MEASURE
                 | "i_spread_mid"
                 | "asw_mid"
+                | "asw_yield_yield_mid"
                 | "oas_mid"
                 | "discount_margin_mid",
                 MeasureValue::ModelBps(p),
@@ -203,6 +206,8 @@ fn envelope_quote(
         g_spread_mid: read(crate::snapshot::G_SPREAD_MEASURE)?,
         i_spread_mid: read("i_spread_mid")?,
         asw_mid: read("asw_mid")?,
+        asw_yield_yield_mid: read("asw_yield_yield_mid")?,
+        dated_swap_rate_mid: read("dated_swap_rate_mid")?,
         oas_mid: read("oas_mid")?,
         discount_margin_mid: read("discount_margin_mid")?,
         modified_duration: read("modified_duration_mid")?,
@@ -636,6 +641,8 @@ mod tests {
                 asw_bid: None,
                 asw_mid: None,
                 asw_ask: None,
+                asw_yield_yield_mid: None,
+                dated_swap_rate_mid: None,
                 oas_bid: None,
                 oas_mid: None,
                 oas_ask: None,
@@ -695,6 +702,8 @@ mod tests {
                 asw_bid: None,
                 asw_mid: None,
                 asw_ask: None,
+                asw_yield_yield_mid: None,
+                dated_swap_rate_mid: None,
                 oas_bid: None,
                 oas_mid: None,
                 oas_ask: None,
@@ -754,6 +763,8 @@ mod tests {
                 asw_bid: None,
                 asw_mid: None,
                 asw_ask: None,
+                asw_yield_yield_mid: None,
+                dated_swap_rate_mid: None,
                 oas_bid: None,
                 oas_mid: None,
                 oas_ask: None,

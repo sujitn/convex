@@ -14,7 +14,9 @@ use serde_json::{json, Value};
 
 use convex_analytics::bond_quote::BenchmarkTenor;
 use convex_core::Date;
-use convex_engine::level_pricing::{price_under_rule, BenchmarkYieldCache, QuotedInput};
+use convex_engine::level_pricing::{
+    price_under_rule, BenchmarkYieldCache, QuotedInput, QuotedOver,
+};
 use convex_engine::ports::level_pricing::TenorBasis;
 use convex_engine::ports::reference_data::{BondReferenceData, BondType};
 use convex_engine::ports::reference_master::ScheduledSink;
@@ -108,7 +110,7 @@ fn a_price_per_current_face_is_valued_on_the_sinking_cash() {
             None,
             QuotedInput::Price(quoted),
             settlement,
-            None,
+            QuotedOver::default(),
             &yields,
         )
         .unwrap();
@@ -175,7 +177,7 @@ fn a_yield_prices_the_sinking_cash_back() {
             Some(&in_force),
             QuotedInput::Level(decimal(&case["ytm_mid"])),
             date(&case["settlement"]),
-            None,
+            QuotedOver::default(),
             &BenchmarkYieldCache::default(),
         )
         .unwrap();
@@ -227,7 +229,7 @@ fn the_g_spread_reads_the_set_at_the_average_life() {
             Some(&in_force),
             QuotedInput::Price(decimal(&case["clean_price_per_current_face"])),
             settlement,
-            None,
+            QuotedOver::default(),
             &BenchmarkYieldCache::default(),
         )
         .unwrap();
@@ -292,7 +294,7 @@ fn the_g_spread_is_published_where_its_read_point_lies_within_the_set() {
             Some(&in_force),
             QuotedInput::Price(decimal(&case["clean_price_per_current_face"])),
             date(&case["settlement"]),
-            None,
+            QuotedOver::default(),
             &BenchmarkYieldCache::default(),
         )
         .unwrap()
@@ -438,7 +440,7 @@ fn a_sinkers_risk_is_per_100_original_face_as_its_price_is() {
                 Some(&z_spread),
                 QuotedInput::Level(bps),
                 settlement,
-                Some(&discount),
+                QuotedOver::curve(Some(&discount)),
                 &BenchmarkYieldCache::default(),
             )
             .unwrap()

@@ -10,7 +10,9 @@ use serde_json::json;
 
 use convex_core::Date;
 use convex_engine::curve_builder::BuiltCurve;
-use convex_engine::level_pricing::{price_under_rule, BenchmarkYieldCache, QuotedInput};
+use convex_engine::level_pricing::{
+    price_under_rule, BenchmarkYieldCache, QuotedInput, QuotedOver,
+};
 use convex_engine::ports::reference_data::BondReferenceData;
 use convex_engine::pricing_router::{PricingInput, PricingRouter};
 use level_rules::{
@@ -64,7 +66,7 @@ fn a_benchmark_spread_over_an_annual_pay_benchmark_is_over_its_semi_annual_yield
         Some(&in_force),
         QuotedInput::Level(dec!(125)),
         settlement,
-        Some(&discount),
+        QuotedOver::curve(Some(&discount)),
         &BenchmarkYieldCache::default(),
     )
     .unwrap();
@@ -108,7 +110,7 @@ fn a_rule_width_widens_what_the_rule_quotes() {
             Some(in_force),
             input,
             settlement,
-            Some(&discount),
+            QuotedOver::curve(Some(&discount)),
             &yields,
         )
     };
@@ -281,7 +283,7 @@ fn the_calculator_prices_any_method_mid_only() {
             &method,
             level,
             settlement,
-            Some(&discount),
+            QuotedOver::curve(Some(&discount)),
             &yields,
         )
     };
@@ -292,7 +294,7 @@ fn the_calculator_prices_any_method_mid_only() {
             Some(&rule_in_force(method, &notes)),
             QuotedInput::Level(level),
             settlement,
-            Some(&discount),
+            QuotedOver::curve(Some(&discount)),
             &yields,
         )
         .unwrap()
@@ -381,7 +383,7 @@ fn an_asset_swap_spread_prices_over_the_swap_curve() {
                 Some(&rule),
                 level,
                 settlement,
-                swap,
+                QuotedOver::curve(swap),
                 &yields,
             )
         };

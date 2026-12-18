@@ -173,6 +173,7 @@ pub fn content() -> SnapshotContent {
         calibration: None,
         max_source_skew_ms: 1000,
         benchmark_sets: Default::default(),
+        dated_swap: None,
     }
 }
 pub fn snapshot() -> MarketSnapshot {

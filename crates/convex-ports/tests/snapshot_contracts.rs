@@ -986,3 +986,126 @@ fn a_snapshot_writes_each_calendar_once() {
         "invalid type: map, expected a sequence",
     );
 }
+
+/// A configuration's annual SOFR OIS dated swap, resolved on the fixture bond's calendar.
+fn dated_swap(
+    content: &SnapshotContent,
+) -> (
+    convex_ports::storage::DatedSwapConfig,
+    convex_ports::level_pricing::ResolvedDatedSwap,
+) {
+    use convex_ports::reference_master::*;
+    let calendar = content.references.iter().next().unwrap().calendar.clone();
+    let MasterDefinition::Calendar(definition) = &calendar.definition else {
+        panic!("the fixture bond names a calendar");
+    };
+    let calendar_id = definition.calendar_id.clone();
+    let provenance = ReferenceProvenance {
+        source: SourceId::new("fixture").unwrap(),
+        evidence_reference: "fictional".into(),
+    };
+    let record = |definition| MasterRecord {
+        schema_version: SchemaVersion::V2,
+        version: fixture::version(1),
+        recorded_at: fixture::time("2025-01-01T00:00:00Z"),
+        definition,
+    };
+    let index_id = ReferenceDataId::new("usd-sofr").unwrap();
+    let leg = |rate| LegConvention {
+        rate,
+        frequency: convex_core::types::Frequency::Annual,
+        day_count: convex_core::daycounts::DayCountConvention::Act360,
+        business_day_convention: convex_core::calendars::BusinessDayConvention::ModifiedFollowing,
+        calendar_id: calendar_id.clone(),
+        payment_lag_business_days: 2,
+        end_of_month: false,
+        stub: BondStub::None,
+    };
+    let convention_id = ReferenceDataId::new("usd-sofr-ois").unwrap();
+    let swap = convex_ports::level_pricing::ResolvedDatedSwap {
+        convention: record(MasterDefinition::Convention(Box::new(
+            ConventionDefinition {
+                convention_id: convention_id.clone(),
+                settings: ConventionSettings::Rates(RatesConvention {
+                    spot_lag_business_days: 2,
+                    legs: vec![
+                        leg(LegRate::Fixed),
+                        leg(LegRate::Floating {
+                            rate_index: ReferencePin {
+                                id: index_id.clone(),
+                                version: fixture::version(1),
+                            },
+                        }),
+                    ],
+                }),
+                effective: calendar.definition.effective(),
+                provenance: provenance.clone(),
+            },
+        ))),
+        rate_index: record(MasterDefinition::RateIndex(Box::new(RateIndexDefinition {
+            rate_index_id: index_id,
+            index_id: IndexId::new("USD-SOFR").unwrap(),
+            currency: convex_core::Currency::USD,
+            kind: RateIndexKind::Overnight,
+            fixing_source: SourceId::new("fixture-administrator").unwrap(),
+            calendar_id,
+            publication_lag_business_days: 1,
+            publication_utc_seconds: 13 * 3600,
+            conventions: FloatingConventions::default(),
+            effective: calendar.definition.effective(),
+            provenance,
+        }))),
+        calendars: vec![calendar],
+    };
+    let config = convex_ports::storage::DatedSwapConfig {
+        convention_id,
+        collateral_agreement: ReferencePin {
+            id: ReferenceDataId::new("usd-csa").unwrap(),
+            version: fixture::version(1),
+        },
+        term_resets: None,
+    };
+    (config, swap)
+}
+
+/// A snapshot holds its configuration's dated swap in its content and its identity, and
+/// both survive the wire; one on another convention than the configuration names, or with
+/// a calendar its legs do not name, is refused.
+#[test]
+fn a_snapshot_holds_its_configurations_dated_swap() {
+    let mut content = fixture::content();
+    let (config, swap) = dated_swap(&content);
+    content.configuration.analytics_curves.swap_curve = Some("P.SOFR".into());
+    content.configuration.dated_swap = Some(config);
+    content.dated_swap = Some(std::sync::Arc::new(swap.clone()));
+    let snapshot = MarketSnapshot::new(content.clone()).unwrap();
+    let bytes = snapshot.canonical_bytes().unwrap();
+    let read = serde_json::from_slice::<MarketSnapshot>(&bytes).unwrap();
+    assert_eq!(read, snapshot);
+    assert_eq!(read.id(), snapshot.id());
+    assert_eq!(read.content().dated_swap.as_deref(), Some(&swap));
+    assert!(read.content().configuration.dated_swap.is_some());
+    let mut without = content.clone();
+    without.dated_swap = None;
+    assert_ne!(
+        MarketSnapshot::new(without).unwrap().id(),
+        snapshot.id(),
+        "the dated swap is part of the identity"
+    );
+
+    let refused = |content: SnapshotContent| MarketSnapshot::new(content).unwrap_err();
+    let mut unnamed = content.clone();
+    unnamed.configuration.dated_swap = None;
+    assert!(matches!(
+        refused(unnamed),
+        convex_ports::TraitError::InvalidInput(_)
+    ));
+    let mut extra = swap.clone();
+    extra.calendars.push(extra.calendars[0].clone());
+    let mut doubled = content.clone();
+    doubled.dated_swap = Some(std::sync::Arc::new(extra));
+    assert!(matches!(
+        refused(doubled),
+        convex_ports::TraitError::InvalidInput(_)
+    ));
+}

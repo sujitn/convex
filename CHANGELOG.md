@@ -103,6 +103,8 @@ the changes that matter when you upgrade.
 
 ### Web apps
 
+- **The desk calculator and pricing sheet take the yield-yield asset swap method.** The
+  sheet labels it `ASW yy`, and the calculator shows `dated_swap_rate_mid` as a yield.
 - **Five admin screens: Calendars, Overrides, Sets, Approvals and History.**
   - **Calendars:** each calendar's rules, coverage and holidays for a chosen year, its open
     proposals, and "Revise calendar".
@@ -191,6 +193,8 @@ the changes that matter when you upgrade.
 
 ### convex-core
 
+- **`SpreadType::AssetSwapYieldYield`**, the yield-yield asset swap spread, labelled
+  `ASW (Yield-Yield)`.
 - **Breaking: a payment lag counts from the adjusted accrual end,** as QuantLib counts it, not
   from the contractual end, in every `CouponSchedule`. `DateRules::payment_date`, which took
   the contractual end, is no longer public. Where an accrual end moves off a weekend or
@@ -290,6 +294,9 @@ the changes that matter when you upgrade.
 
 ### convex-bonds
 
+- **`FixedRateBond::yield_discount_times`** gives the time the bond's street yield discounts
+  a payment on any date by, past maturity included. The bond's own yield cash is timed
+  through it.
 - **A bond refuses a settlement on or after its maturity as `SettlementAfterMaturity`** when its
   yield cash is asked for: it was an invalid specification of a schedule with no cash. The
   message reads `settlement … must be before maturity …`. A perpetual has no maturity to pass.
@@ -456,6 +463,8 @@ the changes that matter when you upgrade.
 
 ### convex-rates
 
+- **`SwapContract::projection_requests`** lists a swap's outstanding floating observations
+  with the rate interval each fixes, beside `fixing_requirements`.
 - **`price_swap` prices an overnight period wholly after valuation from two curve points.**
   Where its observations tile their weights (`OvernightSchedule::tiled_window`), the daily
   product of the curve's forwards is the curve's discount ratio across the window, so one
@@ -478,6 +487,13 @@ the changes that matter when you upgrade.
 
 ### convex-analytics
 
+- **A yield-yield asset swap spread against a dated swap.** `spreads::YieldYieldAssetSwap`
+  puts a fixed-coupon bond's street yield on the swap's fixed-leg basis, as that leg's par
+  rate on the yield as a flat curve, less the swap's par rate (`DatedSwapRate`, read from
+  `price_swap`'s valuation). `implied_price` takes a spread back to a clean price. It
+  matches all 12 cases of `tests/scripts/yield_yield_reference.py`, which QuantLib 1.40
+  agrees with (see [BOND-QUOTES](docs/BOND-QUOTES.md#yield-yield-asset-swap-spreads)).
+  The level route refuses a yield-yield mark, since it holds one curve and no dated swap.
 - **Breaking: a swap's expected cashflows list the rates its valuation holds.** `workflow::cashflows`
   goes through `convex_rates::pricing::expected_cashflows`. An overnight period wholly after valuation
   is now one window rate with `CouponEvidence::TelescopedOvernight`, where it was one rate per
@@ -754,6 +770,8 @@ the changes that matter when you upgrade.
 
 ### convex-ffi
 
+- **A yield-yield asset swap spread is refused** on its spread type: it needs a rates
+  convention and two curves, and the C ABI takes one curve and no convention.
 - **A fixed, callable or sinking-fund bond with a `face_value` other than 100 redeems at that
   face,** as does one from Excel's `CX.BOND`. It redeemed at 100: a ten-year 5% bond of face
   1,000 at 99.5 yielded -8.18%, and yields 5.06%. Explicit `terms` already gave their own
@@ -839,6 +857,14 @@ the changes that matter when you upgrade.
 
 ### convex-server
 
+- **A bond can be quoted by a yield-yield asset swap spread** (`asset_swap_yield_yield`)
+  against the pricing configuration's [dated swap](crates/convex-server/README.md#the-dated-swap),
+  a rates convention priced from each bullet's settlement to its maturity. The compile
+  checks the swap against its index, its currency and the configuration's curves.
+  `asw_yield_yield_mid` and `dated_swap_rate_mid` are published for a plain bullet when the
+  plan asks for them, and the calculator and `GET /api/v1/quotes/:id` report them. The
+  showcase seed holds a SOFR index, an OIS convention and the dated swap.
+- **Breaking:** `BondQuoteOutput` gains `asw_yield_yield_mid` and `dated_swap_rate_mid`.
 - **The `asw_*` measures, and prices taken from an `asset_swap_par` level, are corrected.**
   **Upgrade:** between coupon dates a bullet's move by tens of basis points, and a
   sinking-fund bond's by up to hundreds (see convex-analytics).
@@ -1401,6 +1427,14 @@ the changes that matter when you upgrade.
 
 ### convex-engine
 
+- **A dated swap prices yield-yield asset swap spreads.** The configuration's dated swap is
+  built once for each settlement and its par rate kept while its curves' inputs and its
+  fixings hold. Its fixings are read as a floating rate note's, so a new one revalues the
+  bonds whose swap reads it; a missing one fails only the two yield-yield measures, and a
+  carried one makes them indicative. A result that read the swap names its convention,
+  index and calendars. `PricingEngine::dated_swap` prices it at request time.
+- **Breaking:** the level stage takes `QuotedOver`, the curve and dated swap a level is
+  quoted over, where it took the rule's curve. `PricingInput` gains `dated_swap`.
 - **A calibrated swap's pillar is its last payment as the swap pays it,** read from each leg's
   generated schedule. Broken dates were lagged from their unadjusted end, so with the lag now
   counted from the adjusted end such a swap paid after its pillar and was refused: dates ending
@@ -1716,6 +1750,9 @@ the changes that matter when you upgrade.
 
 ### convex-ports
 
+- **Breaking:** `PricingMethod` gains `AssetSwapYieldYield`, and `level_curve` becomes
+  `level_curves` and `spread_curve`. `BondPricingConfig` gains `dated_swap`, and
+  `SnapshotContent` the resolved swap it pins.
 - **Breaking:** `PricingMethod` gains `AssetSwapProceeds`.
 - **`ApprovalRule::has_lapsed`** says whether a proposal has been open longer than the rule
   allows; `refusal` reads it.

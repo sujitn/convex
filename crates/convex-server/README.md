@@ -535,6 +535,10 @@ names the bond and its method:
   the configuration's swap curve;
 - `asset_swap_proceeds`, the same with the bond's dirty price as the swap's notional, as a
   [proceeds asset swap](../../docs/BOND-QUOTES.md#asset-swap-spreads) is quoted;
+- `asset_swap_yield_yield`, for a fixed bullet only: basis points of the bond's yield over
+  the par rate of the configuration's [dated swap](#the-dated-swap), as a
+  [yield-yield asset swap](../../docs/BOND-QUOTES.md#yield-yield-asset-swap-spreads) is
+  quoted;
 - `discount_margin`, for a floating rate note only: basis points over the frozen
   projection of its index (the configuration's `frn_reference_curve`), discounted on the
   configuration's discount curve;
@@ -574,8 +578,8 @@ refused with 400 if:
 - a rule quotes a bond other than a fixed bullet or a sinking-fund bond by `z_spread` or
   `benchmark_spread`, or against a set (a perpetual may name a set, quoted by `price` or
   `yield`);
-- a rule quotes a bond other than a fixed bullet by `asset_swap_par` or
-  `asset_swap_proceeds`;
+- a rule quotes a bond other than a fixed bullet by `asset_swap_par`,
+  `asset_swap_proceeds` or `asset_swap_yield_yield`;
 - a rule quotes a bond other than a floating rate note by `discount_margin`, or by `oas`
   a bond other than a callable with European or Bermudan fixed-price calls, none
   make-whole, and no other embedded terms;
@@ -907,6 +911,47 @@ every snapshot.
   reaches a running Live runtime at its next activation. A roll to a Treasury the
   runtime does not value changes the universe, which is restart-required.
 
+### The dated swap
+
+A pricing configuration may name a `dated_swap`, the swap a yield-yield asset swap spread
+is taken against:
+
+```json
+"dated_swap": {"convention_id": "usd-sofr-ois",
+               "collateral_agreement": {"id": "usd-csa", "version": 1}}
+```
+
+- **Its terms are a rates convention's**, read at the cutoff: two legs, one fixed and one
+  floating on a rate index. For each bond it runs from settlement to the bond's maturity,
+  as [BOND-QUOTES](../../docs/BOND-QUOTES.md#yield-yield-asset-swap-spreads) describes. The
+  collateral agreement is recorded, not checked, since no master holds agreements.
+- **A term index resets by `term_resets`:** `tenor_months` (1 to 12), `rate_period`
+  (`ResetInterval` or `IndexTenor`), `reset_adjustment`, `fixing_adjustment`,
+  `index_end_of_month` and `index_end_adjustment`. Over a reset interval the index end
+  is unadjusted and not end of month. An overnight index takes none.
+- **The compile refuses** a dated swap whose convention, index or a calendar is not in
+  force at the cutoff, or whose convention is not two such legs (`convex-config compile`,
+  see [CONFIGURATION](../convex-engine/CONFIGURATION.md)). It also refuses one whose index
+  is not in the currency of every bond the configuration prices, or a term index without
+  reset rules. The configuration's swap curve must project that index, and its discount
+  curve be in that currency. A rule quoting by `asset_swap_yield_yield` needs a dated
+  swap. A configuration not compiled is not checked: a swap whose records are missing
+  fails only the two measures.
+- **Two measures** are published for each plain bullet when the configuration names a
+  dated swap and the plan asks for them: `asw_yield_yield_mid` in basis points, and
+  `dated_swap_rate_mid`, the swap's par rate, a decimal as a yield is. They are not in
+  the default measures. The calculator and `GET /api/v1/quotes/:id` report them for a
+  bullet whenever the configuration names a dated swap. An RFQ for a bond quoted by the
+  spread prices it on the swap at the request's settlement.
+- **Fixings.** The swap reads its index's fixings as a floating rate note does, and a
+  new fixing revalues the bonds whose swap reads it. A due fixing that is missing fails
+  only the two measures, or the whole result of a bond quoted by the spread. In a runtime
+  result a carried fixing makes the two measures no better than `Indicative`, and every
+  measure of a bond quoted by the spread. Otherwise the swap's fixings do not judge the
+  bond's measures. A request-time quote prices on the carried fixing and does not mark it.
+- **Lineage.** A result that read the swap names its convention, rate index and
+  calendars among its input versions.
+
 ### Desk levels
 
 With `desk_level_source` set, the desk marks the levels of the bonds the Live plan reads
@@ -975,8 +1020,8 @@ others" for a stored bond. It is read-only and stores nothing.
 
 - **Any method, whatever the rule quotes.** `method` is a rule's method, and `level` is
   in its unit: a clean price per 100 for `price`, a decimal yield for `yield`, basis
-  points for `z_spread`, `asset_swap_par`, `asset_swap_proceeds`, `benchmark_spread`,
-  `discount_margin` and `oas`. A spread-quoted bond can be calculated from a yield, and a
+  points for `z_spread`, `asset_swap_par`, `asset_swap_proceeds`,
+  `asset_swap_yield_yield`, `benchmark_spread`, `discount_margin` and `oas`. A spread-quoted bond can be calculated from a yield, and a
   bond with no rule from a yield or a Z-spread.
 - **The same stage and context as a quote.** The level is priced as
   `GET /api/v1/quotes/:id` prices it, under the configuration (`configuration`, or the

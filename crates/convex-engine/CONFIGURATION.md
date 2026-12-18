@@ -154,7 +154,11 @@ README). Marks are saved as overrides in the set the server's `market_data_set_i
 names. They stand until they expire, so `max_age_ms` does not apply to them.
 
 A bond whose rule quotes it by an asset swap spread needs the pricing configuration's
-swap curve; compile refuses one without it.
+swap curve; compile refuses one without it. One quoted by a yield-yield spread also
+needs the configuration's `dated_swap`, which compile checks against its records, its
+index's currency and the configuration's curves (see the server's README, "The dated
+swap"). A selection may ask for `asw_yield_yield_mid` and `dated_swap_rate_mid`; they
+are published for plain bullets when the configuration names a dated swap.
 
 At the cutoff, compile:
 - takes the universe from the live positions of 1 to 64 books (at most 4,096

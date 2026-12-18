@@ -18,6 +18,7 @@ const METHODS: { kind: MethodKind; label: string; unit: string }[] = [
   { kind: 'z_spread', label: 'Z-spread', unit: 'bp' },
   { kind: 'asset_swap_par', label: 'Par asset swap', unit: 'bp' },
   { kind: 'asset_swap_proceeds', label: 'Proceeds asset swap', unit: 'bp' },
+  { kind: 'asset_swap_yield_yield', label: 'Yield-yield asset swap', unit: 'bp over the dated swap' },
   { kind: 'discount_margin', label: 'Discount margin', unit: 'bp' },
   { kind: 'oas', label: 'OAS', unit: 'bp' },
 ]

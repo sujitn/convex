@@ -4,9 +4,8 @@ use crate::{
     calendars::ResolvedCalendars,
     context::*,
     curve_replay::BuiltSnapshot,
-    floating_valuation::NoteFixings,
     optional_valuation::{callables_beyond_bound, product_measures, product_model},
-    snapshot::{FixingReads, SnapshotValuationResult, SnapshotValuator},
+    snapshot::{FixingReads, ObservedFixings, SnapshotValuationResult, SnapshotValuator},
     CalculationGraph, CommitOutcome, NodeId, NodeSpec, NodeValue,
 };
 use convex_core::contracts::*;
@@ -42,14 +41,17 @@ pub(super) fn context(
         .bond
         .as_ref()
         .ok_or(RuntimeError::RecoveryConflict)?;
-    // Each instrument requests only the plan measures its own model publishes, and a
-    // G-spread only when it is priced against a benchmark set it reads within.
+    // Each instrument requests only the plan measures its own model publishes, a G-spread
+    // only when it is priced against a benchmark set it reads within, and the yield-yield
+    // measures only for a plain bullet whose configuration names a dated swap.
     let model = product_model(bond, reference.pricing_method());
     let measures: Vec<_> = plan
         .measures
         .iter()
         .filter(|measure| {
             product_measures(model).contains(&measure.as_str())
+                || (crate::snapshot::YIELD_YIELD_MEASURES.contains(&measure.as_str())
+                    && crate::snapshot::is_yield_yield_published(snapshot, bond))
                 || (measure.as_str() == crate::snapshot::G_SPREAD_MEASURE
                     && crate::level_pricing::is_g_spread_published(
                         snapshot,
@@ -174,13 +176,13 @@ pub(super) struct Baseline {
     starts: BTreeSet<(UtcTimestamp, usize)>,
 }
 /// What one pin's valuation reads while the frame and the pinned reference section hold:
-/// its curves, from its model, the plan's measures and the configured curves, and a
-/// floating note's observations, which the fixings it reads at each snapshot's cutoff
-/// follow from.
+/// its curves, from its model, the plan's measures and the configured curves, and the
+/// observations of a floating note or of a plain bullet's dated swap, which the fixings it
+/// reads at each snapshot's cutoff follow from.
 #[cfg_attr(test, derive(Clone))]
 struct PinReads {
     curves: Vec<String>,
-    note: Option<NoteFixings>,
+    observed: Option<ObservedFixings>,
 }
 /// What each pin's valuation reads, by plan index. With them, the plan indices sorted by
 /// instrument id, so an instrument whose quotes changed finds its pin, and each pin's
@@ -199,7 +201,7 @@ impl Reads {
     fn new(
         plan: &RuntimePlan,
         snapshot: &MarketSnapshot,
-        calendars: &ResolvedCalendars,
+        valuator: &SnapshotValuator,
     ) -> Result<Self, RuntimeError> {
         let configured = &snapshot.content().configuration.analytics_curves;
         let by_pin = plan
@@ -207,7 +209,7 @@ impl Reads {
             .instruments
             .iter()
             .map(|pin| {
-                let ctx = context(plan, snapshot, pin, calendars)?;
+                let ctx = context(plan, snapshot, pin, valuator.calendars())?;
                 let spec = ctx.spec();
                 let curves = crate::snapshot::read_curve_ids(
                     spec.model_id.as_str(),
@@ -219,7 +221,7 @@ impl Reads {
                 );
                 Ok(PinReads {
                     curves: curves.into_iter().map(str::to_owned).collect(),
-                    note: crate::snapshot::valued_note(snapshot, spec, calendars),
+                    observed: crate::snapshot::valued_fixings(snapshot, spec, valuator),
                 })
             })
             .collect::<Result<_, RuntimeError>>()?;
@@ -247,7 +249,10 @@ impl Reads {
     fn with_curves(pins: &[InstrumentPin], curves: Vec<Vec<String>>) -> Self {
         let by_pin = curves
             .into_iter()
-            .map(|curves| PinReads { curves, note: None })
+            .map(|curves| PinReads {
+                curves,
+                observed: None,
+            })
             .collect();
         Self::with_pins(pins, by_pin)
     }
@@ -283,7 +288,7 @@ impl Reads {
             .collect()
     }
     fn fixings(&self, index: usize, snapshot: &MarketSnapshot) -> FixingReads {
-        crate::snapshot::fixing_reads(snapshot, self.by_pin[index].note.as_ref())
+        crate::snapshot::fixing_reads(snapshot, self.by_pin[index].observed.as_ref())
     }
 }
 impl Baseline {
@@ -307,7 +312,7 @@ impl Baseline {
                 snapshot.judge(&snapshot.inputs(
                     pin.instrument_id.as_str(),
                     &reads.curves(index),
-                    &fixings.keys,
+                    fixings.judged(),
                 ))
             })
             .unzip();
@@ -473,11 +478,11 @@ impl Baseline {
             let curves = self.reads.curves(index);
             let fixings = self.reads.fixings(index, snapshot);
             let (quality, window) =
-                snapshot.judge(&snapshot.inputs(instrument, &curves, &fixings.keys));
+                snapshot.judge(&snapshot.inputs(instrument, &curves, fixings.judged()));
             if self.qualities[index] != quality
                 || moved.contains(&index)
-                || self.fixings[index].keys != fixings.keys
-                || !snapshot.same_inputs(&self.snapshot, instrument, &curves, &fixings.keys)
+                || self.fixings[index].keys() != fixings.keys()
+                || !snapshot.same_inputs(&self.snapshot, instrument, &curves, fixings.keys())
             {
                 valued.push(index);
             }
@@ -502,12 +507,12 @@ pub(super) fn changed(
     snapshot: &Arc<MarketSnapshot>,
     baseline: Option<Baseline>,
     results: &[Arc<PublishedValuation>],
-    calendars: &ResolvedCalendars,
+    valuator: &SnapshotValuator,
 ) -> Result<(Vec<usize>, Baseline), RuntimeError> {
     let pins = &plan.assembly.instruments;
     let Some(mut baseline) = baseline.filter(|baseline| snapshot.same_frame(&baseline.snapshot))
     else {
-        let baseline = Baseline::first(snapshot, pins, Reads::new(plan, snapshot, calendars)?)?;
+        let baseline = Baseline::first(snapshot, pins, Reads::new(plan, snapshot, valuator)?)?;
         return Ok(((0..pins.len()).collect(), baseline));
     };
     if results.len() != pins.len() {
@@ -515,7 +520,7 @@ pub(super) fn changed(
     }
     let references = &baseline.snapshot.content().references;
     if !references.ptr_eq(&snapshot.content().references) {
-        baseline.reads = Reads::new(plan, snapshot, calendars)?;
+        baseline.reads = Reads::new(plan, snapshot, valuator)?;
     }
     let listed = snapshot.changed_quotes(&baseline.snapshot);
     let selected = baseline.advance(snapshot, pins, listed, |index| {
@@ -574,7 +579,7 @@ fn failed(
     let reference = snapshot
         .reference(instrument_id.as_str())
         .ok_or(RuntimeError::RecoveryConflict)?;
-    let input_versions = crate::snapshot::consumed_versions(snapshot, reference)?;
+    let input_versions = crate::snapshot::consumed_versions(snapshot, reference, None)?;
     let envelope = ResultEnvelope::new(
         request,
         ResultStatus::Failed,
@@ -623,13 +628,13 @@ pub(super) enum Input<'a> {
     Built(&'a BuiltSnapshot),
     Supplied(&'a MarketSnapshot),
 }
-/// Value `context` on `input`, with `note` its floating rate note's observations
-/// ([`crate::snapshot::valued_note`]).
+/// Value `context` on `input`, with `observed` the fixings it observes
+/// ([`crate::snapshot::valued_fixings`]).
 pub(super) fn value(
     valuator: &SnapshotValuator,
     input: Input<'_>,
     context: &ValuationContext,
-    note: Option<&NoteFixings>,
+    observed: Option<&ObservedFixings>,
     request: RequestId,
     calculated: UtcTimestamp,
     demo: bool,
@@ -652,7 +657,7 @@ pub(super) fn value(
     }
     // Each instrument is judged only on the inputs its own valuation reads. A refusal that
     // holds whatever the market data is reported ahead of them.
-    let quality = crate::snapshot::valuation_quality(snapshot, context.spec(), note)?;
+    let quality = crate::snapshot::valuation_quality(snapshot, context.spec(), observed)?;
     if let Some((code, reason)) = crate::snapshot::valuation_refusal(snapshot, context.spec()) {
         failed(
             context,
@@ -770,12 +775,12 @@ pub(super) async fn calculate(
             jobs.spawn_blocking(move || {
                 let started = std::time::Instant::now();
                 let snapshot = built.snapshot();
-                let note = crate::snapshot::valued_note(snapshot, ctx.spec(), valuator.calendars());
+                let observed = crate::snapshot::valued_fixings(snapshot, ctx.spec(), &valuator);
                 let result = value(
                     &valuator,
                     Input::Built(&built),
                     &ctx,
-                    note.as_ref(),
+                    observed.as_ref(),
                     request,
                     calculated,
                     demo,
@@ -783,7 +788,7 @@ pub(super) async fn calculate(
                 crate::telemetry::observe(crate::telemetry::VALUATION_SECONDS, started);
                 let result = result.and_then(|result| {
                     let until = if live {
-                        live_expiry(snapshot, &ctx, note.as_ref())?
+                        live_expiry(snapshot, &ctx, observed.as_ref())?
                     } else {
                         None
                     };
@@ -938,14 +943,15 @@ pub(super) fn restore_results(
 }
 
 /// When a Live record of `context` valued on `snapshot` expires: when its own instrument's
-/// inputs stop being fresh ([`expiry`]), or when the fixing its note carries moves.
+/// inputs stop being fresh ([`expiry`]), or when the fixing its note or dated swap carries
+/// moves.
 fn live_expiry(
     snapshot: &MarketSnapshot,
     context: &ValuationContext,
-    note: Option<&NoteFixings>,
+    observed: Option<&ObservedFixings>,
 ) -> Result<Option<UtcTimestamp>, RuntimeError> {
-    let fixings = crate::snapshot::fixing_reads(snapshot, note);
-    let inputs = crate::snapshot::valuation_inputs(snapshot, context.spec(), &fixings.keys)?;
+    let fixings = crate::snapshot::fixing_reads(snapshot, observed);
+    let inputs = crate::snapshot::valuation_inputs(snapshot, context.spec(), fixings.judged())?;
     Ok(expiry(snapshot, &inputs)?
         .into_iter()
         .chain(fixings.carry_ends_at)
@@ -1352,32 +1358,22 @@ mod tests {
         );
     }
 
-    /// A floating note is valued again when the fixings it reads move with only the time,
-    /// though each fixing it holds is unchanged. On Friday afternoon over a projection
-    /// curve from Saturday, it carries for Friday's fixing the latest one due: Wednesday's
-    /// until Thursday's falls due at 16:00, though Thursday's was published early. Its
-    /// result expires then, and the tick at that time judges and values it, as judging
-    /// every pin does.
-    #[test]
-    fn a_note_whose_carry_moves_is_valued_again() {
-        use crate::floating_valuation::tests::{frn, index, reference, sofr};
-        let time = |text: &str| UtcTimestamp::parse(text).unwrap();
-        let mut sofr_index = index(sofr());
-        sofr_index.publication_utc_seconds = 16 * 3_600;
-        let note = reference(frn(), sofr_index);
-        let mut content = fixture::content();
-        content.references = SnapshotReferences::new(vec![note]);
-        // No quote and a discount curve fresh for a day, so the note's quality holds
-        // through the afternoon.
+    /// Friday afternoon's SOFR market: a flat 4% projection curve from Saturday 2026-10-03,
+    /// Wednesday's and Thursday's fixings, no quote and a discount curve fresh for a day, so
+    /// a bond's quality holds through the afternoon. Returns the projection curve's id.
+    fn friday_sofr_market(content: &mut SnapshotContent) -> convex_core::ids::CurveId {
+        use fixture::time;
         content.quotes.clear();
         content.curves[0].max_age_ms = 86_400_000;
+        content.fixings = vec![
+            sofr_fixing("2026-09-30", "0.042"),
+            sofr_fixing("2026-10-01", "0.044"),
+        ];
         let projection = CurveId::new("USD-SOFR-PROJECTION").unwrap();
-        content.configuration.analytics_curves.frn_reference_curve =
-            Some(convex_core::ids::CurveId::new(projection.as_str()));
         content.required_curves.push(projection.clone());
         content.curve_recipes = vec![SnapshotCurveRecipe {
             schema_version: 1,
-            curve_id: projection,
+            curve_id: projection.clone(),
             version: fixture::version(1),
             source_time: time("2026-10-02T14:00:00Z"),
             recorded_at: time("2026-10-02T14:00:00Z"),
@@ -1401,21 +1397,28 @@ mod tests {
                 ]}},
             }),
         }];
-        let held = |observed: &str, rate: &str| {
-            let mut fixing =
-                fixture::fixing(1, "2026-10-02T14:00:00Z", "2026-10-02T14:00:00Z", rate);
-            fixing.key.observation_date = BusinessDate::parse(observed).unwrap();
-            fixing.key.source = SourceId::new("fixture-administrator").unwrap();
-            SnapshotFixing {
-                key: fixing.key.clone(),
-                fixing: Some(fixing),
-            }
-        };
-        content.fixings = vec![held("2026-09-30", "0.042"), held("2026-10-01", "0.044")];
-        let first = Arc::new(MarketSnapshot::new(content).unwrap());
-        let pins = reversed_pins(first.content());
-        let content = first.content();
-        let plan = RuntimePlan {
+        convex_core::ids::CurveId::new(projection.as_str())
+    }
+
+    /// The SOFR fixing for `observed`, published at 14:00 on Friday 2026-10-02.
+    fn sofr_fixing(observed: &str, rate: &str) -> SnapshotFixing {
+        let mut fixing = fixture::fixing(1, "2026-10-02T14:00:00Z", "2026-10-02T14:00:00Z", rate);
+        fixing.key.observation_date = BusinessDate::parse(observed).unwrap();
+        fixing.key.source = SourceId::new("fixture-administrator").unwrap();
+        SnapshotFixing {
+            key: fixing.key.clone(),
+            fixing: Some(fixing),
+        }
+    }
+
+    /// A Live plan over `content`'s instruments, settling on Friday 2026-10-02 and computing
+    /// `measures`.
+    fn live_plan(
+        content: &SnapshotContent,
+        pins: &[InstrumentPin],
+        measures: &[&str],
+    ) -> RuntimePlan {
+        RuntimePlan {
             schema_version: 1,
             runtime_id: SourceId::new("runtime-test").unwrap(),
             mode: convex_ports::configuration::RuntimeMode::Live,
@@ -1428,7 +1431,7 @@ mod tests {
                     version: fixture::version(content.configuration.version),
                 },
                 configuration_capture: None,
-                instruments: pins.clone(),
+                instruments: pins.to_vec(),
                 quotes: Vec::new(),
                 fixings: Vec::new(),
                 settlement_date: None,
@@ -1441,41 +1444,126 @@ mod tests {
             seed_events: Vec::new(),
             settlement_date: BusinessDate::parse("2026-10-02").unwrap(),
             build_id: ModelId::new("runtime-fixture-build").unwrap(),
-            measures: vec![MeasureId::new("clean_price_mid").unwrap()],
+            measures: measures
+                .iter()
+                .map(|&measure| MeasureId::new(measure).unwrap())
+                .collect(),
             numerical_settings: convex_ports::configuration::NumericalSettings {
                 policy_id: ModelId::new(crate::snapshot::BOND_NUMERICAL_POLICY).unwrap(),
                 bump_bps: FiniteF64::new(10.0).unwrap(),
             },
-        };
-        let reads = Reads::new(&plan, &first, &Default::default()).unwrap();
-        // The carry ends when Thursday's falls due: the result expires then.
+        }
+    }
+
+    /// Moves `baseline` to `at` with nothing else changed, as generation `generation`, and
+    /// returns the pins it values. Judging only the changed pins values what judging every
+    /// pin does.
+    fn tick_by_time(
+        baseline: &mut Baseline,
+        pins: &[InstrumentPin],
+        at: UtcTimestamp,
+        generation: u64,
+    ) -> Vec<usize> {
+        let mut content = baseline.snapshot.content().clone();
+        content.generation = fixture::version(generation);
+        (content.as_of, content.known_at) = (at, at);
+        let snapshot = Arc::new(MarketSnapshot::new(content).unwrap());
+        let listed = snapshot.changed_quotes(&baseline.snapshot);
+        assert_eq!(listed, Some(Vec::new()));
+        let mut every = baseline.clone();
+        let all = every.advance(&snapshot, pins, None, |_| Ok(())).unwrap();
+        let some = baseline
+            .advance(&snapshot, pins, listed, |_| Ok(()))
+            .unwrap();
+        assert_eq!(some, all, "at {at:?}");
+        assert_eq!(baseline.qualities, every.qualities, "at {at:?}");
+        some
+    }
+
+    /// `plan`'s one bond, carrying for Friday's fixing Wednesday's until Thursday's falls
+    /// due at 16:00, has its result expire then; the tick at that time values it again, as
+    /// judging every pin does, and no tick before or after does.
+    fn assert_valued_again_when_thursday_falls_due(
+        plan: &RuntimePlan,
+        first: &Arc<MarketSnapshot>,
+        pins: &[InstrumentPin],
+        reads: Reads,
+    ) {
+        use fixture::time;
         let thursday_due = time("2026-10-02T16:00:00Z");
-        let valued = context(&plan, &first, &pins[0], &Default::default()).unwrap();
-        let note = reads.by_pin[0].note.as_ref();
+        let valued = context(plan, first, &pins[0], &Default::default()).unwrap();
+        let observed = reads.by_pin[0].observed.as_ref();
         assert_eq!(
-            live_expiry(&first, &valued, note).unwrap(),
+            live_expiry(first, &valued, observed).unwrap(),
             Some(thursday_due)
         );
-        let mut baseline = Baseline::first(&first, &pins, reads).unwrap();
-        // Only the time moves: no quote, fixing or curve changes.
-        let mut tick = |at: UtcTimestamp, generation: u64| {
-            let mut content = baseline.snapshot.content().clone();
-            content.generation = fixture::version(generation);
-            (content.as_of, content.known_at) = (at, at);
-            let snapshot = Arc::new(MarketSnapshot::new(content).unwrap());
-            let listed = snapshot.changed_quotes(&baseline.snapshot);
-            assert_eq!(listed, Some(Vec::new()));
-            let mut every = baseline.clone();
-            let all = every.advance(&snapshot, &pins, None, |_| Ok(())).unwrap();
-            let some = baseline
-                .advance(&snapshot, &pins, listed, |_| Ok(()))
-                .unwrap();
-            assert_eq!(some, all, "at {at:?}");
-            some
-        };
+        let mut baseline = Baseline::first(first, pins, reads).unwrap();
+        let mut tick = |at, generation| tick_by_time(&mut baseline, pins, at, generation);
         let just_before = time("2026-10-02T15:59:59.999999999Z");
         assert_eq!(tick(just_before, 2), Vec::<usize>::new());
         assert_eq!(tick(thursday_due, 3), vec![0]);
         assert_eq!(tick(time("2026-10-02T16:45:00Z"), 4), Vec::<usize>::new());
+    }
+
+    /// A floating note is valued again when the fixings it reads move with only the time,
+    /// though each fixing it holds is unchanged. On Friday afternoon over a projection
+    /// curve from Saturday, it carries for Friday's fixing the latest one due: Wednesday's
+    /// until Thursday's falls due at 16:00, though Thursday's was published early. Its
+    /// result expires then, and the tick at that time judges and values it, as judging
+    /// every pin does.
+    #[test]
+    fn a_note_whose_carry_moves_is_valued_again() {
+        use crate::floating_valuation::tests::{frn, index, reference, sofr};
+        let mut sofr_index = index(sofr());
+        sofr_index.publication_utc_seconds = 16 * 3_600;
+        let note = reference(frn(), sofr_index);
+        let mut content = fixture::content();
+        content.references = SnapshotReferences::new(vec![note]);
+        content.configuration.analytics_curves.frn_reference_curve =
+            Some(friday_sofr_market(&mut content));
+        let first = Arc::new(MarketSnapshot::new(content).unwrap());
+        let pins = reversed_pins(first.content());
+        let plan = live_plan(first.content(), &pins, &["clean_price_mid"]);
+        let valuator = SnapshotValuator::new(plan.build_id.clone(), 1).unwrap();
+        let reads = Reads::new(&plan, &first, &valuator).unwrap();
+        assert_valued_again_when_thursday_falls_due(&plan, &first, &pins, reads);
+    }
+
+    /// A fixed bullet whose yield-yield measures are asked is valued again when the fixings
+    /// its dated swap reads move, as a note is. Settling on Friday, the swap observes
+    /// Wednesday, Thursday and Friday; over a swap curve from Saturday it carries the
+    /// latest fixing due for Thursday's and Friday's, Wednesday's until Thursday's falls
+    /// due at 16:00. The tick at that time values it, as judging every pin does, and no
+    /// other tick does.
+    #[test]
+    fn a_bullet_whose_dated_swap_fixing_moves_is_valued_again() {
+        let mut content = fixture::content();
+        let mut swap = crate::dated_swap::tests::resolved_swap();
+        if let convex_ports::reference_master::MasterDefinition::RateIndex(index) =
+            &mut swap.rate_index.definition
+        {
+            index.publication_utc_seconds = 16 * 3_600;
+        }
+        content.configuration.analytics_curves.swap_curve = Some(friday_sofr_market(&mut content));
+        content.configuration.dated_swap = crate::dated_swap::tests::configuration().dated_swap;
+        content.dated_swap = Some(Arc::new(swap));
+        let first = Arc::new(MarketSnapshot::new(content).unwrap());
+        let pins = reversed_pins(first.content());
+        let plan = live_plan(
+            first.content(),
+            &pins,
+            &[
+                "clean_price_mid",
+                "asw_yield_yield_mid",
+                "dated_swap_rate_mid",
+            ],
+        );
+        let valuator = SnapshotValuator::new(plan.build_id.clone(), 1).unwrap();
+        let reads = Reads::new(&plan, &first, &valuator).unwrap();
+        assert!(matches!(
+            reads.by_pin[0].observed,
+            Some(ObservedFixings::DatedSwap(_))
+        ));
+        assert_valued_again_when_thursday_falls_due(&plan, &first, &pins, reads);
     }
 }

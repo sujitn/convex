@@ -15,7 +15,7 @@ use convex_analytics::bond_quote::{
     quote_fixed, quote_zero, BenchmarkTenor, BondCurves, BondQuote, GSpreadBenchmark,
 };
 use convex_analytics::risk::STANDARD_KEY_RATE_TENORS;
-use convex_analytics::spreads::GovernmentCurve;
+use convex_analytics::spreads::{DatedSwapRate, GovernmentCurve, YieldYieldAssetSwap};
 use convex_bonds::contracts::{AverageLife, BondCalendars};
 use convex_bonds::instruments::{SinkingFundBond, SinkingFundPayment, SinkingFundSchedule};
 use convex_bonds::prelude::{Bond, FixedRateBond, FixedRateBondBuilder};
@@ -27,7 +27,7 @@ use convex_core::daycounts::DayCountConvention;
 use convex_core::types::Compounding;
 #[cfg(test)]
 use convex_core::types::Yield;
-use convex_core::types::{Frequency, Mark, PriceKind};
+use convex_core::types::{Frequency, Mark, Price, PriceKind};
 use convex_core::Date;
 use rust_decimal::prelude::ToPrimitive;
 use rust_decimal::Decimal;
@@ -88,6 +88,68 @@ pub struct PricingInput {
     // === Bid/Ask spread configuration ===
     /// Configuration for generating bid/ask from mid price (for model-priced bonds)
     pub bid_ask_config: Option<BidAskSpreadConfig>,
+
+    /// The configuration's dated swap to a plain bullet's maturity, which its yield-yield
+    /// asset swap spread is taken against; none where no dated swap applies.
+    pub dated_swap: Option<DatedSwapInput>,
+}
+
+/// The configuration's dated swap from settlement to a plain bullet's maturity, as its
+/// yield-yield spread reads it.
+#[derive(Debug, Clone)]
+pub enum DatedSwapInput {
+    /// Priced at the valuation's cutoff.
+    Priced {
+        /// Its par rate and fixed leg's periods.
+        rate: DatedSwapRate,
+        /// Whether an observation awaiting publication was valued on the index's latest
+        /// fixing due, which stands in for it.
+        is_fixing_carried: bool,
+    },
+    /// Not priced: the spread and the swap's rate fail with this.
+    Refused {
+        /// The canonical reason.
+        code: convex_core::contracts::ErrorCode,
+        /// What could not be read or priced.
+        message: String,
+    },
+}
+
+impl DatedSwapInput {
+    /// The swap priced, else the reason it is not.
+    pub fn rate(&self) -> Result<&DatedSwapRate, &str> {
+        match self {
+            Self::Priced { rate, .. } => Ok(rate),
+            Self::Refused { message, .. } => Err(message),
+        }
+    }
+
+    /// Whether it was priced on a carried fixing.
+    pub fn is_fixing_carried(&self) -> bool {
+        matches!(
+            self,
+            Self::Priced {
+                is_fixing_carried: true,
+                ..
+            }
+        )
+    }
+
+    /// The swap `priced`, or the reason it is not.
+    pub(crate) fn of(
+        priced: Result<crate::dated_swap::PricedDatedSwap, crate::optional_valuation::Failure>,
+    ) -> Self {
+        match priced {
+            Ok(priced) => Self::Priced {
+                rate: priced.rate,
+                is_fixing_carried: priced.is_fixing_carried,
+            },
+            Err(failure) => Self::Refused {
+                code: failure.code,
+                message: failure.message,
+            },
+        }
+    }
 }
 
 impl PricingInput {
@@ -125,6 +187,7 @@ impl PricingInput {
             g_spread_set,
             volatility,
             bid_ask_config: None,
+            dated_swap: None,
         }
     }
 
@@ -690,6 +753,44 @@ impl PricingRouter {
                 }
             }
         }
+        let (asw_yield_yield_mid, dated_swap_rate_mid) = match (&input.dated_swap, &fixed, mid) {
+            (Some(swap), Some(FixedCashBond::Bullet(bullet)), Some(clean)) => {
+                let measured = match swap {
+                    DatedSwapInput::Refused { code, message } => Err((*code, message.clone())),
+                    DatedSwapInput::Priced { rate, .. } => YieldYieldAssetSwap::new(rate)
+                        .calculate(
+                            bullet,
+                            Price::new(clean, input.bond.currency),
+                            input.settlement_date,
+                        )
+                        .map(|spread| (spread.as_bps(), rate.par_rate()))
+                        .map_err(|e| {
+                            (
+                                convex_core::contracts::ErrorCode::InvalidInput,
+                                e.to_string(),
+                            )
+                        }),
+                };
+                match measured {
+                    Ok((spread, rate)) => (Some(spread), Some(d(rate)?)),
+                    Err((code, message)) => {
+                        for field in crate::snapshot::YIELD_YIELD_MEASURES {
+                            errors.push(
+                                convex_core::contracts::StructuredError::new(
+                                    code,
+                                    Some(field.into()),
+                                    &message,
+                                    false,
+                                )
+                                .map_err(pricing_error)?,
+                            );
+                        }
+                        (None, None)
+                    }
+                }
+            }
+            _ => (None, None),
+        };
         Ok(BondQuoteOutput {
             instrument_id: input.bond.instrument_id.clone(),
             isin: input.bond.isin.clone(),
@@ -717,6 +818,8 @@ impl PricingRouter {
             asw_bid: side(&qb, |q| q.asw_bps)?,
             asw_mid: side(&qm, |q| q.asw_bps)?,
             asw_ask: side(&qa, |q| q.asw_bps)?,
+            asw_yield_yield_mid,
+            dated_swap_rate_mid,
             oas_bid: None,
             oas_mid: None,
             oas_ask: None,
@@ -1077,6 +1180,7 @@ mod tests {
             g_spread_set: None,
             volatility: None,
             bid_ask_config: None,
+            dated_swap: None,
         };
 
         let result = router.price(&input);
@@ -1119,6 +1223,7 @@ mod tests {
             g_spread_set: None,
             volatility: None,
             bid_ask_config: None,
+            dated_swap: None,
         };
 
         let result = router.price(&input);
@@ -1154,6 +1259,7 @@ mod tests {
             g_spread_set: None,
             volatility: None,
             bid_ask_config: None,
+            dated_swap: None,
         };
 
         let result = router.price(&input);
@@ -1233,6 +1339,7 @@ mod tests {
             }),
             volatility: None,
             bid_ask_config: None,
+            dated_swap: None,
         };
 
         let result = router.price(&input);
@@ -1271,6 +1378,7 @@ mod tests {
             g_spread_set: None,
             volatility: None,
             bid_ask_config: None,
+            dated_swap: None,
         };
 
         let result = router.price(&input);
@@ -1312,6 +1420,7 @@ mod tests {
             g_spread_set: None,
             volatility: None,
             bid_ask_config: None,
+            dated_swap: None,
         };
 
         let result = router.price(&input);
@@ -1529,6 +1638,7 @@ mod tests {
             g_spread_set: None,
             volatility: None,
             bid_ask_config: None,
+            dated_swap: None,
         };
 
         let result = router.price(&input);
@@ -1558,6 +1668,7 @@ mod tests {
             g_spread_set: None,
             volatility: None,
             bid_ask_config: None,
+            dated_swap: None,
         };
 
         let result = router.price(&input);
@@ -1627,6 +1738,7 @@ mod tests {
             g_spread_set: None,
             volatility: None,
             bid_ask_config: None,
+            dated_swap: None,
         };
 
         let result = router.price(&input);
@@ -1700,6 +1812,7 @@ mod tests {
             g_spread_set: None,
             volatility: None,
             bid_ask_config: None,
+            dated_swap: None,
         };
 
         let result = router.price(&input);
@@ -1786,6 +1899,7 @@ mod tests {
             g_spread_set: None,
             volatility: None,
             bid_ask_config: None,
+            dated_swap: None,
         };
 
         let result = router.price(&input);
@@ -1867,6 +1981,7 @@ mod tests {
             g_spread_set: None,
             volatility: None,
             bid_ask_config: None,
+            dated_swap: None,
         };
 
         let result = router.price(&input);
@@ -1945,6 +2060,7 @@ mod tests {
             g_spread_set: None,
             volatility: None,
             bid_ask_config: None,
+            dated_swap: None,
         };
 
         let result = router.price(&input);
@@ -2096,6 +2212,7 @@ mod tests {
                     g_spread_set: None,
                     volatility: None,
                     bid_ask_config: None,
+                    dated_swap: None,
                 }
             })
             .collect();
@@ -2163,6 +2280,7 @@ mod tests {
                     g_spread_set: None,
                     volatility: None,
                     bid_ask_config: None,
+                    dated_swap: None,
                 }
             })
             .collect();
@@ -2239,6 +2357,7 @@ mod tests {
                 g_spread_set: None,
                 volatility: None,
                 bid_ask_config: None,
+                dated_swap: None,
             })
             .collect();
 
@@ -2290,6 +2409,7 @@ mod tests {
                 g_spread_set: None,
                 volatility: None,
                 bid_ask_config: None,
+                dated_swap: None,
             })
             .collect();
 
@@ -2374,6 +2494,7 @@ mod tests {
             g_spread_set: None,
             volatility: None,
             bid_ask_config: Some(spread_config),
+            dated_swap: None,
         };
 
         // Test effective prices
@@ -2512,6 +2633,7 @@ mod tests {
             g_spread_set: None,
             volatility: None,
             bid_ask_config: Some(spread_config),
+            dated_swap: None,
         };
 
         let (eff_bid, eff_mid, eff_ask) = input.effective_prices();
@@ -2566,6 +2688,7 @@ mod tests {
             g_spread_set: None,
             volatility: None,
             bid_ask_config: Some(spread_config),
+            dated_swap: None,
         };
 
         let (eff_bid, eff_mid, eff_ask) = input.effective_prices();

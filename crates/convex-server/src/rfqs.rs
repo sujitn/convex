@@ -33,7 +33,10 @@ use axum::response::{IntoResponse, Response};
 use axum::{Extension, Json};
 use convex_core::contracts::{DataQuality, ExactDecimal, InstrumentId, UtcTimestamp};
 use convex_core::types::WidthFactor;
-use convex_engine::level_pricing::{live_price, live_quote_input, BidAsk, QuotedInput, TradeSize};
+use convex_engine::level_pricing::{
+    live_price, live_quote_input, BidAsk, QuotedInput, QuotedOver, TradeSize,
+};
+use convex_engine::ports::level_pricing::PricingMethod;
 use convex_engine::ports::level_pricing::{is_quoted_two_way, SINKER_MID_ONLY};
 use convex_engine::ports::quote_event::{QuoteField, QuoteValue};
 use convex_engine::ports::reference_master::{
@@ -551,7 +554,7 @@ impl Intake<'_> {
             _ => return Err("the bond's Live quote is not in its rule's field".into()),
         };
         let (pricing_curves, curves) = match method {
-            Some(method) if method.level_curve().is_some() => {
+            Some(method) if method.reads_curves() => {
                 let curves = self
                     .context
                     .curves_for(bond)
@@ -577,6 +580,19 @@ impl Intake<'_> {
         let calendar = engine
             .resolved_calendar(&reference.calendar)
             .map_err(str::to_owned)?;
+        let dated_swap = match (method, &pricing_curves) {
+            (Some(PricingMethod::AssetSwapYieldYield {}), Some(curves)) => {
+                engine
+                    .dated_swap(
+                        &mut self.context,
+                        curves,
+                        bond,
+                        request.settlement_date.date(),
+                    )
+                    .await
+            }
+            _ => None,
+        };
         let pricing = engine
             .price_for_trade(
                 bond,
@@ -585,9 +601,12 @@ impl Intake<'_> {
                 quoted,
                 size,
                 request.settlement_date.date(),
-                pricing_curves
-                    .as_ref()
-                    .and_then(|curves| curves.level_curve(method)),
+                QuotedOver {
+                    curve: pricing_curves
+                        .as_ref()
+                        .and_then(|curves| curves.spread_curve(method)),
+                    dated_swap: dated_swap.as_ref(),
+                },
             )
             .map_err(|error| error.to_string())?;
         let is_level = method.is_some_and(|method| method.is_level());

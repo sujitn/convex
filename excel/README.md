@@ -89,6 +89,8 @@ Spread types: `Z`, `G`, `I`, `OAS`, `DM`, `ASW`, `ASW_PROC`, `CREDIT`.
 
 `ASW` is the par asset swap spread, and `ASW_PROC` the proceeds one, whose swap notional is
 the bond's dirty price. See [Asset swap spreads](../docs/BOND-QUOTES.md#asset-swap-spreads).
+A [yield-yield asset swap spread](../docs/BOND-QUOTES.md#yield-yield-asset-swap-spreads) has
+no token: it is taken against a dated swap on a rates convention, which a cell does not hold.
 
 ## Cell UDFs
 

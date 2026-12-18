@@ -11,7 +11,7 @@ mod support;
 use convex_core::contracts::*;
 use convex_engine::level_pricing::{
     price_under_rule, BenchmarkQuote, BenchmarkSetQuotes, BenchmarkYieldCache, PricingRuleInForce,
-    QuotedInput,
+    QuotedInput, QuotedOver,
 };
 use convex_engine::*;
 use convex_ports::{
@@ -331,7 +331,7 @@ fn staged_clean_price(plan: &RuntimePlan, two_year: Decimal, ten_year: Decimal) 
         Some(&in_force),
         QuotedInput::Level(SPREAD_BPS),
         plan.settlement_date.date(),
-        None,
+        QuotedOver::default(),
         &BenchmarkYieldCache::default(),
     )
     .unwrap()

@@ -101,6 +101,19 @@ impl RequestValuer {
         }
     }
 
+    /// `keys`' fixings known at `known_at`, and the fixing each of `carries` carries, as a
+    /// snapshot reads them ([`crate::snapshot::SnapshotAssembler::read_with_carries`]).
+    pub(crate) async fn read_with_carries(
+        &self,
+        keys: Vec<FixingKey>,
+        carries: &[crate::index_fixings::FixingCarry],
+        known_at: UtcTimestamp,
+    ) -> Result<Vec<convex_ports::snapshot::SnapshotFixing>, TraitError> {
+        self.assembler
+            .read_with_carries(keys, carries, known_at)
+            .await
+    }
+
     /// The one-instrument snapshot of `reference` at `known_at` and its context. The
     /// curves are the ones the product's valuation reads, read through `context` at its
     /// cutoff. A missing or stale one refuses the request as it does for bullets; a

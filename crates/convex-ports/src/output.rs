@@ -79,6 +79,12 @@ pub struct BondQuoteOutput {
     pub asw_mid: Option<Decimal>,
     /// Asset swap spread (ask)
     pub asw_ask: Option<Decimal>,
+    /// Yield-yield asset swap spread (mid), in basis points: the bond's yield less its dated
+    /// swap's rate. Set only for a plain bullet whose configuration names a dated swap.
+    pub asw_yield_yield_mid: Option<Decimal>,
+    /// The par rate (mid) of the configuration's dated swap from settlement to the bond's
+    /// maturity, a decimal as the yield is. Set only where the yield-yield spread is.
+    pub dated_swap_rate_mid: Option<Decimal>,
     /// OAS for callable (bid)
     pub oas_bid: Option<Decimal>,
     /// OAS for callable (mid)
@@ -186,6 +192,8 @@ impl BondQuoteOutput {
             asw_bid: None,
             asw_mid: None,
             asw_ask: None,
+            asw_yield_yield_mid: None,
+            dated_swap_rate_mid: None,
             oas_bid: None,
             oas_mid: None,
             oas_ask: None,

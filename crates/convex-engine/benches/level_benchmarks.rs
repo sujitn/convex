@@ -14,7 +14,9 @@ use rust_decimal_macros::dec;
 use serde_json::json;
 
 use convex_core::Date;
-use convex_engine::level_pricing::{price_under_rule, BenchmarkYieldCache, QuotedInput};
+use convex_engine::level_pricing::{
+    price_under_rule, BenchmarkYieldCache, QuotedInput, QuotedOver,
+};
 use convex_engine::pricing_router::{PricingInput, PricingRouter};
 use level_rules::{corporate, curve, government_note, rule_in_force, SETTLEMENT};
 
@@ -53,7 +55,7 @@ fn bench_level_stage(c: &mut Criterion) {
                     Some(&in_force),
                     QuotedInput::Level(level),
                     settlement,
-                    Some(&discount),
+                    QuotedOver::curve(Some(&discount)),
                     &BenchmarkYieldCache::default(),
                 )
                 .unwrap()
@@ -68,7 +70,7 @@ fn bench_level_stage(c: &mut Criterion) {
                     Some(&in_force),
                     QuotedInput::Level(level),
                     settlement,
-                    Some(&discount),
+                    QuotedOver::curve(Some(&discount)),
                     &shared,
                 )
                 .unwrap()
@@ -82,7 +84,7 @@ fn bench_level_stage(c: &mut Criterion) {
                     Some(&in_force),
                     QuotedInput::Level(level),
                     settlement,
-                    Some(&discount),
+                    QuotedOver::curve(Some(&discount)),
                     &shared,
                 )
                 .unwrap();

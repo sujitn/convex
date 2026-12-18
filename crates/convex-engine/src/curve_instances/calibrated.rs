@@ -23,18 +23,12 @@ use convex::rate_calibration::{
 };
 use convex::rates::basis::{BasisQuotedLeg, BasisSwapTerms};
 use convex::rates::{
-    CashflowContext, CollateralTerms, FixedLegTerms, FixingPolicy, FloatingLegTerms,
-    FloatingProfiles, LegCalendarPins, LegTerms, OvernightLegTerms, SwapSide, SwapTerms,
-    TermLegTerms, TermRatePeriod, TermResetTerms,
+    CashflowContext, CollateralTerms, FixedLegTerms, FloatingLegTerms, LegCalendarPins, LegTerms,
+    SwapTerms,
 };
-use convex_core::calendars::{BusinessDayConvention, Calendar};
-use convex_core::cashflows::{
-    CashRounding, CouponSchedule, DateOffset, DateRules, DatedValue, NegativeCouponPolicy,
-    OvernightConvention, PaymentDateEntitlement, ScheduleSpec, StubType,
-};
-use convex_core::contracts::{
-    CurveId, ExactDecimal, IndexId, InputVersion, ReferenceDataId, TradeId, Version,
-};
+use convex_core::calendars::Calendar;
+use convex_core::cashflows::PaymentDateEntitlement;
+use convex_core::contracts::{CurveId, IndexId, InputVersion, ReferenceDataId, TradeId, Version};
 use convex_core::fixings::{FixingContext, FixingRequirement, UnpublishedFixingPolicy};
 use convex_core::Date;
 use convex_curves::contracts::{
@@ -45,13 +39,16 @@ use convex_ports::calibration::{CalibrationCurvePin, SnapshotCalibration};
 use convex_ports::curve_definition::{CurveForm, NodeDateRule, NodeDefinition};
 use convex_ports::market_data_keys::{ObservableDefinition, ObservableKind};
 use convex_ports::reference_master::{
-    BondStub, LegConvention, LegRate, RateIndexDefinition, RateIndexKind, RatesConvention,
+    LegConvention, LegRate, RateIndexDefinition, RatesConvention, SwapLegs,
 };
 use convex_ports::reference_repository::ReferenceError;
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 
 use crate::calendars::ResolvedCalendar;
+use crate::convention_swap::{
+    self, profile, stub_type, swap_legs, FloatingIndex, InstrumentDates, SwapHelperTerms,
+};
 
 use super::construction::{invalid, DefinitionRole};
 use super::{
@@ -132,47 +129,6 @@ pub struct HistoryPolicy {
     pub final_only: bool,
     /// Cash due on the reference date.
     pub on_payment: PaymentDateEntitlement,
-}
-
-/// The terms of a calibrated curve's swaps that no rates convention holds.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct SwapHelperTerms {
-    /// Each swap's notional, above 0.
-    pub notional: ExactDecimal,
-    /// The fixed rate's direction.
-    pub side: SwapSide,
-    /// Cash rounding after each coupon.
-    pub rounding: CashRounding,
-    /// Treatment of a negative coupon.
-    pub negative_coupons: NegativeCouponPolicy,
-    /// Floating-leg fixing eligibility.
-    pub fixing_policy: FixingPolicy,
-    /// The collateral agreement every swap is under.
-    pub collateral_agreement: convex::rates::ReferencePin,
-    /// Reset rules for each term rate index a swap pays.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub term_resets: Vec<TermResetSettings>,
-}
-
-/// One term rate index's reset rules.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct TermResetSettings {
-    /// The rate index resource.
-    pub rate_index_id: ReferenceDataId,
-    /// The index's tenor, in months.
-    pub tenor_months: u32,
-    /// Over which period each fixing's rate runs.
-    pub rate_period: TermRatePeriod,
-    /// Reset date adjustment.
-    pub reset_adjustment: BusinessDayConvention,
-    /// Fixing date adjustment, after the index's fixing offset.
-    pub fixing_adjustment: BusinessDayConvention,
-    /// The index tenor's end-of-month rule.
-    pub index_end_of_month: bool,
-    /// The index tenor's end adjustment.
-    pub index_end_adjustment: BusinessDayConvention,
 }
 
 impl FitSettings {
@@ -539,7 +495,7 @@ fn publications(
                 reason: "an observation of an index no leg pays".into(),
             }
         })?;
-        crate::floating_valuation::expected_publication(*calendar, date, rule.lag, rule.seconds)
+        crate::index_fixings::expected_publication(*calendar, date, rule.lag, rule.seconds)
     };
     let mut needed = BTreeMap::new();
     for rate in rates {
@@ -670,7 +626,7 @@ fn overnight_projection<'m>(
 struct SwapSetup<'a> {
     swaps: &'a SwapHelperTerms,
     convention: &'a RatesConvention,
-    instrument: dates::InstrumentDates,
+    instrument: InstrumentDates,
     collateral: CollateralTerms,
 }
 
@@ -766,20 +722,7 @@ fn rate_recipe(
             }
             ObservableKind::Ois { .. } | ObservableKind::Swap { .. } => {
                 let setup = swap_setup(fit, &discount, observable, definition.currency, request)?;
-                let [first, second] = setup.convention.legs.as_slice() else {
-                    return Err(CurveInstanceError::Invalid(
-                        "a swap's convention has two legs",
-                    ));
-                };
-                let (fixed, floating) = match (&first.rate, &second.rate) {
-                    (LegRate::Fixed, LegRate::Floating { .. }) => (first, second),
-                    (LegRate::Floating { .. }, LegRate::Fixed) => (second, first),
-                    _ => {
-                        return Err(CurveInstanceError::Invalid(
-                            "a swap's convention has a fixed and a floating leg",
-                        ))
-                    }
-                };
+                let SwapLegs { fixed, floating } = swap_legs(setup.convention)?;
                 let instrument = setup.instrument;
                 let last = last_payment(fixed, floating, instrument, request)?;
                 let fixed = leg_terms(fixed, instrument, setup.swaps, calendars, request)?;
@@ -940,105 +883,49 @@ fn trade_id(node: &NodeDefinition) -> Result<TradeId, CurveInstanceError> {
         .map_err(|_| CurveInstanceError::Invalid("a node's label is a trade identity"))
 }
 
-/// A leg's accrual and payment rules.
-fn date_rules(leg: &LegConvention) -> DateRules {
-    DateRules {
-        accrual_adjustment: leg.business_day_convention,
-        payment_adjustment: leg.business_day_convention,
-        payment_delay: DateOffset::BusinessDays(leg.payment_lag_business_days as i32),
-        ..DateRules::default()
-    }
-}
-
 /// The later of a swap's two last payments, read from each leg's generated
 /// schedule, so a pillar pays when the swap does.
 fn last_payment(
     one: &LegConvention,
     other: &LegConvention,
-    instrument: dates::InstrumentDates,
+    instrument: InstrumentDates,
     request: InstanceRequest<'_>,
 ) -> Result<Date, CurveInstanceError> {
-    let paid = |leg: &LegConvention| {
+    let paid = |leg: &LegConvention| -> Result<Date, CurveInstanceError> {
         let calendar = dates::resolved_calendar(&leg.calendar_id, request)?;
-        CouponSchedule::generate(&leg_schedule(leg, instrument), &date_rules(leg), &calendar)
-            .map_err(|error| CurveInstanceError::Swap(error.into()))?
-            .periods()
-            .last()
-            .map(|period| period.payment_date())
-            .ok_or(CurveInstanceError::Invalid("a swap's leg has a coupon"))
+        Ok(convention_swap::last_payment(
+            leg,
+            &calendar,
+            instrument,
+            stub_type(leg.stub),
+        )?)
     };
     Ok(paid(one)?.max(paid(other)?))
-}
-
-/// A leg's coupon schedule over the instrument's dates.
-fn leg_schedule(leg: &LegConvention, instrument: dates::InstrumentDates) -> ScheduleSpec {
-    ScheduleSpec {
-        start_date: instrument.start,
-        end_date: instrument.end,
-        frequency: leg.frequency,
-        stub_type: stub_type(leg.stub),
-        end_of_month: leg.end_of_month,
-        first_regular_date: None,
-        penultimate_date: None,
-    }
-}
-
-fn stub_type(stub: BondStub) -> StubType {
-    match stub {
-        BondStub::None => StubType::None,
-        BondStub::ShortFirst => StubType::ShortFirst,
-        BondStub::ShortLast => StubType::ShortLast,
-        BondStub::LongFirst => StubType::LongFirst,
-        BondStub::LongLast => StubType::LongLast,
-    }
-}
-
-/// `value` over a leg's whole life.
-fn profile(leg: &LegTerms, value: Decimal) -> Vec<DatedValue> {
-    leg.notionals
-        .iter()
-        .map(|notional| DatedValue { value, ..*notional })
-        .collect()
 }
 
 /// One leg's coupon terms, from its convention and the swap's declared terms.
 fn leg_terms(
     leg: &LegConvention,
-    instrument: dates::InstrumentDates,
+    instrument: InstrumentDates,
     swaps: &SwapHelperTerms,
     calendars: &mut Calendars,
     request: InstanceRequest<'_>,
 ) -> Result<LegTerms, CurveInstanceError> {
     let calendar = calendars.note(&leg.calendar_id, request)?;
-    let pin = calendar.pin().clone();
-    let adjusted = |date| {
-        calendar
-            .adjust(date, leg.business_day_convention)
-            .map_err(dates::calendar_error)
-    };
-    Ok(LegTerms {
-        schedule: leg_schedule(leg, instrument),
-        dates: date_rules(leg),
-        calendars: LegCalendarPins {
-            accrual: pin.clone(),
-            payment: pin,
-        },
-        day_count: leg.day_count,
-        notionals: vec![DatedValue {
-            start: adjusted(instrument.start)?,
-            end: adjusted(instrument.end)?,
-            value: swaps.notional.decimal(),
-        }],
-        rounding: swaps.rounding,
-        negative_coupons: swaps.negative_coupons,
-    })
+    Ok(convention_swap::leg_terms(
+        leg,
+        &calendar,
+        instrument,
+        stub_type(leg.stub),
+        swaps,
+    )?)
 }
 
 /// A floating leg's terms: compounded overnight, or reset on a term index under its
 /// declared reset rules, paying `spread`.
 fn floating_terms(
     leg: &LegConvention,
-    instrument: dates::InstrumentDates,
+    instrument: InstrumentDates,
     swaps: &SwapHelperTerms,
     spread: Decimal,
     calendars: &mut Calendars,
@@ -1053,65 +940,17 @@ fn floating_terms(
     let index = dates::rate_index(rate_index, request)?;
     let index_calendar = calendars.observe(index, request)?;
     let terms = leg_terms(leg, instrument, swaps, calendars, request)?;
-    let profiles = FloatingProfiles {
-        spreads: profile(&terms, spread),
-        gearings: profile(&terms, Decimal::ONE),
-    };
     let projection_curve = project(index)?;
-    Ok(match index.kind {
-        RateIndexKind::Overnight => FloatingLegTerms::Overnight(OvernightLegTerms {
-            leg: terms,
-            index_id: index.index_id.clone(),
-            observation_calendar: index_calendar,
-            convention: OvernightConvention {
-                lookback_business_days: index.conventions.lookback_business_days.unwrap_or(0),
-                observation_shift: index.conventions.observation_shift.unwrap_or(false),
-                lockout_business_days: index.conventions.lockout_business_days.unwrap_or(0),
-            },
-            profiles,
+    Ok(convention_swap::floating_terms(
+        terms,
+        FloatingIndex {
+            index,
+            calendar: index_calendar,
             projection_curve,
-            fixing_policy: swaps.fixing_policy,
-        }),
-        RateIndexKind::Term => {
-            let resets = swaps
-                .term_resets
-                .iter()
-                .find(|resets| resets.rate_index_id == index.rate_index_id)
-                .ok_or(CurveInstanceError::Invalid(
-                    "a term index's swaps declare its reset rules",
-                ))?;
-            let offset = index.conventions.fixing_offset_business_days.ok_or(
-                CurveInstanceError::Invalid("a term index declares its fixing offset"),
-            )?;
-            let projection_day_count =
-                index
-                    .conventions
-                    .projection_day_count
-                    .ok_or(CurveInstanceError::Invalid(
-                        "a term index declares its projection day count",
-                    ))?;
-            FloatingLegTerms::Term(TermLegTerms {
-                resets: TermResetTerms {
-                    index_id: index.index_id.clone(),
-                    tenor_months: resets.tenor_months,
-                    schedule: terms.schedule.clone(),
-                    reset_calendar: index_calendar.clone(),
-                    reset_adjustment: resets.reset_adjustment,
-                    fixing_calendar: index_calendar,
-                    fixing_offset: DateOffset::BusinessDays(offset),
-                    fixing_adjustment: resets.fixing_adjustment,
-                    rate_period: resets.rate_period,
-                    index_end_of_month: resets.index_end_of_month,
-                    index_end_adjustment: resets.index_end_adjustment,
-                    projection_day_count,
-                },
-                leg: terms,
-                profiles,
-                projection_curve,
-                fixing_policy: swaps.fixing_policy,
-            })
-        }
-    })
+        },
+        swaps,
+        spread,
+    )?)
 }
 
 /// A repo curve's recipe.

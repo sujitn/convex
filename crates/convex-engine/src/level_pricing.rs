@@ -26,7 +26,7 @@ use convex_analytics::{
     dto::GovernmentCurveSpec,
     spreads::{
         GovernmentBenchmark, GovernmentCurve, ParParAssetSwap, ProceedsAssetSwap, SecurityId,
-        Sovereign,
+        Sovereign, YieldYieldAssetSwap,
     },
 };
 use convex_bonds::prelude::{Bond, FixedRateBond};
@@ -64,7 +64,7 @@ use crate::ports::{
     storage::BidAskSpreadConfig,
 };
 use crate::pricing_router::{
-    with_fixed_cash, FixedCashBond, GSpreadSet, PricingInput, PricingRouter,
+    with_fixed_cash, DatedSwapInput, FixedCashBond, GSpreadSet, PricingInput, PricingRouter,
 };
 use crate::runtime::accepted;
 use convex_analytics::workflow::PerpetualWorkout;
@@ -497,17 +497,40 @@ impl BenchmarkYieldCache {
     }
 }
 
+/// What a level is quoted over: the configured curve a constant spread is over, or the
+/// dated swap a yield-yield asset swap spread is taken against, priced to the bond's
+/// maturity at its settlement. A method reading neither takes none.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct QuotedOver<'a> {
+    /// The curve of the method's [`PricingMethod::spread_curve`].
+    pub curve: Option<&'a BuiltCurve>,
+    /// The configuration's dated swap from the bond's settlement to its maturity, or why it
+    /// could not be priced.
+    pub dated_swap: Option<&'a DatedSwapInput>,
+}
+
+impl<'a> QuotedOver<'a> {
+    /// A spread over `curve`.
+    pub fn curve(curve: Option<&'a BuiltCurve>) -> Self {
+        Self {
+            curve,
+            dated_swap: None,
+        }
+    }
+}
+
 /// Price `input` for `bond` under its rule, if it has one. With no rule the bond is quoted
 /// by price, and a price is taken as given; under a rule a level is priced through
-/// `price_from_level`. `level_curve` is the configured curve the rule's method reads a level
-/// over ([`PricingMethod::level_curve`]). A level or a set on anything but a fixed bullet is refused.
+/// `price_from_level`. `quoted_over` is what the rule's method reads a level over: a
+/// configured curve ([`PricingMethod::spread_curve`]), or the configuration's dated swap to
+/// the bond's maturity. A level or a set on anything but a fixed bullet is refused.
 pub fn price_under_rule(
     bond: &BondReferenceData,
     calendar: &ResolvedCalendar,
     in_force: Option<&PricingRuleInForce>,
     input: QuotedInput,
     settlement: Date,
-    level_curve: Option<&BuiltCurve>,
+    quoted_over: QuotedOver<'_>,
     yields: &BenchmarkYieldCache,
 ) -> Result<RulePricing, LevelError> {
     price_sized(
@@ -517,7 +540,7 @@ pub fn price_under_rule(
         input,
         None,
         settlement,
-        level_curve,
+        quoted_over,
         yields,
     )
 }
@@ -543,7 +566,7 @@ pub(crate) fn price_sized(
     input: QuotedInput,
     size: Option<TradeSize>,
     settlement: Date,
-    level_curve: Option<&BuiltCurve>,
+    quoted_over: QuotedOver<'_>,
     yields: &BenchmarkYieldCache,
 ) -> Result<RulePricing, LevelError> {
     let Some(in_force) = in_force else {
@@ -571,7 +594,7 @@ pub(crate) fn price_sized(
         in_force.rule.tenor_basis,
         input,
         settlement,
-        level_curve,
+        quoted_over,
         yields,
     )?;
     // A bond quoted by price whose rule sets no width takes the configuration's width, as
@@ -597,7 +620,7 @@ pub fn price_by_method(
     method: &PricingMethod,
     level: Decimal,
     settlement: Date,
-    level_curve: Option<&BuiltCurve>,
+    quoted_over: QuotedOver<'_>,
     yields: &BenchmarkYieldCache,
 ) -> Result<RulePricing, LevelError> {
     let benchmarks = in_force
@@ -612,7 +635,7 @@ pub fn price_by_method(
         in_force.map_or(TenorBasis::Maturity, |in_force| in_force.rule.tenor_basis),
         QuotedInput::quoted_by(method, level),
         settlement,
-        level_curve,
+        quoted_over,
         yields,
     )
 }
@@ -642,7 +665,7 @@ pub fn price_in_snapshot(
     calendars: &ResolvedCalendars,
     quoted: Decimal,
     settlement: Date,
-    level_curve: Option<&BuiltCurve>,
+    quoted_over: QuotedOver<'_>,
     yields: &BenchmarkYieldCache,
 ) -> Result<RulePricing, LevelError> {
     let bond = reference
@@ -668,7 +691,7 @@ pub fn price_in_snapshot(
         rule.tenor_basis,
         QuotedInput::quoted_by(&rule.method, quoted),
         settlement,
-        level_curve,
+        quoted_over,
         yields,
     )
 }
@@ -774,7 +797,7 @@ fn price_with_rule(
     tenor_basis: TenorBasis,
     input: QuotedInput,
     settlement: Date,
-    level_curve: Option<&BuiltCurve>,
+    quoted_over: QuotedOver<'_>,
     yields: &BenchmarkYieldCache,
 ) -> Result<RulePricing, LevelError> {
     if (method.is_level() || benchmarks.is_some()) && !is_level_priced(bond) {
@@ -815,7 +838,7 @@ fn price_with_rule(
                 level,
                 width,
                 settlement,
-                level_curve,
+                quoted_over,
                 benchmarks.as_deref(),
             )?;
             (
@@ -871,7 +894,7 @@ fn level_to_clean_price(
     level: Decimal,
     width: Option<QuoteWidth>,
     settlement: Date,
-    level_curve: Option<&BuiltCurve>,
+    quoted_over: QuotedOver<'_>,
     benchmarks: Option<&[PricedBenchmark<'_>]>,
 ) -> Result<(Decimal, Option<BenchmarkYield>, Option<TwoWay>), LevelError> {
     // The level is checked before the bond is built.
@@ -891,6 +914,39 @@ fn level_to_clean_price(
             ))
         }
         PricingMethod::Oas {} => return Err(refused("an OAS quotes only a callable")),
+        PricingMethod::AssetSwapYieldYield {} => {
+            if !is_plain_bullet(bond) {
+                return Err(refused(
+                    "an asset swap spread quotes only a fixed-coupon bond with no sinks",
+                ));
+            }
+            let FixedCashBond::Bullet(bullet) = &fixed else {
+                return Err(refused(
+                    "an asset swap spread quotes only a fixed-coupon bond with no sinks",
+                ));
+            };
+            let swap = quoted_over
+                .dated_swap
+                .ok_or_else(|| {
+                    refused("a yield-yield asset swap spread needs the configuration's dated swap")
+                })?
+                .rate()
+                .map_err(refused)?;
+            let against = YieldYieldAssetSwap::new(swap);
+            let priced = |mark: &Mark| match mark {
+                Mark::Spread { value, .. } => Ok(against
+                    .implied_price(bullet, *value, settlement)
+                    .map_err(analytics_error)?
+                    .as_percentage()),
+                _ => Err(refused("a yield-yield level is a spread")),
+            };
+            let mark = spread(SpreadType::AssetSwapYieldYield);
+            let clean = priced(&mark)?;
+            let two_way = width
+                .map(|width| two_way_at(width, &mark, priced))
+                .transpose()?;
+            return Ok((clean, None, two_way));
+        }
         PricingMethod::Yield {} => (
             Mark::Yield {
                 value: level,
@@ -900,7 +956,8 @@ fn level_to_clean_price(
             None,
         ),
         PricingMethod::ZSpread {} => {
-            let discount = level_curve
+            let discount = quoted_over
+                .curve
                 .ok_or_else(|| refused("a Z-spread needs the configuration's discount curve"))?;
             (
                 spread(SpreadType::ZSpread),
@@ -917,7 +974,7 @@ fn level_to_clean_price(
                     "an asset swap spread quotes only a fixed-coupon bond with no sinks",
                 ));
             }
-            let swap = level_curve.ok_or_else(|| {
+            let swap = quoted_over.curve.ok_or_else(|| {
                 refused("an asset swap spread needs the configuration's swap curve")
             })?;
             let spread_type = if matches!(method, PricingMethod::AssetSwapPar {}) {
@@ -1016,6 +1073,7 @@ pub fn check_level(method: &PricingMethod, level: Decimal) -> Result<(), LevelEr
         PricingMethod::ZSpread {}
         | PricingMethod::AssetSwapPar {}
         | PricingMethod::AssetSwapProceeds {}
+        | PricingMethod::AssetSwapYieldYield {}
         | PricingMethod::BenchmarkSpread { .. } => {
             (SPREAD_LEVEL_RANGE_BPS, "basis points of spread")
         }

@@ -229,9 +229,26 @@ impl SwapContract {
         P: FnMut(&IndexId, Date) -> Result<UtcTimestamp, CashflowError>,
     {
         Ok(self
+            .projection_requests(context, publication)?
+            .into_iter()
+            .map(|r| r.requirement)
+            .collect())
+    }
+
+    /// Every unique outstanding floating observation in date order, each with the rate
+    /// interval it fixes, before valuation: a term rate's starts at its reset, which its
+    /// fixing date may precede; an overnight rate's on its observation date.
+    pub fn projection_requests<P>(
+        &self,
+        context: CashflowContext,
+        publication: P,
+    ) -> Result<Vec<ProjectionRequest>, SwapError>
+    where
+        P: FnMut(&IndexId, Date) -> Result<UtcTimestamp, CashflowError>,
+    {
+        Ok(self
             .requests(context, publication, OvernightForecast::Daily)?
             .into_values()
-            .map(|r| r.requirement)
             .collect())
     }
 

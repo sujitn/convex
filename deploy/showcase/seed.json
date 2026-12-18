@@ -753,6 +753,96 @@
      }
     ]
    }
+  },
+  {
+   "recorded_at": "2026-10-07T12:00:00Z",
+   "command": {
+    "idempotency_key": "showcase-dated-swap",
+    "changes": [],
+    "master_changes": [
+     {
+      "expected_version": null,
+      "definition": {
+       "kind": "rate_index",
+       "definition": {
+        "rate_index_id": "usd-sofr",
+        "index_id": "USD.SOFR",
+        "currency": "USD",
+        "kind": "overnight",
+        "fixing_source": "fictional-sofr-administrator",
+        "calendar": "calendar-example",
+        "publication_lag_business_days": 1,
+        "publication_utc_seconds": 46800,
+        "conventions": {
+         "lookback_business_days": 0,
+         "observation_shift": false,
+         "lockout_business_days": 0
+        },
+        "effective": {
+         "from": "2000-01-01T00:00:00Z",
+         "until": null
+        },
+        "provenance": {
+         "source": "fictional-fixture",
+         "evidence_reference": "showcase:dated-swap"
+        }
+       }
+      }
+     },
+     {
+      "expected_version": null,
+      "definition": {
+       "kind": "convention",
+       "definition": {
+        "convention_id": "usd-sofr-ois",
+        "settings": {
+         "rates": {
+          "spot_lag_business_days": 2,
+          "legs": [
+           {
+            "rate": {
+             "kind": "fixed"
+            },
+            "frequency": "Annual",
+            "day_count": "Act360",
+            "business_day_convention": "ModifiedFollowing",
+            "calendar": "calendar-example",
+            "payment_lag_business_days": 2,
+            "end_of_month": false,
+            "stub": "none"
+           },
+           {
+            "rate": {
+             "kind": "floating",
+             "rate_index": {
+              "id": "usd-sofr",
+              "version": 1
+             }
+            },
+            "frequency": "Annual",
+            "day_count": "Act360",
+            "business_day_convention": "ModifiedFollowing",
+            "calendar": "calendar-example",
+            "payment_lag_business_days": 2,
+            "end_of_month": false,
+            "stub": "none"
+           }
+          ]
+         }
+        },
+        "effective": {
+         "from": "2000-01-01T00:00:00Z",
+         "until": null
+        },
+        "provenance": {
+         "source": "fictional-fixture",
+         "evidence_reference": "showcase:dated-swap"
+        }
+       }
+      }
+     }
+    ]
+   }
   }
  ],
  "curves": [
@@ -1108,7 +1198,15 @@
    "active": true,
    "version": 1,
    "created_at": 1791374400000,
-   "updated_at": 1791374400000
+   "updated_at": 1791374400000,
+   "dated_swap": {
+    "convention_id": "usd-sofr-ois",
+    "collateral_agreement": {
+     "id": "usd-csa",
+     "version": 1
+    },
+    "term_resets": null
+   }
   }
  ]
 }
