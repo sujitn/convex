@@ -122,7 +122,7 @@ export function formatQuoteValue(quoted: QuoteValue, thirtySeconds = false): str
 export function measureUnit(name: string): 'price_per_100' | 'decimal_rate' | 'bp' | null {
   if (/duration|convexity|dv01|pv01|cs01/.test(name)) return null
   if (/price|accrued/.test(name)) return 'price_per_100'
-  if (/^(ytm|ytw|ytc|yield|current_yield)/.test(name)) return 'decimal_rate'
+  if (/^(ytm|ytw|ytc|yield|current_yield|dated_swap_rate)/.test(name)) return 'decimal_rate'
   if (/spread|margin|^oas|asw/.test(name)) return 'bp'
   return null
 }

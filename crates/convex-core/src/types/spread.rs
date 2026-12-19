@@ -24,6 +24,9 @@ pub enum SpreadType {
     AssetSwapPar,
     /// Proceeds asset swap spread.
     AssetSwapProceeds,
+    /// Yield-yield asset swap spread: the bond's yield, on a dated swap's fixed-leg basis,
+    /// less that swap's par rate.
+    AssetSwapYieldYield,
     /// Option-adjusted spread (for callable/putable bonds).
     OAS,
     /// Generic credit spread.
@@ -40,6 +43,7 @@ impl fmt::Display for SpreadType {
             SpreadType::ISpread => "I-Spread",
             SpreadType::AssetSwapPar => "ASW (Par)",
             SpreadType::AssetSwapProceeds => "ASW (Proceeds)",
+            SpreadType::AssetSwapYieldYield => "ASW (Yield-Yield)",
             SpreadType::OAS => "OAS",
             SpreadType::Credit => "Credit",
             SpreadType::DiscountMargin => "Discount Margin",

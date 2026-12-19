@@ -179,6 +179,56 @@ async fn activate_with_swap(setup: &Setup, quality: DataQuality) {
     configuration::activate_pricing(setup, &config).await;
 }
 
+/// Approve configuration version 3: version 2 with the SOFR projection as its swap curve
+/// and an annual SOFR OIS, on `note`'s index and calendar, as its dated swap.
+async fn activate_with_dated_swap(setup: &Setup, note: &BondReferenceData) {
+    let calendar = &note.contractual_terms.as_ref().unwrap().calendar_id;
+    let leg = |rate: Value| {
+        json!({"rate": rate, "frequency": "Annual", "day_count": "Act360",
+            "business_day_convention": "ModifiedFollowing", "calendar": calendar,
+            "payment_lag_business_days": 2, "end_of_month": false, "stub": "none"})
+    };
+    let ois = serde_json::from_value(json!({"expected_version": null, "definition": {
+    "kind": "convention", "definition": {
+        "convention_id": "usd-sofr-ois",
+        "settings": {"rates": {"spot_lag_business_days": 2, "legs": [
+            leg(json!({"kind": "fixed"})),
+            leg(json!({"kind": "floating", "rate_index": {"id": "usd-sofr", "version": 1}})),
+        ]}},
+        "effective": {"from": "2025-01-01T00:00:00Z", "until": null},
+        "provenance": {"source": "fictional-fixture", "evidence_reference": "dated-swap"},
+    }}}))
+    .unwrap();
+    let command = ReferenceCommand {
+        idempotency_key: RequestId::new("dated-swap-convention").unwrap(),
+        changes: vec![],
+        master_changes: vec![ois],
+    };
+    setup
+        .storage
+        .bonds
+        .commit(&command, fixture::time("2025-06-01T00:00:00Z"))
+        .await
+        .unwrap();
+    let mut config = setup
+        .storage
+        .configs
+        .get_version("CONFIG-RESTORE", 2)
+        .await
+        .unwrap()
+        .unwrap();
+    config.version = 3;
+    config.analytics_curves.swap_curve =
+        Some(convex_core::ids::CurveId::new("USD-SOFR-PROJECTION"));
+    config.dated_swap = serde_json::from_value(json!({
+        "convention_id": "usd-sofr-ois",
+        "collateral_agreement": {"id": "usd-csa", "version": 1},
+    }))
+    .unwrap();
+    setup.storage.configs.save(&config).await.unwrap();
+    configuration::activate_pricing(setup, &config).await;
+}
+
 /// A started runtime over the products fixture and the cutoff of its first result.
 async fn started(setup: &Setup) -> (Arc<PricingEngine>, String) {
     let engine = make_engine(
@@ -1201,6 +1251,49 @@ async fn a_request_time_quote_reads_the_curve_its_projection_is_built_from() {
     let curves = headers["x-convex-curve-versions"].to_str().unwrap();
     assert!(curves.contains("USD-SOFR-PROJECTION@8"), "{curves}");
     assert!(curves.contains("USD-SOFR-BASE@7"), "{curves}");
+}
+
+/// The calculator reports a bullet's yield-yield spread against the configuration's dated
+/// swap, and the swap's par rate, and prices the bullet from that spread back to the price
+/// it was read from. A callable or a note is refused the method.
+#[tokio::test]
+async fn the_calculator_prices_a_bullet_from_a_yield_yield_spread() {
+    let (setup, _, note) = products_setup().await;
+    let (engine, known_at) = started(&setup).await;
+    let app = router(engine.clone());
+    let calculate = |id: &str, kind: &str, level: String| {
+        let uri = format!("/api/v1/bonds/{id}/calculate");
+        let body = json!({"method": {"kind": kind}, "level": level,
+            "settlement_date": SETTLEMENT, "known_at": known_at});
+        let app = app.clone();
+        async move { call(&app, "POST", &uri, Some(body)).await }
+    };
+    activate_with_dated_swap(&setup, &note).await;
+    let (status, _, by_price) = calculate("BOND-001", "price", "96.5".into()).await;
+    assert_eq!(status, StatusCode::OK, "{by_price}");
+    let spread = number(&by_price["asw_yield_yield_mid"]);
+    let swap_rate = number(&by_price["dated_swap_rate_mid"]);
+    let ytm = number(&by_price["ytm_mid"]);
+    assert!(swap_rate > 0.0 && swap_rate < 0.1, "{by_price}");
+    // The bond's yield, on the swap's annual Act/360 basis, less the swap's rate.
+    assert!(
+        (spread - (ytm - swap_rate) * 10_000.0).abs() < 25.0,
+        "{by_price}"
+    );
+    let (status, _, back) =
+        calculate("BOND-001", "asset_swap_yield_yield", format!("{spread:.4}")).await;
+    assert_eq!(status, StatusCode::OK, "{back}");
+    let price = number(&back["clean_price_mid"]);
+    assert!((price - 96.5).abs() < 1e-5, "{price}");
+    assert!(
+        (number(&back["asw_yield_yield_mid"]) - spread).abs() < 2e-4,
+        "{back}"
+    );
+    for id in ["CALL-001", "FRN-001"] {
+        let (status, _, refused) = calculate(id, "asset_swap_yield_yield", "50".into()).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{id}: {refused}");
+    }
+    engine.shutdown().await.unwrap();
 }
 
 /// The calculator prices a bullet from a par or a proceeds asset swap spread over the

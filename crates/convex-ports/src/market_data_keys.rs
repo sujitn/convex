@@ -101,8 +101,6 @@ pub enum LevelSpread {
 /// Spread types a definition may name before the library computes them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum PendingSpreadType {
-    /// Bond yield less the par swap rate at the bond's maturity, from named curves.
-    AssetSwapYieldYield,
     /// Foreign-currency bond yield less the foreign swap rate plus cross-currency basis.
     CrossCurrencyAssetSwapYieldYield,
 }
@@ -732,12 +730,12 @@ impl LevelMeasure {
                 SpreadType::ISpread => "i_spread",
                 SpreadType::AssetSwapPar => "asw_par",
                 SpreadType::AssetSwapProceeds => "asw_proceeds",
+                SpreadType::AssetSwapYieldYield => "asw_yield_yield",
                 SpreadType::OAS => "oas",
                 SpreadType::Credit => "credit",
                 SpreadType::DiscountMargin => "discount_margin",
             },
             Self::Spread(LevelSpread::Pending(spread)) => match spread {
-                PendingSpreadType::AssetSwapYieldYield => "asw_yield_yield",
                 PendingSpreadType::CrossCurrencyAssetSwapYieldYield => "xccy_asw_yield_yield",
             },
         }

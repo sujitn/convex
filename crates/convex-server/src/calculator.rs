@@ -30,7 +30,7 @@ use convex_core::contracts::{SourceId, UtcTimestamp};
 use convex_core::ids::InstrumentId;
 use convex_core::Date;
 use convex_engine::calendars::ResolvedCalendar;
-use convex_engine::level_pricing::{BenchmarkYield, PricingRuleInForce, QuotedInput};
+use convex_engine::level_pricing::{BenchmarkYield, PricingRuleInForce, QuotedInput, QuotedOver};
 use convex_engine::perpetual_valuation::{
     calculate_perpetual, PerpetualPath, PERPETUAL_SNAPSHOT_MODEL,
 };
@@ -209,6 +209,9 @@ async fn calculate_by_router(
     in_force: Option<&PricingRuleInForce>,
 ) -> Result<Value, ApiError> {
     let curves = context.curves_for(&bond).await?;
+    let dated_swap = engine
+        .dated_swap(context, &curves, &bond, request.settlement_date)
+        .await;
     let mut pricing = engine.price_by_method(
         &bond,
         &calendar,
@@ -216,7 +219,10 @@ async fn calculate_by_router(
         &request.method,
         request.level,
         request.settlement_date,
-        curves.level_curve(Some(&request.method)),
+        QuotedOver {
+            curve: curves.spread_curve(Some(&request.method)),
+            dated_swap: dated_swap.as_ref(),
+        },
     )?;
     let maturity_date = bond
         .maturity_date
@@ -231,6 +237,7 @@ async fn calculate_by_router(
         pricing.g_spread_set.take(),
         None,
     );
+    input.dated_swap = dated_swap;
     pricing
         .bid_ask
         .apply(&mut input, context.config().bid_ask_spread.as_ref());

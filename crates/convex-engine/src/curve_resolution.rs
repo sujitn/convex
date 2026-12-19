@@ -87,6 +87,11 @@ impl ResolvedCurves {
             .map_err(|_| CurveResolutionError::Missing(id.clone()))
     }
 
+    /// The native curves built, roots and dependencies.
+    pub(crate) fn curve_set(&self) -> &convex_curves::contracts::CurveSet {
+        &self.built.curves
+    }
+
     /// The priceable representation of `id`.
     pub fn curve(&self, id: &CurveId) -> Result<BuiltCurve, CurveResolutionError> {
         Ok(BuiltCurve::from_recipe(

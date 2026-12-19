@@ -796,7 +796,7 @@ impl Actor {
             &snapshot,
             previous,
             &self.checkpoint.results,
-            self.valuator.calendars(),
+            &self.valuator,
         )?;
         let built = if rebinding {
             worker::rebind(&self.graph, plan, snapshot, &selected)?

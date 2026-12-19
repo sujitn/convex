@@ -192,6 +192,35 @@ fn c_abi_frn_never_uses_coupon_spread_as_an_unobserved_fixing() {
     }
 }
 
+/// A yield-yield spread is taken against a dated swap, which needs a rates convention and two
+/// curves; the C ABI holds one curve and no convention, so it refuses the spread type.
+#[test]
+fn a_yield_yield_asset_swap_spread_is_refused_on_its_spread_type() {
+    unsafe {
+        // Its own name, as a handle is shared by every build of one name.
+        let mut spec = fixed();
+        spec["name"] = json!("SUPPLIED-ABI-YIELD-YIELD");
+        let bond = build(convex_ffi::convex_bond_from_json, spec);
+        let handle = build(
+            convex_ffi::convex_curve_from_json,
+            curve(0.035, "yield-yield"),
+        );
+        let result = rpc(
+            convex_ffi::convex_spread,
+            json!({"bond":bond,"curve":handle,"settlement":"2025-01-15","mark":"99.5C","spread_type":"AssetSwapYieldYield"}),
+        );
+        assert_eq!(result["ok"], "false", "{result}");
+        assert_eq!(result["error"]["code"], "invalid_input", "{result}");
+        assert_eq!(result["error"]["field"], "spread_type", "{result}");
+        assert!(result["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("dated swap"));
+        convex_ffi::convex_release(bond);
+        convex_ffi::convex_release(handle);
+    }
+}
+
 #[test]
 fn zero_icma_without_quasi_coupon_references_is_not_a_context_free_day_count() {
     unsafe {

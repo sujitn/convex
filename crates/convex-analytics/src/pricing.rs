@@ -88,6 +88,13 @@ where
                 None,
             )
         }
+        Mark::Spread { value, .. } if value.spread_type() == SpreadType::AssetSwapYieldYield => {
+            return Err(AnalyticsError::InvalidInput(
+                "a yield-yield asset swap mark is taken against a dated swap, which this route \
+                 does not hold: price it with `spreads::YieldYieldAssetSwap`"
+                    .into(),
+            ));
+        }
         Mark::Spread { value, .. } => {
             let curve = curve.ok_or_else(|| {
                 AnalyticsError::InvalidInput("spread mark requires a curve".into())

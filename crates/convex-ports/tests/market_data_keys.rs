@@ -159,8 +159,8 @@ fn every_schedule_form_renders_one_canonical_key() {
             "bond:UST-10Y/asw_yield_yield",
             ObservableKind::BondLevel {
                 instrument_id: InstrumentId::new("UST-10Y").unwrap(),
-                measure: LevelMeasure::Spread(LevelSpread::Pending(
-                    PendingSpreadType::AssetSwapYieldYield,
+                measure: LevelMeasure::Spread(LevelSpread::Library(
+                    SpreadType::AssetSwapYieldYield,
                 )),
             },
             None,
@@ -290,14 +290,19 @@ fn a_definition_refuses_what_its_kind_does_not_take() {
 #[test]
 fn a_pending_spread_type_is_written_as_the_library_will_write_it() {
     let library = LevelSpread::Library(SpreadType::AssetSwapPar);
-    let pending = LevelSpread::Pending(PendingSpreadType::AssetSwapYieldYield);
+    let pending = LevelSpread::Pending(PendingSpreadType::CrossCurrencyAssetSwapYieldYield);
     assert_eq!(
         serde_json::to_value(library).unwrap(),
         json!("AssetSwapPar")
     );
     assert_eq!(
         serde_json::to_value(pending).unwrap(),
-        json!("AssetSwapYieldYield")
+        json!("CrossCurrencyAssetSwapYieldYield")
+    );
+    // Written while it was pending, a yield-yield spread now decodes as the library's.
+    assert_eq!(
+        serde_json::from_value::<LevelSpread>(json!("AssetSwapYieldYield")).unwrap(),
+        LevelSpread::Library(SpreadType::AssetSwapYieldYield)
     );
     assert_eq!(
         serde_json::from_value::<LevelSpread>(json!("CrossCurrencyAssetSwapYieldYield")).unwrap(),

@@ -456,7 +456,44 @@ pub struct RatesConvention {
     pub legs: Vec<LegConvention>,
 }
 
+/// A swap convention's fixed and floating legs.
+#[derive(Debug, Clone, Copy)]
+pub struct SwapLegs<'a> {
+    /// The leg paying the fixed rate.
+    pub fixed: &'a LegConvention,
+    /// The leg paying a rate index.
+    pub floating: &'a LegConvention,
+}
+
+impl SwapLegs<'_> {
+    /// The rate index the floating leg pins.
+    pub fn rate_index(&self) -> &ReferencePin {
+        match &self.floating.rate {
+            LegRate::Floating { rate_index } => rate_index,
+            LegRate::Fixed => unreachable!("a swap's floating leg pays a rate index"),
+        }
+    }
+}
+
 impl RatesConvention {
+    /// Its two legs as a swap's, one fixed and one floating, in either order.
+    pub fn swap_legs(&self) -> Result<SwapLegs<'_>, &'static str> {
+        let [first, second] = self.legs.as_slice() else {
+            return Err("a swap's convention has two legs");
+        };
+        match (&first.rate, &second.rate) {
+            (LegRate::Fixed, LegRate::Floating { .. }) => Ok(SwapLegs {
+                fixed: first,
+                floating: second,
+            }),
+            (LegRate::Floating { .. }, LegRate::Fixed) => Ok(SwapLegs {
+                fixed: second,
+                floating: first,
+            }),
+            _ => Err("a swap's convention has a fixed and a floating leg"),
+        }
+    }
+
     /// One or two legs, a spot lag of at most 5 and a payment lag of at most 10 days.
     pub fn validate(&self) -> Result<(), ReferenceError> {
         if self.legs.is_empty() || self.legs.len() > MAX_CONVENTION_LEGS {

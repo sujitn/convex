@@ -384,7 +384,7 @@ async fn compiled_live_configuration_prices_posted_quotes_and_restarts_fresh() {
             "known_at": timestamp(),
             "mode": "live",
             "settlement_date": chrono::Utc::now().date_naive().to_string(),
-            "measures": ["clean_price_mid", "ytm_mid"],
+            "measures": ["clean_price_mid", "ytm_mid", "asw_yield_yield_mid", "dated_swap_rate_mid"],
             "numerical_settings": {"policy_id": "convex-bond-router-v1", "bump_bps": 1.0},
             "max_concurrent_calcs": 4,
             "client_tiers": [{"client_tier": "1", "width_factor": "0.75"}]
@@ -492,6 +492,15 @@ async fn compiled_live_configuration_prices_posted_quotes_and_restarts_fresh() {
     assert_eq!(results.len(), 1);
     assert_eq!(results[0]["runtime_id"], "SHOWCASE-USD-v1");
     assert!(results[0]["live_valid_until"].is_string(), "{}", results[0]);
+    // The selection asked for the yield-yield measures, which Live publishes for the bullet.
+    let published = &results[0]["result"]["results"];
+    for name in ["asw_yield_yield_mid", "dated_swap_rate_mid"] {
+        assert!(
+            published[name]["value"].is_object(),
+            "{name}: {}",
+            results[0]
+        );
+    }
     assert_eq!(streamed_curves(&server).await, ["D.OIS@2", "P.SOFR@2"]);
     // Request-time pricing names no configuration and prices under the runtime's
     // activated one, on the curves current now.
@@ -505,6 +514,25 @@ async fn compiled_live_configuration_prices_posted_quotes_and_restarts_fresh() {
     assert_eq!(pins[1..4], ["SHOWCASE-USD@1", "1", "D.OIS@2,P.SOFR@2"]);
     let body: Value = quote.json().await.unwrap();
     assert!(body["z_spread_mid"].is_number(), "{body}");
+    // The showcase's dated swap, a SOFR OIS, gives the bullet's yield-yield spread, and
+    // the calculator prices that spread back to the quoted price.
+    let swap_rate = number(&body["dated_swap_rate_mid"]);
+    assert!(swap_rate > 0.0 && swap_rate < 0.1, "{body}");
+    let spread = number(&body["asw_yield_yield_mid"]);
+    let calculated = server
+        .client
+        .post(server.url(&format!("/api/v1/bonds/{instrument}/calculate")))
+        .json(&json!({"method": {"kind": "asset_swap_yield_yield"},
+            "level": format!("{spread:.4}"), "settlement_date": body["settlement_date"]}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(calculated.status(), StatusCode::OK);
+    let calculated: Value = calculated.json().await.unwrap();
+    assert!(
+        (number(&calculated["clean_price_mid"]) - 99.5).abs() < 1e-5,
+        "{calculated}"
+    );
     // An earlier cutoff reads the curves current then, under the configuration active
     // now, and says so.
     let known_at = capture_time(&seed);
@@ -817,7 +845,6 @@ async fn demo_profile_runs_the_showcase_configuration_live_on_labelled_demo_data
 }
 
 /// A JSON number, or a decimal string.
-#[cfg(target_os = "linux")]
 fn number(value: &Value) -> f64 {
     value
         .as_f64()

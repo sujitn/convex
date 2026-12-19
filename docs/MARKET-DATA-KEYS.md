@@ -89,9 +89,9 @@ Each kind takes only its own schedules, units and sides:
 | `curve_value` | model time | the measure's: a rate, a discount factor or a survival probability | none |
 
 A curve value and a fixing are a mid. A `bond` level's spread names a library spread
-type (`ZSpread`, `GSpread`, `ISpread`, `AssetSwapPar`, `AssetSwapProceeds`, `OAS`,
-`Credit`, `DiscountMargin`), or one the library does not compute yet:
-`AssetSwapYieldYield` and `CrossCurrencyAssetSwapYieldYield`. A pending type is written as
+type (`ZSpread`, `GSpread`, `ISpread`, `AssetSwapPar`, `AssetSwapProceeds`,
+`AssetSwapYieldYield`, `OAS`, `Credit`, `DiscountMargin`), or one the library does not
+compute yet: `CrossCurrencyAssetSwapYieldYield`. A pending type is written as
 the library variant will be, so stored definitions do not change when the library adds
 it, and it is refused only when something is built from it.
 

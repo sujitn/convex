@@ -13,17 +13,17 @@ use std::collections::{BTreeMap, BTreeSet};
 use convex_core::contracts::*;
 use convex_ports::{
     configuration::*,
-    level_pricing::{LevelCurve, ResolvedBenchmarkSet, MAX_SNAPSHOT_BENCHMARK_SETS},
+    level_pricing::{LevelCurve, PricingMethod, ResolvedBenchmarkSet, MAX_SNAPSHOT_BENCHMARK_SETS},
     quote_event::{QuoteField, QuoteKey},
-    reference_master::{BookId, MasterDefinition, MasterKey, ReferenceLookup},
-    reference_repository::{ReferenceError, ReferenceRepository},
+    reference_master::{BookId, MasterDefinition, MasterKey, RateIndexKind, ReferenceLookup},
+    reference_repository::{CalendarReads, ReferenceError, ReferenceRepository},
     snapshot::QuoteRequirement,
-    storage::{ConfigStore, CurveStore},
+    storage::{AnalyticsCurves, ConfigStore, CurveStore, DatedSwapConfig},
 };
 use serde::{Deserialize, Serialize};
 
 use super::{io, ConfigurationCapabilities, ConfigurationError};
-use crate::curve_resolution::{resolve_curves, CurveResolutionError};
+use crate::curve_resolution::{resolve_curves, CurveResolutionError, ResolvedCurves};
 
 /// Books per compiled plan.
 pub const MAX_PLAN_BOOKS: usize = 64;
@@ -185,6 +185,7 @@ pub async fn assemble_from_repository(
     }
 
     let mut pins = BTreeMap::new();
+    let mut currencies = std::collections::HashSet::new();
     let mut sets = BenchmarkSets::default();
     let mut benchmarks = BTreeMap::new();
     for instrument_id in universe.into_values() {
@@ -207,12 +208,23 @@ pub async fn assemble_from_repository(
             .pricing_rule_for_valuation(&key, lookup)
             .await
             .map_err(reference_error)?;
-        let level_curve = rule.as_ref().and_then(|rule| rule.method.level_curve());
-        if level_curve == Some(LevelCurve::Swap) && pricing.analytics_curves.swap_curve.is_none() {
+        let level_curves = rule
+            .as_ref()
+            .map_or(&[][..], |rule| rule.method.level_curves());
+        if level_curves.contains(&LevelCurve::Swap) && pricing.analytics_curves.swap_curve.is_none()
+        {
             return Err(ConfigurationError::Invalid(
                 "a bond quoted by an asset swap spread needs the configuration's swap curve",
             ));
         }
+        if rule.as_ref().map(|rule| &rule.method) == Some(&PricingMethod::AssetSwapYieldYield {})
+            && pricing.dated_swap.is_none()
+        {
+            return Err(ConfigurationError::Invalid(
+                "a bond quoted by a yield-yield asset swap spread needs the configuration's dated swap",
+            ));
+        }
+        currencies.insert(bond.currency);
         if let Some(id) = rule
             .as_ref()
             .and_then(|rule| rule.benchmark_set_id.as_ref())
@@ -320,6 +332,17 @@ pub async fn assemble_from_repository(
     let resolved = resolve_curves(curves, &roots, selection.known_at)
         .await
         .map_err(curve_error)?;
+    if let Some(dated_swap) = &pricing.dated_swap {
+        check_dated_swap(
+            references,
+            dated_swap,
+            roles,
+            &resolved,
+            &currencies,
+            lookup,
+        )
+        .await?;
+    }
 
     let mode_capability = match selection.mode {
         RuntimeMode::Live => ProviderCapability::LiveImages,
@@ -417,6 +440,90 @@ pub async fn assemble_from_repository(
     };
     document.validate()?;
     Ok(document)
+}
+
+/// Check the configuration's dated swap against the records in force at `lookup` and the
+/// curves `resolved` read: its convention has a fixed and a floating leg; the floating
+/// leg's index is in every bond's currency in `currencies`, and a term index has reset
+/// rules while an overnight one has none; the swap curve projects that index, and the
+/// discount curve is in its currency.
+async fn check_dated_swap(
+    references: &dyn ReferenceRepository,
+    dated_swap: &DatedSwapConfig,
+    roles: &AnalyticsCurves,
+    resolved: &ResolvedCurves,
+    currencies: &std::collections::HashSet<convex_core::Currency>,
+    lookup: ReferenceLookup,
+) -> Result<(), ConfigurationError> {
+    use convex_curves::contracts::CurveRole;
+    let read = references
+        .dated_swap_reading(&dated_swap.convention_id, &mut CalendarReads::at(lookup))
+        .await
+        .map_err(|error| match error {
+            ReferenceError::InvalidInput(_) | ReferenceError::NotFound => ConfigurationError::Invalid(
+                "the dated swap's convention, its index or a calendar is not in force at the cutoff",
+            ),
+            other => reference_error(other),
+        })?;
+    read.validate(lookup.known_at).map_err(|_| {
+        ConfigurationError::Invalid(
+            "the dated swap's convention has two legs, one fixed and one floating on a rate index",
+        )
+    })?;
+    let terms = read.terms().map_err(reference_error)?;
+    let index = terms.rate_index;
+    if currencies
+        .iter()
+        .any(|currency| *currency != index.currency)
+    {
+        return Err(ConfigurationError::Invalid(
+            "the dated swap's index is in the currency of every bond the configuration prices",
+        ));
+    }
+    match (index.kind, &dated_swap.term_resets) {
+        (RateIndexKind::Term, None) => {
+            return Err(ConfigurationError::Invalid(
+                "a dated swap on a term index needs its reset rules",
+            ))
+        }
+        (RateIndexKind::Overnight, Some(_)) => {
+            return Err(ConfigurationError::Invalid(
+                "a dated swap on an overnight index takes no reset rules",
+            ))
+        }
+        _ => {}
+    }
+    let swap_curve = roles
+        .swap_curve
+        .as_ref()
+        .ok_or(ConfigurationError::Invalid(
+            "a dated swap needs the configuration's swap curve",
+        ))?;
+    let recipe = |id| {
+        resolved
+            .native(id)
+            .map(|curve| curve.recipe())
+            .map_err(curve_error)
+    };
+    // The swap is priced on these curves only as the swap pricer takes them.
+    let projection = recipe(swap_curve)?;
+    if projection.currency != index.currency
+        || !matches!(&projection.role, CurveRole::Projection { index_id } if index_id == index.index_id.as_str())
+    {
+        return Err(ConfigurationError::Invalid(
+            "the swap curve projects the dated swap's index, in its currency",
+        ));
+    }
+    if !crate::curve_resolution::pricing_role_matches(
+        recipe(&roles.discount_curve)?,
+        true,
+        index.currency,
+    ) {
+        return Err(ConfigurationError::Invalid(
+            "the discount curve discounts the dated swap's currency, collateralized in it",
+        ));
+    }
+    Ok(())
 }
 
 fn reference_error(error: ReferenceError) -> ConfigurationError {

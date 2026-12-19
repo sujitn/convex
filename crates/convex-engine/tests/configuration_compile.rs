@@ -650,6 +650,7 @@ async fn an_asset_swap_spread_needs_the_configured_swap_curve() {
         let mut pricing: BondPricingConfig =
             serde_json::from_value(seed()["pricing_configs"][0].clone()).unwrap();
         pricing.analytics_curves.swap_curve = None;
+        pricing.dated_swap = None;
         pricing.version += 1;
         storage.configs.save(&pricing).await.unwrap();
         assert_eq!(
@@ -657,6 +658,98 @@ async fn an_asset_swap_spread_needs_the_configured_swap_curve() {
             "a bond quoted by an asset swap spread needs the configuration's swap curve"
         );
     }
+}
+
+/// Why the showcase selection does not compile under `pricing`, saved as the next
+/// version of its configuration.
+async fn refused_under(storage: &StorageAdapter, pricing: &BondPricingConfig) -> &'static str {
+    let mut pricing = pricing.clone();
+    pricing.version += 1;
+    storage.configs.save(&pricing).await.unwrap();
+    invalid(compile(storage, &selection(), "showcase-feed").await)
+}
+
+/// A bond quoted by a yield-yield spread compiles only under a configured dated swap, and
+/// a configured dated swap only on records in force and the curves of its index.
+#[tokio::test]
+async fn a_yield_yield_spread_needs_a_dated_swap_on_its_index() {
+    let dir = tempfile::tempdir().unwrap();
+    let (storage, instrument) = storage(&dir).await;
+    let rule = products::pricing_rule(&instrument, json!({"kind": "asset_swap_yield_yield"}));
+    let command = ReferenceCommand {
+        idempotency_key: RequestId::new("yield-yield-rule").unwrap(),
+        changes: vec![],
+        master_changes: vec![rule],
+    };
+    storage
+        .bonds
+        .commit(&command, at("2026-10-07T12:30:00Z"))
+        .await
+        .unwrap();
+    let document = compile(&storage, &selection(), "showcase-feed").await;
+    assert_eq!(quote_reads(&document.unwrap())[0].2, ["mid_spread"]);
+
+    let seeded: BondPricingConfig =
+        serde_json::from_value(seed()["pricing_configs"][0].clone()).unwrap();
+    let mut pricing = seeded.clone();
+    pricing.dated_swap = None;
+    assert_eq!(
+        refused_under(&storage, &pricing).await,
+        "a bond quoted by a yield-yield asset swap spread needs the configuration's dated swap"
+    );
+
+    // The swap curve projects another index.
+    let mut pricing = seeded.clone();
+    pricing.version += 1;
+    pricing.analytics_curves.swap_curve = Some(convex_core::ids::CurveId::new("P.3M"));
+    assert_eq!(
+        refused_under(&storage, &pricing).await,
+        "the swap curve projects the dated swap's index, in its currency"
+    );
+    // The discount curve is the swap's projection curve, which discounts nothing.
+    let mut pricing = seeded.clone();
+    pricing.version += 2;
+    pricing.analytics_curves.discount_curve = convex_core::ids::CurveId::new("P.SOFR");
+    assert_eq!(
+        refused_under(&storage, &pricing).await,
+        "the discount curve discounts the dated swap's currency, collateralized in it"
+    );
+    // No convention of its id is in force.
+    let mut pricing = seeded.clone();
+    pricing.version += 3;
+    pricing.dated_swap.as_mut().unwrap().convention_id =
+        ReferenceDataId::new("usd-sonia-ois").unwrap();
+    assert_eq!(
+        refused_under(&storage, &pricing).await,
+        "the dated swap's convention, its index or a calendar is not in force at the cutoff"
+    );
+    // A bond convention, not a rates one.
+    let mut pricing = seeded.clone();
+    pricing.version += 4;
+    pricing.dated_swap.as_mut().unwrap().convention_id =
+        ReferenceDataId::new("convention-example").unwrap();
+    assert_eq!(
+        refused_under(&storage, &pricing).await,
+        "the dated swap's convention, its index or a calendar is not in force at the cutoff"
+    );
+    // Reset rules on an overnight index.
+    let mut pricing = seeded;
+    pricing.version += 5;
+    pricing.dated_swap.as_mut().unwrap().term_resets = Some(
+        serde_json::from_value(json!({
+            "tenor_months": 3,
+            "rate_period": "ResetInterval",
+            "reset_adjustment": "ModifiedFollowing",
+            "fixing_adjustment": "Preceding",
+            "index_end_of_month": false,
+            "index_end_adjustment": "Unadjusted"
+        }))
+        .unwrap(),
+    );
+    assert_eq!(
+        refused_under(&storage, &pricing).await,
+        "a dated swap on an overnight index takes no reset rules"
+    );
 }
 
 /// Benchmarks are quoted by price, at the versions their set pins, from a composed

@@ -16,6 +16,9 @@ use serde::{Deserialize, Serialize};
 use crate::error::TraitError;
 use crate::market_data_set::MarketDataSetImage;
 use crate::reference_data::BondReferenceData;
+use crate::reference_master::ReferencePin;
+use convex_core::calendars::BusinessDayConvention;
+use convex_core::contracts::ReferenceDataId;
 use convex_core::contracts::SnapshotId;
 use convex_core::ids::*;
 
@@ -691,6 +694,11 @@ pub struct BondPricingConfig {
     /// Explicit HW1F assumption for callables; without it callables are refused.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub option_model: Option<OptionModelAssumption>,
+    /// The dated swap a fixed bullet's yield-yield asset swap spread is taken against,
+    /// priced on the discount and swap curves; without it the spread is not published and a
+    /// bond quoted by it is refused.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dated_swap: Option<DatedSwapConfig>,
     /// Explicit priority (higher wins); if None, uses filter specificity
     pub priority: Option<i32>,
     /// Is this config active
@@ -713,6 +721,73 @@ pub struct OptionModelAssumption {
     pub volatility: f64,
     /// Why these parameters were chosen; retained in every callable result's model.
     pub reason: String,
+}
+
+/// A dated swap from a bond's settlement to its maturity, on a rates convention: what a
+/// yield-yield asset swap spread is taken against. Its legs, dates, calendars and payment
+/// lag are the convention's; its notional, rounding and negative coupons are fixed so its
+/// par rate exists, and its fixings are read as a floating rate note's are.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DatedSwapConfig {
+    /// The rates convention, read at the cutoff: two legs, one fixed and one floating on a
+    /// rate index in the configuration's currency, which its swap curve projects.
+    pub convention_id: ReferenceDataId,
+    /// The collateral agreement the swap is under. No master holds agreements, so it is
+    /// recorded, not checked.
+    pub collateral_agreement: ReferencePin,
+    /// For a term index, how it resets; none for an overnight index.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub term_resets: Option<DatedSwapResets>,
+}
+
+/// How a dated swap's term index resets.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DatedSwapResets {
+    /// The index's tenor, in months: 1 to 12.
+    pub tenor_months: u32,
+    /// Over which period each fixing's rate runs.
+    pub rate_period: TermRatePeriod,
+    /// Reset date adjustment.
+    pub reset_adjustment: BusinessDayConvention,
+    /// Fixing date adjustment, after the index's fixing offset.
+    pub fixing_adjustment: BusinessDayConvention,
+    /// The index tenor's end-of-month rule; false over a reset interval.
+    pub index_end_of_month: bool,
+    /// The index tenor's end adjustment; unadjusted over a reset interval.
+    pub index_end_adjustment: BusinessDayConvention,
+}
+
+/// Over which period a term fixing's rate runs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum TermRatePeriod {
+    /// The period it resets for, stub included.
+    ResetInterval,
+    /// The index's full tenor from the period's start, stub included.
+    IndexTenor,
+}
+
+impl DatedSwapConfig {
+    fn validate(&self) -> Result<(), TraitError> {
+        let Some(resets) = &self.term_resets else {
+            return Ok(());
+        };
+        if !(1..=12).contains(&resets.tenor_months) {
+            return Err(TraitError::InvalidInput(
+                "a dated swap's term index has a tenor of 1 to 12 months",
+            ));
+        }
+        if resets.rate_period == TermRatePeriod::ResetInterval
+            && (resets.index_end_of_month
+                || resets.index_end_adjustment != BusinessDayConvention::Unadjusted)
+        {
+            return Err(TraitError::InvalidInput(
+                "a term index fixed over its reset interval has no index-tenor rules: end of month false and an unadjusted end",
+            ));
+        }
+        Ok(())
+    }
 }
 
 impl BondPricingConfig {
@@ -1181,6 +1256,14 @@ pub fn validate_pricing_config(config: &BondPricingConfig) -> Result<(), TraitEr
                 "option model needs mean reversion in [0,10], volatility in [0,1] and a reason",
             ));
         }
+    }
+    if let Some(dated_swap) = &config.dated_swap {
+        if config.analytics_curves.swap_curve.is_none() {
+            return Err(TraitError::InvalidInput(
+                "a dated swap is projected on the configuration's swap curve",
+            ));
+        }
+        dated_swap.validate()?;
     }
     for id in [
         &config.analytics_curves.government_curve,

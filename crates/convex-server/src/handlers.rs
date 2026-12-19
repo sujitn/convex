@@ -597,6 +597,15 @@ async fn staged_input(
         None => None,
     };
     let curves = context.curves_for(&bond).await?;
+    // With no mark there is no price to take a spread from, or to price from one.
+    let dated_swap = match quoted {
+        Some(_) => {
+            engine
+                .dated_swap(context, &curves, &bond, settlement_date)
+                .await
+        }
+        None => None,
+    };
     let method = in_force.as_ref().map(|in_force| &in_force.rule.method);
     let pricing = quoted
         .map(|quoted| {
@@ -607,7 +616,10 @@ async fn staged_input(
                     in_force.as_ref(),
                     quoted,
                     settlement_date,
-                    curves.level_curve(method),
+                    convex_engine::level_pricing::QuotedOver {
+                        curve: curves.spread_curve(method),
+                        dated_swap: dated_swap.as_ref(),
+                    },
                 )
                 .map(|pricing| (quoted, pricing))
         })
@@ -635,6 +647,7 @@ async fn staged_input(
         g_spread_set,
         None,
     );
+    input.dated_swap = dated_swap;
     bid_ask.apply(&mut input, context.config().bid_ask_spread.as_ref());
     Ok(StagedInput {
         input,
@@ -1101,7 +1114,7 @@ async fn runtime_mark(
                 in_force.as_ref(),
                 quoted,
                 settlement_date,
-                None,
+                convex_engine::level_pricing::QuotedOver::default(),
             )?;
             (
                 in_force

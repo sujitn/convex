@@ -15,7 +15,7 @@ use std::sync::{Arc, OnceLock};
 use crate::calibration::SnapshotCalibration;
 use crate::fixing::{FixingKey, PublishedFixing};
 use crate::level_pricing::{
-    BenchmarkSecurity, PricingMethod, ResolvedBenchmarkSet, ResolvedPricingRule,
+    BenchmarkSecurity, PricingMethod, ResolvedBenchmarkSet, ResolvedDatedSwap, ResolvedPricingRule,
     MAX_SNAPSHOT_BENCHMARK_SETS, NOT_AN_OAS_CALLABLE,
 };
 use crate::market_override::AppliedOverride;
@@ -639,6 +639,11 @@ pub struct SnapshotContent {
     /// activation pins them with the references, and every tick's snapshot shares them.
     #[serde(default, skip_serializing_if = "holds_no_sets")]
     pub benchmark_sets: Arc<[ResolvedBenchmarkSet]>,
+    /// The configuration's dated swap, resolved at the cutoff; none when it names none, or
+    /// its convention is not in force. A Live activation pins it with the references, and
+    /// every tick's snapshot shares it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dated_swap: Option<Arc<ResolvedDatedSwap>>,
 }
 
 /// The resolved references of a snapshot: one shared, immutable section. A Live
@@ -1239,6 +1244,7 @@ impl MarketSnapshot {
             || content.known_at < then.known_at
             || !content.references.ptr_eq(&then.references)
             || !same_sets(&content.benchmark_sets, &then.benchmark_sets)
+            || !same_dated_swap(&content.dated_swap, &then.dated_swap)
             || content.quotes.len() != then.quotes.len()
             || content.configuration_capture != then.configuration_capture
         {
@@ -1370,6 +1376,8 @@ impl MarketSnapshot {
             && now.configuration_capture == then.configuration_capture
             && (same_sets(&now.benchmark_sets, &then.benchmark_sets)
                 || now.benchmark_sets == then.benchmark_sets)
+            && (same_dated_swap(&now.dated_swap, &then.dated_swap)
+                || now.dated_swap == then.dated_swap)
     }
     /// Whether one instrument's valuation reads the same inputs here as in `previous`:
     /// its reference, its quotes, the fixings in `fixings`, and each curve in
@@ -1789,6 +1797,8 @@ struct ContentFrame<'a> {
     max_source_skew_ms: i64,
     #[serde(skip_serializing_if = "<[_]>::is_empty")]
     benchmark_sets: &'a [ResolvedBenchmarkSet],
+    #[serde(skip_serializing_if = "Option::is_none")]
+    dated_swap: Option<&'a ResolvedDatedSwap>,
 }
 
 impl<'a> ContentFrame<'a> {
@@ -1806,6 +1816,7 @@ impl<'a> ContentFrame<'a> {
             curve_recipes: &content.curve_recipes,
             max_source_skew_ms: content.max_source_skew_ms,
             benchmark_sets: &content.benchmark_sets,
+            dated_swap: content.dated_swap.as_deref(),
         }
     }
 }
@@ -1998,6 +2009,7 @@ fn validate_content(content: &SnapshotContent) -> Result<(), TraitError> {
         }
     }
     validate_benchmark_sets(content)?;
+    validate_dated_swap(content)?;
     validate_inputs(content)
 }
 
@@ -2009,6 +2021,7 @@ fn validate_content(content: &SnapshotContent) -> Result<(), TraitError> {
 fn derive(content: &mut SnapshotContent, rebuilt: &[usize]) -> Result<(), TraitError> {
     normalize_inputs(content)?;
     validate_configuration(content, false)?;
+    validate_dated_swap_is_configured(content)?;
     content.references.validate(ReferenceLookup {
         as_of: content.as_of,
         known_at: content.known_at,
@@ -2031,6 +2044,53 @@ fn holds_no_sets(sets: &Arc<[ResolvedBenchmarkSet]>) -> bool {
 /// Whether two snapshots hold the same benchmark sets: one pinned section, or none.
 fn same_sets(now: &Arc<[ResolvedBenchmarkSet]>, then: &Arc<[ResolvedBenchmarkSet]>) -> bool {
     Arc::ptr_eq(now, then) || (now.is_empty() && then.is_empty())
+}
+
+/// Whether two snapshots hold the same dated swap: one pinned section, or none.
+fn same_dated_swap(
+    now: &Option<Arc<ResolvedDatedSwap>>,
+    then: &Option<Arc<ResolvedDatedSwap>>,
+) -> bool {
+    match (now, then) {
+        (Some(now), Some(then)) => Arc::ptr_eq(now, then),
+        (None, None) => true,
+        _ => false,
+    }
+}
+
+/// A snapshot's dated swap is valid and recorded by the cutoff
+/// ([`ResolvedDatedSwap::validate`]), on the convention its configuration names.
+fn validate_dated_swap(content: &SnapshotContent) -> Result<(), TraitError> {
+    if let Some(swap) = &content.dated_swap {
+        swap.validate(content.known_at)
+            .map_err(|_| TraitError::InvalidInput("invalid snapshot dated swap"))?;
+    }
+    validate_dated_swap_is_configured(content)
+}
+
+/// A snapshot's dated swap, if it holds one, is on the convention its configuration names.
+/// A snapshot derived from another keeps its swap, which was validated then, but its
+/// configuration is checked again.
+fn validate_dated_swap_is_configured(content: &SnapshotContent) -> Result<(), TraitError> {
+    let Some(swap) = &content.dated_swap else {
+        return Ok(());
+    };
+    let named = content
+        .configuration
+        .dated_swap
+        .as_ref()
+        .map(|config| &config.convention_id);
+    let crate::reference_master::MasterDefinition::Convention(convention) =
+        &swap.convention.definition
+    else {
+        return Err(TraitError::InvalidInput("invalid snapshot dated swap"));
+    };
+    if named != Some(&convention.convention_id) {
+        return Err(TraitError::InvalidInput(
+            "a snapshot's dated swap is the one its configuration names",
+        ));
+    }
+    Ok(())
 }
 
 /// A snapshot's benchmark sets are each valid and recorded by the cutoff, with distinct

@@ -140,6 +140,7 @@ impl RuntimePlan {
         for measure in &self.measures {
             if !measures.insert(measure)
                 || !(measure.as_str() == crate::snapshot::G_SPREAD_MEASURE
+                    || crate::snapshot::YIELD_YIELD_MEASURES.contains(&measure.as_str())
                     || crate::optional_valuation::PRODUCT_MODELS
                         .iter()
                         .any(|model| {
@@ -537,10 +538,10 @@ impl RuntimeController {
                                 &valuator,
                                 worker::Input::Supplied(&snapshot),
                                 &context,
-                                crate::snapshot::valued_note(
+                                crate::snapshot::valued_fixings(
                                     &snapshot,
                                     context.spec(),
-                                    valuator.calendars(),
+                                    &valuator,
                                 )
                                 .as_ref(),
                                 request,

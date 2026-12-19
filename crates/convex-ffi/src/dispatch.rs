@@ -522,6 +522,10 @@ fn spread_inner(request: serde_json::Value) -> Result<SpreadResponse, DispatchEr
             "DiscountMargin requires an FRN (handle {} is not an FRN)",
             req.bond
         ))),
+        (SpreadType::AssetSwapYieldYield, _) => Err(DispatchError::input_field(
+            "spread_type",
+            "a yield-yield asset swap spread is taken against a dated swap, which needs a rates convention and two curves; the C ABI takes one curve and no convention",
+        )),
         _ => {
             let curve = required_curve(req.curve)?;
             with_fixed_bond!(req.bond, bond, spread_fixed(bond, &mark, &req, &*curve))
@@ -605,7 +609,9 @@ fn spread_fixed<B: Bond + FixedCouponBond>(
             )?;
             Ok(bps_only(dec_to_f64(s.as_bps()), None))
         }
-        SpreadType::OAS | SpreadType::DiscountMargin => unreachable!("routed in spread_inner"),
+        SpreadType::OAS | SpreadType::DiscountMargin | SpreadType::AssetSwapYieldYield => {
+            unreachable!("routed in spread_inner")
+        }
     }
 }
 

@@ -8,6 +8,7 @@
 //! entitlement to it, as to the bond.
 
 use axum::response::Response;
+use convex_core::contracts::ErrorCode;
 use convex_engine::level_pricing::{
     BenchmarkYield, BidAsk, LevelError, PricingRuleInForce, QuotedInput, RulePricing,
     LEVEL_PRICE_MODEL,
@@ -165,12 +166,21 @@ pub(crate) fn with_pricing_rule_headers(
 impl From<LevelError> for ApiError {
     fn from(error: LevelError) -> Self {
         let message = error.to_string();
-        match error {
-            LevelError::Refused(_) => Self::invalid(message),
-            LevelError::BenchmarkUnavailable { .. } => Self::missing_input(message),
-            LevelError::Unsupported(_) => Self::unsupported_product(message),
-            LevelError::Analytics(_) => Self::calculation(message),
-            LevelError::Reference(error) => error.into(),
+        if let LevelError::Reference(error) = error {
+            return error.into();
+        }
+        match error.error_code() {
+            ErrorCode::InvalidInput => Self::invalid(message),
+            ErrorCode::UnsupportedConvention | ErrorCode::UnsupportedProduct => {
+                Self::unsupported_product(message)
+            }
+            ErrorCode::MissingReference
+            | ErrorCode::MissingFixing
+            | ErrorCode::MissingMarketData
+            | ErrorCode::StaleInput
+            | ErrorCode::DataGap
+            | ErrorCode::EntitlementDenied => Self::missing_input(message),
+            _ => Self::calculation(message),
         }
     }
 }

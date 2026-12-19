@@ -33,8 +33,9 @@ use crate::futures_reference::exact_bond;
 use crate::quote_event::QuoteField;
 use crate::reference_data::{BondReferenceData, BondType, IssuerType};
 use crate::reference_master::{
-    bond_at_commit, ensure_master_exists, is_mandatory_sinker, CallStyle, EffectiveInterval,
-    MasterDefinition, MasterKey, MasterRecord, ReferenceProvenance,
+    bond_at_commit, ensure_master_exists, is_mandatory_sinker, CallStyle, ConventionSettings,
+    EffectiveInterval, MasterDefinition, MasterKey, MasterRecord, RateIndexDefinition,
+    ReferenceProvenance, SwapLegs,
 };
 use crate::reference_repository::{ReferenceCommit, ReferenceError, ReferenceRecord};
 
@@ -76,6 +77,10 @@ pub enum PricingMethod {
     /// curve, for a fixed-coupon bond with no sinks: the swap's notional is the bond's dirty
     /// price.
     AssetSwapProceeds {},
+    /// A yield-yield asset swap spread, in basis points, for a fixed-coupon bond with no
+    /// sinks: its yield, on the fixed-leg basis of the configuration's dated swap to its
+    /// maturity, less that swap's par rate on the configuration's discount and swap curves.
+    AssetSwapYieldYield {},
     /// A floating rate note's discount margin, in basis points: the constant spread over
     /// the frozen projection of its index (the configuration's `frn_reference_curve`),
     /// discounted on the configuration's discount curve.
@@ -100,6 +105,7 @@ impl PricingMethod {
             Self::ZSpread {} => "z_spread",
             Self::AssetSwapPar {} => "asset_swap_par",
             Self::AssetSwapProceeds {} => "asset_swap_proceeds",
+            Self::AssetSwapYieldYield {} => "asset_swap_yield_yield",
             Self::DiscountMargin {} => "discount_margin",
             Self::Oas {} => "oas",
         }
@@ -114,6 +120,7 @@ impl PricingMethod {
             | Self::ZSpread {}
             | Self::AssetSwapPar {}
             | Self::AssetSwapProceeds {}
+            | Self::AssetSwapYieldYield {}
             | Self::DiscountMargin {}
             | Self::Oas {} => QuoteField::MidSpread,
         }
@@ -146,7 +153,9 @@ impl PricingMethod {
                 is_quoted_against_set(bond) || (!names_benchmark_set && is_workout_callable(bond))
             }
             Self::BenchmarkSpread { .. } | Self::ZSpread {} => is_level_priced(bond),
-            Self::AssetSwapPar {} | Self::AssetSwapProceeds {} => is_plain_bullet(bond),
+            Self::AssetSwapPar {} | Self::AssetSwapProceeds {} | Self::AssetSwapYieldYield {} => {
+                is_plain_bullet(bond)
+            }
             Self::DiscountMargin {} => {
                 !names_benchmark_set && bond.bond_type == BondType::FloatingRate
             }
@@ -163,17 +172,46 @@ impl PricingMethod {
             | Self::ZSpread {}
             | Self::AssetSwapPar {}
             | Self::AssetSwapProceeds {}
+            | Self::AssetSwapYieldYield {}
             | Self::DiscountMargin {}
             | Self::Oas {} => QuoteBasis::Spread,
         }
     }
 
-    /// The configured curve the level stage reads a level quoted this way over, if any.
-    pub fn level_curve(&self) -> Option<LevelCurve> {
+    /// The configured curves the level stage reads a level quoted this way over: the
+    /// discount curve for a Z-spread, the swap curve for a par or proceeds asset swap
+    /// spread, and both for a yield-yield spread, whose dated swap they price.
+    pub fn level_curves(&self) -> &'static [LevelCurve] {
+        match self {
+            Self::ZSpread {} => &[LevelCurve::Discount],
+            Self::AssetSwapPar {} | Self::AssetSwapProceeds {} => &[LevelCurve::Swap],
+            Self::AssetSwapYieldYield {} => &[LevelCurve::Discount, LevelCurve::Swap],
+            Self::Price {}
+            | Self::Yield {}
+            | Self::BenchmarkSpread { .. }
+            | Self::DiscountMargin {}
+            | Self::Oas {} => &[],
+        }
+    }
+
+    /// Whether a level quoted this way reads curves.
+    pub fn reads_curves(&self) -> bool {
+        !self.level_curves().is_empty()
+    }
+
+    /// The curve a level quoted this way is a constant spread over: the discount curve
+    /// for a Z-spread and the swap curve for a par or proceeds asset swap spread. A
+    /// yield-yield spread is over none: it is taken against its dated swap's par rate.
+    pub fn spread_curve(&self) -> Option<LevelCurve> {
         match self {
             Self::ZSpread {} => Some(LevelCurve::Discount),
             Self::AssetSwapPar {} | Self::AssetSwapProceeds {} => Some(LevelCurve::Swap),
-            _ => None,
+            Self::Price {}
+            | Self::Yield {}
+            | Self::BenchmarkSpread { .. }
+            | Self::AssetSwapYieldYield {}
+            | Self::DiscountMargin {}
+            | Self::Oas {} => None,
         }
     }
 
@@ -192,6 +230,7 @@ impl PricingMethod {
             | Self::ZSpread {}
             | Self::AssetSwapPar {}
             | Self::AssetSwapProceeds {}
+            | Self::AssetSwapYieldYield {}
             | Self::DiscountMargin {}
             | Self::Oas {} => Ok(()),
         }
@@ -511,6 +550,105 @@ impl ResolvedBenchmarkSet {
             return Err(invalid(
                 "a resolved benchmark set is recorded by the cutoff",
             ));
+        }
+        Ok(())
+    }
+}
+
+/// A configuration's dated swap as resolved at a cutoff: its rates convention in force,
+/// the rate index its floating leg pins, and each calendar in force that the legs and the
+/// index name, once. A snapshot holds it beside the configuration.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ResolvedDatedSwap {
+    /// The rates convention.
+    pub convention: MasterRecord,
+    /// The rate index its floating leg pins.
+    pub rate_index: MasterRecord,
+    /// The calendars its legs and its index name, each once.
+    pub calendars: Vec<MasterRecord>,
+}
+
+/// A resolved dated swap's legs and rate index.
+#[derive(Debug, Clone, Copy)]
+pub struct DatedSwapTerms<'a> {
+    /// Its two legs.
+    pub legs: SwapLegs<'a>,
+    /// The rate index the floating leg pins.
+    pub rate_index: &'a RateIndexDefinition,
+}
+
+/// The legs of the swap convention `record` holds: a rates convention of two legs, one
+/// fixed and one floating.
+pub fn swap_legs_of(record: &MasterRecord) -> Result<SwapLegs<'_>, ReferenceError> {
+    let MasterDefinition::Convention(convention) = &record.definition else {
+        return Err(invalid("a dated swap's convention is a convention"));
+    };
+    let ConventionSettings::Rates(rates) = &convention.settings else {
+        return Err(invalid("a dated swap's convention is a rates convention"));
+    };
+    rates.swap_legs().map_err(invalid)
+}
+
+impl ResolvedDatedSwap {
+    /// Its legs and index: a rates convention of two legs, one fixed and one floating, and
+    /// the version of the index that leg pins.
+    pub fn terms(&self) -> Result<DatedSwapTerms<'_>, ReferenceError> {
+        let legs = swap_legs_of(&self.convention)?;
+        let MasterDefinition::RateIndex(rate_index) = &self.rate_index.definition else {
+            return Err(invalid("a dated swap's floating leg pays a rate index"));
+        };
+        let pin = legs.rate_index();
+        if rate_index.rate_index_id != pin.id || self.rate_index.version != pin.version {
+            return Err(invalid(
+                "a dated swap holds the rate index version its floating leg pins",
+            ));
+        }
+        Ok(DatedSwapTerms {
+            legs,
+            rate_index: rate_index.as_ref(),
+        })
+    }
+
+    /// The calendar `calendar_id` it holds.
+    pub fn calendar(&self, calendar_id: &ReferenceDataId) -> Option<&MasterRecord> {
+        self.calendars.iter().find(|record| {
+            matches!(&record.definition, MasterDefinition::Calendar(calendar) if &calendar.calendar_id == calendar_id)
+        })
+    }
+
+    /// Check the records on their own and against `known_at`, the cutoff they were
+    /// resolved by: the terms ([`Self::terms`]); exactly the calendars the legs and the index
+    /// name, in order of id; each record recorded by the cutoff. They are pinned with the
+    /// references, so their effective intervals are not compared with later cutoffs.
+    pub fn validate(&self, known_at: UtcTimestamp) -> Result<(), ReferenceError> {
+        let terms = self.terms()?;
+        let named: BTreeSet<&ReferenceDataId> = [
+            &terms.legs.fixed.calendar_id,
+            &terms.legs.floating.calendar_id,
+            &terms.rate_index.calendar_id,
+        ]
+        .into_iter()
+        .collect();
+        let held = self
+            .calendars
+            .iter()
+            .map(|record| match &record.definition {
+                MasterDefinition::Calendar(calendar) => Ok(&calendar.calendar_id),
+                _ => Err(invalid("a dated swap's calendar is a calendar")),
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        if !held.iter().copied().eq(named.iter().copied()) {
+            return Err(invalid(
+                "a dated swap holds each calendar its legs and index name, once, in order",
+            ));
+        }
+        if [&self.convention, &self.rate_index]
+            .into_iter()
+            .chain(&self.calendars)
+            .any(|record| record.recorded_at > known_at)
+        {
+            return Err(invalid("a dated swap's records are recorded by the cutoff"));
         }
         Ok(())
     }

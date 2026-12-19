@@ -94,6 +94,7 @@ impl WorkoutQuote {
             PricingMethod::ZSpread {}
             | PricingMethod::AssetSwapPar {}
             | PricingMethod::AssetSwapProceeds {}
+            | PricingMethod::AssetSwapYieldYield {}
             | PricingMethod::BenchmarkSpread { .. }
             | PricingMethod::DiscountMargin {}
             | PricingMethod::Oas {} => Err(LevelError::Refused(format!(

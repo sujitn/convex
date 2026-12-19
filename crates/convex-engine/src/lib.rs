@@ -55,14 +55,17 @@ pub mod builder;
 pub mod calc_graph;
 pub mod calendars;
 pub mod calibration_replay;
+mod convention_swap;
 pub mod core_workflow;
 pub mod curve_builder;
 pub mod curve_instances;
 pub mod curve_replay;
 pub mod curve_resolution;
+mod dated_swap;
 pub mod error;
 pub mod etf_pricing;
 pub mod floating_valuation;
+mod index_fixings;
 pub mod level_pricing;
 pub mod limits;
 pub mod market_data_sets;
@@ -108,22 +111,34 @@ use crate::ports::config::EngineConfig;
 use crate::ports::storage::StorageAdapter;
 
 /// Curves one bond prices on under a request's valuation context.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct PricingCurves {
     /// Configured discount curve.
     pub discount: BuiltCurve,
     /// Configured swap benchmark, when the configuration names one.
     pub benchmark: Option<BuiltCurve>,
+    /// The native curves the two are built on, with their dependencies.
+    resolved: Arc<curve_resolution::ResolvedCurves>,
+}
+
+impl std::fmt::Debug for PricingCurves {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PricingCurves")
+            .field("discount", &self.discount)
+            .field("benchmark", &self.benchmark)
+            .finish_non_exhaustive()
+    }
 }
 
 impl PricingCurves {
-    /// The curve `method` quotes a level over, if it reads one.
-    pub fn level_curve(
+    /// The curve `method` quotes a level as a constant spread over, if any
+    /// ([`ports::level_pricing::PricingMethod::spread_curve`]).
+    pub fn spread_curve(
         &self,
         method: Option<&ports::level_pricing::PricingMethod>,
     ) -> Option<&BuiltCurve> {
         method?
-            .level_curve()?
+            .spread_curve()?
             .of(Some(&self.discount), self.benchmark.as_ref())
     }
 }
@@ -157,6 +172,8 @@ pub struct RequestContext {
     held: Vec<ports::snapshot::SnapshotCurveRecipe>,
     /// Each benchmark set a bond's rule named, as read at `known_at`, failures included.
     benchmark_sets: level_pricing::BenchmarkSetReads,
+    /// The configuration's dated swap, as read at `known_at`, once one is.
+    dated_swap: Option<Arc<ports::level_pricing::ResolvedDatedSwap>>,
 }
 
 impl RequestContext {
@@ -268,6 +285,7 @@ impl RequestContext {
                 .as_ref()
                 .map(|id| checked(id, false))
                 .transpose()?,
+            resolved,
         })
     }
 }
@@ -306,6 +324,9 @@ pub struct PricingEngine {
     observations: Option<Arc<dyn ports::market_data_rules::ObservationSource>>,
     /// Benchmark yields shared by request-time level quotes.
     benchmark_yield_cache: level_pricing::BenchmarkYieldCache,
+    /// The dated swap request-time yield-yield spreads are taken against, built once for
+    /// each configuration and its records, with the swaps it has priced.
+    dated_swaps: dated_swap::DatedSwaps,
     /// Each calendar version request-time quotes read, resolved once and shared by them.
     calendars: calendars::ResolvedCalendars,
 }
@@ -345,6 +366,7 @@ impl PricingEngine {
             market_data_set_id: None,
             observations: None,
             benchmark_yield_cache: Default::default(),
+            dated_swaps: Default::default(),
             calendars: Default::default(),
         }
     }
@@ -605,6 +627,7 @@ impl PricingEngine {
             reads: Vec::new(),
             held: Vec::new(),
             benchmark_sets: level_pricing::BenchmarkSetReads::default(),
+            dated_swap: None,
         })
     }
 
@@ -838,6 +861,117 @@ impl PricingEngine {
         self.rule_in_force(context, bond, rule).await
     }
 
+    /// The configuration's dated swap from `settlement` to `bond`'s maturity, priced at the
+    /// context's cutoff on its discount and swap curves `curves`, from
+    /// [`RequestContext::curves_for`], and on the index's fixings due by then, or why it is
+    /// not. None when the configuration names no dated swap, or `bond` is not a plain
+    /// bullet.
+    pub async fn dated_swap(
+        &self,
+        context: &mut RequestContext,
+        curves: &PricingCurves,
+        bond: &ports::reference_data::BondReferenceData,
+        settlement: convex_core::Date,
+    ) -> Option<pricing_router::DatedSwapInput> {
+        let maturity = bond.maturity_date?;
+        context.config.dated_swap.as_ref()?;
+        if !ports::level_pricing::is_plain_bullet(bond) {
+            return None;
+        }
+        let priced = self
+            .price_dated_swap(context, curves, maturity, settlement)
+            .await;
+        Some(pricing_router::DatedSwapInput::of(priced))
+    }
+
+    async fn price_dated_swap(
+        &self,
+        context: &mut RequestContext,
+        curves: &PricingCurves,
+        maturity: convex_core::Date,
+        settlement: convex_core::Date,
+    ) -> Result<dated_swap::PricedDatedSwap, optional_valuation::Failure> {
+        use convex_core::contracts::ErrorCode;
+        use optional_valuation::failure;
+        let resolved = match &context.dated_swap {
+            Some(resolved) => resolved.clone(),
+            None => {
+                let convention_id = context
+                    .config
+                    .dated_swap
+                    .as_ref()
+                    .map(|swap| swap.convention_id.clone())
+                    .ok_or_else(|| {
+                        failure(
+                            ErrorCode::InvalidInput,
+                            "the configuration names no dated swap",
+                        )
+                    })?;
+                let mut calendars =
+                    ports::reference_repository::CalendarReads::at(context.lookup());
+                let read = self
+                    .storage
+                    .bonds
+                    .dated_swap_reading(&convention_id, &mut calendars)
+                    .await
+                    .map_err(|e| {
+                        failure(ErrorCode::MissingReference, format!("the dated swap: {e}"))
+                    })?;
+                let read = Arc::new(read);
+                context.dated_swap = Some(read.clone());
+                read
+            }
+        };
+        let swap = self
+            .dated_swaps
+            .of(&context.config, Some(&resolved), &self.calendars)?;
+        let projection = curves.benchmark.as_ref().ok_or_else(|| {
+            failure(
+                ErrorCode::MissingMarketData,
+                "a dated swap needs the configuration's swap curve",
+            )
+        })?;
+        let swap_curve = convex_core::ids::CurveId::new(projection.curve_id.as_str());
+        let projection_start = curves
+            .resolved
+            .native(&swap_curve)
+            .map_err(|e| failure(ErrorCode::MissingMarketData, e.to_string()))?
+            .recipe()
+            .reference_date;
+        let known_at = context.known_at;
+        let valuation_date = convex_core::Date::from(known_at.datetime().date_naive());
+        let observed =
+            dated_swap::SwapFixings::new(swap.clone(), settlement, maturity, valuation_date)?;
+        let due = observed.due_fixings(known_at)?;
+        let carry = observed.carry(known_at, Some(projection_start))?;
+        let fixings = if due.is_empty() && carry.is_none() {
+            Vec::new()
+        } else {
+            let reader = self.request.as_ref().ok_or_else(|| {
+                failure(
+                    ErrorCode::MissingMarketData,
+                    "the dated swap reads its index's fixings, which only a runtime reads",
+                )
+            })?;
+            reader
+                .read_with_carries(due, carry.as_slice(), known_at)
+                .await
+                .map_err(|e| failure(ErrorCode::MissingMarketData, e.to_string()))?
+        };
+        swap.par_rate(
+            settlement,
+            maturity,
+            dated_swap::DatedSwapMarket {
+                curves: curves.resolved.curve_set(),
+                discount_inputs: &curves.discount.inputs_hash,
+                projection_inputs: &projection.inputs_hash,
+                fixings: &fixings,
+                valuation_date,
+                known_at,
+            },
+        )
+    }
+
     /// The level stage at request time under `in_force`, from [`Self::rule_in_force`],
     /// sharing each benchmark's solved yield with every request quoted to it. With no
     /// rule a price is taken as given.
@@ -848,7 +982,7 @@ impl PricingEngine {
         in_force: Option<&level_pricing::PricingRuleInForce>,
         input: level_pricing::QuotedInput,
         settlement: convex_core::Date,
-        level_curve: Option<&BuiltCurve>,
+        quoted_over: level_pricing::QuotedOver<'_>,
     ) -> Result<level_pricing::RulePricing, level_pricing::LevelError> {
         level_pricing::price_under_rule(
             bond,
@@ -856,7 +990,7 @@ impl PricingEngine {
             in_force,
             input,
             settlement,
-            level_curve,
+            quoted_over,
             &self.benchmark_yield_cache,
         )
     }
@@ -873,7 +1007,7 @@ impl PricingEngine {
         input: level_pricing::QuotedInput,
         size: level_pricing::TradeSize,
         settlement: convex_core::Date,
-        level_curve: Option<&BuiltCurve>,
+        quoted_over: level_pricing::QuotedOver<'_>,
     ) -> Result<level_pricing::RulePricing, level_pricing::LevelError> {
         level_pricing::price_sized(
             bond,
@@ -882,7 +1016,7 @@ impl PricingEngine {
             input,
             Some(size),
             settlement,
-            level_curve,
+            quoted_over,
             &self.benchmark_yield_cache,
         )
     }
@@ -900,7 +1034,7 @@ impl PricingEngine {
         method: &ports::level_pricing::PricingMethod,
         level: rust_decimal::Decimal,
         settlement: convex_core::Date,
-        level_curve: Option<&BuiltCurve>,
+        quoted_over: level_pricing::QuotedOver<'_>,
     ) -> Result<level_pricing::RulePricing, level_pricing::LevelError> {
         level_pricing::price_by_method(
             bond,
@@ -909,7 +1043,7 @@ impl PricingEngine {
             method,
             level,
             settlement,
-            level_curve,
+            quoted_over,
             &self.benchmark_yield_cache,
         )
     }

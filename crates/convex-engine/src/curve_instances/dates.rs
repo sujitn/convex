@@ -15,17 +15,9 @@ use convex_ports::reference_master::{
 };
 
 use crate::calendars::ResolvedCalendar;
+use crate::convention_swap::InstrumentDates;
 
 use super::{tolerance, CurveInstanceError, InstanceRequest, Member, ResolvedNode};
-
-/// A rates instrument's start and end.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) struct InstrumentDates {
-    /// Accrual start.
-    pub start: Date,
-    /// Accrual end: adjusted for a tenor, as given for explicit dates.
-    pub end: Date,
-}
 
 /// The observable's rates convention, at its pinned version.
 pub(super) fn convention<'a>(

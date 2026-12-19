@@ -161,6 +161,46 @@ cargo test --locked -p convex-analytics --test asset_swaps
 `check` needs no QuantLib. To evaluate it again, run the script's `quantlib` mode where
 `QuantLib==1.40` is installed.
 
+## Yield-yield asset swap spreads
+
+`YieldYieldAssetSwap` quotes a fixed bullet's street yield over the par rate of a dated
+swap: an interest rate swap from the bond's settlement to its maturity on a rates
+convention, priced on its own projection and discount curves by `price_swap`. The bond's
+yield is put on the swap's fixed leg as that leg's par rate on the yield as a flat curve:
+
+```text
+y_s    = (v(S) - v(T)) / sum of tau_i x v(e_i),    v(d) = (1 + y/f)^(-f x t(d))
+spread = y_s - the swap's par rate
+```
+
+S is the leg's start, e_i its adjusted accrual ends, tau_i its accrual fractions and T its
+end; f is the bond's coupon frequency and t(d) the time its yield discounts a payment on d
+by. Both rates are par rates of one dated schedule, so no compounding or day count is
+converted, and a bond that pays the swap's own fixed leg at par reads zero. The spread is
+to 0.0001 bp, and `implied_price` takes it back to a clean price.
+
+The server's swap is the pricing configuration's `dated_swap`, on its swap curve and
+discount curve:
+- it runs from settlement to the bond's unadjusted maturity. Both legs roll back from
+  maturity and keep a short first period;
+- it takes the convention's frequencies, day counts, business-day adjustment, calendars
+  and payment lag, and not its spot lag;
+- its notional is 100, its coupons are not rounded, and a negative coupon stands;
+- its index's fixings are read as a floating rate note's are. A fixing due by the cutoff
+  is read, and one missing refuses the spread. A rate the swap curve starts too late to
+  forecast carries the latest fixing due, and a runtime result then marks the spread no
+  better than indicative.
+
+`tests/scripts/yield_yield_reference.py` evaluates 12 bonds against dated swaps on SOFR,
+ESTR, SONIA and Euribor (both reset rules) in 60-digit `Decimal`, without the library.
+QuantLib 1.40 agrees on all 12, to 1e-10 bp. The library matches each to half a published
+unit.
+
+```sh
+python3 tests/scripts/yield_yield_reference.py check
+cargo test --locked -p convex-analytics --test yield_yield_spreads
+```
+
 ## Input roles and failure behavior
 
 | Input | Used for | If absent or invalid |

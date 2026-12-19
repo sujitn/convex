@@ -41,7 +41,7 @@ use convex_engine::calendars::ResolvedCalendar;
 use convex_engine::level_pricing::PricingRuleInForce;
 use convex_engine::level_pricing::{
     perpetual_g_spread_under_rule, price_by_method, price_under_rule, BenchmarkYieldCache,
-    QuotedInput,
+    QuotedInput, QuotedOver,
 };
 use convex_engine::perpetual_valuation::{calculate_perpetual, PERPETUAL_MEASURES};
 use convex_engine::ports::book_close::{
@@ -441,7 +441,7 @@ fn levels_priced_by_the_level_stage_with_their_g_spreads() {
             &method,
             level,
             settlement,
-            Some(&discount),
+            QuotedOver::curve(Some(&discount)),
             &yields,
         )
         .unwrap();
@@ -481,7 +481,7 @@ fn levels_priced_by_the_level_stage_with_their_g_spreads() {
                 Some(&in_force),
                 QuotedInput::Price(pack_decimal(&case["clean_price_per_current_face"])),
                 date(on),
-                None,
+                QuotedOver::default(),
                 &BenchmarkYieldCache::default(),
             )
             .unwrap();
@@ -513,7 +513,7 @@ fn levels_priced_by_the_level_stage_with_their_g_spreads() {
         &PricingMethod::Price {},
         dec!(84.5),
         settlement,
-        Some(&discount),
+        QuotedOver::curve(Some(&discount)),
         &yields,
     )
     .unwrap();

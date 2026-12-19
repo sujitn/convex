@@ -15,7 +15,9 @@ use convex_core::ids::InstrumentId;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-use crate::level_pricing::{RequestPricingRule, ResolvedBenchmarkSet, ResolvedPricingRule};
+use crate::level_pricing::{
+    RequestPricingRule, ResolvedBenchmarkSet, ResolvedDatedSwap, ResolvedPricingRule,
+};
 use crate::reference_data::BondReferenceData;
 use crate::reference_master::*;
 use crate::storage::{BondFilter, Page, Pagination};
@@ -514,6 +516,52 @@ pub trait ReferenceRepository: Send + Sync {
             ))?;
         calendars.read.insert(calendar_id.clone(), record.clone());
         Ok(record)
+    }
+
+    /// A configuration's dated swap as a valuation reads it: the rates convention
+    /// `convention_id` in force at `calendars`' lookup, the rate index version its floating
+    /// leg pins, and each calendar its legs and the index name in force there, read once.
+    async fn dated_swap_reading(
+        &self,
+        convention_id: &ReferenceDataId,
+        calendars: &mut CalendarReads,
+    ) -> Result<ResolvedDatedSwap, ReferenceError> {
+        let convention = self
+            .get_master_at(
+                &MasterKey::Convention(convention_id.clone()),
+                calendars.lookup,
+            )
+            .await?
+            .ok_or(ReferenceError::InvalidInput(
+                "no version of the dated swap's convention is in force",
+            ))?;
+        let legs = crate::level_pricing::swap_legs_of(&convention)?;
+        let pin = legs.rate_index();
+        let rate_index = self
+            .get_master_version(&MasterKey::RateIndex(pin.id.clone()), pin.version)
+            .await?
+            .ok_or(ReferenceError::InvalidInput(
+                "missing the dated swap's pinned rate index",
+            ))?;
+        let MasterDefinition::RateIndex(index) = &rate_index.definition else {
+            return Err(ReferenceError::InvalidInput("wrong rate index resource"));
+        };
+        let named: BTreeSet<ReferenceDataId> = [
+            legs.fixed.calendar_id.clone(),
+            legs.floating.calendar_id.clone(),
+            index.calendar_id.clone(),
+        ]
+        .into_iter()
+        .collect();
+        let mut read = Vec::with_capacity(named.len());
+        for calendar_id in &named {
+            read.push(self.calendar_reading(calendar_id, calendars).await?);
+        }
+        Ok(ResolvedDatedSwap {
+            convention,
+            rate_index,
+            calendars: read,
+        })
     }
 
     /// A bond's pricing rule in force at `lookup`; none for a bond with no rule, which is

@@ -23,7 +23,8 @@ use crate::{
     cache::ValuationCache,
     calendars::{ResolvedCalendar, ResolvedCalendars},
     context::*,
-    floating_valuation::{FixingCarry, FloatingNote, NoteFixings},
+    floating_valuation::{FloatingNote, NoteFixings},
+    index_fixings::FixingCarry,
     market_ingestion::{IngestionOutcome, IngestionPolicy, MarketDataAssembler},
     market_overrides::LevelOverride,
     pricing_router::{PricingInput, PricingRouter},
@@ -79,10 +80,34 @@ pub(crate) const CALENDAR_INPUT_KIND: &str = "calendar";
 /// The spread to the benchmark set's interpolated yield, published only for a fixed bullet
 /// or a sinking-fund bond whose pricing rule names a set it reads within.
 pub const G_SPREAD_MEASURE: &str = "g_spread_mid";
+/// The yield-yield asset swap spread, in basis points, and the par rate of the dated swap
+/// it is taken against, a decimal as the yield is: published only for a plain bullet whose configuration
+/// names a dated swap.
+pub const YIELD_YIELD_MEASURES: [&str; 2] = ["asw_yield_yield_mid", "dated_swap_rate_mid"];
 /// Whether a runtime publishes `measure` for some bond: a measure of its fixed bullet or
-/// sinking-fund slice, or the G-spread.
+/// sinking-fund slice, the G-spread, or a yield-yield measure.
 pub(crate) fn is_runtime_measure(measure: &str) -> bool {
-    SINKING_FUND_MEASURES.contains(&measure) || measure == G_SPREAD_MEASURE
+    SINKING_FUND_MEASURES.contains(&measure)
+        || measure == G_SPREAD_MEASURE
+        || YIELD_YIELD_MEASURES.contains(&measure)
+}
+/// Whether `bond`'s valuation on `snapshot` publishes the yield-yield measures: a plain
+/// bullet whose configuration names a dated swap.
+pub(crate) fn is_yield_yield_published(
+    snapshot: &MarketSnapshot,
+    bond: &convex_ports::reference_data::BondReferenceData,
+) -> bool {
+    snapshot.content().configuration.dated_swap.is_some()
+        && convex_ports::level_pricing::is_plain_bullet(bond)
+}
+/// Whether a valuation for `spec` of a bond whose quote is read by `method` reads the
+/// configuration's dated swap: its yield-yield measures are asked, or it is quoted by a
+/// yield-yield spread.
+fn reads_dated_swap(spec: &ValuationContextSpec, method: Option<&PricingMethod>) -> bool {
+    spec.measures
+        .iter()
+        .any(|measure| YIELD_YIELD_MEASURES.contains(&measure.as_str()))
+        || method == Some(&PricingMethod::AssetSwapYieldYield {})
 }
 
 /// `measures` and the factor.
@@ -98,7 +123,9 @@ const fn with_factor(measures: [&'static str; 26]) -> [&'static str; 27] {
 /// Measures read from curves: spreads and curve risk. The others read the mid quote's
 /// own yield, so a plan that asks for none of these prices without curves.
 fn curve_measure(measure: &str) -> bool {
-    matches!(measure, "z_spread_mid" | "i_spread_mid" | "asw_mid") || curve_risk_measure(measure)
+    matches!(measure, "z_spread_mid" | "i_spread_mid" | "asw_mid")
+        || YIELD_YIELD_MEASURES.contains(&measure)
+        || curve_risk_measure(measure)
 }
 /// The configured curves one valuation reads: a callable's discount curve on HW1F trees,
 /// a floating rate note's discount and reference curves, and another bond's discount and
@@ -119,12 +146,12 @@ pub(crate) fn read_curve_ids<'c>(
     } else if measures.iter().any(|m| curve_measure(m.as_str())) {
         curves.swap_curve.as_ref()
     } else {
-        // Only the curve the level stage reads the bond's level over, if any.
+        // Only the curves the level stage reads the bond's level over, if any.
         return method
-            .and_then(PricingMethod::level_curve)
-            .and_then(|curve| curve.of(Some(&curves.discount_curve), curves.swap_curve.as_ref()))
+            .map_or(&[][..], PricingMethod::level_curves)
+            .iter()
+            .filter_map(|curve| curve.of(Some(&curves.discount_curve), curves.swap_curve.as_ref()))
             .map(|id| id.as_str())
-            .into_iter()
             .collect();
     };
     std::iter::once(&curves.discount_curve)
@@ -153,31 +180,75 @@ pub(crate) fn valuation_inputs<'a>(
     Ok(snapshot.inputs(instrument_id.as_str(), &curves, fixings))
 }
 /// Quality of the inputs one valuation context reads, never the whole snapshot's, with
-/// `note` its floating rate note's observations ([`valued_note`]).
+/// `observed` the fixings it observes ([`valued_fixings`]). A dated swap's fixings are not
+/// judged: one missing fails only the swap's measures.
 pub(crate) fn valuation_quality(
     snapshot: &MarketSnapshot,
     spec: &ValuationContextSpec,
-    note: Option<&NoteFixings>,
+    observed: Option<&ObservedFixings>,
 ) -> Result<convex_ports::snapshot::SnapshotQuality, TraitError> {
-    let fixings = fixing_reads(snapshot, note).keys;
-    Ok(snapshot.quality_of(&valuation_inputs(snapshot, spec, &fixings)?))
+    // Only a note's fixings are judged.
+    let reads = match observed {
+        Some(note @ ObservedFixings::Note(_)) => fixing_reads(snapshot, Some(note)),
+        _ => FixingReads::default(),
+    };
+    Ok(snapshot.quality_of(&valuation_inputs(snapshot, spec, reads.judged())?))
 }
-/// The observations of the floating rate note one valuation context values, by the
-/// snapshot's date, on the calendars `calendars` resolves; none for any other subject.
-pub(crate) fn valued_note(
+/// The fixings one valuation context observes, by the snapshot's date, on the calendars
+/// `valuator` resolves: its floating rate note's, or, for a plain bullet whose yield-yield
+/// spread it values, the configuration's dated swap's to its maturity. None for any other
+/// subject.
+pub(crate) fn valued_fixings(
     snapshot: &MarketSnapshot,
     spec: &ValuationContextSpec,
-    calendars: &ResolvedCalendars,
-) -> Option<NoteFixings> {
-    match &spec.subject {
-        ValuationSubject::InstrumentVersion { instrument_id, .. } => note_fixings(
-            snapshot,
-            instrument_id.as_str(),
-            spec.settlement_date.date(),
-            calendars,
-        ),
-        _ => None,
+    valuator: &SnapshotValuator,
+) -> Option<ObservedFixings> {
+    let ValuationSubject::InstrumentVersion { instrument_id, .. } = &spec.subject else {
+        return None;
+    };
+    let settlement = spec.settlement_date.date();
+    if let Some(note) = note_fixings(
+        snapshot,
+        instrument_id.as_str(),
+        settlement,
+        &valuator.calendars,
+    ) {
+        return Some(ObservedFixings::Note(Box::new(note)));
     }
+    let reference = snapshot.reference(instrument_id.as_str())?;
+    let bond = reference.record.bond.as_ref()?;
+    // The method the valuation reads the bond's quote by: the request's, else its rule's.
+    let method = match snapshot.quotes_for(instrument_id.as_str()) {
+        [quote] => quote.requirement.quoted_method(reference.pricing_method()),
+        _ => reference.pricing_method(),
+    };
+    if !reads_dated_swap(spec, method) || !is_yield_yield_published(snapshot, bond) {
+        return None;
+    }
+    let content = snapshot.content();
+    let swap = valuator
+        .dated_swaps
+        .of(
+            &content.configuration,
+            content.dated_swap.as_ref(),
+            &valuator.calendars,
+        )
+        .ok()?;
+    crate::dated_swap::SwapFixings::new(
+        swap,
+        settlement,
+        bond.maturity_date?,
+        as_of_date(content.as_of),
+    )
+    .ok()
+    .map(ObservedFixings::DatedSwap)
+}
+/// The fixings one valuation observes: its floating rate note's, or those of the dated
+/// swap its plain bullet's yield-yield spread is taken against.
+#[cfg_attr(test, derive(Clone))]
+pub(crate) enum ObservedFixings {
+    Note(Box<NoteFixings>),
+    DatedSwap(crate::dated_swap::SwapFixings),
 }
 /// Why each measure of one valuation context fails whatever its market data: the bond's
 /// terms changed since its rule was committed so that the rule no longer applies, or it is
@@ -330,8 +401,9 @@ impl SnapshotAssembler {
         self.build(request, configuration, references, quotes, bounds)
             .await
     }
-    /// The pinned references `request` selects, each with its pricing rule in force, and
-    /// each benchmark set the rules name that is in force too, once.
+    /// The pinned references `request` selects, each with its pricing rule in force, each
+    /// benchmark set the rules name that is in force too, once, and the configuration's
+    /// dated swap.
     async fn references(
         &self,
         request: &SnapshotAssembly,
@@ -406,9 +478,24 @@ impl SnapshotAssembler {
                 benchmark_sets.push(set);
             }
         }
+        // A dated swap whose convention is not in force is left out, and only what it
+        // prices fails.
+        let dated_swap = match &configuration.dated_swap {
+            None => None,
+            Some(config) => match self
+                .references
+                .dated_swap_reading(&config.convention_id, &mut calendars)
+                .await
+            {
+                Ok(swap) => Some(Arc::new(swap)),
+                Err(convex_ports::reference_repository::ReferenceError::InvalidInput(_)) => None,
+                Err(error) => return Err(reference_error(error)),
+            },
+        };
         Ok(ResolvedReferences {
             references: SnapshotReferences::new(references),
             benchmark_sets: benchmark_sets.into(),
+            dated_swap,
         })
     }
     /// Resolve the exact configuration and the pinned references `request` selects, at its
@@ -418,7 +505,7 @@ impl SnapshotAssembler {
         validate_request(request, &[], SnapshotBounds::Live)?;
         let configuration = self.configuration(request).await?;
         let references = self.references(request, &configuration).await?;
-        let calendars = calendar_versions(&references.references);
+        let calendars = calendar_versions(&references);
         let lookup = ReferenceLookup {
             as_of: request.as_of,
             known_at: request.known_at,
@@ -438,7 +525,7 @@ impl SnapshotAssembler {
             references,
             calendars: calendars.into_keys().collect(),
             next_calendar_revision,
-            notes: FloatingNotes::default(),
+            notes: FixingReaders::default(),
             epoch: None,
             last: None,
         })
@@ -549,7 +636,7 @@ impl SnapshotAssembler {
                 configuration,
                 references,
                 quotes,
-                &mut FloatingNotes::default(),
+                &mut FixingReaders::default(),
             )
             .await?,
             bounds,
@@ -564,30 +651,23 @@ impl SnapshotAssembler {
         configuration: convex_ports::storage::BondPricingConfig,
         resolved: ResolvedReferences,
         quotes: Vec<SharedQuote>,
-        notes: &mut FloatingNotes,
+        notes: &mut FixingReaders,
     ) -> Result<SnapshotContent, TraitError> {
         let ResolvedReferences {
             references,
             benchmark_sets,
+            dated_swap,
         } = resolved;
-        let RequiredFixings { keys, carries } =
-            required_fixings(request, &configuration, &references, notes)?;
-        let mut fixings = self.read_fixings(keys, request.known_at).await?;
-        // A carried fixing is read only for a date the snapshot holds no final fixing of.
-        // Each is its index's latest published by the cutoff, so none stands in for
-        // another carry's date.
-        let carried: BTreeSet<FixingKey> = carries
-            .iter()
-            .filter_map(|carry| carry.carried_to_pin(&fixings).cloned())
-            .collect();
-        // The bound on the keys read leaves out the carried ones.
-        if fixings.len() + carried.len() > convex_ports::snapshot::MAX_SNAPSHOT_FIXINGS {
-            return Err(TraitError::CapacityExceeded);
-        }
-        let carried = self
-            .read_fixings(carried.into_iter().collect(), request.known_at)
+        let RequiredFixings { keys, carries } = required_fixings(
+            request,
+            &configuration,
+            &references,
+            dated_swap.as_ref(),
+            notes,
+        )?;
+        let fixings = self
+            .read_with_carries(keys, &carries, request.known_at)
             .await?;
-        fixings.extend(carried);
         Ok(SnapshotContent {
             schema_version: SNAPSHOT_SCHEMA,
             as_of: request.as_of,
@@ -604,7 +684,35 @@ impl SnapshotAssembler {
             calibration: request.calibration.clone(),
             max_source_skew_ms: request.max_source_skew_ms,
             benchmark_sets,
+            dated_swap,
         })
+    }
+
+    /// `keys`' fixings known at `known_at`, then the fixing each of `carries` carries for
+    /// a date they hold no final fixing of. Each carried one is its index's latest
+    /// published by the cutoff, so none stands in for another carry's date.
+    pub(crate) async fn read_with_carries(
+        &self,
+        keys: Vec<FixingKey>,
+        carries: &[FixingCarry],
+        known_at: UtcTimestamp,
+    ) -> Result<Vec<SnapshotFixing>, TraitError> {
+        let mut fixings = self.read_fixings(keys, known_at).await?;
+        let carried: BTreeSet<FixingKey> = carries
+            .iter()
+            .filter_map(|carry| carry.carried_to_pin(&fixings).cloned())
+            .collect();
+        // The bound on the keys read leaves out the carried ones.
+        if fixings.len() + carried.len() > convex_ports::snapshot::MAX_SNAPSHOT_FIXINGS {
+            return Err(TraitError::CapacityExceeded);
+        }
+        if !carried.is_empty() {
+            let carried = self
+                .read_fixings(carried.into_iter().collect(), known_at)
+                .await?;
+            fixings.extend(carried);
+        }
+        Ok(fixings)
     }
 
     /// `keys`' fixings known at `known_at`, read together.
@@ -633,6 +741,7 @@ impl SnapshotAssembler {
 pub(crate) struct ResolvedReferences {
     references: SnapshotReferences,
     benchmark_sets: Arc<[convex_ports::level_pricing::ResolvedBenchmarkSet]>,
+    dated_swap: Option<Arc<convex_ports::level_pricing::ResolvedDatedSwap>>,
 }
 
 /// Quote state ingested once per event in delivery order. Replay rebuilds it from a
@@ -995,7 +1104,7 @@ pub(crate) struct PinnedInputs {
     next_calendar_revision: Option<UtcTimestamp>,
     /// The floating rate notes of `references`, by the date and settlement of the last
     /// snapshot these inputs resolved: each tick on that date reads the same ones.
-    notes: FloatingNotes,
+    notes: FixingReaders,
     /// The Live selection epoch these inputs last served.
     epoch: Option<u64>,
     /// The last Live snapshot these inputs resolved; the next is derived from it.
@@ -1045,10 +1154,12 @@ impl PinnedInputs {
 
 /// The calendars `references` read, each at its version: each bond's, and each floating
 /// note's index calendar.
-fn calendar_versions(references: &[ResolvedBondReference]) -> BTreeMap<ReferenceDataId, Version> {
-    references
+fn calendar_versions(resolved: &ResolvedReferences) -> BTreeMap<ReferenceDataId, Version> {
+    resolved
+        .references
         .iter()
         .flat_map(ResolvedBondReference::calendar_records)
+        .chain(resolved.dated_swap.iter().flat_map(|swap| &swap.calendars))
         .filter_map(|record| match &record.definition {
             MasterDefinition::Calendar(calendar) => {
                 Some((calendar.calendar_id.clone(), record.version))
@@ -1267,6 +1378,9 @@ pub struct SnapshotValuator {
     perpetual_valuations: crate::perpetual_valuation::PerpetualValuationCache,
     /// Each calendar version the valued bonds read, resolved once and shared by them.
     calendars: ResolvedCalendars,
+    /// The dated swap the plain bullets' yield-yield spreads are taken against, with the
+    /// swaps it has priced.
+    dated_swaps: crate::dated_swap::DatedSwaps,
 }
 impl SnapshotValuator {
     /// Composition root supplies actual build identity and an explicit bounded cache.
@@ -1277,6 +1391,7 @@ impl SnapshotValuator {
             benchmark_yield_cache: Default::default(),
             perpetual_valuations: Default::default(),
             calendars: Default::default(),
+            dated_swaps: Default::default(),
         })
     }
     /// The calendar versions the valued bonds read, each resolved once.
@@ -1311,8 +1426,8 @@ impl SnapshotValuator {
         let recipe_curves = crate::curve_replay::replay_snapshot_curves(snapshot);
         crate::telemetry::observe_curve_build(crate::telemetry::CurvePath::Valuation, started);
         let recipe_curves = recipe_curves.map_err(TraitError::from)?;
-        let note = valued_note(snapshot, context.spec(), &self.calendars);
-        let quality = valuation_quality(snapshot, context.spec(), note.as_ref())?.quality;
+        let observed = valued_fixings(snapshot, context.spec(), self);
+        let quality = valuation_quality(snapshot, context.spec(), observed.as_ref())?.quality;
         self.price(
             snapshot,
             &recipe_curves,
@@ -1331,8 +1446,9 @@ impl SnapshotValuator {
         request_id: RequestId,
         calculated_at: UtcTimestamp,
     ) -> Result<SnapshotValuationResult, TraitError> {
-        let note = valued_note(built.snapshot(), context.spec(), &self.calendars);
-        let quality = valuation_quality(built.snapshot(), context.spec(), note.as_ref())?.quality;
+        let observed = valued_fixings(built.snapshot(), context.spec(), self);
+        let quality =
+            valuation_quality(built.snapshot(), context.spec(), observed.as_ref())?.quality;
         self.value_built_judged(built, context, request_id, calculated_at, quality)
     }
     /// [`Self::value_built`] for a caller that already derived the instrument's quality,
@@ -1357,6 +1473,54 @@ impl SnapshotValuator {
             calculated_at,
             quality,
         )
+    }
+    /// The configuration's dated swap from `settlement` to `bond`'s maturity, priced on
+    /// `curves` and `snapshot`'s fixings, or why it is not; none for a bond that does not
+    /// publish the yield-yield measures. `discount` and `swap_curve` are the
+    /// configuration's two curves.
+    fn dated_swap_on(
+        &self,
+        snapshot: &MarketSnapshot,
+        curves: &convex_curves::contracts::CurveBuildOutput,
+        bond: &convex_ports::reference_data::BondReferenceData,
+        settlement: convex_core::Date,
+        discount: Option<&BuiltCurve>,
+        swap_curve: Option<&BuiltCurve>,
+    ) -> Option<crate::pricing_router::DatedSwapInput> {
+        use crate::optional_valuation::failure;
+        if !is_yield_yield_published(snapshot, bond) {
+            return None;
+        }
+        let maturity = bond.maturity_date?;
+        let content = snapshot.content();
+        let priced = self
+            .dated_swaps
+            .of(
+                &content.configuration,
+                content.dated_swap.as_ref(),
+                &self.calendars,
+            )
+            .and_then(|swap| {
+                let (Some(discount), Some(projection)) = (discount, swap_curve) else {
+                    return Err(failure(
+                        ErrorCode::MissingMarketData,
+                        "a dated swap needs the configuration's discount and swap curves",
+                    ));
+                };
+                swap.par_rate(
+                    settlement,
+                    maturity,
+                    crate::dated_swap::DatedSwapMarket {
+                        curves: &curves.curves,
+                        discount_inputs: &discount.inputs_hash,
+                        projection_inputs: &projection.inputs_hash,
+                        fixings: &content.fixings,
+                        valuation_date: as_of_date(content.as_of),
+                        known_at: content.known_at,
+                    },
+                )
+            });
+        Some(crate::pricing_router::DatedSwapInput::of(priced))
     }
     fn admit(
         &self,
@@ -1483,6 +1647,9 @@ impl SnapshotValuator {
         let mark = quote_input
             .as_ref()
             .map(|input| input.observation.value.value);
+        // Whether the valuation read the configuration's dated swap, whose records its
+        // lineage then names.
+        let mut read_dated_swap = false;
         let (results, errors) = if let Some((code, reason)) = refusal {
             let errors = spec
                 .measures
@@ -1581,6 +1748,29 @@ impl SnapshotValuator {
                 .transpose()?
                 .flatten();
             let curves = spec.measures.iter().any(|m| curve_measure(m.as_str()));
+            // A plain bullet whose yield-yield measures or level are asked for reads the
+            // configuration's dated swap to its maturity, priced on the snapshot's fixings.
+            let yield_yield = spec
+                .measures
+                .iter()
+                .any(|m| YIELD_YIELD_MEASURES.contains(&m.as_str()));
+            let quoted_yield_yield = read_by == &PricingMethod::AssetSwapYieldYield {};
+            let dated_swap = reads_dated_swap(spec, Some(read_by))
+                .then(|| {
+                    self.dated_swap_on(
+                        snapshot,
+                        recipe_curves,
+                        bond,
+                        spec.settlement_date.date(),
+                        discount.as_ref(),
+                        benchmark.as_ref(),
+                    )
+                })
+                .flatten();
+            let is_fixing_carried = dated_swap
+                .as_ref()
+                .is_some_and(crate::pricing_router::DatedSwapInput::is_fixing_carried);
+            read_dated_swap = dated_swap.is_some();
             // The level stage turns the quote into the clean price the router values, from
             // the rule's level or, with no rule, a price (a sinking-fund bond's per 100
             // current face), and gives the set's securities for a G-spread asked of it.
@@ -1592,9 +1782,12 @@ impl SnapshotValuator {
                     &self.calendars,
                     quoted,
                     spec.settlement_date.date(),
-                    read_by
-                        .level_curve()
-                        .and_then(|curve| curve.of(discount.as_ref(), benchmark.as_ref())),
+                    crate::level_pricing::QuotedOver {
+                        curve: read_by
+                            .spread_curve()
+                            .and_then(|curve| curve.of(discount.as_ref(), benchmark.as_ref())),
+                        dated_swap: dated_swap.as_ref(),
+                    },
                     &self.benchmark_yield_cache,
                 )
             });
@@ -1620,6 +1813,7 @@ impl SnapshotValuator {
                 g_spread_set,
                 volatility: None,
                 bid_ask_config: None,
+                dated_swap: dated_swap.filter(|_| yield_yield),
             };
             let router = PricingRouter {
                 bump_bps: spec.numerical_settings.bump_bps.get(),
@@ -1642,6 +1836,17 @@ impl SnapshotValuator {
                     .flatten();
                 match value {
                     Some(value) => {
+                        // A measure read from a dated swap valued on a carried fixing is no
+                        // better than indicative until the swap's own falls due: every
+                        // measure of a bond it quotes, else its own two.
+                        let is_carried = is_fixing_carried
+                            && (quoted_yield_yield
+                                || YIELD_YIELD_MEASURES.contains(&measure.as_str()));
+                        let quality = if is_carried {
+                            crate::curve_instances::worse(quality, DataQuality::Indicative)
+                        } else {
+                            quality
+                        };
                         results.insert(
                             measure.clone(),
                             MeasureResult {
@@ -1704,7 +1909,12 @@ impl SnapshotValuator {
         } else {
             ResultStatus::Partial
         };
-        let input_versions = consumed_versions(snapshot, reference)?;
+        let dated_swap = snapshot
+            .content()
+            .dated_swap
+            .as_deref()
+            .filter(|_| read_dated_swap);
+        let input_versions = consumed_versions(snapshot, reference, dated_swap)?;
         let envelope = ResultEnvelope::new(
             request_id.clone(),
             status,
@@ -1988,21 +2198,32 @@ fn settlement_date(request: &SnapshotAssembly) -> Result<convex_core::Date, Trai
         ))
 }
 
-/// The floating rate notes of one set of references by one valuation date, for a holder
-/// settling on one date: what assembly pins their fixings by. A Live selection's ticks on
-/// one date read the same ones, so they are built once for each date.
+/// What reads fixings among one set of references, by one valuation date, for a holder
+/// settling on one date: their floating rate notes, and the configuration's dated swap to
+/// the plain bullets' maturities. Assembly pins their fixings by them. A Live selection's
+/// ticks on one date read the same ones, so they are built once for each date.
 #[derive(Default)]
-pub(crate) struct FloatingNotes {
+pub(crate) struct FixingReaders {
     /// The valuation date and settlement the notes are of.
     built_for: Option<(convex_core::Date, convex_core::Date)>,
-    /// The calendar versions the notes read, each resolved once.
+    /// The calendar versions the notes and the dated swap read, each resolved once.
     calendars: ResolvedCalendars,
     /// The floating references' notes, in reference order, leaving out any whose terms
     /// cannot be built.
     notes: Vec<NoteFixings>,
+    /// The configuration's dated swap.
+    dated_swaps: crate::dated_swap::DatedSwaps,
+    /// The dated swap's observations by the valuation date to the plain bullets' maturities,
+    /// each set kept once, and the swap, valuation date and settlement they are of.
+    swaps: Vec<crate::dated_swap::SwapFixings>,
+    swaps_for: Option<(
+        Arc<crate::dated_swap::DatedSwap>,
+        convex_core::Date,
+        convex_core::Date,
+    )>,
 }
 
-impl FloatingNotes {
+impl FixingReaders {
     /// `references`' floating notes by `as_of` for a holder settling on `settlement`, built
     /// again only for another date or settlement. The references are always the same set.
     pub(crate) fn of(
@@ -2020,15 +2241,60 @@ impl FloatingNotes {
         }
         &self.notes
     }
+
+    /// `swap`'s observations by `as_of` to `references`' plain bullets' maturities, for a
+    /// holder settling on `settlement`, each set kept once and built again only for another
+    /// swap, date or settlement. A maturity whose swap cannot be built adds none.
+    fn swaps_of(
+        &mut self,
+        references: &SnapshotReferences,
+        swap: Arc<crate::dated_swap::DatedSwap>,
+        as_of: convex_core::Date,
+        settlement: convex_core::Date,
+    ) -> &[crate::dated_swap::SwapFixings] {
+        let is_built = self
+            .swaps_for
+            .as_ref()
+            .is_some_and(|(built, date, settles)| {
+                Arc::ptr_eq(built, &swap) && *date == as_of && *settles == settlement
+            });
+        if !is_built {
+            let maturities: BTreeSet<convex_core::Date> = references
+                .iter()
+                .filter_map(|reference| reference.record.bond.as_ref())
+                .filter(|bond| convex_ports::level_pricing::is_plain_bullet(bond))
+                .filter_map(|bond| bond.maturity_date)
+                .collect();
+            // Every swap starts at the settlement, so what each observes by the valuation
+            // date is almost always the same: a tick walks each set once, not each maturity.
+            self.swaps.clear();
+            let built = maturities.into_iter().filter_map(|maturity| {
+                crate::dated_swap::SwapFixings::new(swap.clone(), settlement, maturity, as_of).ok()
+            });
+            for fixings in built {
+                if !self
+                    .swaps
+                    .iter()
+                    .any(|kept| kept.is_observed_alike(&fixings))
+                {
+                    self.swaps.push(fixings);
+                }
+            }
+            self.swaps_for = Some((swap, as_of, settlement));
+        }
+        &self.swaps
+    }
 }
 
-/// The fixings `request` reads for its floating rate notes, among `notes`, those of
-/// `references`. A note the adapter cannot build adds none; its valuation reports why.
+/// The fixings `request` reads for its floating rate notes, among `readers`, those of
+/// `references`, and for the dated swap `dated_swap` to each plain bullet's maturity. A
+/// note or swap the adapter cannot build adds none; its valuation reports why.
 fn required_fixings(
     request: &SnapshotAssembly,
     configuration: &convex_ports::storage::BondPricingConfig,
     references: &SnapshotReferences,
-    notes: &mut FloatingNotes,
+    dated_swap: Option<&Arc<convex_ports::level_pricing::ResolvedDatedSwap>>,
+    readers: &mut FixingReaders,
 ) -> Result<RequiredFixings, TraitError> {
     let projection_start = projection_start(configuration, &request.curve_recipes);
     // The observations of the coupons owed at the request's settlement, as the valuation
@@ -2037,7 +2303,7 @@ fn required_fixings(
     let settlement = settlement_date(request)?;
     let mut keys = request.fixings.iter().cloned().collect::<BTreeSet<_>>();
     let mut carries = Vec::new();
-    for note in notes.of(references, as_of, settlement) {
+    for note in readers.of(references, as_of, settlement) {
         if let Ok(due) = note.due_fixings(request.known_at) {
             keys.extend(due);
         }
@@ -2046,6 +2312,29 @@ fn required_fixings(
         }
         if keys.len() > convex_ports::snapshot::MAX_SNAPSHOT_FIXINGS {
             return Err(TraitError::CapacityExceeded);
+        }
+    }
+    let swap = configuration.dated_swap.as_ref().and_then(|_| {
+        readers
+            .dated_swaps
+            .of(configuration, dated_swap, &readers.calendars)
+            .ok()
+    });
+    if let Some(swap) = swap {
+        let swap_start = swap_curve_start(configuration, &request.curve_recipes);
+        // Sets that differ may still carry alike: each carry is kept once.
+        for swap in readers.swaps_of(references, swap, as_of, settlement) {
+            if let Ok(due) = swap.due_fixings(request.known_at) {
+                keys.extend(due);
+            }
+            if let Ok(Some(carry)) = swap.carry(request.known_at, swap_start) {
+                if !carries.contains(&carry) {
+                    carries.push(carry);
+                }
+            }
+            if keys.len() > convex_ports::snapshot::MAX_SNAPSHOT_FIXINGS {
+                return Err(TraitError::CapacityExceeded);
+            }
         }
     }
     Ok(RequiredFixings {
@@ -2103,48 +2392,101 @@ fn note_carry(snapshot: &MarketSnapshot, note: &NoteFixings) -> Option<FixingCar
     .flatten()
 }
 
-/// The fixings a valuation of a floating rate note reads on one snapshot, and when the
-/// carry among them ends.
+/// The fixings a valuation reads on one snapshot, and when the carry among them ends.
 #[derive(Default)]
 #[cfg_attr(test, derive(Clone))]
 pub(crate) struct FixingReads {
-    /// Its index's fixings on the dates it has observed, and the one it carries
-    /// ([`NoteFixings::read_fixings`]).
-    pub(crate) keys: Vec<FixingKey>,
+    /// Its index's fixings on the dates it has observed, and the one it carries: a floating
+    /// rate note's ([`NoteFixings::read_fixings`]), or its dated swap's
+    /// ([`crate::dated_swap::SwapFixings::read_fixings`]).
+    keys: Vec<FixingKey>,
+    /// Whether they are judged with its other inputs, as a note's are. A dated swap's are
+    /// followed, so a change values the bond again, and not judged.
+    is_judged: bool,
     /// When its carry ends ([`FixingCarry::ends_at`]): the fixing it carries moves then,
     /// with no change to the snapshot. A Live result expires then, and is valued again. The
     /// carry is the one assembly found ([`required_fixings`]), from the same inputs.
     pub(crate) carry_ends_at: Option<UtcTimestamp>,
 }
 
-/// What a valuation of `note` reads on `snapshot`, from the fixings it holds; nothing for
-/// a bond without a note.
-pub(crate) fn fixing_reads(snapshot: &MarketSnapshot, note: Option<&NoteFixings>) -> FixingReads {
-    let Some(note) = note else {
-        return FixingReads::default();
-    };
-    let fixings = &snapshot.content().fixings;
-    let carry = note_carry(snapshot, note);
-    FixingReads {
-        keys: note.read_fixings(snapshot.content().known_at, carry.as_ref(), fixings),
-        carry_ends_at: carry.and_then(|carry| carry.ends_at(fixings)),
+impl FixingReads {
+    /// Every fixing it reads, judged or followed.
+    pub(crate) fn keys(&self) -> &[FixingKey] {
+        &self.keys
+    }
+
+    /// The fixings judged with its other inputs: a note's, and none of a dated swap's.
+    pub(crate) fn judged(&self) -> &[FixingKey] {
+        if self.is_judged {
+            &self.keys
+        } else {
+            &[]
+        }
     }
 }
 
-/// Where `configuration`'s floating rate note projection curve starts: the reference date
-/// of its recipe among `recipes`. Read alone, since assembly decodes no recipe.
-fn projection_start(
-    configuration: &convex_ports::storage::BondPricingConfig,
+/// What a valuation observing `observed` reads on `snapshot`, from the fixings it holds;
+/// nothing for a bond that observes none.
+pub(crate) fn fixing_reads(
+    snapshot: &MarketSnapshot,
+    observed: Option<&ObservedFixings>,
+) -> FixingReads {
+    let content = snapshot.content();
+    let fixings = &content.fixings;
+    match observed {
+        None => FixingReads::default(),
+        Some(ObservedFixings::Note(note)) => {
+            let carry = note_carry(snapshot, note);
+            FixingReads {
+                keys: note.read_fixings(content.known_at, carry.as_ref(), fixings),
+                is_judged: true,
+                carry_ends_at: carry.and_then(|carry| carry.ends_at(fixings)),
+            }
+        }
+        Some(ObservedFixings::DatedSwap(swap)) => {
+            let swap_start = swap_curve_start(&content.configuration, &content.curve_recipes);
+            let carry = swap.carry(content.known_at, swap_start).ok().flatten();
+            FixingReads {
+                keys: swap.read_fixings(content.known_at, carry.as_ref(), fixings),
+                is_judged: false,
+                carry_ends_at: carry.and_then(|carry| carry.ends_at(fixings)),
+            }
+        }
+    }
+}
+
+/// Where curve `curve_id` starts: the reference date of its recipe among `recipes`. Read
+/// alone, since assembly decodes no recipe.
+fn curve_start(
+    curve_id: &convex_core::ids::CurveId,
     recipes: &[convex_ports::snapshot::SnapshotCurveRecipe],
 ) -> Option<convex_core::Date> {
-    let curve_id = configuration
-        .analytics_curves
-        .frn_reference_curve
-        .as_ref()?;
     let record = recipes
         .iter()
         .find(|record| record.curve_id.as_str() == curve_id.as_str())?;
     serde::Deserialize::deserialize(record.recipe.get("reference_date")?).ok()
+}
+
+/// Where `configuration`'s swap curve, which projects its dated swap, starts.
+fn swap_curve_start(
+    configuration: &convex_ports::storage::BondPricingConfig,
+    recipes: &[convex_ports::snapshot::SnapshotCurveRecipe],
+) -> Option<convex_core::Date> {
+    curve_start(configuration.analytics_curves.swap_curve.as_ref()?, recipes)
+}
+
+/// Where `configuration`'s floating rate note projection curve starts.
+fn projection_start(
+    configuration: &convex_ports::storage::BondPricingConfig,
+    recipes: &[convex_ports::snapshot::SnapshotCurveRecipe],
+) -> Option<convex_core::Date> {
+    curve_start(
+        configuration
+            .analytics_curves
+            .frn_reference_curve
+            .as_ref()?,
+        recipes,
+    )
 }
 
 /// Floating rate note measures from `convex::library`, at its `mark` quoted by `method`:
@@ -2451,6 +2793,7 @@ pub fn curve_versions(
 pub(crate) fn consumed_versions(
     snapshot: &MarketSnapshot,
     reference: &ResolvedBondReference,
+    dated_swap: Option<&convex_ports::level_pricing::ResolvedDatedSwap>,
 ) -> Result<Vec<InputVersion>, TraitError> {
     let mut versions = Vec::new();
     let mut push = |kind: &str, id: &str, version| -> Result<(), TraitError> {
@@ -2504,6 +2847,25 @@ pub(crate) fn consumed_versions(
             calendar.calendar_id.as_str(),
             floating.calendar.version,
         )?;
+    }
+    // A dated swap read its convention, its index and the calendars they name.
+    if let Some(swap) = dated_swap {
+        for record in std::iter::once(&swap.convention)
+            .chain(std::iter::once(&swap.rate_index))
+            .chain(&swap.calendars)
+        {
+            let (kind, id) = match &record.definition {
+                MasterDefinition::Convention(convention) => {
+                    ("convention", convention.convention_id.as_str())
+                }
+                MasterDefinition::RateIndex(index) => ("rate_index", index.rate_index_id.as_str()),
+                MasterDefinition::Calendar(calendar) => {
+                    (CALENDAR_INPUT_KIND, calendar.calendar_id.as_str())
+                }
+                _ => return Err(TraitError::InvalidInput("wrong dated swap resource")),
+            };
+            push(kind, id, record.version)?;
+        }
     }
     // A bond priced under a rule read the rule and its set; the set's version pins each
     // benchmark security's.
@@ -2663,6 +3025,13 @@ fn snapshot_mid_value(
         // Over the configuration's swap curve; absent without that role.
         "i_spread_mid" => bps(output.i_spread_mid),
         "asw_mid" => bps(output.asw_mid),
+        "asw_yield_yield_mid" => bps(output.asw_yield_yield_mid),
+        "dated_swap_rate_mid" => output
+            .dated_swap_rate_mid
+            .map(|value| {
+                model(value).map(|finite| MeasureValue::ModelRate(ModelDecimalRate::new(finite)))
+            })
+            .transpose(),
         "macaulay_duration_mid" => years(output.macaulay_duration),
         // Curve risk: central differences of the discount curve at the solved, frozen Z-spread.
         "effective_duration_mid" => years(output.effective_duration),

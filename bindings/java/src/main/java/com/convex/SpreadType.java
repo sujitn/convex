@@ -7,6 +7,7 @@ public enum SpreadType {
     I_SPREAD("ISpread"),
     ASSET_SWAP_PAR("AssetSwapPar"),
     ASSET_SWAP_PROCEEDS("AssetSwapProceeds"),
+    ASSET_SWAP_YIELD_YIELD("AssetSwapYieldYield"),
     OAS("OAS"),
     CREDIT("Credit"),
     DISCOUNT_MARGIN("DiscountMargin");

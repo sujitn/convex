@@ -631,6 +631,9 @@ def showcase_inputs(recorded: datetime) -> tuple[list, dict, list]:
     pricing = copy.deepcopy(showcase['pricing_configs'][0])
     pricing.update(config_id=CONFIG_ID, description='Desk demo: synthetic USD bonds', created_at=recorded_ms, updated_at=recorded_ms)
     pricing['analytics_curves']['frn_reference_curve'] = 'P.SOFR'
+    # The showcase's dated swap pins its own SOFR index and OIS convention, which the desk does
+    # not hold: the desk's index looks back two days for its floaters.
+    pricing.pop('dated_swap', None)
     return curves, pricing, keys
 
 

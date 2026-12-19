@@ -94,6 +94,15 @@ pub enum CurveInstanceError {
     Encoding(#[from] serde_json::Error),
 }
 
+impl From<crate::convention_swap::SwapTermsError> for CurveInstanceError {
+    fn from(error: crate::convention_swap::SwapTermsError) -> Self {
+        match error {
+            crate::convention_swap::SwapTermsError::Invalid(reason) => Self::Invalid(reason),
+            crate::convention_swap::SwapTermsError::Swap(error) => Self::Swap(error),
+        }
+    }
+}
+
 /// Where an instance's values came from.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ObservationOrigin {

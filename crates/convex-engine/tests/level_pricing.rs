@@ -8,11 +8,13 @@ use rust_decimal::{prelude::ToPrimitive, Decimal};
 use rust_decimal_macros::dec;
 use serde_json::json;
 
-use convex_core::Date;
+use convex_core::{contracts::ErrorCode, Date};
 use convex_engine::curve_builder::BuiltCurve;
-use convex_engine::level_pricing::{price_under_rule, BenchmarkYieldCache, QuotedInput};
+use convex_engine::level_pricing::{
+    price_under_rule, BenchmarkYieldCache, QuotedInput, QuotedOver,
+};
 use convex_engine::ports::reference_data::BondReferenceData;
-use convex_engine::pricing_router::{PricingInput, PricingRouter};
+use convex_engine::pricing_router::{DatedSwapInput, PricingInput, PricingRouter};
 use level_rules::{
     calendars::fixture_sifma, corporate, curve, government_note, rule_in_force,
     BENCHMARK_CLEAN_PRICE, SETTLEMENT,
@@ -64,7 +66,7 @@ fn a_benchmark_spread_over_an_annual_pay_benchmark_is_over_its_semi_annual_yield
         Some(&in_force),
         QuotedInput::Level(dec!(125)),
         settlement,
-        Some(&discount),
+        QuotedOver::curve(Some(&discount)),
         &BenchmarkYieldCache::default(),
     )
     .unwrap();
@@ -108,7 +110,7 @@ fn a_rule_width_widens_what_the_rule_quotes() {
             Some(in_force),
             input,
             settlement,
-            Some(&discount),
+            QuotedOver::curve(Some(&discount)),
             &yields,
         )
     };
@@ -281,7 +283,7 @@ fn the_calculator_prices_any_method_mid_only() {
             &method,
             level,
             settlement,
-            Some(&discount),
+            QuotedOver::curve(Some(&discount)),
             &yields,
         )
     };
@@ -292,7 +294,7 @@ fn the_calculator_prices_any_method_mid_only() {
             Some(&rule_in_force(method, &notes)),
             QuotedInput::Level(level),
             settlement,
-            Some(&discount),
+            QuotedOver::curve(Some(&discount)),
             &yields,
         )
         .unwrap()
@@ -381,7 +383,7 @@ fn an_asset_swap_spread_prices_over_the_swap_curve() {
                 Some(&rule),
                 level,
                 settlement,
-                swap,
+                QuotedOver::curve(swap),
                 &yields,
             )
         };
@@ -410,4 +412,36 @@ fn an_asset_swap_spread_prices_over_the_swap_curve() {
         let refused = price(dec!(125), None).err().unwrap();
         assert!(refused.to_string().contains("swap curve"), "{refused}");
     }
+}
+
+/// A bond quoted by a yield-yield spread over a dated swap that is not priced is refused
+/// with the swap's own reason and code: a fixing missing is missing market data, not a
+/// bad request.
+#[test]
+fn a_yield_yield_level_over_a_refused_swap_is_refused_as_the_swap_is() {
+    let settlement = Date::parse(SETTLEMENT).unwrap();
+    let in_force = rule_in_force(json!({"kind": "asset_swap_yield_yield"}), &[]);
+    let swap = DatedSwapInput::Refused {
+        code: ErrorCode::MissingMarketData,
+        message: "the index's final fixing of 2025-01-14 is unavailable".into(),
+    };
+    let refused = price_under_rule(
+        &corporate("CORP", "2030-01-15", "0.05375"),
+        &fixture_sifma(),
+        Some(&in_force),
+        QuotedInput::Level(dec!(50)),
+        settlement,
+        QuotedOver {
+            curve: None,
+            dated_swap: Some(&swap),
+        },
+        &BenchmarkYieldCache::default(),
+    )
+    .err()
+    .unwrap();
+    assert_eq!(refused.error_code(), ErrorCode::MissingMarketData);
+    assert_eq!(
+        refused.to_string(),
+        "the index's final fixing of 2025-01-14 is unavailable"
+    );
 }
