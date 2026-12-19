@@ -65,6 +65,11 @@ impl IndexFixings {
         expected_publication(self.calendar.as_ref(), date, self.lag, self.seconds)
     }
 
+    /// Whether `key` is a fixing of the index, from its fixing source.
+    pub(crate) fn is_of_index(&self, key: &FixingKey) -> bool {
+        key.index_id == self.index_id && key.source == self.fixing_source
+    }
+
     /// The index's fixing observed on `date`, from its fixing source.
     pub(crate) fn fixing_key(&self, date: Date) -> Result<FixingKey, Failure> {
         Ok(FixingKey {
@@ -174,7 +179,7 @@ impl IndexFixings {
         let mut observations: Vec<FixingObservation> = fixings
             .iter()
             .filter_map(|selected| selected.fixing.as_ref())
-            .filter(|f| f.key.index_id == self.index_id && f.key.source == self.fixing_source)
+            .filter(|f| self.is_of_index(&f.key))
             .map(crate::core_workflow::fixing_observation)
             .filter(|f| f.status == FixingStatus::Final)
             .collect();

@@ -513,6 +513,47 @@ fn a_swap_starting_after_settlement_is_discounted_from_its_start() {
     );
 }
 
+/// A spread whose yield sits near the lowest one an annual bond's yield allows, -100%, is
+/// priced. On a three-month swap the rate at a yield of -70% is below -101%, so a search
+/// starting a point either side of it would start below that lowest yield.
+#[test]
+fn a_spread_whose_yield_is_near_the_lowest_is_priced() {
+    let pack = reference();
+    let case = &pack["cases"][3];
+    let settlement = date(text(case, "settlement"));
+    let swap = DatedSwapRate::new(
+        settlement,
+        0.02,
+        vec![FixedLegPeriod {
+            accrual_end: date("2027-03-22"),
+            year_fraction: 0.25,
+        }],
+    )
+    .unwrap();
+    let calculator = YieldYieldAssetSwap::new(&swap);
+    let bond = bond(case);
+    let on_swap_basis = calculator
+        .rate_on_swap_basis(&bond, -0.7, settlement)
+        .unwrap();
+    assert!(on_swap_basis < -1.01, "{on_swap_basis}");
+    let bps = Decimal::from_f64_retain((on_swap_basis - swap.par_rate()) * 1e4)
+        .unwrap()
+        .round_dp(4);
+    // The bond's own yield solver does not reach -70%, so the price is checked by its
+    // order: a wider spread is a higher yield and a lower price.
+    let price = |bps| {
+        calculator
+            .implied_price(
+                &bond,
+                Spread::new(bps, SpreadType::AssetSwapYieldYield),
+                settlement,
+            )
+            .unwrap()
+            .as_percentage()
+    };
+    assert!(price(bps + dec!(1)) < price(bps), "{bps}");
+}
+
 #[test]
 fn a_swap_starting_before_settlement_is_refused() {
     let pack = reference();

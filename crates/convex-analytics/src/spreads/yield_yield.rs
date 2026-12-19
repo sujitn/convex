@@ -318,7 +318,8 @@ impl<'a> FlatYieldBasis<'a> {
     fn yield_at(&self, target: f64) -> AnalyticsResult<f64> {
         let lowest = -self.periods_per_year + 1e-9;
         let objective = |ytm: f64| self.par_rate(ytm).map_or(f64::NAN, |rate| rate - target);
-        let (mut low, mut high) = ((target - 0.01).max(lowest), target + 0.01);
+        let mut low = (target - 0.01).max(lowest);
+        let mut high = low + 0.02;
         for _ in 0..64 {
             if objective(low) <= 0.0 {
                 break;

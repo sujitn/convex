@@ -505,15 +505,22 @@ async fn check_dated_swap(
             .map(|curve| curve.recipe())
             .map_err(curve_error)
     };
-    if !matches!(&recipe(swap_curve)?.role, CurveRole::Projection { index_id } if index_id == index.index_id.as_str())
+    // The swap is priced on these curves only as the swap pricer takes them.
+    let projection = recipe(swap_curve)?;
+    if projection.currency != index.currency
+        || !matches!(&projection.role, CurveRole::Projection { index_id } if index_id == index.index_id.as_str())
     {
         return Err(ConfigurationError::Invalid(
-            "the swap curve projects the dated swap's index",
+            "the swap curve projects the dated swap's index, in its currency",
         ));
     }
-    if recipe(&roles.discount_curve)?.currency != index.currency {
+    if !crate::curve_resolution::pricing_role_matches(
+        recipe(&roles.discount_curve)?,
+        true,
+        index.currency,
+    ) {
         return Err(ConfigurationError::Invalid(
-            "the discount curve is in the dated swap's currency",
+            "the discount curve discounts the dated swap's currency, collateralized in it",
         ));
     }
     Ok(())

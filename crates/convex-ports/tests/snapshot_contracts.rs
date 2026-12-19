@@ -1097,8 +1097,13 @@ fn a_snapshot_holds_its_configurations_dated_swap() {
     let mut unnamed = content.clone();
     unnamed.configuration.dated_swap = None;
     assert!(matches!(
-        refused(unnamed),
+        refused(unnamed.clone()),
         convex_ports::TraitError::InvalidInput(_)
+    ));
+    // Derived from the snapshot, which shares its swap, it is refused as well.
+    assert!(matches!(
+        snapshot.next(unnamed),
+        Err(convex_ports::TraitError::InvalidInput(_))
     ));
     let mut extra = swap.clone();
     extra.calendars.push(extra.calendars[0].clone());

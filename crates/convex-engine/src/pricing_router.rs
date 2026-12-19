@@ -106,7 +106,8 @@ pub enum DatedSwapInput {
         /// fixing due, which stands in for it.
         is_fixing_carried: bool,
     },
-    /// Not priced: the spread and the swap's rate fail with this.
+    /// Not priced: the spread and the swap's rate fail with this, and a level quoted over the
+    /// swap is refused with it.
     Refused {
         /// The canonical reason.
         code: convex_core::contracts::ErrorCode,
@@ -116,14 +117,6 @@ pub enum DatedSwapInput {
 }
 
 impl DatedSwapInput {
-    /// The swap priced, else the reason it is not.
-    pub fn rate(&self) -> Result<&DatedSwapRate, &str> {
-        match self {
-            Self::Priced { rate, .. } => Ok(rate),
-            Self::Refused { message, .. } => Err(message),
-        }
-    }
-
     /// Whether it was priced on a carried fixing.
     pub fn is_fixing_carried(&self) -> bool {
         matches!(
@@ -753,6 +746,8 @@ impl PricingRouter {
                 }
             }
         }
+        // A mid measure that fails scores the quote 75, as the mid analytics' own do.
+        let mut is_mid_complete = qm.as_ref().is_some_and(|q| q.errors.is_empty());
         let (asw_yield_yield_mid, dated_swap_rate_mid) = match (&input.dated_swap, &fixed, mid) {
             (Some(swap), Some(FixedCashBond::Bullet(bullet)), Some(clean)) => {
                 let measured = match swap {
@@ -774,6 +769,7 @@ impl PricingRouter {
                 match measured {
                     Ok((spread, rate)) => (Some(spread), Some(d(rate)?)),
                     Err((code, message)) => {
+                        is_mid_complete = false;
                         for field in crate::snapshot::YIELD_YIELD_MEASURES {
                             errors.push(
                                 convex_core::contracts::StructuredError::new(
@@ -858,11 +854,7 @@ impl PricingRouter {
             .into(),
             source: "convex-library".into(),
             is_stale: false,
-            quality: if qm.as_ref().is_some_and(|q| q.errors.is_empty()) {
-                100
-            } else {
-                75
-            },
+            quality: if is_mid_complete { 100 } else { 75 },
         })
     }
     /// Batch price multiple bonds sequentially.
@@ -1357,6 +1349,43 @@ mod tests {
             "G-spread {} should be negative (corporate yields less than treasury - unusual but valid for test)",
             g_spread
         );
+    }
+
+    /// A bullet priced from its quote over every curve and benchmark scores 100, and 75 when
+    /// its dated swap is refused and so its yield-yield measures fail, as when a mid
+    /// analytic fails. The bond's own measures stand either way.
+    #[test]
+    fn a_refused_dated_swap_scores_the_quote_as_a_failed_mid_measure_does() {
+        let settlement = Date::from_ymd(2025, 1, 15).unwrap();
+        let mut input = PricingInput::with_mid_price(
+            create_test_bond(),
+            fixture_sifma(),
+            settlement,
+            Some(dec!(99.5)),
+            Some(create_test_curve(settlement)),
+            Some(create_test_curve(settlement)),
+            Some(GSpreadSet {
+                curve: create_test_government_curve(settlement),
+                tenor: BenchmarkTenor::Maturity,
+            }),
+            None,
+        );
+        let router = PricingRouter::new();
+        let clean = router.price(&input).unwrap();
+        assert_eq!(clean.quality, 100, "{:?}", clean.measure_errors);
+        input.dated_swap = Some(DatedSwapInput::Refused {
+            code: convex_core::contracts::ErrorCode::MissingMarketData,
+            message: "the index's fixing is missing".into(),
+        });
+        let refused = router.price(&input).unwrap();
+        assert_eq!(refused.quality, 75);
+        assert_eq!(refused.ytm_mid, clean.ytm_mid);
+        let failed: Vec<_> = refused
+            .measure_errors
+            .iter()
+            .map(|error| error.field().unwrap())
+            .collect();
+        assert_eq!(failed, crate::snapshot::YIELD_YIELD_MEASURES);
     }
 
     #[test]

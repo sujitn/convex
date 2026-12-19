@@ -922,7 +922,8 @@ is taken against:
 ```
 
 - **Its terms are a rates convention's**, read at the cutoff: two legs, one fixed and one
-  floating on a rate index. For each bond it runs from settlement to the bond's maturity,
+  floating on a rate index. A Live runtime reads it when it pins its references, and
+  again on a new activation or a calendar revision, as it reads benchmark sets. For each bond it runs from settlement to the bond's maturity,
   as [BOND-QUOTES](../../docs/BOND-QUOTES.md#yield-yield-asset-swap-spreads) describes. The
   collateral agreement is recorded, not checked, since no master holds agreements.
 - **A term index resets by `term_resets`:** `tenor_months` (1 to 12), `rate_period`
@@ -933,19 +934,23 @@ is taken against:
   force at the cutoff, or whose convention is not two such legs (`convex-config compile`,
   see [CONFIGURATION](../convex-engine/CONFIGURATION.md)). It also refuses one whose index
   is not in the currency of every bond the configuration prices, or a term index without
-  reset rules. The configuration's swap curve must project that index, and its discount
-  curve be in that currency. A rule quoting by `asset_swap_yield_yield` needs a dated
-  swap. A configuration not compiled is not checked: a swap whose records are missing
+  reset rules. The configuration's swap curve must project that index in its currency,
+  and its discount curve discount that currency, collateralized in it, as the swap is
+  priced. A rule quoting by `asset_swap_yield_yield` needs a dated swap. A configuration not compiled is not checked: a swap whose records are missing
   fails only the two measures.
 - **Two measures** are published for each plain bullet when the configuration names a
   dated swap and the plan asks for them: `asw_yield_yield_mid` in basis points, and
   `dated_swap_rate_mid`, the swap's par rate, a decimal as a yield is. They are not in
   the default measures. The calculator and `GET /api/v1/quotes/:id` report them for a
-  bullet whenever the configuration names a dated swap. An RFQ for a bond quoted by the
-  spread prices it on the swap at the request's settlement.
+  bullet whenever the configuration names a dated swap, and score the quote 75 when
+  they fail, as when another mid measure fails. An RFQ for a bond quoted by the spread
+  prices it on the swap at the request's settlement, and one whose swap is not priced is
+  refused with the swap's reason. Asked of a runtime, the two measures read the swap
+  curve, so a stale swap curve fails the bond's whole result, as asking `asw_mid` does.
 - **Fixings.** The swap reads its index's fixings as a floating rate note does, and a
   new fixing revalues the bonds whose swap reads it. A due fixing that is missing fails
-  only the two measures, or the whole result of a bond quoted by the spread. In a runtime
+  only the two measures, or the whole result of a bond quoted by the spread; so does a
+  fixing the holder is not entitled to, since no quality would mark it. In a runtime
   result a carried fixing makes the two measures no better than `Indicative`, and every
   measure of a bond quoted by the spread. Otherwise the swap's fixings do not judge the
   bond's measures. A request-time quote prices on the carried fixing and does not mark it.

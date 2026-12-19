@@ -862,8 +862,10 @@ the changes that matter when you upgrade.
   a rates convention priced from each bullet's settlement to its maturity. The compile
   checks the swap against its index, its currency and the configuration's curves.
   `asw_yield_yield_mid` and `dated_swap_rate_mid` are published for a plain bullet when the
-  plan asks for them, and the calculator and `GET /api/v1/quotes/:id` report them. The
-  showcase seed holds a SOFR index, an OIS convention and the dated swap.
+  plan asks for them, and the calculator and `GET /api/v1/quotes/:id` report them, scoring
+  the quote 75 when they fail. A level over a swap that is not priced is refused with the
+  swap's reason: a missing fixing is `MISSING_INPUT`. The showcase seed holds a SOFR index,
+  an OIS convention and the dated swap.
 - **Breaking:** `BondQuoteOutput` gains `asw_yield_yield_mid` and `dated_swap_rate_mid`.
 - **The `asw_*` measures, and prices taken from an `asset_swap_par` level, are corrected.**
   **Upgrade:** between coupon dates a bullet's move by tens of basis points, and a
@@ -1430,11 +1432,12 @@ the changes that matter when you upgrade.
 - **A dated swap prices yield-yield asset swap spreads.** The configuration's dated swap is
   built once for each settlement and its par rate kept while its curves' inputs and its
   fixings hold. Its fixings are read as a floating rate note's, so a new one revalues the
-  bonds whose swap reads it; a missing one fails only the two yield-yield measures, and a
-  carried one makes them indicative. A result that read the swap names its convention,
+  bonds whose swap reads it; a missing one, or one not entitled, fails only the two
+  yield-yield measures, and a carried one makes them indicative. A result that read the swap names its convention,
   index and calendars. `PricingEngine::dated_swap` prices it at request time.
 - **Breaking:** the level stage takes `QuotedOver`, the curve and dated swap a level is
-  quoted over, where it took the rule's curve. `PricingInput` gains `dated_swap`.
+  quoted over, where it took the rule's curve. `PricingInput` gains `dated_swap`, and
+  `LevelError` gains `DatedSwapRefused`, carrying the swap's own code.
 - **A calibrated swap's pillar is its last payment as the swap pays it,** read from each leg's
   generated schedule. Broken dates were lagged from their unadjusted end, so with the lag now
   counted from the adjusted end such a swap paid after its pillar and was refused: dates ending

@@ -117,6 +117,14 @@ pub enum LevelError {
     /// A rule, set or security could not be read.
     #[error(transparent)]
     Reference(#[from] crate::ports::reference_repository::ReferenceError),
+    /// The dated swap a yield-yield level is quoted over is not priced.
+    #[error("{message}")]
+    DatedSwapRefused {
+        /// Why, as the swap's own measures fail.
+        code: ErrorCode,
+        /// What could not be read or priced.
+        message: String,
+    },
 }
 
 impl LevelError {
@@ -127,6 +135,7 @@ impl LevelError {
             Self::BenchmarkUnavailable { .. } => ErrorCode::MissingMarketData,
             Self::Unsupported(_) => ErrorCode::UnsupportedConvention,
             Self::Analytics(_) => ErrorCode::SolverLimit,
+            Self::DatedSwapRefused { code, .. } => *code,
         }
     }
 }
@@ -925,13 +934,20 @@ fn level_to_clean_price(
                     "an asset swap spread quotes only a fixed-coupon bond with no sinks",
                 ));
             };
-            let swap = quoted_over
-                .dated_swap
-                .ok_or_else(|| {
-                    refused("a yield-yield asset swap spread needs the configuration's dated swap")
-                })?
-                .rate()
-                .map_err(refused)?;
+            let swap = match quoted_over.dated_swap {
+                None => {
+                    return Err(refused(
+                        "a yield-yield asset swap spread needs the configuration's dated swap",
+                    ))
+                }
+                Some(DatedSwapInput::Priced { rate, .. }) => rate,
+                Some(DatedSwapInput::Refused { code, message }) => {
+                    return Err(LevelError::DatedSwapRefused {
+                        code: *code,
+                        message: message.clone(),
+                    })
+                }
+            };
             let against = YieldYieldAssetSwap::new(swap);
             let priced = |mark: &Mark| match mark {
                 Mark::Spread { value, .. } => Ok(against

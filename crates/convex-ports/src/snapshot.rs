@@ -2021,6 +2021,7 @@ fn validate_content(content: &SnapshotContent) -> Result<(), TraitError> {
 fn derive(content: &mut SnapshotContent, rebuilt: &[usize]) -> Result<(), TraitError> {
     normalize_inputs(content)?;
     validate_configuration(content, false)?;
+    validate_dated_swap_is_configured(content)?;
     content.references.validate(ReferenceLookup {
         as_of: content.as_of,
         known_at: content.known_at,
@@ -2060,11 +2061,20 @@ fn same_dated_swap(
 /// A snapshot's dated swap is valid and recorded by the cutoff
 /// ([`ResolvedDatedSwap::validate`]), on the convention its configuration names.
 fn validate_dated_swap(content: &SnapshotContent) -> Result<(), TraitError> {
+    if let Some(swap) = &content.dated_swap {
+        swap.validate(content.known_at)
+            .map_err(|_| TraitError::InvalidInput("invalid snapshot dated swap"))?;
+    }
+    validate_dated_swap_is_configured(content)
+}
+
+/// A snapshot's dated swap, if it holds one, is on the convention its configuration names.
+/// A snapshot derived from another keeps its swap, which was validated then, but its
+/// configuration is checked again.
+fn validate_dated_swap_is_configured(content: &SnapshotContent) -> Result<(), TraitError> {
     let Some(swap) = &content.dated_swap else {
         return Ok(());
     };
-    let invalid = |_| TraitError::InvalidInput("invalid snapshot dated swap");
-    swap.validate(content.known_at).map_err(invalid)?;
     let named = content
         .configuration
         .dated_swap

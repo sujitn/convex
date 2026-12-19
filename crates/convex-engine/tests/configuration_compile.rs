@@ -704,11 +704,19 @@ async fn a_yield_yield_spread_needs_a_dated_swap_on_its_index() {
     pricing.analytics_curves.swap_curve = Some(convex_core::ids::CurveId::new("P.3M"));
     assert_eq!(
         refused_under(&storage, &pricing).await,
-        "the swap curve projects the dated swap's index"
+        "the swap curve projects the dated swap's index, in its currency"
+    );
+    // The discount curve is the swap's projection curve, which discounts nothing.
+    let mut pricing = seeded.clone();
+    pricing.version += 2;
+    pricing.analytics_curves.discount_curve = convex_core::ids::CurveId::new("P.SOFR");
+    assert_eq!(
+        refused_under(&storage, &pricing).await,
+        "the discount curve discounts the dated swap's currency, collateralized in it"
     );
     // No convention of its id is in force.
     let mut pricing = seeded.clone();
-    pricing.version += 2;
+    pricing.version += 3;
     pricing.dated_swap.as_mut().unwrap().convention_id =
         ReferenceDataId::new("usd-sonia-ois").unwrap();
     assert_eq!(
@@ -717,7 +725,7 @@ async fn a_yield_yield_spread_needs_a_dated_swap_on_its_index() {
     );
     // A bond convention, not a rates one.
     let mut pricing = seeded.clone();
-    pricing.version += 3;
+    pricing.version += 4;
     pricing.dated_swap.as_mut().unwrap().convention_id =
         ReferenceDataId::new("convention-example").unwrap();
     assert_eq!(
@@ -726,7 +734,7 @@ async fn a_yield_yield_spread_needs_a_dated_swap_on_its_index() {
     );
     // Reset rules on an overnight index.
     let mut pricing = seeded;
-    pricing.version += 4;
+    pricing.version += 5;
     pricing.dated_swap.as_mut().unwrap().term_resets = Some(
         serde_json::from_value(json!({
             "tenor_months": 3,

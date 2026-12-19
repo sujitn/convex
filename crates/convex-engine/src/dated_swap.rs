@@ -548,7 +548,8 @@ impl DatedSwap {
 
     /// The par rate of the swap from `settlement` to `maturity` on `market`, with its fixed
     /// leg's periods. Each final fixing of the index `market` holds is read, and the one its
-    /// carry stands in with.
+    /// carry stands in with. A fixing it reads that the holder is not entitled to refuses
+    /// it: the swap's fixings are followed, not judged, so no valuation's quality marks one.
     pub(crate) fn par_rate(
         &self,
         settlement: Date,
@@ -574,6 +575,35 @@ impl DatedSwap {
             market.known_at,
             projection_start,
         )?;
+        let unentitled = || {
+            market
+                .fixings
+                .iter()
+                .filter_map(|selected| selected.fixing.as_ref())
+                .filter(|f| !f.entitled)
+        };
+        // Rare: only then is what the swap reads worked out.
+        if unentitled().next().is_some() {
+            let requirements: Vec<_> = observed
+                .iter()
+                .map(|request| request.requirement.clone())
+                .collect();
+            let read = self.fixings.read(
+                &requirements,
+                market.known_at,
+                carry.as_ref(),
+                market.fixings,
+            );
+            if let Some(denied) = unentitled().find(|f| read.contains(&f.key)) {
+                return Err(failure(
+                    ErrorCode::EntitlementDenied,
+                    format!(
+                        "the index's fixing of {} is not entitled",
+                        denied.key.observation_date.date()
+                    ),
+                ));
+            }
+        }
         let (observations, is_fixing_carried) =
             self.fixings
                 .observations(market.fixings, carry.as_ref(), market.known_at)?;

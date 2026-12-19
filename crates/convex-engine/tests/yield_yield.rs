@@ -178,6 +178,36 @@ async fn a_missing_swap_fixing_fails_only_the_swaps_measures() {
     assert_ne!(result.quality(), DataQuality::Invalid);
 }
 
+/// Thursday's fixing held but not entitled refuses the swap: its fixings are not judged, so
+/// no quality would mark it. Only the two measures read from the swap fail, and the bond's
+/// own measures stand.
+#[tokio::test]
+async fn an_unentitled_swap_fixing_fails_only_the_swaps_measures() {
+    let thursday = Date::parse("2026-10-01").unwrap();
+    let mut fixings = published();
+    for fixing in &mut fixings {
+        if fixing.key.observation_date.date() == thursday {
+            fixing.entitled = false;
+        }
+    }
+    let result = run(&bullet_setup(fixings).await).await;
+    let failed: Vec<_> = result
+        .errors()
+        .iter()
+        .map(|error| (error.field().unwrap(), error.code()))
+        .collect();
+    assert_eq!(
+        failed,
+        [
+            ("asw_yield_yield_mid", ErrorCode::EntitlementDenied),
+            ("dated_swap_rate_mid", ErrorCode::EntitlementDenied),
+        ]
+    );
+    assert!(result
+        .results()
+        .contains_key(&MeasureId::new("ytm_mid").unwrap()));
+}
+
 /// At 12:59:59 on Friday Thursday's fixing is not yet published, and the swap curve,
 /// starting Friday, cannot forecast a rate from Thursday: Wednesday's fixing, the latest
 /// due, stands in for it. The spread and the swap's rate are then no better than
