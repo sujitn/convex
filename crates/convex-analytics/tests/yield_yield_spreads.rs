@@ -541,17 +541,48 @@ fn a_spread_whose_yield_is_near_the_lowest_is_priced() {
         .round_dp(4);
     // The bond's own yield solver does not reach -70%, so the price is checked by its
     // order: a wider spread is a higher yield and a lower price.
-    let price = |bps| {
-        calculator
-            .implied_price(
-                &bond,
-                Spread::new(bps, SpreadType::AssetSwapYieldYield),
-                settlement,
-            )
-            .unwrap()
-            .as_percentage()
-    };
+    let price = |bps| implied_clean_price(&calculator, &bond, settlement, bps);
     assert!(price(bps + dec!(1)) < price(bps), "{bps}");
+}
+
+/// A spread whose yield sits near the lowest one is priced on a forty-year annual leg too.
+/// At that lowest yield the leg's last discount factor is past f64's range, so the par rate
+/// is taken on factors relative to it.
+#[test]
+fn a_spread_whose_yield_is_near_the_lowest_is_priced_on_a_forty_year_leg() {
+    let pack = reference();
+    let case = &pack["cases"][3];
+    let settlement = date(text(case, "settlement"));
+    let periods = (1..=40)
+        .map(|year| FixedLegPeriod {
+            accrual_end: settlement.add_years(year).unwrap(),
+            year_fraction: 1.0,
+        })
+        .collect();
+    let swap = DatedSwapRate::new(settlement, 0.02, periods).unwrap();
+    let calculator = YieldYieldAssetSwap::new(&swap);
+    let bond = bond(case);
+    let price = |bps| implied_clean_price(&calculator, &bond, settlement, bps);
+    // -99% on the swap's basis, less its par rate of 2%.
+    let (bps, wider) = (dec!(-10100), dec!(-10099));
+    assert!(price(wider) < price(bps), "{bps}");
+}
+
+/// The clean price, in percent of face, at a yield-yield spread of `bps`.
+fn implied_clean_price(
+    calculator: &YieldYieldAssetSwap,
+    bond: &FixedRateBond,
+    settlement: Date,
+    bps: Decimal,
+) -> Decimal {
+    calculator
+        .implied_price(
+            bond,
+            Spread::new(bps, SpreadType::AssetSwapYieldYield),
+            settlement,
+        )
+        .unwrap()
+        .as_percentage()
 }
 
 #[test]

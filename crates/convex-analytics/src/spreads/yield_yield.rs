@@ -23,6 +23,7 @@ use convex_bonds::traits::{Bond, BondAnalytics};
 use convex_bonds::FixedRateBond;
 use convex_core::cashflows::MAX_SCHEDULE_PERIODS;
 use convex_core::types::{Date, Frequency, Price, Spread, SpreadType};
+use convex_math::portable;
 use convex_math::solvers::{brent, SolverConfig};
 use convex_rates::pricing::{SwapParQuotes, SwapValuation};
 use rust_decimal::prelude::ToPrimitive;
@@ -295,16 +296,20 @@ impl<'a> FlatYieldBasis<'a> {
                 "the yield discounts no payment: one plus a period's yield is not positive",
             ));
         }
-        let discount = |time: f64| growth.powf(-self.periods_per_year * time);
+        // The rate is a ratio of discount factors, so each is taken relative to the largest:
+        // none overflows on a yield near the lowest, where they grow with time.
+        let end = self.end_times[self.end_times.len() - 1];
+        let relative_to = if growth < 1.0 { end } else { self.start_time };
+        let discount =
+            |time: f64| portable::pow(growth, self.periods_per_year * (relative_to - time));
         let annuity: f64 = self
             .periods
             .iter()
             .zip(&self.end_times)
             .map(|(period, &time)| period.year_fraction * discount(time))
             .sum();
-        let end = self.end_times[self.end_times.len() - 1];
         let rate = (discount(self.start_time) - discount(end)) / annuity;
-        if annuity.is_finite() && annuity > 0.0 && rate.is_finite() {
+        if rate.is_finite() {
             Ok(rate)
         } else {
             Err(invalid(
