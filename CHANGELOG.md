@@ -177,6 +177,15 @@ the changes that matter when you upgrade.
 
 ### convex
 
+- **An index's fixings can be timed by its publication rule.** `LibraryInputs` takes
+  `publication_rules`: an index, the pin of one of the bundle's holiday tables, a lag in
+  business days and a UTC time of day. Every observation of the index is then published the
+  lag after its date, at that time, in place of a decision per observation. An index is
+  timed by its decisions or by one rule; a second source, a table the bundle lacks or a time
+  past 23:59:59 is refused. A calibration's graph diagnostics report the rules read as
+  `publication_rules` and list only the decisions read; the field is left out when empty,
+  so inputs and results without rules keep their bytes. Other results that list the
+  fixings a graph read, such as a bond future's graph scenario, still list each one.
 - **A floating note's rate risk, and its price with its risks in one request.** The
   library's bond `quote_risk` takes, for floating cash at a discount margin over its
   collateral curve, the joint zero rate of its own discount and projection curves: both
@@ -193,6 +202,8 @@ the changes that matter when you upgrade.
 
 ### convex-core
 
+- **`fixings::PublicationRule`**, an index administrator's publication rule: a lag in
+  business days on the index's calendar and a UTC time of day, with `expected_publication`.
 - **`SpreadType::AssetSwapYieldYield`**, the yield-yield asset swap spread, labelled
   `ASW (Yield-Yield)`.
 - **Breaking: a payment lag counts from the adjusted accrual end,** as QuantLib counts it, not
@@ -487,6 +498,9 @@ the changes that matter when you upgrade.
 
 ### convex-analytics
 
+- **`PublicationSchedule::with_rule`** times every observation of an index by its
+  publication rule on the index's own calendar. `get`, `callback` and `require` answer
+  from it; a missing decision is still reported as a missing input.
 - **A yield-yield asset swap spread against a dated swap.** `spreads::YieldYieldAssetSwap`
   puts a fixed-coupon bond's street yield on the swap's fixed-leg basis, as that leg's par
   rate on the yield as a flat curve, less the swap's par rate (`DatedSwapRate`, read from
@@ -1429,6 +1443,16 @@ the changes that matter when you upgrade.
 
 ### convex-engine
 
+- **A calibrated group is no longer limited to 8 years of two overnight indices.** Its
+  capture holds each observed index's publication rule in place of a decision for every
+  fixing, so it no longer grows with each daily fixing, and the refusal of a curve
+  observing more than 4,096 fixings is gone. The fit's own bound remains: a group reading
+  more than 32,768 fixings, about 130 years of one overnight index, is refused with
+  `ResourceLimit`. SOFR and €STR curves to 30 years build and replay. Curves, valuations
+  and evidence are unchanged, but a new capture's digest, and the snapshot identity over
+  it, differ from the last build's: a checkpoint committed by an earlier build, for a
+  runtime holding a calibrated rate curve, rebuilds to another snapshot, so its recovery
+  reports a conflict.
 - **A dated swap prices yield-yield asset swap spreads.** The configuration's dated swap is
   built once for each settlement and its par rate kept while its curves' inputs and its
   fixings hold. Its fixings are read as a floating rate note's, so a new one revalues the

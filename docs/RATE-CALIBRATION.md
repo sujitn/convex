@@ -117,7 +117,9 @@ views.
 Pass a `RateCalibrationContext` with an economic timestamp, a matching UTC
 valuation date, a known-at cutoff, an unpublished/final fixing policy and
 payment-date entitlement. Administrator publication times are frozen once per
-unique index and observation date across the whole graph. All due histories
+unique index and observation date across the whole graph, at most 32,768 of them.
+The library answers each from a supplied decision or from the index's supplied
+publication rule. All due histories
 across all products are resolved before any trial forecast. Every missing due
 observation is kept in the typed missing list. Future projections cannot
 overwrite an eligible known rate. Futures keep their explicit FirstPublished

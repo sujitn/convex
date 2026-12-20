@@ -922,6 +922,39 @@ fn ac3_negative_coupons_advance_cash_and_rounding_are_contract_choices() {
     .is_err());
 }
 
+#[test]
+fn a_publication_rule_counts_its_lag_on_the_index_calendar_at_its_utc_time() {
+    let sifma = SIFMACalendar::new();
+    let published = |lag: u32, seconds: u32, date: &str| {
+        PublicationRule::new(lag, seconds)
+            .unwrap()
+            .expected_publication(&sifma, d(date))
+            .unwrap()
+    };
+    assert_eq!(
+        published(1, 13 * 3_600, "2026-12-15"),
+        t("2026-12-16T13:00:00Z")
+    );
+    // A Friday's observation is published on Monday.
+    assert_eq!(
+        published(1, 13 * 3_600, "2026-12-18"),
+        t("2026-12-21T13:00:00Z")
+    );
+    // Christmas falls on a Friday: the Thursday's is published after the weekend.
+    assert_eq!(
+        published(1, 13 * 3_600, "2026-12-24"),
+        t("2026-12-28T13:00:00Z")
+    );
+    assert_eq!(published(0, 0, "2026-12-24"), t("2026-12-24T00:00:00Z"));
+    assert_eq!(
+        published(2, 86_399, "2026-12-23"),
+        t("2026-12-28T23:59:59Z")
+    );
+    assert!(PublicationRule::new(366, 0).is_ok());
+    assert!(PublicationRule::new(367, 0).is_err());
+    assert!(PublicationRule::new(1, 86_400).is_err());
+}
+
 fn index() -> IndexId {
     IndexId::new("USD.SOFR").unwrap()
 }

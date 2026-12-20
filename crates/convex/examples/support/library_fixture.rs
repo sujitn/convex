@@ -142,6 +142,7 @@ fn supplied_resources(
         calibration: None,
         fixings: vec![],
         publications: vec![],
+        publication_rules: vec![],
     })
 }
 pub fn projection(settlement: Date) -> Result<BondProjectionContext, Error> {

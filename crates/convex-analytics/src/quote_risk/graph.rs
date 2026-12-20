@@ -199,7 +199,9 @@ where
             return Ok(*t);
         }
         if publications.len() >= 32768 {
-            return Err(CashflowError::BoundExceeded("risk publications"));
+            return Err(CashflowError::BoundExceeded(
+                "32,768 fixings a calibration graph reads",
+            ));
         }
         let t = publication(id, date)?;
         publications.insert((id.clone(), date), t);

@@ -159,8 +159,9 @@ Each family has its own fit settings:
 - **`credit`** is accepted, and its CDS nodes are refused at build (below).
 
 The curves of one group share their numerical controls and history policy. The capture
-lists the expected publication of each fixing an FRA or a swap observes. The rate index's
-publication rule (business-day lag on its calendar, at its time of day) times each one.
+holds the publication rule of each rate index an FRA or a swap observes: its business-day
+lag on its calendar, at its time of day. The library times each fixing by it, so the
+capture no longer grows with each daily fixing.
 
 A build writes each curve once:
 
@@ -297,7 +298,7 @@ naming what is missing. Nothing is approximated.
 | `meeting_dated` schedules | The end is the next policy meeting, and no master holds meeting dates |
 | `xccy_basis`, `fx_spot`, `fx_points` | The library refuses cross-currency economics today |
 | `inflation_zc`, `inflation_yoy`, the inflation role | The library has no inflation construction yet |
-| A calibrated curve observing more than 4,096 fixings | The library's calibration input holds at most 4,096 publication decisions, about 16 years of one overnight index's daily fixings |
+| A calibrated group reading more than 32,768 fixings | The fit freezes each fixing's publication once, at most 32,768 in a group: about 130 years of one overnight index's daily fixings. SOFR and €STR curves to 50 years build; to 70 years they are refused with `ResourceLimit` |
 | A native curve over a calibrated one | A calibrated curve exists only in its capture, which no stored recipe reads |
 
 ## Required curves
@@ -474,7 +475,7 @@ its curves are read as stored until it is built again.
 | Nodes per group | 4,096; 128 across its calibrated curves |
 | Construction | 64 KiB, 16 levels deep |
 | Clash gap | 1–3,660 days |
-| Publication decisions per capture | 4,096 |
+| Fixings one capture's fit reads | 32,768, once each per index and date: 30 years of SOFR and €STR read about 15,000 |
 
 The reference master's own bounds apply: 256 changes a command, with its record, commit
 and version ceilings. A reference command or listing holds up to 65,536 distinct

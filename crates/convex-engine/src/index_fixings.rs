@@ -11,7 +11,7 @@ use convex_core::{
     calendars::{checked::add_business_days, Calendar},
     cashflows::CashflowError,
     contracts::{BusinessDate, ErrorCode, IndexId, SourceId, UtcTimestamp},
-    fixings::{FixingObservation, FixingRequirement, FixingStatus},
+    fixings::{FixingObservation, FixingRequirement, FixingStatus, PublicationRule},
     Date,
 };
 
@@ -28,19 +28,23 @@ pub(crate) struct IndexFixings {
     fixing_source: SourceId,
     /// The index's calendar.
     calendar: Arc<dyn Calendar>,
-    lag: i32,
-    seconds: u32,
+    rule: PublicationRule,
 }
 
 impl IndexFixings {
-    pub(crate) fn new(index: &RateIndexDefinition, calendar: Arc<dyn Calendar>) -> Self {
-        Self {
+    pub(crate) fn new(
+        index: &RateIndexDefinition,
+        calendar: Arc<dyn Calendar>,
+    ) -> Result<Self, CashflowError> {
+        Ok(Self {
             index_id: index.index_id.clone(),
             fixing_source: index.fixing_source.clone(),
             calendar,
-            lag: index.publication_lag_business_days as i32,
-            seconds: index.publication_utc_seconds,
-        }
+            rule: PublicationRule::new(
+                index.publication_lag_business_days,
+                index.publication_utc_seconds,
+            )?,
+        })
     }
 
     /// The index's identity.
@@ -55,14 +59,13 @@ impl IndexFixings {
         index: &IndexId,
         date: Date,
     ) -> Result<UtcTimestamp, CashflowError> {
-        let error = |reason: &str| CashflowError::InvalidTerms {
-            field: "publication",
-            reason: reason.into(),
-        };
         if index != &self.index_id {
-            return Err(error("observation of another index"));
+            return Err(CashflowError::InvalidTerms {
+                field: "publication",
+                reason: "observation of another index".into(),
+            });
         }
-        expected_publication(self.calendar.as_ref(), date, self.lag, self.seconds)
+        self.rule.expected_publication(self.calendar.as_ref(), date)
     }
 
     /// Whether `key` is a fixing of the index, from its fixing source.
@@ -152,7 +155,7 @@ impl IndexFixings {
     fn latest_due_before(&self, date: Date, known_at: UtcTimestamp) -> Result<Date, Failure> {
         let invalid = |e: String| failure(ErrorCode::InvalidInput, e);
         let mut observation = date;
-        for _ in 0..=self.lag {
+        for _ in 0..=self.rule.lag_business_days() {
             observation = add_business_days(observation, -1, self.calendar.as_ref())
                 .map_err(|e| invalid(e.to_string()))?;
             let published = self
@@ -299,26 +302,4 @@ impl FixingCarry {
             })
             .collect())
     }
-}
-
-/// A rate index administrator's expected publication of one observation: `lag` business
-/// days after `date` on the index's `calendar`, at `seconds` after midnight UTC.
-pub(crate) fn expected_publication(
-    calendar: &dyn convex_core::calendars::Calendar,
-    date: Date,
-    lag: i32,
-    seconds: u32,
-) -> Result<UtcTimestamp, CashflowError> {
-    let error = |reason: &str| CashflowError::InvalidTerms {
-        field: "publication",
-        reason: reason.into(),
-    };
-    let day =
-        add_business_days(date, lag, calendar).map_err(|e| CashflowError::Date(e.to_string()))?;
-    let at = day
-        .as_naive_date()
-        .and_hms_opt(seconds / 3600, seconds / 60 % 60, seconds % 60)
-        .ok_or_else(|| error("invalid publication time"))?
-        .and_utc();
-    UtcTimestamp::from_datetime(at).map_err(|_| error("publication outside the timestamp range"))
 }

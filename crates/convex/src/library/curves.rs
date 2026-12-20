@@ -6,6 +6,7 @@ use convex_analytics::{
 };
 use convex_core::contracts::*;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
 
 /// Exact native date/model-time conversion, independent of business-day rules.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -301,9 +302,27 @@ pub(super) fn fit_curve(
     let curves = CurveSet::new().with_curve(out.curve)?;
     Ok(serde_json::json!({"result":describe_curves(&curves)?,"solver":diagnostics}))
 }
-pub(super) fn graph_value(graph: &q::QuoteGraphScenario) -> LibraryResult<Value> {
+pub(super) fn graph_value(
+    graph: &q::QuoteGraphScenario,
+    resources: &ResolvedInputs<'_>,
+) -> LibraryResult<Value> {
+    // An index timed by a rule reports the rule once, not every observation it timed.
+    let rules = &resources.original().publication_rules;
+    let ruled: BTreeSet<&IndexId> = rules.iter().map(|rule| &rule.index_id).collect();
+    let (timed, decided): (Vec<_>, Vec<_>) = graph
+        .publications
+        .iter()
+        .partition(|p| ruled.contains(&p.index_id));
+    let read: BTreeSet<&IndexId> = timed.into_iter().map(|p| &p.index_id).collect();
     let mut output = serde_json::json!({"result":describe_curves(&graph.curves)?,"build_order":graph.build_order,
-        "repricing":graph.repricing,"price_evaluations":graph.price_evaluations,"publications":graph.publications});
+        "repricing":graph.repricing,"price_evaluations":graph.price_evaluations,"publications":decided});
+    if !read.is_empty() {
+        let rules_read: Vec<_> = rules
+            .iter()
+            .filter(|rule| read.contains(&rule.index_id))
+            .collect();
+        output["publication_rules"] = serde_json::json!(rules_read);
+    }
     // Original context-free grid/credit output bytes remain unchanged. Parametric
     // and contextual ICMA graphs retain complete solved parameters and measured
     // solver/helper evidence, including on dependent quote rebuilds.
@@ -553,7 +572,10 @@ pub(super) fn calibration_market(
     resources: &ResolvedInputs<'_>,
 ) -> LibraryResult<(CurveSet, Value)> {
     with_graph(input, resources, |g| {
-        Ok((g.baseline().curves.clone(), graph_value(g.baseline())?))
+        Ok((
+            g.baseline().curves.clone(),
+            graph_value(g.baseline(), resources)?,
+        ))
     })
 }
 pub(super) fn calibration(
@@ -562,13 +584,14 @@ pub(super) fn calibration(
     resources: &ResolvedInputs<'_>,
 ) -> LibraryResult<Value> {
     with_graph(input, resources, |graph| match action {
-        CalibrationOperation::Build {} => graph_value(graph.baseline()),
+        CalibrationOperation::Build {} => graph_value(graph.baseline(), resources),
         CalibrationOperation::Price { product } => {
             let valuation = super::risk::graph_price(product, graph.baseline(), resources)?;
-            Ok(serde_json::json!({"valuation":valuation,"graph":graph_value(graph.baseline())?}))
+            let diagnostics = graph_value(graph.baseline(), resources)?;
+            Ok(serde_json::json!({"valuation":valuation,"graph":diagnostics}))
         }
         CalibrationOperation::Scenario { key, delta } => {
-            graph_value(&q::evaluate_quote_graph(graph, key, *delta)?)
+            graph_value(&q::evaluate_quote_graph(graph, key, *delta)?, resources)
         }
         CalibrationOperation::ProductRisk {
             product,
@@ -623,7 +646,8 @@ pub(super) fn calibration(
                 snapshot_id.clone(),
                 resources,
             )?;
-            Ok(serde_json::json!({"valuation":result,"graph":graph_value(&shocked)?}))
+            let diagnostics = graph_value(&shocked, resources)?;
+            Ok(serde_json::json!({"valuation":result,"graph":diagnostics}))
         }
         CalibrationOperation::BookScenario { input } => {
             super::scenarios::book_scenario(graph, input, resources)

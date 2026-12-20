@@ -5,6 +5,7 @@ use convex_core::{calendars::Calendar, contracts::ReferenceDataId, fixings::*};
 use convex_rates::{CalendarBinding, LegCalendars, ReferencePin, SwapCalendars};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 /// Actual finite holiday table and explicitly selected weekend days (Monday=0).
 /// Identity/version is a caller supplied reference pin, never a preset lookup.
@@ -54,8 +55,25 @@ pub struct BondInput {
     /// Actual independent calendar revisions, checked against original names.
     pub calendars: BondCalendarPins,
 }
-/// Full supplied market values. No object registry, ID lookup outside this bundle
-/// or default publication rule is available to the pure request API.
+/// An index administrator's publication rule: every observation of the index is published
+/// `lag_business_days` business days after its date, counted on a holiday table this
+/// bundle supplies, at `utc_seconds` after midnight UTC.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct PublicationRuleInput {
+    /// The index the rule times.
+    pub index_id: convex_core::contracts::IndexId,
+    /// Exact revision of the index's holiday table, among `calendars`.
+    pub calendar: ReferencePin,
+    /// Business days from an observation to its publication.
+    pub lag_business_days: u32,
+    /// Publication time of day, in seconds after midnight UTC.
+    pub utc_seconds: u32,
+}
+/// Full supplied market values. No object registry or ID lookup outside this bundle is
+/// available to the pure request API, and no publication rule is assumed: an index's
+/// observations are timed by supplied decisions or by its supplied rule.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
@@ -76,6 +94,10 @@ pub struct LibraryInputs {
     pub fixings: Vec<FixingObservation>,
     /// Exact administrator publication decisions per index/observation date.
     pub publications: Vec<FixingRequirement>,
+    /// Administrator publication rules, each timing every observation of an index that
+    /// has no decisions above.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub publication_rules: Vec<PublicationRuleInput>,
 }
 impl LibraryInputs {
     /// Explicit empty resources for operations which do not need market data.
@@ -87,13 +109,26 @@ impl LibraryInputs {
             calibration: None,
             fixings: vec![],
             publications: vec![],
+            publication_rules: vec![],
         }
     }
+}
+type CalendarTables<'a> =
+    BTreeMap<(ReferenceDataId, convex_core::contracts::Version), &'a CalendarInput>;
+/// The supplied holiday table `pin` names.
+fn calendar_table<'a>(
+    calendars: &CalendarTables<'a>,
+    pin: &ReferencePin,
+) -> LibraryResult<&'a CalendarInput> {
+    calendars
+        .get(&(pin.id.clone(), pin.version))
+        .copied()
+        .ok_or_else(|| LibraryError::missing("calendar", serde_json::json!(pin)))
 }
 #[derive(Clone)]
 pub(super) struct ResolvedInputs<'a> {
     input: &'a LibraryInputs,
-    calendars: BTreeMap<(ReferenceDataId, convex_core::contracts::Version), &'a CalendarInput>,
+    calendars: CalendarTables<'a>,
     pub curves: CurveSet,
     pub calibration: Option<Value>,
     pub history: FixingSeries,
@@ -148,8 +183,21 @@ impl<'a> ResolvedInputs<'a> {
             build_curve_set(&input.curves, &CurveSet::new())?.curves
         };
         let history = FixingSeries::new(input.fixings.clone())?;
-        let publications =
+        let mut publications =
             convex_analytics::workflow::PublicationSchedule::new(input.publications.clone())?;
+        // Rules on one table share one copy of it.
+        let mut shared: BTreeMap<_, Arc<dyn Calendar>> = BTreeMap::new();
+        for timed in &input.publication_rules {
+            let table = calendar_table(&calendars, &timed.calendar)?;
+            let calendar = shared
+                .entry((&table.pin.id, table.pin.version))
+                .or_insert_with(|| Arc::new(table.clone()));
+            publications = publications.with_rule(
+                timed.index_id.clone(),
+                PublicationRule::new(timed.lag_business_days, timed.utc_seconds)?,
+                Arc::clone(calendar),
+            )?;
+        }
         let resolved = Self {
             input,
             calendars,
@@ -161,10 +209,7 @@ impl<'a> ResolvedInputs<'a> {
         Ok(resolved)
     }
     pub fn calendar(&self, pin: &ReferencePin) -> LibraryResult<&'a dyn Calendar> {
-        self.calendars
-            .get(&(pin.id.clone(), pin.version))
-            .map(|c| *c as &dyn Calendar)
-            .ok_or_else(|| LibraryError::missing("calendar", serde_json::json!(pin)))
+        Ok(calendar_table(&self.calendars, pin)?)
     }
     pub fn bond_calendars(&self, input: &BondInput) -> LibraryResult<BondCalendars<'a>> {
         let BondCalendarIds {

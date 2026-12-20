@@ -19,7 +19,7 @@ provider enters pricing.
 The record keeps the complete `LibraryInputs`:
 
 - calendar tables and their revisions;
-- fixing revisions and publication decisions;
+- fixing revisions, and publication decisions or each index's publication rule;
 - curves you supply;
 - helper, product and legal terms;
 - quote units and revisions;
@@ -36,7 +36,7 @@ The capture's `expected` field holds the output of the original build:
 - the helper valuations and residuals;
 - the piecewise roots, or the global rank, conditioning and work diagnostics;
 - the build order;
-- the publications consumed.
+- the publication decisions consumed, and the rule of each index timed by one.
 
 Replay rebuilds the graph from the inputs, reprices every source through its
 original builder, and compares the whole canonical output. Stored fitted nodes

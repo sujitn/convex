@@ -145,7 +145,7 @@ pub(super) fn book_scenario(
         .iter()
         .map(|p| {
             Ok(serde_json::json!({"moves":p.moves,
-        "graph":curves::graph_value(&p.graph)?,
+        "graph":curves::graph_value(&p.graph, resources)?,
         "calibrations":p.graph.calibrations.iter().map(replay::fit_value).collect::<Vec<_>>() }))
         })
         .collect::<LibraryResult<Vec<_>>>()?;

@@ -1,16 +1,40 @@
 //! Actual supplied immutable resources and pre-valuation eligibility.
 use super::*;
 use convex_core::{
+    calendars::Calendar,
     contracts::UtcTimestamp,
-    fixings::{FixingContext, FixingSeries, MAX_FIXING_REQUIREMENTS},
+    fixings::{FixingContext, FixingSeries, PublicationRule, MAX_FIXING_REQUIREMENTS},
 };
 use convex_curves::contracts::CurveSet;
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
-/// Explicit administrator publication schedule. Construction admits no duplicate
-/// index/date entry, even if its timestamps match. No calendar/clock default.
+/// Most indices one schedule times by a publication rule.
+const MAX_PUBLICATION_RULES: usize = 256;
+
+/// Explicit administrator publication schedule: a supplied decision for each observation,
+/// or a supplied publication rule timing every observation of an index on the index's own
+/// holiday table. One index is timed by one source. Construction admits no duplicate
+/// index/date entry, even if its timestamps match. No calendar or clock is assumed.
 #[derive(Debug, Clone)]
-pub struct PublicationSchedule(BTreeMap<(IndexId, Date), UtcTimestamp>);
+pub struct PublicationSchedule {
+    decisions: BTreeMap<(IndexId, Date), UtcTimestamp>,
+    rules: BTreeMap<IndexId, IndexPublication>,
+}
+/// An index's publication rule and the holiday table it counts business days on.
+#[derive(Clone)]
+struct IndexPublication {
+    rule: PublicationRule,
+    calendar: Arc<dyn Calendar>,
+}
+impl std::fmt::Debug for IndexPublication {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("IndexPublication")
+            .field("rule", &self.rule)
+            .field("calendar", &self.calendar.name())
+            .finish()
+    }
+}
 impl PublicationSchedule {
     /// Validate and freeze up to65,536 actual administrator decisions.
     pub fn new(entries: Vec<FixingRequirement>) -> WorkflowResult<Self> {
@@ -29,13 +53,56 @@ impl PublicationSchedule {
                 return Err(invalid("publications", "duplicate index/date"));
             }
         }
-        Ok(Self(map))
-    }
-    /// Exact supplied decision, without a lookup outside this immutable bundle.
-    pub fn get(&self, index: &IndexId, date: Date) -> WorkflowResult<UtcTimestamp> {
-        self.0.get(&(index.clone(), date)).copied().ok_or_else(|| {
-            WorkflowError::MissingInput(vec![MissingInput::Publication(index.clone(), date)])
+        Ok(Self {
+            decisions: map,
+            rules: BTreeMap::new(),
         })
+    }
+    /// Time every observation of `index_id` by its administrator's `rule`, counting
+    /// business days on the index's `calendar`, in place of a decision per observation.
+    ///
+    /// # Errors
+    /// A second source for the index (a rule, or a supplied decision), or more than 256
+    /// rules.
+    pub fn with_rule(
+        mut self,
+        index_id: IndexId,
+        rule: PublicationRule,
+        calendar: Arc<dyn Calendar>,
+    ) -> WorkflowResult<Self> {
+        if self.rules.len() >= MAX_PUBLICATION_RULES {
+            return Err(invalid("publication rules", "at most 256 indices"));
+        }
+        if self.rules.contains_key(&index_id) || self.decisions.keys().any(|(i, _)| *i == index_id)
+        {
+            return Err(invalid(
+                "publication rules",
+                "an index is timed by its decisions or by one rule",
+            ));
+        }
+        self.rules
+            .insert(index_id, IndexPublication { rule, calendar });
+        Ok(self)
+    }
+    /// The index's supplied rule on its own holiday table, or the supplied decision, without
+    /// a lookup outside this immutable bundle; `None` when neither times the observation.
+    fn expected_publication(
+        &self,
+        index: &IndexId,
+        date: Date,
+    ) -> Result<Option<UtcTimestamp>, CashflowError> {
+        if let Some(timed) = self.rules.get(index) {
+            return timed
+                .rule
+                .expected_publication(timed.calendar.as_ref(), date)
+                .map(Some);
+        }
+        Ok(self.decisions.get(&(index.clone(), date)).copied())
+    }
+    /// Exact supplied decision, or the index's supplied rule on its own holiday table.
+    pub fn get(&self, index: &IndexId, date: Date) -> WorkflowResult<UtcTimestamp> {
+        self.expected_publication(index, date)?
+            .ok_or_else(|| missing_publication(index, date))
     }
     /// Callback for existing pure native APIs; wrapper routes retain typed
     /// missing-publication outcomes through `with_publications`.
@@ -43,10 +110,11 @@ impl PublicationSchedule {
         &self,
     ) -> impl FnMut(&IndexId, Date) -> Result<UtcTimestamp, CashflowError> + '_ {
         |i, d| {
-            self.get(i, d).map_err(|e| CashflowError::InvalidTerms {
-                field: "publication",
-                reason: e.to_string(),
-            })
+            self.expected_publication(i, d)?
+                .ok_or_else(|| CashflowError::InvalidTerms {
+                    field: "publication",
+                    reason: missing_publication(i, d).to_string(),
+                })
         }
     }
     /// Check a caller/native manifest against every exact declared timestamp.
@@ -62,6 +130,9 @@ impl PublicationSchedule {
         Ok(())
     }
 }
+fn missing_publication(index: &IndexId, date: Date) -> WorkflowError {
+    WorkflowError::MissingInput(vec![MissingInput::Publication(index.clone(), date)])
+}
 pub(super) fn with_publications<T, E: Into<WorkflowError>>(
     schedule: &PublicationSchedule,
     f: impl FnOnce(
@@ -69,9 +140,9 @@ pub(super) fn with_publications<T, E: Into<WorkflowError>>(
     ) -> Result<T, E>,
 ) -> WorkflowResult<T> {
     let mut missing = Vec::new();
-    let mut callback = |i: &IndexId, d: Date| match schedule.get(i, d) {
-        Ok(v) => Ok(v),
-        Err(_) => {
+    let mut callback = |i: &IndexId, d: Date| match schedule.expected_publication(i, d)? {
+        Some(v) => Ok(v),
+        None => {
             missing.push(MissingInput::Publication(i.clone(), d));
             Err(CashflowError::InvalidTerms {
                 field: "publication",
