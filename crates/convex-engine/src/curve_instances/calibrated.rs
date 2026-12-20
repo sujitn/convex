@@ -15,7 +15,7 @@ use convex::cash_calibration::{
 use convex::credit_calibration::CdsBootstrapSettings;
 use convex::library::{
     CalendarInput, CalibrationContext, CalibrationInput, CashCalibrationInput, CashHelperCalendars,
-    LibraryInputs, RateCalibrationInput,
+    LibraryInputs, PublicationRuleInput, RateCalibrationInput,
 };
 use convex::rate_calibration::{
     DatedRateHelper, OvernightProjectionBinding, RateBootstrapSettings, RateCalibrationHelper,
@@ -23,17 +23,16 @@ use convex::rate_calibration::{
 };
 use convex::rates::basis::{BasisQuotedLeg, BasisSwapTerms};
 use convex::rates::{
-    CashflowContext, CollateralTerms, FixedLegTerms, FloatingLegTerms, LegCalendarPins, LegTerms,
-    SwapTerms,
+    CashflowContext, CollateralTerms, FixedLegTerms, FloatingLegTerms, LegTerms, SwapTerms,
 };
 use convex_core::calendars::Calendar;
 use convex_core::cashflows::PaymentDateEntitlement;
 use convex_core::contracts::{CurveId, IndexId, InputVersion, ReferenceDataId, TradeId, Version};
-use convex_core::fixings::{FixingContext, FixingRequirement, UnpublishedFixingPolicy};
+use convex_core::fixings::{FixingContext, UnpublishedFixingPolicy};
 use convex_core::Date;
 use convex_curves::contracts::{
     CalibrationMode, CurveKey, CurvePoint, CurveRecipe, CurveRole, CurveSource,
-    FitNumericalControls, MoneyMarketTerms,
+    FitNumericalControls,
 };
 use convex_ports::calibration::{CalibrationCurvePin, SnapshotCalibration};
 use convex_ports::curve_definition::{CurveForm, NodeDateRule, NodeDefinition};
@@ -60,10 +59,6 @@ use super::{
 /// Calendar days a holiday table reaches past the last instrument date, so payment
 /// lags and fixing offsets stay inside it.
 const CALENDAR_MARGIN_DAYS: i64 = 400;
-
-/// Most publication decisions one capture holds: the library's calibration input holds
-/// at most this many items in one collection.
-const MAX_PUBLICATIONS: usize = 4_096;
 
 /// A calibrated curve's fit settings, by the library family that fits it.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -193,20 +188,12 @@ struct Calibrated<'m, 'a> {
     fit: &'m FitSettings,
 }
 
-/// A rate index's publication rule, on its pinned calendar.
-#[derive(Clone, PartialEq)]
-struct PublicationRule {
-    calendar: convex::rates::ReferencePin,
-    lag: i32,
-    seconds: u32,
-}
-
 /// Every calendar a capture reads, and the publication rule of every rate index its
 /// floating legs observe.
 #[derive(Default)]
 struct Calendars {
     read: BTreeSet<ReferenceDataId>,
-    indices: BTreeMap<IndexId, PublicationRule>,
+    publication_rules: BTreeMap<IndexId, PublicationRuleInput>,
     last: Option<Date>,
 }
 
@@ -230,13 +217,14 @@ impl Calendars {
         request: InstanceRequest<'_>,
     ) -> Result<convex::rates::ReferencePin, CurveInstanceError> {
         let calendar = self.note(&index.calendar_id, request)?.pin().clone();
-        let rule = PublicationRule {
+        let rule = PublicationRuleInput {
+            index_id: index.index_id.clone(),
             calendar: calendar.clone(),
-            lag: index.publication_lag_business_days as i32,
-            seconds: index.publication_utc_seconds,
+            lag_business_days: index.publication_lag_business_days,
+            utc_seconds: index.publication_utc_seconds,
         };
         if self
-            .indices
+            .publication_rules
             .insert(index.index_id.clone(), rule.clone())
             .is_some_and(|held| held != rule)
         {
@@ -373,10 +361,6 @@ pub(super) fn build(
         },
         on_payment: history.on_payment,
     });
-    let publications = match context {
-        Some(context) => publications(&rates, &tables, &calendars, context)?,
-        None => vec![],
-    };
     let inputs = LibraryInputs {
         calendars: tables,
         helper_calendars: vec![],
@@ -395,7 +379,8 @@ pub(super) fn build(
             controls: controls.unwrap_or_default(),
         })),
         fixings: vec![],
-        publications,
+        publications: vec![],
+        publication_rules: calendars.publication_rules.into_values().collect(),
     };
     let mut seen = BTreeSet::new();
     let mut versions: Vec<InputVersion> = Vec::new();
@@ -431,135 +416,6 @@ pub(super) fn build(
     };
     crate::calibration_replay::capture_calibration(unsealed, request.as_of, known_at)
         .map_err(|error| CurveInstanceError::Calibration(Box::new(error)))
-}
-
-/// Every publication decision the rate curves' FRAs and swaps need. An FRA has one fixing,
-/// and the library lists each swap's. Each index's publication rule times them on the
-/// capture's own holiday tables.
-fn publications(
-    rates: &[RateCalibrationInput],
-    tables: &[CalendarInput],
-    calendars: &Calendars,
-    context: CashflowContext,
-) -> Result<Vec<FixingRequirement>, CurveInstanceError> {
-    use convex::rates::basis::{BasisLegCalendars, BasisSwapCalendars};
-    use convex::rates::{CalendarBinding, LegCalendars, SwapCalendars};
-    let table = |pin: &convex::rates::ReferencePin| {
-        tables
-            .iter()
-            .find(|table| &table.pin == pin)
-            .ok_or(CurveInstanceError::Invalid(
-                "every pinned calendar has a holiday table",
-            ))
-    };
-    let binding =
-        |pin: &convex::rates::ReferencePin| -> Result<CalendarBinding<'_>, CurveInstanceError> {
-            let table = table(pin)?;
-            Ok(CalendarBinding {
-                pin: &table.pin,
-                calendar: table,
-            })
-        };
-    let leg_calendars = |pins: &LegCalendarPins| -> Result<LegCalendars<'_>, CurveInstanceError> {
-        Ok(LegCalendars {
-            accrual: binding(&pins.accrual)?,
-            payment: binding(&pins.payment)?,
-        })
-    };
-    let floating_calendars =
-        |leg: &FloatingLegTerms| -> Result<BasisLegCalendars<'_>, CurveInstanceError> {
-            Ok(match leg {
-                FloatingLegTerms::Term(term) => BasisLegCalendars {
-                    leg: leg_calendars(&term.leg.calendars)?,
-                    reset: Some(binding(&term.resets.reset_calendar)?),
-                    fixing: Some(binding(&term.resets.fixing_calendar)?),
-                    observation: None,
-                },
-                FloatingLegTerms::Overnight(overnight) => BasisLegCalendars {
-                    leg: leg_calendars(&overnight.leg.calendars)?,
-                    reset: None,
-                    fixing: None,
-                    observation: Some(binding(&overnight.observation_calendar)?),
-                },
-            })
-        };
-    let rules: BTreeMap<&IndexId, (&CalendarInput, &PublicationRule)> = calendars
-        .indices
-        .iter()
-        .map(|(index, rule)| Ok((index, (table(&rule.calendar)?, rule))))
-        .collect::<Result<_, CurveInstanceError>>()?;
-    let publication = |index: &IndexId, date: Date| {
-        let (calendar, rule) = rules.get(index).ok_or_else(|| {
-            convex_core::cashflows::CashflowError::InvalidTerms {
-                field: "publication",
-                reason: "an observation of an index no leg pays".into(),
-            }
-        })?;
-        crate::index_fixings::expected_publication(*calendar, date, rule.lag, rule.seconds)
-    };
-    let mut needed = BTreeMap::new();
-    for rate in rates {
-        for helper in &rate.recipe.helpers {
-            let requirements = match &helper.terms {
-                RateCalibrationTerms::Swap(terms) => {
-                    let floating = floating_calendars(&terms.floating)?;
-                    terms
-                        .as_ref()
-                        .clone()
-                        .build(&SwapCalendars {
-                            fixed: leg_calendars(&terms.fixed.leg.calendars)?,
-                            floating: floating.leg,
-                            reset: floating.reset,
-                            fixing: floating.fixing,
-                            observation: floating.observation,
-                        })?
-                        .fixing_requirements(context, publication)?
-                }
-                RateCalibrationTerms::BasisSwap { terms, .. } => terms
-                    .as_ref()
-                    .clone()
-                    .build(&BasisSwapCalendars {
-                        pay: floating_calendars(&terms.pay)?,
-                        receive: floating_calendars(&terms.receive)?,
-                    })?
-                    .fixing_requirements(context, publication)?,
-                RateCalibrationTerms::MoneyMarket(DatedRateHelper {
-                    terms:
-                        MoneyMarketTerms::Fra {
-                            index_id,
-                            fixing_date,
-                            ..
-                        },
-                    ..
-                }) => {
-                    let index_id = IndexId::new(index_id.clone())
-                        .map_err(|_| CurveInstanceError::Invalid("an FRA names its rate index"))?;
-                    vec![FixingRequirement {
-                        expected_publication: publication(&index_id, *fixing_date)
-                            .map_err(convex::rates::SwapError::from)?,
-                        index_id,
-                        observation_date: *fixing_date,
-                    }]
-                }
-                RateCalibrationTerms::MoneyMarket(_) | RateCalibrationTerms::RateFuture(_) => {
-                    vec![]
-                }
-            };
-            for requirement in requirements {
-                needed.insert(
-                    (requirement.index_id.clone(), requirement.observation_date),
-                    requirement,
-                );
-            }
-        }
-    }
-    if needed.len() > MAX_PUBLICATIONS {
-        return Err(CurveInstanceError::Unsupported {
-            kind: "calibrated curve observing more fixings than a capture holds",
-            reason: "the library's calibration input holds at most 4,096 publication decisions, about 16 years of one overnight index's daily fixings",
-        });
-    }
-    Ok(needed.into_values().collect())
 }
 
 /// The capture's graph identity: its group's, or the curves'.

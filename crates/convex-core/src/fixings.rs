@@ -3,6 +3,10 @@
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use crate::{
+    calendars::{
+        checked::{add_business_days, MAX_BUSINESS_DAY_OFFSET},
+        Calendar,
+    },
     cashflows::{validate_date, CashflowError},
     contracts::{IndexId, SourceId, UtcTimestamp, Version},
     Date,
@@ -65,6 +69,71 @@ pub struct FixingRequirement {
     pub observation_date: Date,
     /// Supplied publication calendar/time expectation. No timezone is inferred.
     pub expected_publication: UtcTimestamp,
+}
+
+/// An index administrator's publication rule: each observation is published a fixed
+/// number of business days after its date, on the index's calendar, at a fixed time of
+/// day in UTC.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PublicationRule {
+    lag_business_days: u32,
+    utc_seconds: u32,
+}
+
+impl PublicationRule {
+    /// A rule publishing `lag_business_days` business days after the observation date, at
+    /// `utc_seconds` after midnight UTC.
+    ///
+    /// # Errors
+    /// A lag beyond the checked business-day offset, or a time of day past 23:59:59.
+    pub fn new(lag_business_days: u32, utc_seconds: u32) -> Result<Self, CashflowError> {
+        if lag_business_days > MAX_BUSINESS_DAY_OFFSET.unsigned_abs() {
+            return Err(CashflowError::terms(
+                "publication rule",
+                "lag exceeds 366 business days",
+            ));
+        }
+        if utc_seconds >= 86_400 {
+            return Err(CashflowError::terms(
+                "publication rule",
+                "time of day past 23:59:59",
+            ));
+        }
+        Ok(Self {
+            lag_business_days,
+            utc_seconds,
+        })
+    }
+
+    /// Business days from an observation to its publication.
+    pub fn lag_business_days(&self) -> u32 {
+        self.lag_business_days
+    }
+
+    /// Seconds after midnight UTC at which an observation is published.
+    pub fn utc_seconds(&self) -> u32 {
+        self.utc_seconds
+    }
+
+    /// The expected publication of the observation on `observation_date`, counting
+    /// business days on the index's `calendar`.
+    ///
+    /// # Errors
+    /// A calendar that cannot count the lag, or a publication outside the timestamp range.
+    pub fn expected_publication<C: Calendar + ?Sized>(
+        &self,
+        calendar: &C,
+        observation_date: Date,
+    ) -> Result<UtcTimestamp, CashflowError> {
+        let out_of_range =
+            || CashflowError::terms("publication", "publication outside the timestamp range");
+        // The lag is at most the checked offset, so it fits an `i32`.
+        let day = add_business_days(observation_date, self.lag_business_days as i32, calendar)?;
+        let time = chrono::NaiveTime::from_num_seconds_from_midnight_opt(self.utc_seconds, 0)
+            .ok_or_else(out_of_range)?;
+        UtcTimestamp::from_datetime(day.as_naive_date().and_time(time).and_utc())
+            .map_err(|_| out_of_range())
+    }
 }
 
 /// Explicit treatment of a past observation that is not yet due for publication.

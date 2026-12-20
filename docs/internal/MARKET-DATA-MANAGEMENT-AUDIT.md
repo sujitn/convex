@@ -643,10 +643,10 @@ two outputs:
 - Calibrated rate curves from deposits, FRAs, OIS, term swaps and tenor basis swaps, and
   repo curves.
 - The swap terms no convention holds are a calibrated definition's declared fit settings.
-- The capture holds at most 4,096 publication decisions, about 16 years of one overnight
-  index's daily fixings. That is the library's bounded JSON ingress, which caps a
-  collection at 4,096 items. A longer calibrated OIS curve needs the library to take a
-  publication rule.
+- The capture holds each observed index's publication rule, not a decision per fixing, so
+  it no longer grows with each daily fixing. The fit reads at most 32,768 fixings, once
+  each per index and date: 30 years of SOFR and €STR read about 15,000, and 70 years are
+  refused.
 
 Accepted, and refused at build with a typed `Unsupported` until the masters exist:
 

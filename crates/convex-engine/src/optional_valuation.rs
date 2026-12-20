@@ -376,6 +376,7 @@ pub(crate) fn value_callable(
         calibration: None,
         fixings: vec![],
         publications: vec![],
+        publication_rules: vec![],
     };
     let request = |action| {
         execute(&LibraryRequest {

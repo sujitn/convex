@@ -115,7 +115,7 @@ pub(super) fn with_prepared<T>(
         curves,
         |index, date| match r.publications.get(index, date) {
             Ok(time) => Ok(time),
-            Err(error) => {
+            Err(error @ convex_analytics::workflow::WorkflowError::MissingInput(_)) => {
                 missing_publication = Some(LibraryError::missing(
                     "publication",
                     serde_json::json!({"index_id":index,"observation_date":date,"cause":error.to_string()}),
@@ -125,6 +125,10 @@ pub(super) fn with_prepared<T>(
                     reason: "original required publication absent".into(),
                 })
             }
+            Err(error) => Err(CashflowError::InvalidTerms {
+                field: "publication",
+                reason: error.to_string(),
+            }),
         },
     );
     if let Some(error) = missing_publication {

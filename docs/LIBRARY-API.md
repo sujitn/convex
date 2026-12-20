@@ -94,6 +94,7 @@ migration.
 | `calibration` | Optional complete rate/credit/cash quote graph, helpers, resource revisions and fit settings; a rebuild replaces the baselines you passed in only after the graph validates |
 | `fixings` | Full observations, publication times, sources and revisions; the caller selects the eligible history |
 | `publications` | Publication requirements used to tell missing due history, awaiting publication and future observations apart |
+| `publication_rules` | Optional. An index's publication rule, in place of its decisions: `index_id`, the `calendar` pin of a table in `calendars`, `lag_business_days` and `utc_seconds`. Each observation is published the lag in business days after its date, at that second after midnight UTC. An index is timed by its decisions or by one rule, never both |
 
 Each bond carries full `BondTerms` and four independent payment, reset,
 observation and exercise pins. Each IRS, OIS or basis leg keeps its own calendar,

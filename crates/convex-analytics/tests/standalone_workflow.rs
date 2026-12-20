@@ -390,6 +390,68 @@ fn missing_publication_and_due_history_remain_distinct_from_permitted_forecasts(
     Ok(())
 }
 #[test]
+fn a_publication_rule_values_a_swap_as_the_decisions_it_times() -> Result<(), Error> {
+    use convex_core::calendars::Calendar;
+    use std::sync::Arc;
+    let f = rate_fixture::Fixture::load("nonflat-positive")?;
+    let built = f.fit(&f.recipes)?;
+    let t = f
+        .recipes
+        .iter()
+        .flat_map(|r| &r.helpers)
+        .find_map(|h| match &h.terms {
+            RateCalibrationTerms::Swap(t) => Some(t),
+            _ => None,
+        })
+        .ok_or("missing supplied swap")?;
+    let contract = t.as_ref().clone().build(&f.swap_calendars(t))?;
+    let decided = PublicationSchedule::new(built.publications.clone())?;
+    // The fixture publishes each observation the next business day on its calendar, at
+    // 08:00 UTC.
+    let calendar: Arc<dyn Calendar> = Arc::new(f.calendar.clone());
+    let next_day = PublicationRule::new(1, 8 * 3_600)?;
+    let indices: std::collections::BTreeSet<_> =
+        built.publications.iter().map(|p| &p.index_id).collect();
+    let mut ruled = PublicationSchedule::new(vec![])?;
+    for index in &indices {
+        ruled = ruled.with_rule((*index).clone(), next_day, Arc::clone(&calendar))?;
+    }
+    ruled.require(&built.publications)?;
+    let context = f.context()?.cashflows;
+    let market = |publications| SuppliedMarket {
+        curves: &built.curves,
+        fixings: &f.history,
+        publications,
+    };
+    let by_decision = swap_requirements(&contract, context, &market(&decided))?;
+    let by_rule = swap_requirements(&contract, context, &market(&ruled))?;
+    assert_eq!(by_rule.required, by_decision.required);
+    assert_eq!(by_rule.missing, by_decision.missing);
+    assert_eq!(by_rule.projected, by_decision.projected);
+    let valued = |publications| {
+        price(&ValuationInputs::Swap {
+            contract: &contract,
+            context,
+            market: market(publications),
+        })
+        .map(|valuation| format!("{valuation:?}"))
+    };
+    assert_eq!(valued(&ruled)?, valued(&decided)?);
+    // An index with neither source is still a missing publication.
+    let unknown = IndexId::new("EUR.ESTR")?;
+    assert!(matches!(
+        ruled.get(&unknown, by_rule.required[0].observation_date),
+        Err(WorkflowError::MissingInput(v)) if matches!(&v[0], MissingInput::Publication(..))
+    ));
+    // An index is timed by its decisions or by one rule.
+    let first = (*indices.first().ok_or("no index")?).clone();
+    assert!(decided
+        .with_rule(first.clone(), next_day, Arc::clone(&calendar))
+        .is_err());
+    assert!(ruled.with_rule(first, next_day, calendar).is_err());
+    Ok(())
+}
+#[test]
 fn full_standard_running_clean_dirty_upfront_conversion_roundtrips_and_no_root() -> Result<(), Error>
 {
     let data = credit_support::inputs()?;

@@ -375,7 +375,8 @@ impl FloatingNote {
             },
             terms: native,
             payment,
-            fixings: IndexFixings::new(index, Arc::new(index_table.clone())),
+            fixings: IndexFixings::new(index, Arc::new(index_table.clone()))
+                .map_err(|error| invalid(error.to_string()))?,
             index: index_table,
         })
     }
@@ -588,6 +589,7 @@ pub(crate) fn value_floating(
             calibration: None,
             fixings: observations,
             publications: requirements,
+            publication_rules: vec![],
         },
         operation: LibraryOperation::Bond {
             bond: Box::new(BondInput {

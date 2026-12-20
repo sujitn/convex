@@ -31,7 +31,7 @@ impl CalibrationReplay {
         }
         let resources = ResolvedInputs::resources(inputs)?;
         curves::with_graph(calibration, &resources, |graph| {
-            let mut diagnostics = curves::graph_value(graph.baseline())?;
+            let mut diagnostics = curves::graph_value(graph.baseline(), &resources)?;
             diagnostics["calibrations"] = value(
                 graph
                     .baseline()

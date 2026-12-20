@@ -1372,10 +1372,10 @@ fn each_fitted_discount_curve_projects_on_its_own_overnight_projection() {
     assert_eq!(projected, ["P.SOFR", "P.CSA"]);
 }
 
-/// A curve of a deposit and an FRA, with no swap on its index, captures the FRA's own
-/// publication decision.
+/// A curve of a deposit and an FRA, with no swap on its index, captures the FRA index's
+/// publication rule, and its fit reports reading it.
 #[test]
-fn an_fra_captures_its_publication_without_a_swap_on_its_index() {
+fn an_fra_captures_its_index_publication_rule_without_a_swap_on_its_index() {
     let mut group = usd_group();
     group.truncate(3);
     group[2].nodes.truncate(2);
@@ -1384,12 +1384,21 @@ fn an_fra_captures_its_publication_without_a_swap_on_its_index() {
         .unwrap()
         .calibration
         .unwrap();
-    let published = capture.inputs["publications"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .filter(|publication| publication["index_id"] == "USD.TERM3M");
-    assert_eq!(published.count(), 1);
+    assert_eq!(capture.inputs["publications"], json!([]));
+    let term = |rules: &Value| {
+        rules
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|rule| rule["index_id"] == "USD.TERM3M")
+            .cloned()
+            .unwrap()
+    };
+    let rule = term(&capture.inputs["publication_rules"]);
+    assert_eq!(rule["calendar"]["id"], "USNY");
+    assert_eq!(rule["lag_business_days"], 1);
+    assert_eq!(rule["utc_seconds"], 0);
+    assert_eq!(term(&capture.expected["publication_rules"]), rule);
 }
 
 /// A fitted discount curve's overnight projection inherits the curve's methods, so a build
@@ -1952,4 +1961,143 @@ fn a_holiday_added_to_a_table_moves_the_pillars_on_it() {
         .collect();
     assert!(moved != before);
     assert_eq!(after, moved);
+}
+
+/// The OIS tenors, in years, of the 30-year SOFR and €STR group.
+const LONG_GROUP_YEARS: [u32; 4] = [1, 2, 5, 30];
+
+/// €STR's index, calendar and OIS convention, and its OIS quotes at the long group's
+/// tenors.
+fn with_estr(rates: &mut Rates) {
+    use convex_core::daycounts::DayCountConvention::Act360;
+    use convex_core::types::Frequency::Annual;
+    let mut put = |key: MasterKey, definition: MasterDefinition| {
+        rates
+            .references
+            .insert((key, Version::new(1).unwrap()), definition);
+    };
+    put(
+        MasterKey::Calendar(ReferenceDataId::new("TARGET").unwrap()),
+        calendar("TARGET", BondCalendar::Target2),
+    );
+    put(
+        MasterKey::RateIndex(ReferenceDataId::new("EUR.ESTR").unwrap()),
+        MasterDefinition::RateIndex(Box::new(RateIndexDefinition {
+            rate_index_id: ReferenceDataId::new("EUR.ESTR").unwrap(),
+            index_id: IndexId::new("EUR.ESTR").unwrap(),
+            currency: convex_core::Currency::EUR,
+            kind: RateIndexKind::Overnight,
+            fixing_source: SourceId::new("official-fixings").unwrap(),
+            calendar_id: ReferenceDataId::new("TARGET").unwrap(),
+            publication_lag_business_days: 1,
+            publication_utc_seconds: 7 * 3_600,
+            conventions: FloatingConventions::default(),
+            effective: effective(),
+            provenance: provenance(),
+        })),
+    );
+    let on_target = |mut leg: LegConvention| {
+        leg.calendar_id = ReferenceDataId::new("TARGET").unwrap();
+        leg
+    };
+    put(
+        MasterKey::Convention(ReferenceDataId::new("EUR-ESTR-OIS").unwrap()),
+        MasterDefinition::Convention(Box::new(ConventionDefinition {
+            convention_id: ReferenceDataId::new("EUR-ESTR-OIS").unwrap(),
+            settings: ConventionSettings::Rates(RatesConvention {
+                spot_lag_business_days: 2,
+                legs: vec![
+                    on_target(leg(LegRate::Fixed, Annual, Act360)),
+                    on_target(leg(floating("EUR.ESTR"), Annual, Act360)),
+                ],
+            }),
+            effective: effective(),
+            provenance: provenance(),
+        })),
+    );
+    for year in LONG_GROUP_YEARS {
+        rates.quote(
+            ObservableKind::Ois {
+                rate_index_id: ReferenceDataId::new("EUR.ESTR").unwrap(),
+            },
+            Some(ObservableSchedule::Spot {
+                tenor: convex_core::ids::Tenor::Years(year),
+            }),
+            Some("EUR-ESTR-OIS"),
+            PortsUnit::DecimalRate,
+            "0.02",
+        );
+    }
+}
+
+/// A SOFR discount curve and its projection, and a €STR discount curve and its
+/// projection, each to 30 years.
+fn sofr_and_estr_group() -> Vec<CurveDefinition> {
+    let years = LONG_GROUP_YEARS;
+    let mut group = usd_group();
+    group.truncate(2);
+    group[0].nodes = years
+        .iter()
+        .map(|y| calibrated_node(&format!("ois:USD.SOFR:{y}Y"), &format!("{y}Y")))
+        .collect();
+    let mut discount = rate_curve(
+        "D.ESTR",
+        json!({"kind": "Discount", "collateral_currency": "EUR"}),
+        CurveForm::Calibrated,
+        Some(rate_fit()),
+        years
+            .iter()
+            .map(|y| calibrated_node(&format!("ois:EUR.ESTR:{y}Y"), &format!("{y}Y")))
+            .collect(),
+        &[],
+    );
+    discount.currency = convex_core::Currency::EUR;
+    let mut projection = rate_curve(
+        "P.ESTR",
+        json!({"kind": "Projection", "index_id": "EUR.ESTR"}),
+        CurveForm::OvernightProjection {
+            discount: CurveId::new("D.ESTR").unwrap(),
+        },
+        None,
+        vec![],
+        &["D.ESTR"],
+    );
+    projection.currency = convex_core::Currency::EUR;
+    group.extend([discount, projection]);
+    group
+}
+
+/// A group of SOFR and €STR curves to 30 years builds and replays. Its fit reads some
+/// 15,000 daily fixings, and its capture holds each index's publication rule, not a
+/// decision for each.
+#[test]
+fn a_thirty_year_sofr_and_estr_group_builds_and_replays() {
+    let mut rates = Rates::new();
+    rates.quote(
+        ObservableKind::Ois {
+            rate_index_id: ReferenceDataId::new("USD.SOFR").unwrap(),
+        },
+        Some(ObservableSchedule::Spot {
+            tenor: convex_core::ids::Tenor::Years(30),
+        }),
+        Some("USD-SOFR-OIS"),
+        PortsUnit::DecimalRate,
+        "0.036",
+    );
+    with_estr(&mut rates);
+    let capture = build_group(&rates, sofr_and_estr_group())
+        .unwrap()
+        .calibration
+        .unwrap();
+    assert_eq!(capture.inputs["publications"], json!([]));
+    let rules = &capture.inputs["publication_rules"];
+    let indices: Vec<&str> = rules
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|rule| rule["index_id"].as_str().unwrap())
+        .collect();
+    assert_eq!(indices, ["EUR.ESTR", "USD.SOFR"]);
+    assert_eq!(capture.expected["publications"], json!([]));
+    assert_eq!(&capture.expected["publication_rules"], rules);
 }

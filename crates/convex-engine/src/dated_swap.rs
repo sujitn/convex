@@ -339,7 +339,8 @@ impl DatedSwap {
             floating: terms.legs.floating.clone(),
             rate_index: terms.rate_index.clone(),
             calendars: held,
-            fixings: IndexFixings::new(terms.rate_index, index_calendar),
+            fixings: IndexFixings::new(terms.rate_index, index_calendar)
+                .map_err(|error| invalid(error.to_string()))?,
             terms: helper_terms(config, terms.rate_index),
             discount_curve: configuration
                 .analytics_curves
