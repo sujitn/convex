@@ -86,7 +86,8 @@ def generate():
             ('periodic','representation',dict(ZeroRates=dict(compounding='SemiAnnual')),'unsupported'),
             ('issuer','role',dict(kind='IssuerSpread',entity_id='issuer.v1',model_id='basis.v1'),'invalid_input'),
             ('dependency','dependencies',[key('absent')],'invalid_input'),
-            ('currency','currency','EUR','invalid_input'),
+            # EUR cash discounted under USD collateral builds; nothing discounts on it.
+            ('currency','currency','EUR',None),
             ('calibration','calibration','Piecewise','unsupported'),
             ('ufr','extrapolation',dict(UfrConvergence=dict(ufr=0.03,alpha=0.1)),'unsupported'),
             ('version','key',dict(id=method+'.positive',version=''),'invalid_input'),
@@ -94,7 +95,7 @@ def generate():
         ]
         for name,field,value,error in specs:
             q=copy.deepcopy(base);q['inputs']['curves'][0][field]=value
-            add('method.failure.'+name+'.'+method,q,error)
+            add(('method.foreign_collateral.' if error is None else 'method.failure.'+name+'.')+method,q,error)
         for name,nodes,error in [
             ('empty',[],'invalid_input'),
             ('one',[dict(pillar=dict(Tenor=0.0),quote=dict(value=0.03,unit='DecimalRate'))],'invalid_input'),

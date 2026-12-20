@@ -57,11 +57,12 @@ def generate():
         ('extrapolation','Linear','unsupported'),('extrapolation',dict(UfrConvergence=dict(ufr=.04,alpha=.1)),'unsupported'),
         ('representation','DiscountFactors','unsupported'),('representation',dict(ZeroRates=dict(compounding='Annual')),'unsupported'),
         ('time_basis','ActActIcma','unsupported'),('dependencies',[key('absent')],'invalid_input'),
-        ('role',dict(kind='Discount',collateral_currency='EUR'),'invalid_input'),
+        # USD cash discounted under EUR collateral builds; nothing discounts on it.
+        ('role',dict(kind='Discount',collateral_currency='EUR'),None),
         ('role',dict(kind='Credit',entity_id='e.v1',seniority='seniority.v1',recovery=.4),'invalid_input'),
     ]:
         c=copy.deepcopy(seed);c[field]=value
-        add('monotone.failure.'+field+'.'+str(len(cases)),request([c],dict(kind='curves')),error)
+        add(('monotone.foreign_collateral.' if error is None else 'monotone.failure.'+field+'.')+str(len(cases)),request([c],dict(kind='curves')),error)
     for name,edit,error in [
         ('negative_first',lambda n:n[0]['quote'].update(value=-.01),'invalid_input'),
         ('negative_interval',lambda n:n[1]['quote'].update(value=0.0),'invalid_input'),

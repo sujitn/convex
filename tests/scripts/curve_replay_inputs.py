@@ -31,7 +31,7 @@ def check():
         raise ValueError('Pinned zero-curve snapshot changed')
     rows = expected()['cases']
     counts = [len(rows), sum(r['expected_error'] is None for r in rows)]
-    if counts != [2563, 2208]:
+    if counts != [2563, 2211]:
         raise ValueError('Original replay reachability scope changed')
     return {'cases': counts[0], 'successes': counts[1], 'failures': counts[0]-counts[1], 'certified': False}
 

@@ -47,13 +47,6 @@ pub(super) fn validate_shape(recipe: &CurveRecipe) -> Result<()> {
     {
         return Err(Error::unsupported("monotone representation", "requires a rate role and original continuous-zero quotes; DF/hazard/survival/basis inputs cannot be reinterpreted"));
     }
-    if matches!(&recipe.role, super::CurveRole::Discount { collateral_currency } if *collateral_currency != recipe.currency)
-    {
-        return Err(Error::invalid(
-            "currency",
-            "same-currency discount collateral required",
-        ));
-    }
     if recipe.calibration != CalibrationMode::Direct {
         return Err(Error::unsupported(
             "monotone calibration",

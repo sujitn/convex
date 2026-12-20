@@ -272,6 +272,13 @@ the changes that matter when you upgrade.
 
 ### convex-curves
 
+- **A discount curve of one currency's cash under another's collateral builds** as
+  PiecewiseConstant, FlatForward or MonotoneConvex nodes (EUR cash under USD collateral, say),
+  as the linear grid already did. They refused it. Nothing prices one currency's cash on another's
+  curve: every reader that discounts cash still asks for its own currency's collateral.
+- **`QuoteUnit::FxForwardPoints`**: the forward less spot, times the pair's points scale. A
+  fitted curve's diagnostics take it only on a discount curve under another currency's
+  collateral.
 - **Breaking: every bump shifts the curve's continuous zero rates,** whatever the curve's value
   kind and compounding, through one `ShiftedZeroCurve` over any `RateCurveDyn`. A
   `ParallelBump`, `KeyRateBump` or `Scenario` is the shape of a shift, a `ZeroRateShift`, and
@@ -474,6 +481,20 @@ the changes that matter when you upgrade.
 
 ### convex-rates
 
+- **Cross-currency basis swaps and FX forwards**, in the new `cross_currency` module, value
+  as `tests/scripts/cross_currency_reference.py` does: 18 swaps to 1e-12 in par basis, and 12
+  forwards to 1e-8 in points.
+  - `CrossCurrencyBasisSwapTerms` has two floating legs in two currencies, each on its own
+    projection and discount curve, under one collateral currency, which is one leg's. Principal
+    is exchanged on the start and maturity dates; interest keeps its payment lag.
+  - The collateral currency's leg may reset its notional to the FX forward on each roll date
+    and exchange the change (`LegNotional::ResetsToFxForward`); the other leg's reset is refused.
+  - `price_cross_currency_basis_swap` values both legs at the start date, with par spreads on
+    either leg. It refuses a swap that has started.
+  - `price_fx_forward` gives the forward and its points by covered interest parity on two
+    curves under one collateral, from a spot (`FxSpot`) and the forward's spot date.
+  - QuantLib 1.40's helpers lag the final principal exchange with the coupon; the library does
+    not. On the reference curves they differ by up to 0.5 bp.
 - **`SwapContract::projection_requests`** lists a swap's outstanding floating observations
   with the rate interval each fixes, beside `fixing_requirements`.
 - **`price_swap` prices an overnight period wholly after valuation from two curve points.**
@@ -498,6 +519,15 @@ the changes that matter when you upgrade.
 
 ### convex-analytics
 
+- **Rate calibration fits a discount curve of one currency's cash under another's
+  collateral** from FX forwards and cross-currency basis swaps
+  (`RateCalibrationTerms::FxForward` and `CrossCurrencyBasisSwap`), and from nothing else; they
+  fit nothing else. `RateCurveRecipe.fx_spot` is the forwards' spot. A EUR and a JPY curve under
+  USD collateral recover the curves their quotes were priced on, piecewise and global, with the
+  USD OIS curve in the same group.
+  - **Breaking:** `RateHelperResources` and `RateHelperValuation` have the two new variants.
+  - Quote risk bumps a cross-currency basis quote as `QuoteType::BasisSwapSpread`, and refuses
+    to bump FX forward points, which have no quote type.
 - **`PublicationSchedule::with_rule`** times every observation of an index by its
   publication rule on the index's own calendar. `get`, `callback` and `require` answer
   from it; a missing decision is still reported as a missing input.

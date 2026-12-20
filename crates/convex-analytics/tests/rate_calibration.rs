@@ -715,6 +715,10 @@ fn repin(recipes: &mut [RateCurveRecipe], version: &str) {
                         }
                     }
                 }
+                RateCalibrationTerms::CrossCurrencyBasisSwap { .. }
+                | RateCalibrationTerms::FxForward(_) => {
+                    unreachable!("the fixture fits one currency's curves")
+                }
             }
         }
     }

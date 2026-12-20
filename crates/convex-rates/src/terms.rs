@@ -252,6 +252,12 @@ impl FloatingLegTerms {
             Self::Overnight(t) => &t.leg,
         }
     }
+    pub(crate) fn leg_mut(&mut self) -> &mut LegTerms {
+        match self {
+            Self::Term(t) => &mut t.leg,
+            Self::Overnight(t) => &mut t.leg,
+        }
+    }
     /// Explicit floating economic components.
     pub fn profiles(&self) -> &FloatingProfiles {
         match self {
@@ -282,14 +288,15 @@ impl FloatingLegTerms {
     }
 }
 
-/// Explicit same-currency collateral agreement and discount mapping.
+/// Explicit collateral agreement and discount mapping. A single-currency swap is
+/// collateralised in its own currency; a cross-currency swap's leg may be under the other's.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct CollateralTerms {
     /// Exact caller-resolved collateral agreement version.
     pub agreement: ReferencePin,
-    /// Collateral currency; cross-currency discount economics are unsupported.
+    /// Collateral currency: the swap's own, for a single-currency swap.
     pub currency: Currency,
     /// Exact discount dependency; no index/government fallback.
     pub discount_curve: CurveKey,
@@ -326,6 +333,12 @@ impl SwapTerms {
     /// Validate all economic/date/profile/calendar fields and cache actual plans.
     /// Deserializing terms alone never constructs an unchecked SwapContract.
     pub fn build(self, calendars: &SwapCalendars<'_>) -> Result<SwapContract, SwapError> {
+        if self.collateral.currency != self.currency {
+            return Err(SwapError::Unsupported {
+                feature: "collateral currency",
+                reason: "a single-currency swap is collateralised in its own currency",
+            });
+        }
         SwapContract::new(self, calendars)
     }
 }

@@ -48,13 +48,6 @@ pub(super) fn validate_shape(recipe: &CurveRecipe) -> Result<()> {
     {
         return Err(Error::unsupported("method grid representation", "requires a rate role and continuous-zero quotes; no DF, hazard, survival or issuer-basis reinterpretation"));
     }
-    if matches!(&recipe.role, super::CurveRole::Discount { collateral_currency } if *collateral_currency != recipe.currency)
-    {
-        return Err(Error::invalid(
-            "currency",
-            "discount collateral currency must match the supplied rate currency",
-        ));
-    }
     if recipe.calibration != CalibrationMode::Direct {
         return Err(Error::unsupported(
             "method grid calibration",

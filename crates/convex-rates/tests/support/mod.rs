@@ -47,7 +47,7 @@ pub fn case(id: &str) -> Value {
 pub fn terms(case: &Value) -> SwapTerms {
     serde_json::from_value(case["terms"].clone()).unwrap()
 }
-pub struct Holidays(BTreeSet<Date>);
+pub struct Holidays(pub BTreeSet<Date>);
 impl Calendar for Holidays {
     fn name(&self) -> &'static str {
         "pinned swap test calendar"

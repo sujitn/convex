@@ -13,7 +13,11 @@ use convex_math::{
 };
 use convex_rates::{
     basis::{BasisQuotedLeg, BasisSwapCalendars, BasisSwapTerms, BasisSwapValuation},
-    CalendarBinding, CashflowContext, SwapCalendars, SwapError, SwapTerms,
+    cross_currency::{
+        CrossCurrencyBasisSwapTerms, CrossCurrencyBasisSwapValuation, FxForwardTerms,
+        FxForwardValuation, FxSpot,
+    },
+    CalendarBinding, CashflowContext, FloatingLegTerms, SwapCalendars, SwapError, SwapTerms,
 };
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
@@ -73,6 +77,27 @@ pub enum RateCalibrationTerms {
         /// Leg whose uniform spread equals the original quote.
         quoted_leg: BasisQuotedLeg,
     },
+    /// Two currencies' floating legs under one collateral, with principal exchanged. It fits
+    /// only a discount curve whose collateral is in another currency.
+    CrossCurrencyBasisSwap {
+        /// Full two-currency economics.
+        terms: Box<CrossCurrencyBasisSwapTerms>,
+        /// Leg whose uniform spread equals the original quote.
+        quoted_leg: BasisQuotedLeg,
+    },
+    /// Forward points from the recipe's FX spot. It fits only a discount curve whose
+    /// collateral is in another currency.
+    FxForward(Box<FxForwardTerms>),
+}
+
+impl RateCalibrationTerms {
+    /// Whether the helper prices one currency's cash under the other's collateral.
+    pub fn is_cross_currency(&self) -> bool {
+        matches!(
+            self,
+            Self::CrossCurrencyBasisSwap { .. } | Self::FxForward(_)
+        )
+    }
 }
 
 /// Original market instrument and diagnostic pillar; no quote is dropped.
@@ -108,6 +133,11 @@ impl RateCalibrationHelper {
                     ));
                 }
             }
+            RateCalibrationTerms::FxForward(_) => {
+                if quote.unit != QuoteUnit::FxForwardPoints {
+                    return Err(invalid("quote.unit", "FX forwards are quoted in points"));
+                }
+            }
             _ => {
                 let value = quote.decimal_rate()?;
                 let amount = Decimal::from_f64_retain(value)
@@ -122,22 +152,14 @@ impl RateCalibrationHelper {
                         }
                     }
                     RateCalibrationTerms::BasisSwap { terms, quoted_leg } => {
-                        let leg = match quoted_leg {
-                            BasisQuotedLeg::Pay => &mut terms.pay,
-                            BasisQuotedLeg::Receive => &mut terms.receive,
-                        };
-                        match leg {
-                            convex_rates::FloatingLegTerms::Term(t) => {
-                                for p in &mut t.profiles.spreads {
-                                    p.value = amount;
-                                }
-                            }
-                            convex_rates::FloatingLegTerms::Overnight(t) => {
-                                for p in &mut t.profiles.spreads {
-                                    p.value = amount;
-                                }
-                            }
-                        }
+                        set_spreads(
+                            quoted_leg.select(&mut terms.pay, &mut terms.receive),
+                            amount,
+                        );
+                    }
+                    RateCalibrationTerms::CrossCurrencyBasisSwap { terms, quoted_leg } => {
+                        let legs = (&mut terms.pay.floating, &mut terms.receive.floating);
+                        set_spreads(quoted_leg.select(legs.0, legs.1), amount);
                     }
                     _ => (),
                 }
@@ -145,6 +167,16 @@ impl RateCalibrationHelper {
         }
         result.quote = quote;
         Ok(result)
+    }
+}
+
+fn set_spreads(leg: &mut FloatingLegTerms, amount: Decimal) {
+    let spreads = match leg {
+        FloatingLegTerms::Term(t) => &mut t.profiles.spreads,
+        FloatingLegTerms::Overnight(t) => &mut t.profiles.spreads,
+    };
+    for p in spreads {
+        p.value = amount;
     }
 }
 
@@ -198,6 +230,10 @@ pub struct RateCurveRecipe {
     pub overnight_projection: Option<OvernightProjectionBinding>,
     /// Required only in Piecewise; global preserves curve.calibration settings.
     pub bootstrap: Option<RateBootstrapSettings>,
+    /// The spot every FX forward helper runs from: required where there is one, of its pair.
+    /// It is a quote of the curve with no pillar of its own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fx_spot: Option<FxSpot>,
     /// No silent dropping or preferred source inference at an overlap.
     pub overlap_policy: RateOverlapPolicy,
 }
@@ -217,6 +253,10 @@ pub enum RateHelperResources<'a> {
     },
     /// Complete independent resources for both floating legs.
     BasisSwap(BasisSwapCalendars<'a>),
+    /// Each currency's leg resources.
+    CrossCurrencyBasisSwap(BasisSwapCalendars<'a>),
+    /// None: an FX forward states its spot and delivery dates.
+    FxForward,
 }
 
 /// Recipe/resources pair; helpers and resources align in original source order.
@@ -284,6 +324,10 @@ pub enum RateHelperValuation {
     RateFuture(Box<RateFuturesValuation>),
     /// Full independent basis cash/PV/par/known rates and mappings.
     BasisSwap(Box<BasisSwapValuation>),
+    /// Both legs at the start date, their principal and notional resets.
+    CrossCurrencyBasisSwap(Box<CrossCurrencyBasisSwapValuation>),
+    /// Model forward, points and the discount factors they read.
+    FxForward(Box<FxForwardValuation>),
 }
 
 /// Actual bounded numerical diagnostics, separate from native instrument results.

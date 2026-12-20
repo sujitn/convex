@@ -10,6 +10,9 @@
 pub mod basis;
 mod cashflows;
 mod contract;
+/// Cross-currency basis swaps and FX forwards on two currencies' curves under one collateral.
+pub mod cross_currency;
+mod floating_legs;
 /// Supplied multi-curve valuation over the same dated cashflow contract.
 pub mod pricing;
 /// Checked common typed price results and truthful native capabilities.

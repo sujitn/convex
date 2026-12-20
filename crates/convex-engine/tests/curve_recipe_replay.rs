@@ -87,7 +87,7 @@ fn complete_original_native_pack_roundtrips_and_replays_exactly() {
             failures += 1;
         }
     }
-    assert_eq!((successes, failures), (2208, 355));
+    assert_eq!((successes, failures), (2211, 352));
 }
 
 #[tokio::test]

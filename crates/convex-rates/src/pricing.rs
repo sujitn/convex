@@ -304,7 +304,7 @@ where
     })
 }
 
-fn consumed_curves<'a>(
+pub(crate) fn consumed_curves<'a>(
     curves: &CurveSet,
     roots: impl Iterator<Item = &'a convex_curves::contracts::CurveKey>,
 ) -> Result<Vec<CurveRecipe>, SwapError> {
@@ -393,7 +393,7 @@ fn discounted(
         query,
     })
 }
-fn number(amount: Decimal) -> Result<f64, SwapError> {
+pub(crate) fn number(amount: Decimal) -> Result<f64, SwapError> {
     let value = amount
         .to_f64()
         .ok_or_else(|| invalid("model_number", "Decimal conversion failed"))?;
@@ -402,13 +402,13 @@ fn number(amount: Decimal) -> Result<f64, SwapError> {
     }
     Ok(value)
 }
-fn finite(value: f64) -> Result<FiniteF64, SwapError> {
+pub(crate) fn finite(value: f64) -> Result<FiniteF64, SwapError> {
     FiniteF64::new(value).map_err(|_| invalid("model_value", "nonfinite calculation"))
 }
 fn money(value: f64, currency: Currency) -> Result<ModelMoney, SwapError> {
     Ok(ModelMoney::new(finite(value)?, currency))
 }
-fn model_rate(value: f64) -> Result<ModelDecimalRate, SwapError> {
+pub(crate) fn model_rate(value: f64) -> Result<ModelDecimalRate, SwapError> {
     Ok(ModelDecimalRate::new(finite(value)?))
 }
 fn total(previous: f64, value: f64) -> Result<f64, SwapError> {
@@ -417,7 +417,10 @@ fn total(previous: f64, value: f64) -> Result<f64, SwapError> {
     finite(sum)?;
     Ok(sum)
 }
-fn unrounded(leg: &LegTerms, index: Decimal) -> convex_core::cashflows::CouponCalculation {
+pub(crate) fn unrounded(
+    leg: &LegTerms,
+    index: Decimal,
+) -> convex_core::cashflows::CouponCalculation {
     let mut value = calculation(leg, index);
     value.rounding = CashRounding::Unrounded;
     value.negative_coupons = NegativeCouponPolicy::Allow;
@@ -451,7 +454,10 @@ fn unit_profiles(leg: &LegTerms) -> Result<CouponProfiles, SwapError> {
         DatedProfile::new(ProfileKind::Notional, leg.notionals.clone())?,
     )?)
 }
-fn spread_profiles(leg: &LegTerms, spreads: &[DatedValue]) -> Result<CouponProfiles, SwapError> {
+pub(crate) fn spread_profiles(
+    leg: &LegTerms,
+    spreads: &[DatedValue],
+) -> Result<CouponProfiles, SwapError> {
     Ok(CouponProfiles::new(
         single(leg, ProfileKind::Coupon, Decimal::ZERO)?,
         DatedProfile::new(ProfileKind::Spread, spreads.to_vec())?,
