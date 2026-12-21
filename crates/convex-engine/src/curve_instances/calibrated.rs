@@ -22,6 +22,10 @@ use convex::rate_calibration::{
     RateCalibrationTerms, RateCurveRecipe, RateOverlapPolicy,
 };
 use convex::rates::basis::{BasisQuotedLeg, BasisSwapTerms};
+use convex::rates::cross_currency::{
+    CrossCurrencyBasisSwapTerms, CrossCurrencyCollateral, CrossCurrencyLegTerms, FxForwardTerms,
+    FxSpot, LegNotional as LibraryLegNotional,
+};
 use convex::rates::{
     CashflowContext, CollateralTerms, FixedLegTerms, FloatingLegTerms, LegTerms, SwapTerms,
 };
@@ -29,16 +33,16 @@ use convex_core::calendars::Calendar;
 use convex_core::cashflows::PaymentDateEntitlement;
 use convex_core::contracts::{CurveId, IndexId, InputVersion, ReferenceDataId, TradeId, Version};
 use convex_core::fixings::{FixingContext, UnpublishedFixingPolicy};
-use convex_core::Date;
+use convex_core::{Currency, Date};
 use convex_curves::contracts::{
     CalibrationMode, CurveKey, CurvePoint, CurveRecipe, CurveRole, CurveSource,
     FitNumericalControls,
 };
 use convex_ports::calibration::{CalibrationCurvePin, SnapshotCalibration};
 use convex_ports::curve_definition::{CurveForm, NodeDateRule, NodeDefinition};
-use convex_ports::market_data_keys::{ObservableDefinition, ObservableKind};
+use convex_ports::market_data_keys::{ObservableDefinition, ObservableKind, ObservableSchedule};
 use convex_ports::reference_master::{
-    LegConvention, LegRate, RateIndexDefinition, RatesConvention, SwapLegs,
+    LegConvention, LegNotional, LegRate, RateIndexDefinition, RatesConvention, SwapLegs,
 };
 use convex_ports::reference_repository::ReferenceError;
 use rust_decimal::Decimal;
@@ -49,7 +53,7 @@ use crate::convention_swap::{
     self, profile, stub_type, swap_legs, FloatingIndex, InstrumentDates, SwapHelperTerms,
 };
 
-use super::construction::{invalid, DefinitionRole};
+use super::construction::{foreign_collateral, invalid, DefinitionRole};
 use super::{
     dates, first_version, input_versions, kept_after_clashes, key, latest_and_worst,
     library_recipe, resolve_nodes, retain_kept, tolerance, Construction, CurveInstanceError,
@@ -513,9 +517,99 @@ fn swap_setup<'a>(
     })
 }
 
+/// The curves a discount curve under another currency's collateral prices its helpers on,
+/// chosen by currency and collateral: itself for its own currency's cash, and the one
+/// curve it depends on that discounts the collateral currency's cash in that currency.
+struct CrossCurrencyCurves {
+    currency: Currency,
+    collateral_currency: Currency,
+    own: CurveKey,
+    collateral_discount: CurveKey,
+}
+
+impl CrossCurrencyCurves {
+    /// The curves of `curve`, or `None` for a curve collateralised in its own currency.
+    fn of(
+        curve: &Calibrated<'_, '_>,
+        members: &[Member<'_>],
+        request: InstanceRequest<'_>,
+    ) -> Result<Option<Self>, CurveInstanceError> {
+        let definition = curve.member.definition();
+        let Some(collateral_currency) = foreign_collateral(&curve.member.construction, definition)
+        else {
+            return Ok(None);
+        };
+        let mut discounts = curves_where(definition.depends_on.iter(), members, |member| {
+            member.definition().currency == collateral_currency
+                && member.construction.role
+                    == DefinitionRole::Library(CurveRole::Discount {
+                        collateral_currency,
+                    })
+        });
+        let (Some(collateral_discount), None) = (discounts.next(), discounts.next()) else {
+            return Err(CurveInstanceError::Invalid(
+                "a curve under another currency's collateral depends on one discount curve of that currency, collateralised in it",
+            ));
+        };
+        Ok(Some(Self {
+            currency: definition.currency,
+            collateral_currency,
+            own: key(&definition.curve_id, request.stamp),
+            collateral_discount: key(collateral_discount, request.stamp),
+        }))
+    }
+
+    /// The curve `currency`'s cash is discounted on under the collateral.
+    fn discount(&self, currency: Currency) -> Result<CurveKey, CurveInstanceError> {
+        if currency == self.currency {
+            Ok(self.own.clone())
+        } else if currency == self.collateral_currency {
+            Ok(self.collateral_discount.clone())
+        } else {
+            Err(CurveInstanceError::Invalid(
+                "a cross-currency leg is in its curve's currency or its collateral's",
+            ))
+        }
+    }
+}
+
+/// The curves among `ids` whose group member `is_wanted`, in order.
+fn curves_where<'i>(
+    ids: impl Iterator<Item = &'i CurveId> + 'i,
+    members: &'i [Member<'i>],
+    is_wanted: impl Fn(&Member<'i>) -> bool + 'i,
+) -> impl Iterator<Item = &'i CurveId> + 'i {
+    ids.filter(move |id| {
+        members
+            .iter()
+            .any(|member| member.curve_id() == *id && is_wanted(member))
+    })
+}
+
+/// A two-leg basis convention's legs and the one its quote's spread is on: the leg paying
+/// `spread_index_id`. `refusal` names the convention when no one leg pays it.
+fn basis_legs<'c>(
+    convention: &'c RatesConvention,
+    spread_index_id: &ReferenceDataId,
+    refusal: &'static str,
+) -> Result<(&'c LegConvention, &'c LegConvention, BasisQuotedLeg), CurveInstanceError> {
+    let [pay, receive] = convention.legs.as_slice() else {
+        return Err(CurveInstanceError::Invalid(
+            "a basis swap's convention has two legs",
+        ));
+    };
+    let pays_spread = |leg: &LegConvention| matches!(&leg.rate, LegRate::Floating { rate_index } if &rate_index.id == spread_index_id);
+    let quoted_leg = match (pays_spread(pay), pays_spread(receive)) {
+        (true, false) => BasisQuotedLeg::Pay,
+        (false, true) => BasisQuotedLeg::Receive,
+        _ => return Err(CurveInstanceError::Invalid(refusal)),
+    };
+    Ok((pay, receive, quoted_leg))
+}
+
 /// A rate node's quote as a decimal rate, for a swap's fixed rate or a basis spread.
 fn decimal_rate(node: &ResolvedNode<'_>) -> Result<Decimal, CurveInstanceError> {
-    Decimal::from_f64_retain(node.quote.decimal_rate()?).ok_or(CurveInstanceError::Invalid(
+    Decimal::from_f64_retain(node.quote()?.decimal_rate()?).ok_or(CurveInstanceError::Invalid(
         "a rate quote is a finite decimal",
     ))
 }
@@ -535,16 +629,14 @@ fn rate_recipe(
     // What the curve's instruments read: itself, its own overnight projection, then the
     // curves it depends on, whichever of them first has the role.
     let reads = |wanted: &dyn Fn(&CurveRole) -> bool| {
-        std::iter::once(&definition.curve_id)
+        let ids = std::iter::once(&definition.curve_id)
             .chain(projection.as_ref().map(|(id, _)| *id))
-            .chain(&definition.depends_on)
-            .find(|id| {
-                members.iter().any(|member| {
-                    member.curve_id() == *id
-                        && matches!(&member.construction.role, DefinitionRole::Library(role) if wanted(role))
-                })
-            })
-            .map(|id| key(id, request.stamp))
+            .chain(&definition.depends_on);
+        curves_where(ids, members, |member| {
+            matches!(&member.construction.role, DefinitionRole::Library(role) if wanted(role))
+        })
+        .next()
+        .map(|id| key(id, request.stamp))
     };
     let discount = reads(&|role| matches!(role, CurveRole::Discount { .. }));
     let project = |index: &RateIndexDefinition| {
@@ -554,7 +646,48 @@ fn rate_recipe(
                 "a floating leg's index is projected by its curve or one it depends on",
             ))
     };
+    let cross_currency = CrossCurrencyCurves::of(curve, members, request)?;
+    let foreign_curves = || {
+        cross_currency.as_ref().ok_or(CurveInstanceError::Invalid(
+            "FX and cross-currency nodes fit a curve under another currency's collateral",
+        ))
+    };
+    // A cross-currency leg's index is projected by a curve this one depends on, in the
+    // index's currency.
+    let project_in_currency = |index: &RateIndexDefinition| {
+        curves_where(definition.depends_on.iter(), members, |member| {
+            member.definition().currency == index.currency
+                && matches!(&member.construction.role, DefinitionRole::Library(CurveRole::Projection { index_id }) if index_id == index.index_id.as_str())
+        })
+        .next()
+        .map(|id| key(id, request.stamp))
+            .ok_or(CurveInstanceError::Invalid(
+                "a cross-currency leg's index is projected in its currency by a curve its curve depends on",
+            ))
+    };
+    // An FX spot is no helper: it is the spot its curve's forwards run from, dated by its
+    // convention, which admission makes theirs.
+    let mut spots = Vec::new();
     let mut nodes = nodes;
+    nodes.retain(|node| match &node.observable.kind {
+        ObservableKind::FxSpot { pair } => {
+            let spot = FxSpot {
+                base: pair.base,
+                quote: pair.quote,
+                rate: node.value,
+            };
+            spots.push((spot, node.observable));
+            false
+        }
+        _ => true,
+    });
+    let (fx_spot, fx_dating) = match spots.as_slice() {
+        [(spot, observable)] => {
+            let fx = dates::fx_convention(observable, request)?;
+            (Some(*spot), Some(dates::FxDating::new(fx, request)?))
+        }
+        _ => (None, None),
+    };
     let mut terms = Vec::with_capacity(nodes.len());
     for node in &mut nodes {
         let observable = node.observable;
@@ -616,23 +749,11 @@ fn rate_recipe(
                 ..
             } => {
                 let setup = swap_setup(fit, &discount, observable, definition.currency, request)?;
-                let [pay, receive] = setup.convention.legs.as_slice() else {
-                    return Err(CurveInstanceError::Invalid(
-                        "a basis swap's convention has two legs",
-                    ));
-                };
-                let pays_basis = |leg: &LegConvention| {
-                    matches!(&leg.rate, LegRate::Floating { rate_index } if &rate_index.id == basis_rate_index_id)
-                };
-                let quoted_leg = match (pays_basis(pay), pays_basis(receive)) {
-                    (true, false) => BasisQuotedLeg::Pay,
-                    (false, true) => BasisQuotedLeg::Receive,
-                    _ => {
-                        return Err(CurveInstanceError::Invalid(
-                            "one leg of a basis swap pays the basis index",
-                        ))
-                    }
-                };
+                let (pay, receive, quoted_leg) = basis_legs(
+                    setup.convention,
+                    basis_rate_index_id,
+                    "one leg of a basis swap pays the basis index",
+                )?;
                 let spread = decimal_rate(node)?;
                 let instrument = setup.instrument;
                 let mut leg = |convention: &LegConvention, quoted: BasisQuotedLeg| {
@@ -673,6 +794,121 @@ fn rate_recipe(
                     pillar_of(node.node, last),
                 )
             }
+            ObservableKind::CrossCurrencyBasis { rate_index_id, .. } => {
+                let curves = foreign_curves()?;
+                let swaps = fit.swaps.as_ref().ok_or(CurveInstanceError::Invalid(
+                    "a curve with a swap node declares its swap terms",
+                ))?;
+                let convention = dates::convention(observable, request)?;
+                let instrument = dates::instrument_dates(observable, convention, request)?;
+                // A spot schedule starts at spot by construction.
+                let is_from_spot = matches!(observable.schedule, Some(ObservableSchedule::Spot { .. }))
+                    || instrument.start == dates::spot_date(convention, request)?;
+                if !is_from_spot {
+                    return Err(CurveInstanceError::Unsupported {
+                        kind: "forward-starting cross-currency basis swap",
+                        reason: "no source fixes the FX rate between its notionals at a forward start",
+                    });
+                }
+                let (pay, receive, quoted_leg) = basis_legs(
+                    convention,
+                    rate_index_id,
+                    "one leg of a cross-currency basis swap pays its spread index",
+                )?;
+                let spread = decimal_rate(node)?;
+                let mut leg = |convention: &LegConvention, side: BasisQuotedLeg| {
+                    let LegRate::Floating { rate_index } = &convention.rate else {
+                        return Err(CurveInstanceError::Invalid(
+                            "a cross-currency basis swap's legs are floating",
+                        ));
+                    };
+                    let currency = dates::rate_index(rate_index, request)?.currency;
+                    let notional = match convention.notional {
+                        LegNotional::Constant => LibraryLegNotional::Constant,
+                        LegNotional::ResetsToFxForward
+                            if currency == curves.collateral_currency =>
+                        {
+                            LibraryLegNotional::ResetsToFxForward
+                        }
+                        LegNotional::ResetsToFxForward => {
+                            return Err(CurveInstanceError::Unsupported {
+                                kind: "resetting leg outside the collateral currency",
+                                reason: "its value moves with the basis against the collateral currency's rates, which no model here holds",
+                            })
+                        }
+                    };
+                    Ok(CrossCurrencyLegTerms {
+                        currency,
+                        floating: floating_terms(
+                            convention,
+                            instrument,
+                            swaps,
+                            if side == quoted_leg {
+                                spread
+                            } else {
+                                Decimal::ZERO
+                            },
+                            calendars,
+                            request,
+                            &project_in_currency,
+                        )?,
+                        discount_curve: curves.discount(currency)?,
+                        notional,
+                    })
+                };
+                let pay_leg = leg(pay, BasisQuotedLeg::Pay)?;
+                let receive_leg = leg(receive, BasisQuotedLeg::Receive)?;
+                if pay_leg.currency == receive_leg.currency {
+                    return Err(CurveInstanceError::Invalid(
+                        "a cross-currency basis swap's legs are in two currencies",
+                    ));
+                }
+                let last = last_payment(pay, receive, instrument, request)?;
+                calendars.reach(last);
+                let swap = CrossCurrencyBasisSwapTerms {
+                    schema_version: 1,
+                    trade_id: trade_id(node.node)?,
+                    version: first_version()?,
+                    effective_date: instrument.start,
+                    maturity_date: instrument.end,
+                    pay: pay_leg,
+                    receive: receive_leg,
+                    collateral: CrossCurrencyCollateral {
+                        agreement: swaps.collateral_agreement.clone(),
+                        currency: curves.collateral_currency,
+                    },
+                };
+                (
+                    RateCalibrationTerms::CrossCurrencyBasisSwap {
+                        terms: Box::new(swap),
+                        quoted_leg,
+                    },
+                    pillar_of(node.node, last),
+                )
+            }
+            ObservableKind::FxSwapPoints { pair } => {
+                let curves = foreign_curves()?;
+                let fx = dates::fx_convention(observable, request)?;
+                let dates = fx_dating
+                    .as_ref()
+                    .ok_or(CurveInstanceError::Invalid(
+                        "a curve's FX forwards run from its one FX spot",
+                    ))?
+                    .dates(observable)?;
+                let forward = FxForwardTerms {
+                    base: pair.base,
+                    quote: pair.quote,
+                    spot_date: dates.start,
+                    delivery_date: dates.end,
+                    points_scale: fx.points_scale,
+                    base_discount_curve: curves.discount(pair.base)?,
+                    quote_discount_curve: curves.discount(pair.quote)?,
+                };
+                (
+                    RateCalibrationTerms::FxForward(Box::new(forward)),
+                    pillar_of(node.node, dates.end),
+                )
+            }
             ObservableKind::OisFuture { .. } | ObservableKind::RateFuture { .. } => {
                 return Err(CurveInstanceError::Unsupported {
                     kind: "rate future node",
@@ -693,10 +929,15 @@ fn rate_recipe(
             id: node.node.label.as_str().to_owned(),
             pillar,
             terms,
-            quote: node.quote,
+            quote: node.quote()?,
             tolerance: tolerance(node.node)?,
         });
     }
+    // The spot is the recipe's exactly when a forward is fitted.
+    let has_forward = helpers
+        .iter()
+        .any(|helper| matches!(helper.terms, RateCalibrationTerms::FxForward(_)));
+    let fx_spot = fx_spot.filter(|_| has_forward);
     let recipe = RateCurveRecipe {
         curve: library_recipe(
             curve.member,
@@ -712,7 +953,7 @@ fn rate_recipe(
         }),
         bootstrap: fit.bootstrap,
         overlap_policy: fit.overlap_policy,
-        fx_spot: None,
+        fx_spot,
     };
     Ok((recipe, versions))
 }
@@ -868,7 +1109,7 @@ fn cash_recipe(
                 start_date: instrument.start,
                 end_date: instrument.end,
                 day_count: leg.day_count,
-                quote: node.quote,
+                quote: node.quote()?,
                 tolerance: tolerance(node.node)?,
             },
         });
@@ -899,12 +1140,6 @@ fn cash_recipe(
 /// The typed refusal for a node kind no calibration builds yet.
 pub(super) fn unsupported_kind(kind: &ObservableKind) -> CurveInstanceError {
     let (kind, reason) = match kind {
-        ObservableKind::CrossCurrencyBasis { .. }
-        | ObservableKind::FxSpot { .. }
-        | ObservableKind::FxSwapPoints { .. } => (
-            "cross-currency node",
-            "the library refuses cross-currency economics today",
-        ),
         ObservableKind::InflationZeroCoupon { .. } | ObservableKind::InflationYearOnYear { .. } => (
             "inflation swap node",
             "the library has no inflation curve construction yet",

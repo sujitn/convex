@@ -101,7 +101,8 @@ either leg forecasts; fully paid trades return zero with no invented inverse.
 EUR cash under USD collateral is discounted on a EUR curve whose role is
 `Discount { collateral_currency: USD }`. Such a curve is fitted from FX forwards and
 cross-currency basis swaps alone, and they fit no other curve. Its recipe has no
-overnight projection: no index projects on it.
+overnight projection: no index projects on it. The engine builds these helpers from
+[curve definitions](CURVE-DEFINITIONS.md#curves-under-another-currencys-collateral).
 
 | Helper | Economics and quote |
 |---|---|

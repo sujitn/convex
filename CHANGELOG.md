@@ -901,6 +901,10 @@ the changes that matter when you upgrade.
 
 ### convex-server
 
+- **A EUR curve under USD collateral is built from a frozen set and Live,** fitted from the
+  EURUSD spot, FX forwards and €STR/SOFR basis swaps beside the USD and €STR OIS curves in
+  one calibrated group. A tick of the spot alone fits the group again. See
+  [curve definitions](docs/CURVE-DEFINITIONS.md#curves-under-another-currencys-collateral).
 - **A bond can be quoted by a yield-yield asset swap spread** (`asset_swap_yield_yield`)
   against the pricing configuration's [dated swap](crates/convex-server/README.md#the-dated-swap),
   a rates convention priced from each bullet's settlement to its maturity. The compile
@@ -1473,6 +1477,19 @@ the changes that matter when you upgrade.
 
 ### convex-engine
 
+- **A discount curve under another currency's collateral is built from definitions,**
+  frozen and Live: an `fx_spot` node, `fx_points` and `xccy_basis` map to the library's FX
+  forward and cross-currency basis swap helpers, each reading its curves by currency and
+  collateral among those the curve depends on. FX spot counts the lag in days open on both
+  of the convention's calendars, and a forward from a month-end spot delivers at month end.
+  Admission refuses FX and cross-currency nodes on any other curve, any other node on such a
+  curve, a node not pairing the curve's currency with its collateral's, and forwards without
+  their one spot. A forward-starting basis swap, a reset outside the collateral currency and
+  FX points not from spot are refused at build. In a release build, a group of the USD and
+  €STR OIS curves fits and replays in about 3 ms, and in about 32 ms with the EUR curve
+  under USD collateral.
+- **Nothing discounts cash on such a curve:** a request refuses it for its role, and a
+  snapshot as a role or currency mismatch.
 - **A calibrated group is no longer limited to 8 years of two overnight indices.** Its
   capture holds each observed index's publication rule in place of a decision for every
   fixing, so it no longer grows with each daily fixing, and the refusal of a curve
@@ -1807,6 +1824,16 @@ the changes that matter when you upgrade.
 
 ### convex-ports
 
+- **Breaking:** `ConventionSettings` gains `Fx(FxConvention)`, written under `fx`: a spot lag
+  of at most 5 days, counted on its base and quote calendars, and a points scale, a power of
+  ten up to 10^8. An FX spot or forward's observable must name one.
+- **Breaking:** `LegConvention` gains `notional`, a `LegNotional`: `Constant`, the default
+  and left out when written, or `ResetsToFxForward`. A resetting leg is one leg of a
+  two-floating-leg convention, and only a cross-currency basis swap's leg may reset.
+- **A cross-currency basis swap's convention** has two floating legs, one paying the key's
+  index, whose indices are in the pair's two currencies.
+- **An FX spot node** sits at its settlement, with no tolerance and no clash; every other
+  repriced node still declares its tolerance, now checked against its observable.
 - **Breaking:** `PricingMethod` gains `AssetSwapYieldYield`, and `level_curve` becomes
   `level_curves` and `spread_curve`. `BondPricingConfig` gains `dated_swap`, and
   `SnapshotContent` the resolved swap it pins.

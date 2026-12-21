@@ -193,7 +193,7 @@ pub struct NodeDefinition {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub declared_spread: Option<ExactDecimal>,
     /// The absolute repricing tolerance, in the observable's unit. A repriced node
-    /// requires it; a supplied value takes none.
+    /// requires it; a supplied value and an FX spot, which no helper reprices, take none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tolerance: Option<ExactDecimal>,
     /// Whether the curve cannot be built without this node's value. An optional node
@@ -331,7 +331,9 @@ impl CurveDefinition {
 
     /// Check one of the curve's nodes against its observable's definition: the form reads
     /// its kind, the node takes a side it consumes, its own currency is the curve's, and
-    /// the date rule fits it.
+    /// the date rule fits it. A repriced node declares its tolerance. An FX spot is not
+    /// repriced: it sits at its settlement, with no tolerance or clash, and supplies its
+    /// forwards' spot.
     pub fn check_node(
         &self,
         node: &NodeDefinition,
@@ -341,6 +343,18 @@ impl CurveDefinition {
             return Err(invalid(
                 "a node's observable is a kind its curve's form reads",
             ));
+        }
+        if matches!(observable.kind, ObservableKind::FxSpot { .. }) {
+            if node.date_rule != NodeDateRule::EndDate
+                || node.tolerance.is_some()
+                || node.clash.is_some()
+            {
+                return Err(invalid(
+                    "an FX spot node sits at its settlement, with no tolerance or clash",
+                ));
+            }
+        } else if self.form.is_repriced() && node.tolerance.is_none() {
+            return Err(invalid("a repriced node declares its tolerance"));
         }
         if !observable.sides.has(node.side) {
             return Err(invalid("a node takes a side its observable consumes"));
@@ -378,9 +392,6 @@ const WRONG_CURRENCY: &str = "a node's instrument is in its curve's currency";
 impl NodeDefinition {
     fn validate(&self, repriced: bool) -> Result<(), ReferenceError> {
         match (repriced, &self.tolerance) {
-            (true, None) => {
-                return Err(invalid("a repriced node declares its tolerance"));
-            }
             (false, Some(_)) => {
                 return Err(invalid("a supplied value takes no repricing tolerance"));
             }

@@ -1668,6 +1668,7 @@ fn rates_resources(effective: EffectiveInterval) -> Vec<MasterChange> {
         payment_lag_business_days: 2,
         end_of_month: false,
         stub: BondStub::ShortFirst,
+        notional: LegNotional::Constant,
     };
     let create = |definition: MasterDefinition| MasterChange {
         expected_version: None,
@@ -1844,6 +1845,298 @@ pub async fn observables_and_bindings_link_to_their_resources(
         .await
         .unwrap()
         .is_none());
+}
+
+/// €STR on a TARGET calendar, an FX convention and a cross-currency basis convention for
+/// EURUSD, and on them an FX spot, a 1Y forward and a 5Y basis swap paying €STR plus the
+/// spread against SOFR, whose notional resets to the FX forward. They follow the first three
+/// of [`rates_resources`]: its calendar, SOFR and its OIS convention.
+fn eurusd_resources(effective: EffectiveInterval) -> Vec<MasterChange> {
+    use convex_core::calendars::BusinessDayConvention;
+    use convex_core::daycounts::DayCountConvention;
+    use convex_core::ids::{CurrencyPair, Tenor};
+    use convex_core::types::Frequency;
+    let provenance = || ReferenceProvenance {
+        source: SourceId::new("fixture").unwrap(),
+        evidence_reference: "fixture".into(),
+    };
+    let id = |id: &str| ReferenceDataId::new(id).unwrap();
+    let pin = |text: &str| ReferencePin {
+        id: id(text),
+        version: version(1),
+    };
+    let create = |definition: MasterDefinition| MasterChange {
+        expected_version: None,
+        definition,
+    };
+    let leg = |index: &str, notional: LegNotional| LegConvention {
+        rate: LegRate::Floating {
+            rate_index: pin(index),
+        },
+        frequency: Frequency::Quarterly,
+        day_count: DayCountConvention::Act360,
+        business_day_convention: BusinessDayConvention::ModifiedFollowing,
+        calendar_id: id("USNY"),
+        payment_lag_business_days: 2,
+        end_of_month: false,
+        stub: BondStub::ShortFirst,
+        notional,
+    };
+    let pair = CurrencyPair::eurusd;
+    let observable = |kind: ObservableKind, schedule, convention: &str, unit| {
+        let mut observable = ObservableDefinition {
+            market_data_key: MarketDataKey::new("pending").unwrap(),
+            kind,
+            schedule,
+            convention: Some(pin(convention)),
+            qualifier: None,
+            unit,
+            sides: SuppliedSides::Mid,
+            effective,
+            provenance: provenance(),
+        };
+        observable.market_data_key =
+            MarketDataKey::new(observable.canonical_key().unwrap()).unwrap();
+        create(MasterDefinition::Observable(Box::new(observable)))
+    };
+    use convex_ports::quote_event::QuoteUnit;
+    vec![
+        create(MasterDefinition::Calendar(std::sync::Arc::new(
+            CalendarDefinition {
+                calendar_id: id("TARGET"),
+                rules: CalendarRules::Compiled {
+                    code: BondCalendar::Target2,
+                    rule_version: ModelId::new(SUPPORTED_BOND_CALENDAR_RULES).unwrap(),
+                },
+                coverage_from: BusinessDate::parse("1900-01-01").unwrap(),
+                coverage_until: BusinessDate::parse("2100-12-31").unwrap(),
+                effective,
+                provenance: provenance(),
+            },
+        ))),
+        create(MasterDefinition::RateIndex(Box::new(RateIndexDefinition {
+            rate_index_id: id("EUR.ESTR"),
+            index_id: IndexId::new("EUR.ESTR").unwrap(),
+            currency: convex_core::Currency::EUR,
+            kind: RateIndexKind::Overnight,
+            fixing_source: SourceId::new("official-fixings").unwrap(),
+            calendar_id: id("TARGET"),
+            publication_lag_business_days: 1,
+            publication_utc_seconds: 0,
+            conventions: FloatingConventions::default(),
+            effective,
+            provenance: provenance(),
+        }))),
+        create(MasterDefinition::Convention(Box::new(
+            ConventionDefinition {
+                convention_id: id("EURUSD-FX"),
+                settings: ConventionSettings::Fx(FxConvention {
+                    spot_lag_business_days: 2,
+                    base_calendar_id: id("TARGET"),
+                    quote_calendar_id: id("USNY"),
+                    points_scale: 10_000,
+                }),
+                effective,
+                provenance: provenance(),
+            },
+        ))),
+        create(MasterDefinition::Convention(Box::new(
+            ConventionDefinition {
+                convention_id: id("EURUSD-XCCY"),
+                settings: ConventionSettings::Rates(RatesConvention {
+                    spot_lag_business_days: 2,
+                    legs: vec![
+                        leg("EUR.ESTR", LegNotional::Constant),
+                        leg("USD.SOFR", LegNotional::ResetsToFxForward),
+                    ],
+                }),
+                effective,
+                provenance: provenance(),
+            },
+        ))),
+        observable(
+            ObservableKind::FxSpot { pair: pair() },
+            None,
+            "EURUSD-FX",
+            QuoteUnit::ExchangeRate,
+        ),
+        observable(
+            ObservableKind::FxSwapPoints { pair: pair() },
+            Some(ObservableSchedule::Spot {
+                tenor: Tenor::Years(1),
+            }),
+            "EURUSD-FX",
+            QuoteUnit::ForwardPoints,
+        ),
+        observable(
+            ObservableKind::CrossCurrencyBasis {
+                pair: pair(),
+                rate_index_id: id("EUR.ESTR"),
+            },
+            Some(ObservableSchedule::Spot {
+                tenor: Tenor::Years(5),
+            }),
+            "EURUSD-XCCY",
+            QuoteUnit::SpreadBasisPoints,
+        ),
+    ]
+}
+
+/// An FX spot or forward is dated by an FX convention on two stored calendars. A
+/// cross-currency basis swap's two floating legs pay its spread index and an index in its
+/// pair's other currency, and only its convention resets a leg's notional. A wrong
+/// convention refuses the whole command.
+pub async fn fx_and_cross_currency_observables_link_to_their_conventions(
+    repository: Arc<dyn ReferenceRepository>,
+) {
+    use convex_core::ids::CurrencyPair;
+    let at = time("2026-12-01T00:00:00Z");
+    let effective = EffectiveInterval {
+        from: time("2026-01-01T00:00:00Z"),
+        until: None,
+    };
+    let refused = |key: &'static str, changes: Vec<MasterChange>, reason: &'static str| {
+        let repository = repository.clone();
+        async move {
+            let outcome = repository.commit(&command(key, vec![], changes), at).await;
+            assert_eq!(
+                outcome.map(|_| ()),
+                Err(ReferenceError::InvalidInput(reason)),
+                "{key}"
+            );
+        }
+    };
+    let mut all = rates_resources(effective);
+    all.truncate(3);
+    all.extend(eurusd_resources(effective));
+    // The FX convention, the cross-currency convention, the spot and the basis swap.
+    let (fx, cross_currency, spot, basis) = (5, 6, 7, 9);
+    let pin = |text: &str| ReferencePin {
+        id: ReferenceDataId::new(text).unwrap(),
+        version: version(1),
+    };
+    let observable = |at: usize| match &all[at].definition {
+        MasterDefinition::Observable(observable) => *observable.clone(),
+        _ => unreachable!(),
+    };
+    let keyed = |mut observable: ObservableDefinition| {
+        observable.market_data_key =
+            MarketDataKey::new(observable.canonical_key().unwrap()).unwrap();
+        MasterDefinition::Observable(Box::new(observable))
+    };
+    let replaced = |at: usize, definition: MasterDefinition| {
+        let mut changes = all.clone();
+        changes[at].definition = definition;
+        changes
+    };
+    // An FX spot dated by a rates convention, and a basis swap by an FX convention.
+    refused(
+        "fx-on-rates",
+        replaced(
+            spot,
+            keyed(ObservableDefinition {
+                convention: Some(pin("USD-SOFR-OIS")),
+                ..observable(spot)
+            }),
+        ),
+        "an FX spot or forward's convention is an FX convention",
+    )
+    .await;
+    refused(
+        "basis-on-fx",
+        replaced(
+            basis,
+            keyed(ObservableDefinition {
+                convention: Some(pin("EURUSD-FX")),
+                ..observable(basis)
+            }),
+        ),
+        "an observable's convention is a rates convention",
+    )
+    .await;
+    // An FX convention on a calendar nobody stored.
+    let mut uncovered = all.clone();
+    let MasterDefinition::Convention(convention) = &mut uncovered[fx].definition else {
+        unreachable!()
+    };
+    let ConventionSettings::Fx(settings) = &mut convention.settings else {
+        unreachable!()
+    };
+    settings.quote_calendar_id = ReferenceDataId::new("JPTO").unwrap();
+    refused(
+        "fx-calendar-missing",
+        uncovered,
+        "a calendar named by id is in force from the record's effective start",
+    )
+    .await;
+    // Both legs paying the spread index, and legs outside the pair.
+    let mut one_index = all.clone();
+    let MasterDefinition::Convention(convention) = &mut one_index[cross_currency].definition else {
+        unreachable!()
+    };
+    let ConventionSettings::Rates(rates) = &mut convention.settings else {
+        unreachable!()
+    };
+    rates.legs[1].rate = rates.legs[0].rate.clone();
+    rates.legs[1].notional = LegNotional::Constant;
+    refused(
+        "one-index",
+        one_index,
+        "one leg of a cross-currency basis swap pays its spread index",
+    )
+    .await;
+    refused(
+        "legs-outside-pair",
+        replaced(
+            basis,
+            keyed(ObservableDefinition {
+                kind: ObservableKind::CrossCurrencyBasis {
+                    pair: CurrencyPair::gbpusd(),
+                    rate_index_id: ReferenceDataId::new("EUR.ESTR").unwrap(),
+                },
+                ..observable(basis)
+            }),
+        ),
+        "a cross-currency basis swap's legs pay an index in each of its pair's currencies",
+    )
+    .await;
+    // Only a cross-currency basis swap resets a leg's notional.
+    refused(
+        "resetting-tenor-basis",
+        replaced(
+            basis,
+            keyed(ObservableDefinition {
+                kind: ObservableKind::TenorBasis {
+                    rate_index_id: ReferenceDataId::new("USD.SOFR").unwrap(),
+                    basis_rate_index_id: ReferenceDataId::new("EUR.ESTR").unwrap(),
+                },
+                ..observable(basis)
+            }),
+        ),
+        "only a cross-currency basis swap's leg resets its notional",
+    )
+    .await;
+    // The set commits, and so does a basis paid on the other leg's index.
+    let mut changes = all.clone();
+    changes.push(MasterChange {
+        expected_version: None,
+        definition: keyed(ObservableDefinition {
+            kind: ObservableKind::CrossCurrencyBasis {
+                pair: CurrencyPair::eurusd(),
+                rate_index_id: ReferenceDataId::new("USD.SOFR").unwrap(),
+            },
+            ..observable(basis)
+        }),
+    });
+    repository
+        .commit(&command("eurusd-resources", vec![], changes), at)
+        .await
+        .unwrap();
+    let observables = repository
+        .list_masters(MasterKind::Observable, None, 10)
+        .await
+        .unwrap();
+    assert_eq!(observables.len(), 4);
 }
 
 /// A SOFR future's key renders its index and IMM month but not its listed contract, so a

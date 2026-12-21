@@ -3,15 +3,15 @@
 //! rule and calendars are the convention's, and an index's fixing offset is its own.
 
 use convex_core::calendars::checked::add_business_days;
-use convex_core::calendars::Calendar;
+use convex_core::calendars::{BusinessDayConvention, Calendar, JointCalendar};
 use convex_core::contracts::{ReferenceDataId, Version};
 use convex_core::ids::Tenor;
 use convex_core::{ConvexError, Currency, Date};
 use convex_curves::contracts::{FraSettlement, MoneyMarketHelper, MoneyMarketTerms};
 use convex_ports::market_data_keys::{ObservableDefinition, ObservableKind, ObservableSchedule};
 use convex_ports::reference_master::{
-    CalendarDefinition, ConventionSettings, LegConvention, LegRate, MasterDefinition, MasterKey,
-    RateIndexDefinition, RatesConvention, ReferencePin,
+    CalendarDefinition, ConventionSettings, FxConvention, LegConvention, LegRate, MasterDefinition,
+    MasterKey, RateIndexDefinition, RatesConvention, ReferencePin,
 };
 
 use crate::calendars::ResolvedCalendar;
@@ -19,27 +19,48 @@ use crate::convention_swap::InstrumentDates;
 
 use super::{tolerance, CurveInstanceError, InstanceRequest, Member, ResolvedNode};
 
+/// The observable's convention settings, at its pinned version.
+fn convention_settings<'a>(
+    observable: &ObservableDefinition,
+    request: InstanceRequest<'a>,
+) -> Result<&'a ConventionSettings, CurveInstanceError> {
+    let pin = observable
+        .convention
+        .as_ref()
+        .ok_or(CurveInstanceError::Invalid(
+            "a dated instrument has a convention",
+        ))?;
+    match request.resource(&MasterKey::Convention(pin.id.clone()), pin)? {
+        MasterDefinition::Convention(convention) => Ok(&convention.settings),
+        _ => Err(CurveInstanceError::Invalid(
+            "an observable's convention is a convention resource",
+        )),
+    }
+}
+
 /// The observable's rates convention, at its pinned version.
 pub(super) fn convention<'a>(
     observable: &ObservableDefinition,
     request: InstanceRequest<'a>,
 ) -> Result<&'a RatesConvention, CurveInstanceError> {
-    let pin = observable
-        .convention
-        .as_ref()
-        .ok_or(CurveInstanceError::Invalid(
-            "a dated instrument has a rates convention",
-        ))?;
-    match request.resource(&MasterKey::Convention(pin.id.clone()), pin)? {
-        MasterDefinition::Convention(convention) => match &convention.settings {
-            ConventionSettings::Rates(rates) => Ok(rates),
-            ConventionSettings::Bond(_) => Err(CurveInstanceError::Invalid(
-                "an observable's convention is a rates convention",
-            )),
-        },
-        _ => Err(CurveInstanceError::Invalid(
-            "an observable's convention is a convention resource",
-        )),
+    match convention_settings(observable, request)? {
+        ConventionSettings::Rates(rates) => Ok(rates),
+        ConventionSettings::Fx(_) | ConventionSettings::Bond(_) => Err(
+            CurveInstanceError::Invalid("an observable's convention is a rates convention"),
+        ),
+    }
+}
+
+/// An FX spot's or forward's convention, at its pinned version.
+pub(super) fn fx_convention<'a>(
+    observable: &ObservableDefinition,
+    request: InstanceRequest<'a>,
+) -> Result<&'a FxConvention, CurveInstanceError> {
+    match convention_settings(observable, request)? {
+        ConventionSettings::Fx(fx) => Ok(fx),
+        ConventionSettings::Rates(_) | ConventionSettings::Bond(_) => Err(
+            CurveInstanceError::Invalid("an FX observable's convention is an FX convention"),
+        ),
     }
 }
 
@@ -141,6 +162,29 @@ fn add_tenor(
         .map_err(calendar_error)
 }
 
+/// A rates convention's spot date: its spot lag from the reference date, on its first
+/// leg's calendar.
+pub(super) fn spot_date(
+    convention: &RatesConvention,
+    request: InstanceRequest<'_>,
+) -> Result<Date, CurveInstanceError> {
+    let calendar = resolved_calendar(&first_leg(convention)?.calendar_id, request)?;
+    spot_on(
+        request.reference_date,
+        convention.spot_lag_business_days,
+        &calendar,
+    )
+}
+
+/// The spot date `spot_lag` business days of `calendar` after `reference_date`.
+fn spot_on(
+    reference_date: Date,
+    spot_lag: u32,
+    calendar: &(impl Calendar + ?Sized),
+) -> Result<Date, CurveInstanceError> {
+    add_business_days(reference_date, spot_lag as i32, calendar).map_err(calendar_error)
+}
+
 /// The instrument's start and end, from the reference date, the convention's spot lag on
 /// its first leg's calendar, and the observable's schedule.
 pub(super) fn instrument_dates(
@@ -151,12 +195,11 @@ pub(super) fn instrument_dates(
     let leg = first_leg(convention)?;
     let calendar = resolved_calendar(&leg.calendar_id, request)?;
     let spot = || {
-        add_business_days(
+        spot_on(
             request.reference_date,
-            convention.spot_lag_business_days as i32,
+            convention.spot_lag_business_days,
             &calendar,
         )
-        .map_err(calendar_error)
     };
     let dates = match &observable.schedule {
         Some(ObservableSchedule::Spot { tenor }) => {
@@ -197,6 +240,99 @@ pub(super) fn instrument_dates(
         ));
     }
     Ok(dates)
+}
+
+/// An FX convention's spot, from which a curve's forwards are dated on both its calendars.
+/// Spot is the spot lag from the reference date, counting only days that are business days
+/// on both calendars.
+pub(super) struct FxDating {
+    calendars: JointCalendar,
+    spot: Date,
+    is_month_end: bool,
+}
+
+impl FxDating {
+    pub(super) fn new(
+        fx: &FxConvention,
+        request: InstanceRequest<'_>,
+    ) -> Result<Self, CurveInstanceError> {
+        let calendars = JointCalendar::new(vec![
+            Box::new(resolved_calendar(&fx.base_calendar_id, request)?),
+            Box::new(resolved_calendar(&fx.quote_calendar_id, request)?),
+        ]);
+        let spot = spot_on(
+            request.reference_date,
+            fx.spot_lag_business_days,
+            &calendars,
+        )?;
+        let is_month_end = calendars
+            .adjust(spot, BusinessDayConvention::EndOfMonth)
+            .map_err(calendar_error)?
+            == spot;
+        Ok(Self {
+            calendars,
+            spot,
+            is_month_end,
+        })
+    }
+
+    /// A forward's spot and delivery dates. A spot schedule runs its tenor from spot on
+    /// both calendars: days are business days, and weeks, months and years are calendar
+    /// periods adjusted modified following, kept at the month's last business day from a
+    /// spot on its month's last. An explicit schedule gives both dates, and starts at spot:
+    /// points from before spot are refused.
+    pub(super) fn dates(
+        &self,
+        observable: &ObservableDefinition,
+    ) -> Result<InstrumentDates, CurveInstanceError> {
+        use BusinessDayConvention::{EndOfMonth, ModifiedFollowing};
+        let (calendars, spot) = (&self.calendars, self.spot);
+        let after_months = |months: i32| {
+            let rule = if self.is_month_end {
+                EndOfMonth
+            } else {
+                ModifiedFollowing
+            };
+            calendars.adjust(spot.add_months(months)?, rule)
+        };
+        let dates = match &observable.schedule {
+            Some(ObservableSchedule::Spot { tenor }) => {
+                let end = match tenor {
+                    Tenor::Days(days) => add_business_days(spot, *days as i32, calendars),
+                    Tenor::Weeks(weeks) => spot
+                        .checked_add_days(7 * i64::from(*weeks))
+                        .and_then(|date| calendars.adjust(date, ModifiedFollowing)),
+                    Tenor::Months(months) => after_months(*months as i32),
+                    Tenor::Years(years) => after_months(12 * *years as i32),
+                }
+                .map_err(calendar_error)?;
+                InstrumentDates { start: spot, end }
+            }
+            Some(ObservableSchedule::Explicit { start, end }) if start.date() == spot => {
+                InstrumentDates {
+                    start: spot,
+                    end: end.date(),
+                }
+            }
+            Some(ObservableSchedule::Explicit { .. }) => {
+                return Err(CurveInstanceError::Unsupported {
+                    kind: "FX points from before or after spot",
+                    reason: "FX points run from spot; earlier and forward-forward points need their own sign and date rules",
+                })
+            }
+            _ => {
+                return Err(CurveInstanceError::Invalid(
+                    "FX points have a spot or explicit schedule",
+                ))
+            }
+        };
+        if dates.end <= dates.start {
+            return Err(CurveInstanceError::Invalid(
+                "an FX forward delivers after spot",
+            ));
+        }
+        Ok(dates)
+    }
 }
 
 /// Refuse a rate index in another currency. A commit checks each index's current version,
@@ -295,7 +431,7 @@ pub(super) fn money_market_helper(
     Ok(MoneyMarketHelper {
         id: node.node.label.as_str().to_owned(),
         terms: money_market_terms(node.observable, member, request)?.terms,
-        quote: node.quote,
+        quote: node.quote()?,
         tolerance: tolerance(node.node)?,
     })
 }

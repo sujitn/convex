@@ -2,7 +2,9 @@
 //! their wire form.
 use convex_core::contracts::*;
 use convex_ports::curve_definition::*;
-use convex_ports::market_data_keys::{MarketDataKey, ObservationSide};
+use convex_ports::market_data_keys::{
+    MarketDataKey, ObservableKind, ObservableSchedule, ObservationSide,
+};
 use convex_ports::reference_master::*;
 use convex_ports::reference_repository::ReferenceError;
 use serde_json::json;
@@ -174,13 +176,26 @@ fn nodes_forms_and_dependencies_are_checked_on_their_own() {
     twice.nodes.push(twice.nodes[0].clone());
     assert_eq!(refused(&twice), "a node's label is unique within its curve");
 
-    // A repriced node declares its tolerance; a supplied value takes none.
+    // A repriced node declares its tolerance, once its observable shows it is an
+    // instrument; a supplied value takes none.
     let mut calibrated = discount_curve();
     calibrated.origin = None;
     calibrated.form = CurveForm::Calibrated;
+    calibrated.nodes[0].date_rule = NodeDateRule::EndDate;
+    calibrated.validate().unwrap();
+    let ois = observable(
+        ObservableKind::Ois {
+            rate_index_id: ReferenceDataId::new("USD.SOFR").unwrap(),
+        },
+        Some(ObservableSchedule::Spot {
+            tenor: convex_core::ids::Tenor::Years(5),
+        }),
+    );
     assert_eq!(
-        refused(&calibrated),
-        "a repriced node declares its tolerance"
+        calibrated.check_node(&calibrated.nodes[0], &ois),
+        Err(ReferenceError::InvalidInput(
+            "a repriced node declares its tolerance"
+        ))
     );
     calibrated.nodes[0].tolerance = Some(ExactDecimal::parse("0").unwrap());
     assert_eq!(refused(&calibrated), "a node's tolerance is above 0");
@@ -442,8 +457,10 @@ fn a_calibrated_node_reads_any_instrument_at_its_end_date() {
             },
             spot.clone(),
         ),
-        (ObservableKind::FxSpot { pair: pair.clone() }, None),
-        (ObservableKind::FxSwapPoints { pair }, spot.clone()),
+        (
+            ObservableKind::FxSwapPoints { pair: pair.clone() },
+            spot.clone(),
+        ),
         (
             ObservableKind::CdsParSpread {
                 entity_id: EntityId::new("ACME").unwrap(),
@@ -485,11 +502,40 @@ fn a_calibrated_node_reads_any_instrument_at_its_end_date() {
     curve.form = CurveForm::Calibrated;
     let mut end_date = node("5Y", "any");
     end_date.date_rule = NodeDateRule::EndDate;
+    end_date.tolerance = Some(ExactDecimal::parse("0.0000001").unwrap());
     for (kind, schedule) in kinds {
         curve
             .check_node(&end_date, &observable(kind.clone(), schedule))
             .unwrap_or_else(|error| panic!("{kind:?}: {error:?}"));
     }
+    // An FX spot reprices nothing: it sits at its settlement, with no tolerance or clash,
+    // and supplies its forwards' spot.
+    let spot_rate = observable(ObservableKind::FxSpot { pair }, None);
+    let mut at_spot = node("SPOT", "any");
+    at_spot.date_rule = NodeDateRule::EndDate;
+    curve.check_node(&at_spot, &spot_rate).unwrap();
+    let refused_spot = |node: &NodeDefinition| {
+        assert_eq!(
+            curve.check_node(node, &spot_rate),
+            Err(ReferenceError::InvalidInput(
+                "an FX spot node sits at its settlement, with no tolerance or clash"
+            ))
+        );
+    };
+    refused_spot(&end_date);
+    refused_spot(&NodeDefinition {
+        clash: Some(ClashPolicy {
+            min_gap_days: 1,
+            drop: ClashDrop::ThisNode,
+        }),
+        ..at_spot.clone()
+    });
+    refused_spot(&NodeDefinition {
+        date_rule: NodeDateRule::Explicit {
+            date: BusinessDate::parse("2027-01-04").unwrap(),
+        },
+        ..at_spot
+    });
     let mut model_time = node("50Y", "any");
     model_time.date_rule = NodeDateRule::ModelTime;
     for kind in [
@@ -531,6 +577,7 @@ fn a_node_fits_its_curves_currency_and_form() {
     curve.form = CurveForm::Calibrated;
     let mut at_end = node("3M", "any");
     at_end.date_rule = NodeDateRule::EndDate;
+    at_end.tolerance = Some(ExactDecimal::parse("0.0000001").unwrap());
     curve
         .check_node(&at_end, &repo(convex_core::Currency::USD))
         .unwrap();

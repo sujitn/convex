@@ -1020,6 +1020,7 @@ fn dated_swap(
         payment_lag_business_days: 2,
         end_of_month: false,
         stub: BondStub::None,
+        notional: LegNotional::Constant,
     };
     let convention_id = ReferenceDataId::new("usd-sofr-ois").unwrap();
     let swap = convex_ports::level_pricing::ResolvedDatedSwap {

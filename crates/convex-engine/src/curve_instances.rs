@@ -530,10 +530,24 @@ struct ResolvedNode<'a> {
     observable: &'a ObservableDefinition,
     /// Known from the node's rule, or from its instrument's terms once built.
     pillar: Option<CurvePoint>,
-    quote: MarketQuote,
+    /// The value with its declared spread and shift, in the observable's unit.
+    value: f64,
     source_time: UtcTimestamp,
     quality: DataQuality,
     revision: Version,
+}
+
+impl ResolvedNode<'_> {
+    /// The value as the library quotes it. An FX spot has no library unit: it is no
+    /// helper's quote, but its forwards' spot.
+    fn quote(&self) -> Result<MarketQuote, CurveInstanceError> {
+        let unit = library_unit(self.observable.unit)
+            .ok_or_else(|| calibrated::unsupported_kind(&self.observable.kind))?;
+        Ok(MarketQuote {
+            value: self.value,
+            unit,
+        })
+    }
 }
 
 /// The value one node reads, before its declared spread.
@@ -657,8 +671,6 @@ fn resolve_nodes<'a>(
                     "a declared spread or a shift overflows its value",
                 ))?;
         }
-        let unit = library_unit(observable.unit)
-            .ok_or_else(|| calibrated::unsupported_kind(&observable.kind))?;
         let pillar = match (&node.date_rule, &observable.schedule) {
             (NodeDateRule::Explicit { date }, _) => Some(CurvePoint::Date(date.date())),
             (NodeDateRule::ModelTime, Some(ObservableSchedule::ModelTime { years })) => {
@@ -671,10 +683,7 @@ fn resolve_nodes<'a>(
             node,
             observable,
             pillar,
-            quote: MarketQuote {
-                value: binary64(adjusted)?,
-                unit,
-            },
+            value: binary64(adjusted)?,
             source_time: value.source_time,
             quality: value.quality,
             revision: value.revision,
@@ -799,7 +808,7 @@ fn native_source<'a>(
             pillar: node.pillar.ok_or(CurveInstanceError::Invalid(
                 "a supplied value sits at a model time or an explicit date",
             ))?,
-            quote: node.quote,
+            quote: node.quote()?,
         });
     }
     let source = match &definition.form {
@@ -815,7 +824,7 @@ fn native_source<'a>(
             };
             CurveSource::ContinuousZeroSpread {
                 base: base(id),
-                spread: node.quote,
+                spread: node.quote()?,
             }
         }
         CurveForm::DiscountEquivalent { base: id } => {
@@ -910,7 +919,7 @@ fn input_versions(
 
 /// Each calendar `definition`'s dates are taken on, at the version the build reads: the
 /// calendars of the rates conventions' legs of its nodes that have a value, and of the
-/// rate indices they pay.
+/// rate indices they pay, and an FX convention's two.
 fn calendars_read(
     definition: &CurveDefinition,
     request: InstanceRequest<'_>,
@@ -927,18 +936,16 @@ fn calendars_read(
         else {
             continue;
         };
-        let MasterDefinition::Convention(convention) =
-            request.resource(&MasterKey::Convention(pin.id.clone()), pin)?
-        else {
+        let resource = request.resource(&MasterKey::Convention(pin.id.clone()), pin)?;
+        named.extend(resource.calendar_ids());
+        let MasterDefinition::Convention(convention) = resource else {
             continue;
         };
-        let ConventionSettings::Rates(rates) = &convention.settings else {
-            continue;
-        };
-        for leg in &rates.legs {
-            named.insert(&leg.calendar_id);
-            if let LegRate::Floating { rate_index } = &leg.rate {
-                named.insert(&dates::rate_index(rate_index, request)?.calendar_id);
+        if let ConventionSettings::Rates(rates) = &convention.settings {
+            for leg in &rates.legs {
+                if let LegRate::Floating { rate_index } = &leg.rate {
+                    named.insert(&dates::rate_index(rate_index, request)?.calendar_id);
+                }
             }
         }
     }

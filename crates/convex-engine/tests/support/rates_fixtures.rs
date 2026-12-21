@@ -74,6 +74,7 @@ pub fn deposit_convention() -> MasterDefinition {
                 payment_lag_business_days: 0,
                 end_of_month: false,
                 stub: BondStub::None,
+                notional: LegNotional::Constant,
             }],
         }),
         effective: effective(),
@@ -136,6 +137,7 @@ pub fn deposit_values() -> BTreeMap<MarketDataKey, ResolvedObservation> {
 }
 
 /// Reference resources for a USD multi-curve group on a SIFMA calendar.
+#[derive(Clone)]
 pub struct Rates {
     pub references: BTreeMap<(MasterKey, Version), MasterDefinition>,
     pub observables: BTreeMap<MarketDataKey, ObservableDefinition>,
@@ -189,6 +191,7 @@ pub fn leg(
         payment_lag_business_days: 0,
         end_of_month: false,
         stub: BondStub::ShortFirst,
+        notional: LegNotional::Constant,
     }
 }
 
@@ -406,7 +409,8 @@ impl Rates {
         rates
     }
 
-    /// Define an observable and its day's mid, and return its key.
+    /// Define an observable and its day's mid, and return its key. An explicit-dated key
+    /// is in force until its end date.
     pub fn quote(
         &mut self,
         kind: ObservableKind,
@@ -415,6 +419,12 @@ impl Rates {
         unit: PortsUnit,
         value: &str,
     ) -> MarketDataKey {
+        let until = match &schedule {
+            Some(ObservableSchedule::Explicit { end, .. }) => {
+                Some(time(&format!("{}T00:00:00Z", String::from(*end))))
+            }
+            _ => None,
+        };
         let mut observable = ObservableDefinition {
             market_data_key: MarketDataKey::new("pending").unwrap(),
             kind,
@@ -423,7 +433,10 @@ impl Rates {
             qualifier: None,
             unit,
             sides: SuppliedSides::Mid,
-            effective: effective(),
+            effective: EffectiveInterval {
+                until,
+                ..effective()
+            },
             provenance: provenance(),
         };
         let key = MarketDataKey::new(observable.canonical_key().unwrap()).unwrap();
@@ -458,6 +471,22 @@ impl Rates {
             panic!("{id} is a bond convention");
         };
         change(settings);
+    }
+
+    /// Store convention `id`'s settings again as convention `copy_id`.
+    pub fn copy_convention(&mut self, id: &str, copy_id: &str) {
+        let first = Version::new(1).unwrap();
+        let key = MasterKey::Convention(ReferenceDataId::new(id).unwrap());
+        let Some(MasterDefinition::Convention(convention)) = self.references.get(&(key, first))
+        else {
+            panic!("no convention {id}");
+        };
+        let mut copy = convention.clone();
+        copy.convention_id = ReferenceDataId::new(copy_id).unwrap();
+        self.references.insert(
+            (MasterKey::Convention(copy.convention_id.clone()), first),
+            MasterDefinition::Convention(copy),
+        );
     }
 
     /// Calendar `id`, version 1, to change.
@@ -596,6 +625,16 @@ pub fn build_group(
     rates: &Rates,
     definitions: Vec<CurveDefinition>,
 ) -> Result<CurveInstances, CurveInstanceError> {
+    build_group_on(rates, definitions, "2026-10-07")
+}
+
+/// [`build_group`] with its curves starting on `reference_date`, built at noon UTC that day
+/// from values observed no later.
+pub fn build_group_on(
+    rates: &Rates,
+    definitions: Vec<CurveDefinition>,
+    reference_date: &str,
+) -> Result<CurveInstances, CurveInstanceError> {
     let definitions: Vec<DefinitionVersion> = definitions
         .into_iter()
         .map(|definition| DefinitionVersion {
@@ -603,12 +642,17 @@ pub fn build_group(
             definition,
         })
         .collect();
+    let noon = time(&format!("{reference_date}T12:00:00Z"));
+    let mut values = rates.values.clone();
+    for observation in values.values_mut() {
+        observation.source_time = observation.source_time.min(noon);
+    }
     let observations = ResolvedObservations {
         origin: ObservationOrigin::Supplied,
-        values: rates.values.clone(),
+        values,
     };
     let stamp = InstanceStamp {
-        recorded_at: time("2026-10-07T12:00:00Z"),
+        recorded_at: noon,
         ..stamp("1")
     };
     let built = build_curve_instances(InstanceRequest {
@@ -618,7 +662,7 @@ pub fn build_group(
         observations: &observations,
         overrides: &BTreeMap::new(),
         references: &rates.references,
-        reference_date: Date::parse("2026-10-07").unwrap(),
+        reference_date: Date::parse(reference_date).unwrap(),
         as_of: stamp.recorded_at,
         stamp: &stamp,
     })?;
@@ -644,4 +688,227 @@ pub fn money_market_curve() -> CurveDefinition {
     curve.construction["interpolation"] = "LogLinear".into();
     curve.construction["extrapolation"] = "None".into();
     curve
+}
+
+/// €STR's index, its TARGET calendar and OIS convention, and its OIS quotes at 2% at
+/// `years`.
+pub fn with_estr(rates: &mut Rates, years: &[u32]) {
+    use convex_core::daycounts::DayCountConvention::Act360;
+    use convex_core::types::Frequency::Annual;
+    let mut put = |key: MasterKey, definition: MasterDefinition| {
+        rates
+            .references
+            .insert((key, Version::new(1).unwrap()), definition);
+    };
+    put(
+        MasterKey::Calendar(ReferenceDataId::new("TARGET").unwrap()),
+        calendar("TARGET", BondCalendar::Target2),
+    );
+    put(
+        MasterKey::RateIndex(ReferenceDataId::new("EUR.ESTR").unwrap()),
+        MasterDefinition::RateIndex(Box::new(RateIndexDefinition {
+            rate_index_id: ReferenceDataId::new("EUR.ESTR").unwrap(),
+            index_id: IndexId::new("EUR.ESTR").unwrap(),
+            currency: convex_core::Currency::EUR,
+            kind: RateIndexKind::Overnight,
+            fixing_source: SourceId::new("official-fixings").unwrap(),
+            calendar_id: ReferenceDataId::new("TARGET").unwrap(),
+            publication_lag_business_days: 1,
+            publication_utc_seconds: 7 * 3_600,
+            conventions: FloatingConventions::default(),
+            effective: effective(),
+            provenance: provenance(),
+        })),
+    );
+    let on_target = |mut leg: LegConvention| {
+        leg.calendar_id = ReferenceDataId::new("TARGET").unwrap();
+        leg
+    };
+    put(
+        MasterKey::Convention(ReferenceDataId::new("EUR-ESTR-OIS").unwrap()),
+        MasterDefinition::Convention(Box::new(ConventionDefinition {
+            convention_id: ReferenceDataId::new("EUR-ESTR-OIS").unwrap(),
+            settings: ConventionSettings::Rates(RatesConvention {
+                spot_lag_business_days: 2,
+                legs: vec![
+                    on_target(leg(LegRate::Fixed, Annual, Act360)),
+                    on_target(leg(floating("EUR.ESTR"), Annual, Act360)),
+                ],
+            }),
+            effective: effective(),
+            provenance: provenance(),
+        })),
+    );
+    for &year in years {
+        rates.quote(
+            ObservableKind::Ois {
+                rate_index_id: ReferenceDataId::new("EUR.ESTR").unwrap(),
+            },
+            Some(ObservableSchedule::Spot {
+                tenor: convex_core::ids::Tenor::Years(year),
+            }),
+            Some("EUR-ESTR-OIS"),
+            PortsUnit::DecimalRate,
+            "0.02",
+        );
+    }
+}
+
+/// A SOFR discount curve and its projection, and a €STR discount curve and its
+/// projection, each fitted to OIS at `years`.
+pub fn sofr_and_estr_group(years: &[u32]) -> Vec<CurveDefinition> {
+    let mut group = usd_group();
+    group.truncate(2);
+    group[0].nodes = years
+        .iter()
+        .map(|y| calibrated_node(&format!("ois:USD.SOFR:{y}Y"), &format!("{y}Y")))
+        .collect();
+    let mut discount = rate_curve(
+        "D.ESTR",
+        json!({"kind": "Discount", "collateral_currency": "EUR"}),
+        CurveForm::Calibrated,
+        Some(rate_fit()),
+        years
+            .iter()
+            .map(|y| calibrated_node(&format!("ois:EUR.ESTR:{y}Y"), &format!("{y}Y")))
+            .collect(),
+        &[],
+    );
+    discount.currency = convex_core::Currency::EUR;
+    let mut projection = rate_curve(
+        "P.ESTR",
+        json!({"kind": "Projection", "index_id": "EUR.ESTR"}),
+        CurveForm::OvernightProjection {
+            discount: CurveId::new("D.ESTR").unwrap(),
+        },
+        None,
+        vec![],
+        &["D.ESTR"],
+    );
+    projection.currency = convex_core::Currency::EUR;
+    group.extend([discount, projection]);
+    group
+}
+
+/// The EURUSD resources and quotes, beside SOFR's and €STR's (at 1, 2 and 5 years):
+/// - an FX convention on TARGET and USNY, in points per 10,000, and a spot of 1.10;
+/// - FX forwards at 6M and 1Y of 70 and 140 points;
+/// - a €STR/SOFR basis swap convention, quarterly ACT/360 on USNY with a two-day payment
+///   lag, paying €STR plus the spread against SOFR, whose notional resets to the FX
+///   forward, and its spreads at 2Y and 5Y of -10 and -12 basis points.
+pub fn with_eurusd(rates: &mut Rates) {
+    use convex_core::daycounts::DayCountConvention::Act360;
+    use convex_core::ids::{CurrencyPair, Tenor};
+    use convex_core::types::Frequency::Quarterly;
+    with_estr(rates, &[1, 2, 5]);
+    let resetting = |mut leg: LegConvention| {
+        leg.notional = LegNotional::ResetsToFxForward;
+        leg
+    };
+    let lagged = |mut leg: LegConvention| {
+        leg.payment_lag_business_days = 2;
+        leg
+    };
+    for (id, settings) in [
+        (
+            "EURUSD-FX",
+            ConventionSettings::Fx(FxConvention {
+                spot_lag_business_days: 2,
+                base_calendar_id: ReferenceDataId::new("TARGET").unwrap(),
+                quote_calendar_id: ReferenceDataId::new("USNY").unwrap(),
+                points_scale: 10_000,
+            }),
+        ),
+        (
+            "EURUSD-XCCY",
+            ConventionSettings::Rates(RatesConvention {
+                spot_lag_business_days: 2,
+                legs: vec![
+                    lagged(leg(floating("EUR.ESTR"), Quarterly, Act360)),
+                    lagged(resetting(leg(floating("USD.SOFR"), Quarterly, Act360))),
+                ],
+            }),
+        ),
+    ] {
+        rates.references.insert(
+            (
+                MasterKey::Convention(ReferenceDataId::new(id).unwrap()),
+                Version::new(1).unwrap(),
+            ),
+            MasterDefinition::Convention(Box::new(ConventionDefinition {
+                convention_id: ReferenceDataId::new(id).unwrap(),
+                settings,
+                effective: effective(),
+                provenance: provenance(),
+            })),
+        );
+    }
+    let pair = CurrencyPair::eurusd;
+    let spot = |tenor| Some(ObservableSchedule::Spot { tenor });
+    rates.quote(
+        ObservableKind::FxSpot { pair: pair() },
+        None,
+        Some("EURUSD-FX"),
+        PortsUnit::ExchangeRate,
+        "1.10",
+    );
+    for (tenor, points) in [(Tenor::Months(6), "70"), (Tenor::Years(1), "140")] {
+        rates.quote(
+            ObservableKind::FxSwapPoints { pair: pair() },
+            spot(tenor),
+            Some("EURUSD-FX"),
+            PortsUnit::ForwardPoints,
+            points,
+        );
+    }
+    for (years, spread) in [(2, "-10"), (5, "-12")] {
+        rates.quote(
+            ObservableKind::CrossCurrencyBasis {
+                pair: pair(),
+                rate_index_id: ReferenceDataId::new("EUR.ESTR").unwrap(),
+            },
+            spot(Tenor::Years(years)),
+            Some("EURUSD-XCCY"),
+            PortsUnit::SpreadBasisPoints,
+            spread,
+        );
+    }
+}
+
+/// The FX spot node: it sits at its settlement, with no tolerance.
+pub fn spot_node(key: &str) -> NodeDefinition {
+    NodeDefinition {
+        tolerance: None,
+        ..calibrated_node(key, "SPOT")
+    }
+}
+
+/// `D.EURUSD`, the EUR discount curve under USD collateral, fitted to [`with_eurusd`]'s
+/// spot, forwards and basis swaps. It reads the USD OIS discount curve and both overnight
+/// projections.
+pub fn eur_under_usd() -> CurveDefinition {
+    let mut curve = rate_curve(
+        "D.EURUSD",
+        json!({"kind": "Discount", "collateral_currency": "USD"}),
+        CurveForm::Calibrated,
+        Some(rate_fit()),
+        vec![
+            spot_node("fx_spot:EURUSD"),
+            calibrated_node("fx_points:EURUSD:6M", "6M"),
+            calibrated_node("fx_points:EURUSD:1Y", "1Y"),
+            calibrated_node("xccy_basis:EURUSD/EUR.ESTR:2Y", "2Y"),
+            calibrated_node("xccy_basis:EURUSD/EUR.ESTR:5Y", "5Y"),
+        ],
+        &["D.OIS", "P.SOFR", "P.ESTR"],
+    );
+    curve.currency = convex_core::Currency::EUR;
+    curve
+}
+
+/// The USD and €STR OIS curves with their projections, at 1, 2 and 5 years, and
+/// [`eur_under_usd`].
+pub fn eurusd_group() -> Vec<CurveDefinition> {
+    let mut group = sofr_and_estr_group(&[1, 2, 5]);
+    group.push(eur_under_usd());
+    group
 }

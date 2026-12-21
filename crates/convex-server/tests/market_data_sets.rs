@@ -1,6 +1,9 @@
 //! Frozen market data sets over a Live server: a book's close freezes and pins the desk's
 //! set, a later freeze replaces it without changing it, a control set copies it, and a curve
-//! group builds from it. Who may freeze and sign off is covered with the overrides.
+//! group builds from it, a EUR curve under USD collateral among them. Who may freeze and sign
+//! off is covered with the overrides.
+#[path = "support/cross_currency_resources.rs"]
+mod cross_currency_resources;
 #[path = "support/live_server.rs"]
 mod live_server;
 #[path = "../../convex-engine/tests/support/runtime_setup.rs"]
@@ -8,6 +11,7 @@ mod support;
 
 use convex_mcp::server::ConvexMcpServer;
 use convex_mcp::server_tools::{CurveDefinitionParams, MarketDataSetParams, ServerClient};
+use cross_currency_resources::{eur_under_usd_resources, quotes_with_spot, EUR_UNDER_USD};
 use live_server::{
     images, level_live_setup_from, master_change as change, LevelKeys, Running, OVERRIDE_SET,
 };
@@ -221,8 +225,13 @@ impl Desk {
 
     /// The government curve group built from the pinned set.
     async fn curves(&self, pin: &Value) -> (StatusCode, Value) {
+        self.group_curves(pin, "USD-GOV").await
+    }
+
+    /// Curve group `group_id` built from the pinned set.
+    async fn group_curves(&self, pin: &Value, group_id: &str) -> (StatusCode, Value) {
         let path = format!(
-            "/api/v1/market/sets/curves?{}&curve_group_id=USD-GOV",
+            "/api/v1/market/sets/curves?{}&curve_group_id={group_id}",
             query(pin)
         );
         self.server.send(Method::GET, &path, None).await
@@ -463,6 +472,56 @@ async fn a_curve_group_builds_the_same_from_one_frozen_version() {
     let (status, rebuilt) = desk.curves(&pin(&later)).await;
     assert_eq!(status, StatusCode::OK, "{rebuilt}");
     assert!(rebuilt.to_string().contains("0.051"), "{rebuilt}");
+    desk.server.stop().await;
+}
+
+/// A EUR curve under USD collateral is built from a frozen desk close: the capture holds the
+/// EURUSD spot it was fitted from, and its FX forwards and basis swaps reprice.
+#[tokio::test]
+async fn a_eur_curve_under_usd_collateral_builds_from_a_frozen_set() {
+    let desk = desk().await;
+    let mut resources = eur_under_usd_resources("rates-feed", "EURUSD", "D.OIS");
+    resources.push(desk_set(
+        2,
+        json!([
+            {"curve_group_id": "USD-GOV", "fallback": chain(&["rates-feed"])},
+            {"curve_group_id": "EURUSD", "fallback": chain(&["rates-feed"])},
+        ]),
+    ));
+    desk.server.commit("cross-currency-curves", resources).await;
+    desk.server
+        .observe_in_units("rates-feed", 2, 1_000, &quotes_with_spot("1.10"))
+        .await;
+    let close = desk.freeze("close", json!({"set_id": OVERRIDE_SET})).await;
+    let (status, built) = desk.group_curves(&pin(&close), "EURUSD").await;
+    assert_eq!(status, StatusCode::OK, "{built}");
+    let recipe = built["calibration"]["inputs"]["calibration"]["rates"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|input| input["recipe"]["curve"]["key"]["id"] == EUR_UNDER_USD)
+        .map(|input| input["recipe"].clone())
+        .unwrap_or_else(|| panic!("{built}"));
+    assert_eq!(
+        recipe["fx_spot"],
+        json!({"base": "EUR", "quote": "USD", "rate": 1.1})
+    );
+    let fit = built["calibration"]["expected"]["calibrations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|fit| fit["curve"]["diagnostics"]["curve"]["id"] == EUR_UNDER_USD)
+        .unwrap();
+    let quotes = fit["curve"]["diagnostics"]["quotes"].as_array().unwrap();
+    assert_eq!(quotes.len(), 4, "{fit}");
+    assert!(quotes
+        .iter()
+        .all(|quote| quote["residual"].as_f64().unwrap().abs() <= 1e-7));
+    // The build repeats from the frozen version.
+    assert_eq!(
+        desk.group_curves(&pin(&close), "EURUSD").await,
+        (status, built)
+    );
     desk.server.stop().await;
 }
 
