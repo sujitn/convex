@@ -3,7 +3,9 @@
 This document covers `convex::rate_calibration::build_rate_curve_set`. From dated
 deposit, FRA, rate-futures, IRS, OIS and tenor-basis instruments that you pass
 in, it builds an immutable OIS discount curve and independent index-projection
-curves. It reuses the existing product pricers and bounded numerical kernels.
+curves. From FX forwards and cross-currency basis swaps it builds a discount curve
+of one currency's cash under another currency's collateral
+([below](#cross-currency-curves)). It reuses the existing product pricers and bounded numerical kernels.
 No provider, database, broker, runtime, registry or wall clock enters the
 calculation.
 
@@ -78,8 +80,8 @@ cannot become execution authority by passing calibration.
 public APIs for constructing and pricing a two-floating-leg swap. Paid cash/PV is
 negative and received cash/PV positive; negative coupons keep their economic sign.
 Results include the terms, signed expected cash/accrued/PV, every rate origin,
-the projection/discount queries and the recipes used. No principal exchanges or
-cross-currency economics are supported.
+the projection/discount queries and the recipes used. No principal is exchanged;
+[cross-currency swaps](#cross-currency-curves) are priced separately.
 
 The implementation reuses the `SwapContract` floating-leg caches and the
 `price_swap` engine through a private zero fixed-coupon adapter on that leg's
@@ -93,6 +95,51 @@ existing steps, with separate positive spread annuities. These are linear spread
 inverses, with spread outside overnight compounding. Rounded, clipped or expired
 cash has an explicit unavailable inverse. Both histories are preflighted before
 either leg forecasts; fully paid trades return zero with no invented inverse.
+
+## Cross-currency curves
+
+EUR cash under USD collateral is discounted on a EUR curve whose role is
+`Discount { collateral_currency: USD }`. Such a curve is fitted from FX forwards and
+cross-currency basis swaps alone, and they fit no other curve. Its recipe has no
+overnight projection: no index projects on it.
+
+| Helper | Economics and quote |
+|---|---|
+| FX forward | `FxForwardTerms`: the pair, the spot and delivery dates, a points scale (a power of ten up to 10⁸) and each currency's discount curve under the one collateral. Quoted in `FxForwardPoints`. |
+| Cross-currency basis swap | `CrossCurrencyBasisSwapTerms`: a floating leg in each currency, each on its own index, projection and discount curve, under one collateral currency, which is one leg's. Quoted as a uniform spread on the named leg, in a rate unit. |
+
+The recipe's `fx_spot` is the spot every FX forward runs from: one per curve, of
+the forwards' pair, positive and finite. A recipe with FX forwards needs it, and a
+recipe without them refuses it. Each helper must map onto the curve:
+
+- the side in the curve's currency discounts on the fitted curve, and the
+  collateral currency's side on a supplied or earlier-fitted curve;
+- neither index projects on the fitted curve;
+- a swap is under the curve's collateral, starts after the valuation date, and
+  resets the notional, if at all, only on the collateral currency's leg.
+
+`convex::rates::cross_currency` prices both products:
+
+- `price_fx_forward`: `F = S · [P_base(T)/P_base(spot)] / [P_quote(T)/P_quote(spot)]`
+  and points `(F − S) × scale`, on two discount curves under one collateral.
+- `price_cross_currency_basis_swap` values each leg at its start date `s`, per unit
+  of starting notional, as `Σ w_k (P(b_k) − P(a_k) + coupon_k · P(p_k)) / P(s)`. Here
+  `a_k` and `b_k` are the accrual dates and `p_k` the payment date. Principal is
+  exchanged on the start date and the adjusted maturity date; interest keeps its
+  payment lag. A constant leg has `w_k = 1`. A resetting leg has
+  `w_k = [P_other(a_k)/P_own(a_k)] / [P_other(s)/P_own(s)]`, its notional at the FX
+  forward of each roll date, and exchanges each change on that date. The par basis on
+  a leg is the spread that values the swap at nothing: the other leg's value less
+  its own without its spread, over its spread annuity. The spread shift is the
+  amount to add to the leg's present spread: the two legs' difference, signed for
+  the leg, over its annuity. Rounded cash and a swap that has started are refused.
+
+QuantLib 1.40's cross-currency helpers lag the final principal exchange by the
+coupons' payment lag. The library does not, so the two differ by up to 0.5 bp on
+the reference curves. With no lag they agree.
+
+Quote risk bumps a basis quote as `BasisSwapSpread`. FX forward points have no
+quote type, and a bump to them is refused.
 
 ## Curve graph and history
 
@@ -201,6 +248,17 @@ declared before the Rust numerics ran: zero 1e-9 absolute + 1e-10 relative, cash
 1e-4 currency absolute + 1e-11 relative, rate 1e-12 and futures price 1e-10. The
 basis-point and percent residual bounds correspond to the same rate precision.
 The fixture values and bounds are never generated from a fitted Rust result.
+
+`tests/scripts/cross_currency_reference.py` values 18 cross-currency swaps and 12
+FX forwards on EUR/USD and USD/JPY curves in Decimal precision 60. The cases cover
+constant and resetting legs, the basis on either leg, an index on and off its
+discount curve, payment lags of 0 and 2 across a holiday, and a forward with a
+holiday on one currency's next day. Its holidays and dates match QuantLib 1.40's
+calendars and schedules. Valued by hand on QuantLib's legs and curves, the same form
+agrees to 1e-12 in basis and 1e-9 in points. CI rechecks the pack without QuantLib.
+The library agrees with it to 1e-12 in par basis and 1e-8 in points. A EUR and a
+JPY curve fitted from quotes priced on known curves recover those curves' zeros to
+1e-9.
 
 For design, we read the [ORE tenor-basis implementation](https://github.com/OpenSourceRisk/Engine/blob/master/QuantExt/qle/instruments/tenorbasisswap.cpp),
 [ORE yield-curve configuration](https://github.com/OpenSourceRisk/Engine/blob/master/OREData/ored/configuration/yieldcurveconfig.hpp)

@@ -712,6 +712,7 @@ fn rate_recipe(
         }),
         bootstrap: fit.bootstrap,
         overlap_policy: fit.overlap_policy,
+        fx_spot: None,
     };
     Ok((recipe, versions))
 }

@@ -296,7 +296,7 @@ naming what is missing. Nothing is approximated.
 | `cds_spread`, `cds_upfront` | A CDS's dates and terms come from a CDS convention, which the convention master does not hold yet |
 | `bond` levels on a government or issuer curve | Bond-level nodes are not yet built into cash helpers from their bonds |
 | `meeting_dated` schedules | The end is the next policy meeting, and no master holds meeting dates |
-| `xccy_basis`, `fx_spot`, `fx_points` | The library refuses cross-currency economics today |
+| `xccy_basis`, `fx_spot`, `fx_points` | The library prices and fits them ([rate calibration](RATE-CALIBRATION.md#cross-currency-curves)), but the engine does not build them into its helpers yet |
 | `inflation_zc`, `inflation_yoy`, the inflation role | The library has no inflation construction yet |
 | A calibrated group reading more than 32,768 fixings | The fit freezes each fixing's publication once, at most 32,768 in a group: about 130 years of one overnight index's daily fixings. SOFR and €STR curves to 50 years build; to 70 years they are refused with `ResourceLimit` |
 | A native curve over a calibrated one | A calibrated curve exists only in its capture, which no stored recipe reads |

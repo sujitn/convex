@@ -47,6 +47,8 @@ pub enum QuoteUnit {
     PricePer100,
     /// Rate future price in points: 100 minus 100 times decimal rate.
     FuturePrice100MinusRate,
+    /// FX forward points: the forward less spot, times the pair's points scale.
+    FxForwardPoints,
     /// Signed CDS clean/dirty upfront as a fraction of notional.
     UpfrontFraction,
     /// Supplied annual decimal-rate normal volatility per square-root year.
@@ -592,6 +594,19 @@ pub struct CurveRecipe {
     pub calibration: CalibrationMode,
     /// Actual quotes or pure helper inputs.
     pub source: CurveSource,
+}
+
+impl CurveRecipe {
+    /// The collateral currency of a discount curve of cash in another currency, such as EUR
+    /// cash under USD collateral; none for any other curve.
+    pub fn foreign_collateral(&self) -> Option<Currency> {
+        match self.role {
+            CurveRole::Discount {
+                collateral_currency,
+            } if collateral_currency != self.currency => Some(collateral_currency),
+            _ => None,
+        }
+    }
 }
 
 /// Stable diagnostic for every original helper quote.

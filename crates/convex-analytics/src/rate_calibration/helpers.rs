@@ -1,5 +1,6 @@
 //! Actual product preparation/history preflight and native implied quotations.
 
+use convex_core::Currency;
 use convex_core::{
     cashflows::{CashRounding, NegativeCouponPolicy},
     fixings::{FixingSeries, RateOrigin, MAX_FIXING_REQUIREMENTS},
@@ -8,7 +9,11 @@ use convex_core::{
 };
 use convex_curves::contracts::*;
 use convex_rates::{
-    basis::{price_basis_swap, BasisParQuotes, BasisQuotedLeg, BasisSwapContract},
+    basis::{price_basis_swap, BasisParQuotes, BasisSwapContract},
+    cross_currency::{
+        price_cross_currency_basis_swap, price_fx_forward, CrossCurrencyBasisSwapContract,
+        CrossCurrencyParQuotes, FxSpot,
+    },
     pricing::{price_swap, SwapParQuotes, SwapValuationInputs},
     FloatingLegTerms, SwapContract,
 };
@@ -24,6 +29,9 @@ pub(super) enum Product {
     Swap(Box<SwapContract>),
     RateFuture,
     BasisSwap(Box<BasisSwapContract>),
+    CrossCurrencyBasisSwap(Box<CrossCurrencyBasisSwapContract>),
+    /// From the recipe's spot.
+    FxForward(FxSpot),
 }
 pub(super) struct PreparedHelper<'a> {
     pub helper: &'a RateCalibrationHelper,
@@ -96,6 +104,56 @@ fn swap_mapping(
             "helper must calibrate its declared fitted discount/index role",
         )),
     }
+}
+
+/// The fitted curve discounts its currency's cash under the other currency's collateral: the
+/// side in the curve's currency discounts on it, the collateral currency's side on a supplied
+/// curve. Returns that supplied curve and the collateral currency.
+fn foreign_collateral_mapping<'t>(
+    recipe: &RateCurveRecipe,
+    sides: [(Currency, &'t CurveKey); 2],
+) -> Result<(&'t CurveKey, Currency), RateCalibrationError> {
+    let curve = &recipe.curve;
+    let collateral = curve.foreign_collateral().ok_or_else(|| {
+        unsupported(
+            "cross-currency helpers fit only a discount curve under another currency's collateral",
+        )
+    })?;
+    let [a, b] = sides;
+    let ((own_currency, own_curve), (other_currency, other_curve)) = if a.0 == curve.currency {
+        (a, b)
+    } else {
+        (b, a)
+    };
+    if own_currency != curve.currency
+        || other_currency != collateral
+        || own_curve != &curve.key
+        || other_curve == &curve.key
+    {
+        return Err(invalid(
+            "cross-currency mapping",
+            "the curve's currency discounts on the fitted curve, its collateral's on a supplied curve",
+        ));
+    }
+    Ok((other_curve, collateral))
+}
+
+/// The quoted leg's spread is the quote throughout, and both legs' cash is unrounded with
+/// negative coupons allowed, so the quote inverts linearly.
+fn is_linear_quoted_spread(
+    quoted: &FloatingLegTerms,
+    legs: [&FloatingLegTerms; 2],
+    quote: MarketQuote,
+) -> bool {
+    let spreads = &quoted.profiles().spreads;
+    !spreads.is_empty()
+        && spreads
+            .iter()
+            .all(|v| profile_matches_quote(v.value, quote))
+        && legs.iter().all(|l| {
+            l.leg().rounding == CashRounding::Unrounded
+                && l.leg().negative_coupons == NegativeCouponPolicy::Allow
+        })
 }
 
 pub(super) fn prepare<'a, P>(
@@ -278,22 +336,9 @@ where
                     fitted[0].projection_curve(),
                     fitted[0].index_id().as_str(),
                 )?;
-                let quoted = match quoted_leg {
-                    BasisQuotedLeg::Pay => &t.pay,
-                    BasisQuotedLeg::Receive => &t.receive,
-                };
                 helper.quote.decimal_rate()?;
-                if quoted.profiles().spreads.is_empty()
-                    || quoted
-                        .profiles()
-                        .spreads
-                        .iter()
-                        .any(|v| !profile_matches_quote(v.value, helper.quote))
-                    || [&t.pay, &t.receive].iter().any(|l| {
-                        l.leg().rounding != CashRounding::Unrounded
-                            || l.leg().negative_coupons != NegativeCouponPolicy::Allow
-                    })
-                {
+                let quoted = quoted_leg.select(&t.pay, &t.receive);
+                if !is_linear_quoted_spread(quoted, [&t.pay, &t.receive], helper.quote) {
                     return Err(unsupported("basis helper requires original uniform quoted-leg spread and unrounded Allow-negative cash"));
                 }
                 let contract = t.as_ref().clone().build(calendars)?;
@@ -308,6 +353,69 @@ where
                     dependencies.insert(key.clone());
                 }
                 Product::BasisSwap(Box::new(contract))
+            }
+            (
+                RateCalibrationTerms::CrossCurrencyBasisSwap {
+                    terms: t,
+                    quoted_leg,
+                },
+                RateHelperResources::CrossCurrencyBasisSwap(calendars),
+            ) => {
+                let (supplied, collateral) = foreign_collateral_mapping(
+                    recipe,
+                    [&t.pay, &t.receive].map(|l| (l.currency, &l.discount_curve)),
+                )?;
+                if collateral != t.collateral.currency
+                    || [&t.pay, &t.receive]
+                        .iter()
+                        .any(|l| l.floating.projection_curve() == &recipe.curve.key)
+                {
+                    return Err(invalid(
+                        "cross-currency mapping",
+                        "the swap's collateral is the curve's, and neither index projects on it",
+                    ));
+                }
+                helper.quote.decimal_rate()?;
+                let legs = [&t.pay.floating, &t.receive.floating];
+                if !is_linear_quoted_spread(quoted_leg.select(legs[0], legs[1]), legs, helper.quote)
+                {
+                    return Err(unsupported("cross-currency helper requires original uniform quoted-leg spread and unrounded Allow-negative cash"));
+                }
+                let contract = t.as_ref().clone().build(calendars)?;
+                if contract.start_date() <= context.cashflows.fixings.valuation_date {
+                    return Err(unsupported(
+                        "a cross-currency helper starts after the valuation date",
+                    ));
+                }
+                requirements = contract.fixing_requirements(context.cashflows, |i, d| {
+                    freeze(publications, i, d, callback)
+                })?;
+                for key in [
+                    supplied,
+                    t.pay.floating.projection_curve(),
+                    t.receive.floating.projection_curve(),
+                ] {
+                    dependencies.insert(key.clone());
+                }
+                Product::CrossCurrencyBasisSwap(Box::new(contract))
+            }
+            (RateCalibrationTerms::FxForward(t), RateHelperResources::FxForward) => {
+                if helper.quote.unit != QuoteUnit::FxForwardPoints {
+                    return Err(invalid("quote.unit", "FX forwards are quoted in points"));
+                }
+                let (supplied, _) = foreign_collateral_mapping(
+                    recipe,
+                    [
+                        (t.base, &t.base_discount_curve),
+                        (t.quote, &t.quote_discount_curve),
+                    ],
+                )?;
+                t.validate(context.cashflows.fixings.valuation_date)?;
+                let spot = recipe
+                    .fx_spot
+                    .ok_or_else(|| invalid("fx_spot", "FX forwards run from the recipe's spot"))?;
+                dependencies.insert(supplied.clone());
+                Product::FxForward(spot)
             }
             _ => return Err(invalid(
                 "resources",
@@ -527,14 +635,49 @@ pub(super) fn value(
                     "basis helper has no remaining linear spread exposure",
                 ));
             };
-            let rate = match quoted_leg {
-                BasisQuotedLeg::Pay => pay_spread,
-                BasisQuotedLeg::Receive => receive_spread,
-            };
+            let rate = quoted_leg.select(pay_spread, receive_spread);
             (
                 quote.model_rate_quote(rate.value().get())?,
                 RateHelperValuation::BasisSwap(Box::new(v)),
             )
+        }
+        (
+            Product::CrossCurrencyBasisSwap(contract),
+            RateCalibrationTerms::CrossCurrencyBasisSwap { quoted_leg, .. },
+        ) => {
+            let v = price_cross_currency_basis_swap(
+                contract,
+                &SwapValuationInputs {
+                    curves,
+                    fixings: history,
+                },
+                context.cashflows,
+                pubtime,
+            )?;
+            let CrossCurrencyParQuotes::Available {
+                pay_spread,
+                receive_spread,
+                ..
+            } = &v.par
+            else {
+                return Err(unsupported(
+                    "cross-currency helper has no remaining spread exposure",
+                ));
+            };
+            let rate = quoted_leg.select(pay_spread, receive_spread);
+            (
+                quote.model_rate_quote(rate.value().get())?,
+                RateHelperValuation::CrossCurrencyBasisSwap(Box::new(v)),
+            )
+        }
+        (Product::FxForward(spot), RateCalibrationTerms::FxForward(t)) => {
+            let v = price_fx_forward(t, spot, curves, context.cashflows.fixings.valuation_date)?;
+            let model = MarketQuote {
+                value: v.points.get(),
+                unit: quote.unit,
+            };
+            model.validate()?;
+            (model, RateHelperValuation::FxForward(Box::new(v)))
         }
         _ => return Err(invalid("prepared product", "inconsistent admitted helper")),
     };
@@ -589,6 +732,27 @@ pub(super) fn horizon(
                 }
             }
         }
+        RateHelperValuation::CrossCurrencyBasisSwap(v) => {
+            rates(&v.pay.coupons.rates);
+            rates(&v.receive.coupons.rates);
+            for leg in [&v.pay, &v.receive] {
+                let reads =
+                    leg.coupons
+                        .discounted
+                        .iter()
+                        .map(|c| (&c.query, c.payment_date))
+                        .chain(leg.principal.iter().map(|p| (&p.query, p.date)))
+                        .chain(leg.notional_resets.iter().flat_map(|r| {
+                            [(&r.own_discount, r.date), (&r.other_discount, r.date)]
+                        }));
+                for (query, date) in reads {
+                    if same_output(&query.curve, recipe) {
+                        latest = latest.max(date);
+                    }
+                }
+            }
+        }
+        RateHelperValuation::FxForward(v) => latest = latest.max(v.terms.delivery_date),
     }
     if latest > helper.pillar {
         return Err(invalid(

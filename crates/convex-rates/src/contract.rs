@@ -82,6 +82,8 @@ pub struct SwapContract {
 }
 
 impl SwapContract {
+    /// A swap's legs under any collateral: a single-currency swap's own is checked by
+    /// `SwapTerms::build`, and a cross-currency leg's may be the other leg's currency.
     pub(crate) fn new(terms: SwapTerms, calendars: &SwapCalendars<'_>) -> Result<Self, SwapError> {
         if terms.schema_version != 1 {
             return Err(invalid("schema_version", "expected 1"));
@@ -90,12 +92,6 @@ impl SwapContract {
         date(terms.maturity_date)?;
         if terms.effective_date >= terms.maturity_date {
             return Err(invalid("swap_dates", "maturity must follow effective date"));
-        }
-        if terms.collateral.currency != terms.currency {
-            return Err(SwapError::Unsupported {
-                feature: "collateral currency",
-                reason: "requires cross-currency discount/FX economics",
-            });
         }
         terms
             .collateral

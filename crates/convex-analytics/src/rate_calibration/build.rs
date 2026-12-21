@@ -32,14 +32,47 @@ pub(super) fn validate(
     {
         return Err(invalid("recipe","bounded positive full helper/parameter dimensions and continuous-zero dated representation required"));
     }
+    // One currency's cash under another's collateral is fitted from FX forwards and
+    // cross-currency swaps alone, and they fit nothing else.
+    let foreign_collateral = curve.foreign_collateral().is_some();
     match &curve.role {
-        CurveRole::Discount {
-            collateral_currency,
-        } if collateral_currency == &curve.currency => (),
-        CurveRole::Projection { .. } if recipe.overnight_projection.is_none() => (),
+        CurveRole::Discount { .. } if !foreign_collateral => (),
+        CurveRole::Discount { .. } | CurveRole::Projection { .. }
+            if recipe.overnight_projection.is_none() => {}
         _ => {
             return Err(unsupported(
-                "supports collateral discount and separate index projection only",
+                "supports collateral discount and separate index projection only; no index is projected on cash under another currency's collateral",
+            ))
+        }
+    }
+    if recipe
+        .helpers
+        .iter()
+        .any(|h| h.terms.is_cross_currency() != foreign_collateral)
+    {
+        return Err(unsupported(
+            "FX forwards and cross-currency swaps fit, alone, a discount curve under another currency's collateral",
+        ));
+    }
+    let forwards: Vec<_> = recipe
+        .helpers
+        .iter()
+        .filter_map(|h| match &h.terms {
+            RateCalibrationTerms::FxForward(t) => Some((t.base, t.quote)),
+            _ => None,
+        })
+        .collect();
+    match &recipe.fx_spot {
+        None if forwards.is_empty() => (),
+        Some(spot)
+            if !forwards.is_empty()
+                && forwards
+                    .iter()
+                    .all(|(base, quote)| spot.validate(*base, *quote).is_ok()) => {}
+        _ => {
+            return Err(invalid(
+                "fx_spot",
+                "one positive finite spot of the forwards' pair where there are FX forwards, and none elsewhere",
             ))
         }
     }

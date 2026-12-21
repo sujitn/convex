@@ -174,6 +174,13 @@ impl Fixture {
                                 receive: self.float_calendars(&terms.receive),
                             })
                         }
+                        RateCalibrationTerms::CrossCurrencyBasisSwap { terms, .. } => {
+                            RateHelperResources::CrossCurrencyBasisSwap(BasisSwapCalendars {
+                                pay: self.float_calendars(&terms.pay.floating),
+                                receive: self.float_calendars(&terms.receive.floating),
+                            })
+                        }
+                        RateCalibrationTerms::FxForward(_) => RateHelperResources::FxForward,
                         RateCalibrationTerms::RateFuture(_) => RateHelperResources::RateFuture {
                             calendar: FuturesCalendar {
                                 stamp: &self.calendar_stamp,

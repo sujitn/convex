@@ -1,24 +1,24 @@
 //! Two actual independently projected floating legs, using the shared leg engine.
 //! No index/discount substitution, principal exchange or spread compounding.
 
-use std::collections::BTreeMap;
-
 use convex_core::{
-    cashflows::{CashflowError, DatedValue, MAX_SCHEDULE_PERIODS},
+    cashflows::{CashflowError, MAX_SCHEDULE_PERIODS},
     contracts::{IndexId, ModelDecimalRate, ModelMoney, Money, TradeId, UtcTimestamp, Version},
-    fixings::{FixingRequirement, MAX_FIXING_REQUIREMENTS},
+    fixings::FixingRequirement,
     Currency, Date,
 };
 use convex_curves::contracts::{CurveQueryValue, CurveRecipe};
-use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    invalid,
-    pricing::{price_swap, DiscountedCoupon, SwapParQuotes, SwapValuationInputs},
-    CalendarBinding, CashflowContext, CollateralTerms, CouponCashflow, FixedLegTerms,
-    FloatingLegTerms, LegCalendars, RateUse, SwapCalendars, SwapContract, SwapError, SwapSide,
-    SwapTerms,
+    floating_legs::{
+        frozen_publications, leg_calendars, signed_leg, two_leg_requirements, zero_fixed_leg,
+    },
+    pricing::{
+        finite, model_rate, price_swap, DiscountedCoupon, SwapParQuotes, SwapValuationInputs,
+    },
+    CalendarBinding, CashflowContext, CollateralTerms, CouponCashflow, FloatingLegTerms,
+    LegCalendars, RateUse, SwapContract, SwapError, SwapSide, SwapTerms,
 };
 
 /// Native absolute-spread quotation leg. Both leg names retain their economic sign.
@@ -29,6 +29,16 @@ pub enum BasisQuotedLeg {
     Pay,
     /// Spread on the received floating leg.
     Receive,
+}
+
+impl BasisQuotedLeg {
+    /// The quoted one of a pay-side and a receive-side value.
+    pub fn select<T>(self, pay: T, receive: T) -> T {
+        match self {
+            Self::Pay => pay,
+            Self::Receive => receive,
+        }
+    }
 }
 
 /// Complete same-currency basis trade; no manufactured fixed leg is an input.
@@ -102,61 +112,33 @@ impl BasisSwapTerms {
                 }
             }
         }
-        let pay = floating_adapter(&self, &self.pay, calendars.pay)?;
-        let receive = floating_adapter(&self, &self.receive, calendars.receive)?;
+        let pay = self
+            .floating_adapter(&self.pay)?
+            .build(&leg_calendars(calendars.pay))?;
+        let receive = self
+            .floating_adapter(&self.receive)?
+            .build(&leg_calendars(calendars.receive))?;
         Ok(BasisSwapContract {
             terms: self,
             pay,
             receive,
         })
     }
-}
 
-// The existing leg engine is housed in SwapContract. A private zero fixed coupon
-// on that same leg's actual coverage provides its validation/annuity machinery.
-// It is never a market input, actual basis cashflow or reported pricing leg.
-// All economically nonzero cash comes unchanged from the shared floating engine.
-fn floating_adapter(
-    terms: &BasisSwapTerms,
-    leg: &FloatingLegTerms,
-    calendars: BasisLegCalendars<'_>,
-) -> Result<SwapContract, SwapError> {
-    let first = leg
-        .leg()
-        .notionals
-        .first()
-        .ok_or_else(|| invalid("notional", "missing leg profile"))?;
-    let last = leg
-        .leg()
-        .notionals
-        .last()
-        .ok_or_else(|| invalid("notional", "missing leg profile"))?;
-    SwapTerms {
-        schema_version: terms.schema_version,
-        trade_id: terms.trade_id.clone(),
-        version: terms.version,
-        currency: terms.currency,
-        side: SwapSide::PayFixed,
-        effective_date: terms.effective_date,
-        maturity_date: terms.maturity_date,
-        fixed: FixedLegTerms {
-            leg: leg.leg().clone(),
-            rates: vec![DatedValue {
-                start: first.start,
-                end: last.end,
-                value: Decimal::ZERO,
-            }],
-        },
-        floating: leg.clone(),
-        collateral: terms.collateral.clone(),
+    fn floating_adapter(&self, leg: &FloatingLegTerms) -> Result<SwapTerms, SwapError> {
+        Ok(SwapTerms {
+            schema_version: self.schema_version,
+            trade_id: self.trade_id.clone(),
+            version: self.version,
+            currency: self.currency,
+            side: SwapSide::PayFixed,
+            effective_date: self.effective_date,
+            maturity_date: self.maturity_date,
+            fixed: zero_fixed_leg(leg)?,
+            floating: leg.clone(),
+            collateral: self.collateral.clone(),
+        })
     }
-    .build(&SwapCalendars {
-        fixed: calendars.leg,
-        floating: calendars.leg,
-        reset: calendars.reset,
-        fixing: calendars.fixing,
-        observation: calendars.observation,
-    })
 }
 
 impl BasisSwapContract {
@@ -169,29 +151,12 @@ impl BasisSwapContract {
     pub fn fixing_requirements<P>(
         &self,
         context: CashflowContext,
-        mut publication: P,
+        publication: P,
     ) -> Result<Vec<FixingRequirement>, SwapError>
     where
         P: FnMut(&IndexId, Date) -> Result<UtcTimestamp, CashflowError>,
     {
-        let mut requirements = BTreeMap::new();
-        for leg in [&self.pay, &self.receive] {
-            for r in leg.fixing_requirements(context, &mut publication)? {
-                let key = (r.index_id.clone(), r.observation_date);
-                if requirements.len() >= crate::MAX_SWAP_TERMS && !requirements.contains_key(&key) {
-                    return Err(CashflowError::BoundExceeded("basis fixing requirements").into());
-                }
-                if let Some(old) = requirements.insert(key, r.clone()) {
-                    if old != r {
-                        return Err(invalid(
-                            "publication",
-                            "conflicting basis publication times",
-                        ));
-                    }
-                }
-            }
-        }
-        Ok(requirements.into_values().collect())
+        two_leg_requirements([&self.pay, &self.receive], context, publication)
     }
 }
 
@@ -264,55 +229,19 @@ pub fn price_basis_swap<P>(
     contract: &BasisSwapContract,
     inputs: &SwapValuationInputs<'_>,
     context: CashflowContext,
-    mut publication: P,
+    publication: P,
 ) -> Result<BasisSwapValuation, SwapError>
 where
     P: FnMut(&IndexId, Date) -> Result<UtcTimestamp, CashflowError>,
 {
-    let mut publications = BTreeMap::new();
-    let requirements = contract.fixing_requirements(context, |index, at| {
-        if let Some(t) = publications.get(&(index.clone(), at)) {
-            return Ok(*t);
-        }
-        let t = publication(index, at)?;
-        publications.insert((index.clone(), at), t);
-        Ok(t)
-    })?;
-    let mut missing = Vec::new();
-    for chunk in requirements.chunks(MAX_FIXING_REQUIREMENTS) {
-        missing.extend(
-            inputs
-                .fixings
-                .resolve(chunk, context.fixings)?
-                .missing()
-                .iter()
-                .cloned(),
-        );
-    }
-    if !missing.is_empty() {
-        return Err(CashflowError::MissingFixings(missing).into());
-    }
-    let frozen = |index: &IndexId, at: Date| {
-        publications
-            .get(&(index.clone(), at))
-            .copied()
-            .ok_or_else(|| CashflowError::InvalidTerms {
-                field: "publication",
-                reason: "missing frozen basis publication".into(),
-            })
-    };
-    let pay = price_swap(&contract.pay, inputs, context, frozen)?;
-    let receive = price_swap(&contract.receive, inputs, context, frozen)?;
+    let legs = [&contract.pay, &contract.receive];
+    let frozen = frozen_publications(legs, inputs, context, publication)?;
+    let pay = price_swap(&contract.pay, inputs, context, &frozen)?;
+    let receive = price_swap(&contract.receive, inputs, context, &frozen)?;
     let currency = contract.terms.currency;
     let p = pay.floating_present_value.value().get();
     let r = receive.floating_present_value.value().get();
     let net = r - p;
-    let model_rate = |x| {
-        Ok::<_, SwapError>(ModelDecimalRate::new(
-            convex_core::contracts::FiniteF64::new(x)
-                .map_err(|_| invalid("basis par", "nonfinite rate"))?,
-        ))
-    };
     let par = match (&pay.par, &receive.par) {
         (SwapParQuotes::Available { floating_spread: ps, floating_annuity: pa, .. },
          SwapParQuotes::Available { floating_spread: rs, floating_annuity: ra, .. }) =>
@@ -326,57 +255,12 @@ where
             },
         _ => BasisParQuotes::Unavailable { reason: "requires unrounded Allow-negative cash and positive remaining exposure on both legs" },
     };
-    let signed =
-        |mut v: crate::pricing::SwapValuation, sign: f64| -> Result<BasisLegValuation, SwapError> {
-            let finite = |x| {
-                convex_core::contracts::FiniteF64::new(x)
-                    .map_err(|_| invalid("basis PV", "nonfinite result"))
-            };
-            let exact_sign = if sign < 0.0 {
-                -Decimal::ONE
-            } else {
-                Decimal::ONE
-            };
-            for c in &mut v.cashflows.floating {
-                c.signed_amount = c
-                    .signed_amount
-                    .checked_mul(exact_sign)
-                    .ok_or(CashflowError::Arithmetic("basis signed cash"))?;
-            }
-            for c in &mut v.floating {
-                c.present_value =
-                    ModelMoney::new(finite(c.present_value.value().get() * sign)?, currency);
-            }
-            let accrued = v
-                .floating_accrued
-                .value()
-                .decimal()
-                .checked_mul(exact_sign)
-                .ok_or(CashflowError::Arithmetic("basis signed accrued"))?;
-            Ok(BasisLegValuation {
-                present_value: ModelMoney::new(
-                    finite(v.floating_present_value.value().get() * sign)?,
-                    currency,
-                ),
-                accrued: Money::new(convex_core::contracts::ExactDecimal::new(accrued), currency),
-                cashflows: v.cashflows.floating,
-                rates: v.cashflows.rates,
-                discounted: v.floating,
-                projection_queries: v.projection_queries,
-                valuation_discount: v.valuation_discount,
-                consumed_curves: v.consumed_curves,
-            })
-        };
     Ok(BasisSwapValuation {
         terms: contract.terms.clone(),
         context,
-        present_value: ModelMoney::new(
-            convex_core::contracts::FiniteF64::new(net)
-                .map_err(|_| invalid("basis PV", "nonfinite result"))?,
-            currency,
-        ),
-        pay: signed(pay, -1.0)?,
-        receive: signed(receive, 1.0)?,
+        present_value: ModelMoney::new(finite(net)?, currency),
+        pay: signed_leg(pay, -1.0, currency)?,
+        receive: signed_leg(receive, 1.0, currency)?,
         par,
     })
 }

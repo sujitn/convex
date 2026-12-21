@@ -276,14 +276,15 @@ fn change(
     moved.validate()?;
     Ok(moved)
 }
-fn rate_kind(h: &RateCalibrationHelper) -> QuoteType {
-    match &h.terms {
+fn rate_kind(h: &RateCalibrationHelper) -> QuoteRiskResult<QuoteType> {
+    Ok(match &h.terms {
         RateCalibrationTerms::MoneyMarket(t) => match &t.terms {
             MoneyMarketTerms::Deposit { .. } => QuoteType::DepositRate,
             MoneyMarketTerms::Fra { .. } => QuoteType::FraRate,
         },
         RateCalibrationTerms::RateFuture(_) => QuoteType::RateFutureRate,
-        RateCalibrationTerms::BasisSwap { .. } => QuoteType::BasisSwapSpread,
+        RateCalibrationTerms::BasisSwap { .. }
+        | RateCalibrationTerms::CrossCurrencyBasisSwap { .. } => QuoteType::BasisSwapSpread,
         RateCalibrationTerms::Swap(t) => {
             if matches!(t.floating, convex_rates::FloatingLegTerms::Overnight(_)) {
                 QuoteType::OisParRate
@@ -291,7 +292,13 @@ fn rate_kind(h: &RateCalibrationHelper) -> QuoteType {
                 QuoteType::SwapParRate
             }
         }
-    }
+        RateCalibrationTerms::FxForward(_) => {
+            return Err(invalid(
+                "quote",
+                "FX forward points have no quote risk factor",
+            ))
+        }
+    })
 }
 fn cash_kind(h: &CashCalibrationHelper) -> QuoteType {
     match h {
@@ -420,7 +427,7 @@ where
                                 &h.id,
                                 version,
                                 h.quote,
-                                rate_kind(h),
+                                rate_kind(h)?,
                                 delta,
                             )?;
                             *h = h.with_quote(q)?;

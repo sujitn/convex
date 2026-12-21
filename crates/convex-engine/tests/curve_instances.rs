@@ -424,7 +424,7 @@ fn every_expressible_curve_pack_case_builds_from_its_definitions() {
         assert_golden(recipes);
         built += 1;
     }
-    assert_eq!(built, 1_673);
+    assert_eq!(built, 1_676);
     assert_eq!(
         refused,
         BTreeMap::from([
@@ -432,7 +432,7 @@ fn every_expressible_curve_pack_case_builds_from_its_definitions() {
             ("a delegated range", 24),
             ("a parametric model", 145),
             ("a rolled curve", 6),
-            ("an expected library refusal", 355),
+            ("an expected library refusal", 352),
             ("segments", 19),
         ])
     );

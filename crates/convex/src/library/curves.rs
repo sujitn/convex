@@ -414,6 +414,15 @@ fn rate_bindings<'a>(
             r::RateCalibrationTerms::BasisSwap { terms, .. } => {
                 r::RateHelperResources::BasisSwap(resources.basis_calendars(terms)?)
             }
+            r::RateCalibrationTerms::CrossCurrencyBasisSwap { terms, .. } => {
+                r::RateHelperResources::CrossCurrencyBasisSwap(
+                    convex_rates::basis::BasisSwapCalendars {
+                        pay: resources.floating_calendars(&terms.pay.floating)?,
+                        receive: resources.floating_calendars(&terms.receive.floating)?,
+                    },
+                )
+            }
+            r::RateCalibrationTerms::FxForward(_) => r::RateHelperResources::FxForward,
             r::RateCalibrationTerms::RateFuture(_) => r::RateHelperResources::RateFuture {
                 calendar: super::products::future_calendar(
                     stamp.as_ref().ok_or_else(|| {

@@ -767,23 +767,10 @@ fn validate_fitted_quotes(
         // Diagnostics retain original native units. The product layer already
         // priced the complete futures contract; price points are not a raw FRA
         // rate and must never be converted here by assuming a convexity model.
-        let cash_price = quote.input.unit == QuoteUnit::PricePer100
-            && matches!(
-                recipe.role,
-                CurveRole::Government { .. } | CurveRole::IssuerSpread { .. }
-            );
-        if !cash_price
-            && !matches!(
-                quote.input.unit,
-                QuoteUnit::DecimalRate
-                    | QuoteUnit::PercentRate
-                    | QuoteUnit::BasisPoints
-                    | QuoteUnit::FuturePrice100MinusRate
-            )
-        {
+        if !is_fitted_quote_unit(quote.input.unit, recipe) {
             return Err(Error::invalid(
                 "fitted.quote.unit",
-                "annualized rate or fully priced rate-futures native points required",
+                "annualized rate, fully priced rate-futures native points, or FX forward points under another currency's collateral required",
             ));
         }
         quote.input.validate()?;
@@ -1597,4 +1584,21 @@ pub(crate) fn checked_zero_to_df(rate: f64, t: f64, compounding: Compounding) ->
         )?,
     }
     super::discount_from_rate(rate, t, compounding)
+}
+
+/// Whether a fitted curve's helpers may be quoted in this unit. Cash prices fit government and
+/// issuer curves; FX forward points fit only one currency's cash under another's collateral.
+fn is_fitted_quote_unit(unit: QuoteUnit, recipe: &CurveRecipe) -> bool {
+    match unit {
+        QuoteUnit::DecimalRate
+        | QuoteUnit::PercentRate
+        | QuoteUnit::BasisPoints
+        | QuoteUnit::FuturePrice100MinusRate => true,
+        QuoteUnit::PricePer100 => matches!(
+            recipe.role,
+            CurveRole::Government { .. } | CurveRole::IssuerSpread { .. }
+        ),
+        QuoteUnit::FxForwardPoints => recipe.foreign_collateral().is_some(),
+        _ => false,
+    }
 }
