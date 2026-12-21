@@ -252,19 +252,16 @@ pub(super) struct FxDating {
 }
 
 impl FxDating {
+    /// The dating of convention `fx` on its `base` and `quote` calendars, from
+    /// `reference_date`.
     pub(super) fn new(
         fx: &FxConvention,
-        request: InstanceRequest<'_>,
+        base: ResolvedCalendar,
+        quote: ResolvedCalendar,
+        reference_date: Date,
     ) -> Result<Self, CurveInstanceError> {
-        let calendars = JointCalendar::new(vec![
-            Box::new(resolved_calendar(&fx.base_calendar_id, request)?),
-            Box::new(resolved_calendar(&fx.quote_calendar_id, request)?),
-        ]);
-        let spot = spot_on(
-            request.reference_date,
-            fx.spot_lag_business_days,
-            &calendars,
-        )?;
+        let calendars = JointCalendar::new(vec![Box::new(base), Box::new(quote)]);
+        let spot = spot_on(reference_date, fx.spot_lag_business_days, &calendars)?;
         let is_month_end = calendars
             .adjust(spot, BusinessDayConvention::EndOfMonth)
             .map_err(calendar_error)?

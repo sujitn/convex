@@ -121,7 +121,8 @@ is inferred from a currency or an index name.
 
 A build refuses to take a date from a pinned calendar that does not cover it. Each calendar
 in a capture also covers 400 days before the reference date and 400 days after the last
-instrument date.
+instrument date. An FX convention's two calendars are in the capture of any curve whose
+forwards they date, and each forward's delivery is among its instrument dates.
 
 The terms no rates convention holds are the definition's declared `fit`, by library
 family:
@@ -202,10 +203,10 @@ from nothing else:
   the forwards run from it, and no helper reprices it. Its value is in the capture, and
   its source time and quality count toward the curve's.
 - **FX dates.** Spot is the convention's lag counted in days open on both its calendars. A
-  tenor of days counts such days from spot. Weeks count calendar days and months and years
-  add months, each then moved by modified following on both calendars; from a spot on its
-  month's last business day, months and years deliver on their month's last. An
-  explicitly dated forward must start at spot.
+  tenor of days counts such days from spot, at most 366 of them. Weeks count calendar
+  days and months and years add months, each then moved by modified following on both
+  calendars; from a spot on its month's last business day, months and years deliver on
+  their month's last. An explicitly dated forward must start at spot.
 - **Basis swaps.** The swap's legs are its convention's, both floating, and start at the
   rates convention's spot; its pillar is its last payment. The spread is on the leg that
   pays the key's index, whichever leg that is. Only the collateral currency's leg may
@@ -297,8 +298,9 @@ Engine admission runs before any commit through the server and the seed importer
 - that a piecewise repo curve's nodes sit at their loans' end dates;
 - that FX and cross-currency nodes fit only a calibrated discount curve under another
   currency's collateral, which no other node fits; that each pairs the curve's currency
-  with its collateral's; and that a curve with FX forwards has one FX spot, under the
-  forwards' convention, and one without them none.
+  with its collateral's; that a curve with FX forwards has one FX spot, under the
+  forwards' convention, and one without them none; and that a forward's tenor of days is
+  at most 366 business days.
 
 The offline file importer cannot depend on the engine, so it applies the reference
 master's checks only. A build runs the engine's checks again, so a financial error in a

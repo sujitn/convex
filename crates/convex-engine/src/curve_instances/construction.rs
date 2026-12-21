@@ -1,11 +1,15 @@
 //! A curve definition's construction, decoded strictly into the library's vocabulary, and
 //! its admission at commit.
 
+use convex_core::calendars::checked::MAX_BUSINESS_DAY_OFFSET;
 use convex_core::daycounts::DayCountConvention;
+use convex_core::ids::Tenor;
 use convex_curves::contracts::{CalibrationMode, CurveRepresentation, CurveRole, FraSettlement};
 use convex_curves::{ExtrapolationMethod, InterpolationMethod};
 use convex_ports::curve_definition::{CurveDefinition, CurveForm, NodeDateRule};
-use convex_ports::market_data_keys::{CurveValueMeasure, ObservableDefinition, ObservableKind};
+use convex_ports::market_data_keys::{
+    CurveValueMeasure, ObservableDefinition, ObservableKind, ObservableSchedule,
+};
 use convex_ports::quote_event::QuoteUnit;
 use convex_ports::reference_repository::ReferenceError;
 use rust_decimal::Decimal;
@@ -121,7 +125,8 @@ pub(super) fn measure_of(representation: CurveRepresentation) -> Option<CurveVal
 /// - a piecewise repo curve's node sits at its loan's end date, where the library fits it;
 /// - FX and cross-currency nodes fit only a discount curve under another currency's
 ///   collateral, which no other node fits. Each pairs the curve's currency with its
-///   collateral's, and a curve with FX forwards has one FX spot, of their convention.
+///   collateral's, and a curve with FX forwards has one FX spot, of their convention. A
+///   forward's tenor of days is at most 366 business days.
 ///
 /// A role, an instrument or a unit the library cannot build yet is admitted, and refused
 /// when built. Returns the decoded construction, which a build uses. The build admits each
@@ -227,7 +232,8 @@ pub(super) fn foreign_collateral(
 /// Admit a calibrated curve's FX and cross-currency nodes: they fit only a discount curve
 /// under another currency's collateral, and no other node fits it. Each node's pair is the
 /// curve's currency and its collateral's. FX forwards run from the curve's one FX spot,
-/// under its convention, and a curve without forwards has no spot. `observables` are its
+/// under its convention, and a curve without forwards has no spot. A forward's tenor of
+/// days counts at most 366 business days, the most a calendar steps. `observables` are its
 /// nodes', in order.
 fn admit_cross_currency_nodes(
     definition: &CurveDefinition,
@@ -244,6 +250,15 @@ fn admit_cross_currency_nodes(
                 pair
             }
             ObservableKind::FxSwapPoints { pair } => {
+                if matches!(
+                    &observable.schedule,
+                    Some(ObservableSchedule::Spot { tenor: Tenor::Days(days) })
+                        if *days > MAX_BUSINESS_DAY_OFFSET.unsigned_abs()
+                ) {
+                    return Err(invalid(
+                        "an FX forward's tenor of days is at most 366 business days",
+                    ));
+                }
                 forwards.push(observable);
                 pair
             }

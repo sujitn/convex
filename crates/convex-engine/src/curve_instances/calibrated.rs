@@ -684,14 +684,19 @@ fn rate_recipe(
     let (fx_spot, fx_dating) = match spots.as_slice() {
         [(spot, observable)] => {
             let fx = dates::fx_convention(observable, request)?;
-            (Some(*spot), Some(dates::FxDating::new(fx, request)?))
+            let base = calendars.note(&fx.base_calendar_id, request)?;
+            let quote = calendars.note(&fx.quote_calendar_id, request)?;
+            let dating = dates::FxDating::new(fx, base, quote, request.reference_date)?;
+            (Some(*spot), Some(dating))
         }
         _ => (None, None),
     };
     let mut terms = Vec::with_capacity(nodes.len());
     for node in &mut nodes {
         let observable = node.observable;
-        let (helper_terms, pillar) = match &observable.kind {
+        // Each arm gives its helper and its last date, which the capture's calendars cover
+        // and the node's pillar is taken from.
+        let (helper_terms, last_date) = match &observable.kind {
             ObservableKind::Deposit { .. } | ObservableKind::Fra { .. } => {
                 let instrument = dates::money_market_terms(observable, curve.member, request)?;
                 let calendar = calendars.note(&instrument.leg.calendar_id, request)?.pin().clone();
@@ -699,14 +704,13 @@ fn rate_recipe(
                     calendars.observe(index, request)?;
                 }
                 let end = instrument.terms.period().1;
-                calendars.reach(end);
                 (
                     RateCalibrationTerms::MoneyMarket(DatedRateHelper {
                         terms: instrument.terms,
                         curve: own.clone(),
                         calendar,
                     }),
-                    pillar_of(node.node, end),
+                    end,
                 )
             }
             ObservableKind::Ois { .. } | ObservableKind::Swap { .. } => {
@@ -715,7 +719,6 @@ fn rate_recipe(
                 let instrument = setup.instrument;
                 let last = last_payment(fixed, floating, instrument, request)?;
                 let fixed = leg_terms(fixed, instrument, setup.swaps, calendars, request)?;
-                calendars.reach(last);
                 let swap = SwapTerms {
                     schema_version: 1,
                     trade_id: trade_id(node.node)?,
@@ -739,10 +742,7 @@ fn rate_recipe(
                     )?,
                     collateral: setup.collateral,
                 };
-                (
-                    RateCalibrationTerms::Swap(Box::new(swap)),
-                    pillar_of(node.node, last),
-                )
+                (RateCalibrationTerms::Swap(Box::new(swap)), last)
             }
             ObservableKind::TenorBasis {
                 basis_rate_index_id,
@@ -774,7 +774,6 @@ fn rate_recipe(
                 let pay_leg = leg(pay, BasisQuotedLeg::Pay)?;
                 let receive_leg = leg(receive, BasisQuotedLeg::Receive)?;
                 let last = last_payment(pay, receive, instrument, request)?;
-                calendars.reach(last);
                 let basis = BasisSwapTerms {
                     schema_version: 1,
                     trade_id: trade_id(node.node)?,
@@ -791,7 +790,7 @@ fn rate_recipe(
                         terms: Box::new(basis),
                         quoted_leg,
                     },
-                    pillar_of(node.node, last),
+                    last,
                 )
             }
             ObservableKind::CrossCurrencyBasis { rate_index_id, .. } => {
@@ -864,7 +863,6 @@ fn rate_recipe(
                     ));
                 }
                 let last = last_payment(pay, receive, instrument, request)?;
-                calendars.reach(last);
                 let swap = CrossCurrencyBasisSwapTerms {
                     schema_version: 1,
                     trade_id: trade_id(node.node)?,
@@ -883,7 +881,7 @@ fn rate_recipe(
                         terms: Box::new(swap),
                         quoted_leg,
                     },
-                    pillar_of(node.node, last),
+                    last,
                 )
             }
             ObservableKind::FxSwapPoints { pair } => {
@@ -904,10 +902,7 @@ fn rate_recipe(
                     base_discount_curve: curves.discount(pair.base)?,
                     quote_discount_curve: curves.discount(pair.quote)?,
                 };
-                (
-                    RateCalibrationTerms::FxForward(Box::new(forward)),
-                    pillar_of(node.node, dates.end),
-                )
+                (RateCalibrationTerms::FxForward(Box::new(forward)), dates.end)
             }
             ObservableKind::OisFuture { .. } | ObservableKind::RateFuture { .. } => {
                 return Err(CurveInstanceError::Unsupported {
@@ -917,6 +912,8 @@ fn rate_recipe(
             }
             kind => return Err(unsupported_kind(kind)),
         };
+        calendars.reach(last_date);
+        let pillar = pillar_of(node.node, last_date);
         node.pillar = Some(CurvePoint::Date(pillar));
         terms.push((helper_terms, pillar));
     }

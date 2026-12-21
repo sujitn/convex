@@ -27,14 +27,18 @@ use rates::*;
 use runtime::fixture;
 use serde_json::{json, Value};
 
-/// The captured recipe of `curve_id`.
-fn captured_recipe(built: &CurveInstances, curve_id: &str) -> RateCurveRecipe {
+/// The library inputs a group's capture holds.
+fn captured_inputs(built: &CurveInstances) -> LibraryInputs {
     let capture = built
         .calibration
         .as_ref()
         .expect("a calibrated group is captured");
-    let inputs: LibraryInputs = serde_json::from_value(capture.inputs.clone()).unwrap();
-    inputs
+    serde_json::from_value(capture.inputs.clone()).unwrap()
+}
+
+/// The captured recipe of `curve_id`.
+fn captured_recipe(built: &CurveInstances, curve_id: &str) -> RateCurveRecipe {
+    captured_inputs(built)
         .calibration
         .expect("a capture holds its calibration")
         .rates
@@ -68,6 +72,23 @@ fn zero_rates(built: &CurveInstances, curve_id: &str) -> Vec<f64> {
 
 fn date(text: &str) -> Date {
     Date::parse(text).unwrap()
+}
+
+/// Quote `points` on `pair` for `tenor` from spot, under FX convention `convention_id`.
+fn fx_points(
+    rates: &mut Rates,
+    pair: CurrencyPair,
+    tenor: Tenor,
+    convention_id: &str,
+    points: &str,
+) -> MarketDataKey {
+    rates.quote(
+        ObservableKind::FxSwapPoints { pair },
+        Some(ObservableSchedule::Spot { tenor }),
+        Some(convention_id),
+        PortsUnit::ForwardPoints,
+        points,
+    )
 }
 
 /// A EUR discount curve under USD collateral is fitted from a spot, two FX forwards and
@@ -213,15 +234,11 @@ fn a_basis_swap_fits_the_same_curve_whichever_leg_it_pays() {
 fn fx_spot_counts_days_open_in_both_centres_and_a_month_end_spot_delivers_at_month_end() {
     let mut rates = Rates::new();
     with_eurusd(&mut rates);
-    let key = rates.quote(
-        ObservableKind::FxSwapPoints {
-            pair: CurrencyPair::eurusd(),
-        },
-        Some(ObservableSchedule::Spot {
-            tenor: Tenor::Months(2),
-        }),
-        Some("EURUSD-FX"),
-        PortsUnit::ForwardPoints,
+    let key = fx_points(
+        &mut rates,
+        CurrencyPair::eurusd(),
+        Tenor::Months(2),
+        "EURUSD-FX",
         "25",
     );
     let mut group = eurusd_group();
@@ -297,29 +314,31 @@ fn a_curve_on_the_quote_side_is_fitted_from_fx_forwards_alone() {
         (Tenor::Months(6), "6M", "-225"),
         (Tenor::Years(1), "1Y", "-450"),
     ] {
-        let key = rates.quote(
-            ObservableKind::FxSwapPoints {
-                pair: CurrencyPair::usdjpy(),
-            },
-            Some(ObservableSchedule::Spot { tenor }),
-            Some("USDJPY-FX"),
-            PortsUnit::ForwardPoints,
+        let key = fx_points(
+            &mut rates,
+            CurrencyPair::usdjpy(),
+            tenor,
+            "USDJPY-FX",
             points,
         );
         nodes.push(calibrated_node(key.as_str(), label));
     }
-    let mut jpy = rate_curve(
-        "D.JPYUSD",
-        json!({"kind": "Discount", "collateral_currency": "USD"}),
-        CurveForm::Calibrated,
-        Some(rate_fit()),
-        nodes,
-        &["D.OIS"],
-    );
-    jpy.currency = Currency::JPY;
-    let mut group = usd_group();
-    group.truncate(2);
-    group.push(jpy);
+    let group_of = |nodes| {
+        let mut jpy = rate_curve(
+            "D.JPYUSD",
+            json!({"kind": "Discount", "collateral_currency": "USD"}),
+            CurveForm::Calibrated,
+            Some(rate_fit()),
+            nodes,
+            &["D.OIS"],
+        );
+        jpy.currency = Currency::JPY;
+        let mut group = usd_group();
+        group.truncate(2);
+        group.push(jpy);
+        group
+    };
+    let group = group_of(nodes.clone());
     let built = build_group(&rates, group.clone()).unwrap();
     let recipe = captured_recipe(&built, "D.JPYUSD");
     let RateCalibrationTerms::FxForward(forward) = &recipe.helpers[0].terms else {
@@ -331,10 +350,33 @@ fn a_curve_on_the_quote_side_is_fitted_from_fx_forwards_alone() {
     assert!(zero_rates(&built, "D.JPYUSD")
         .iter()
         .all(|rate| *rate < 0.03));
+    // Only the FX convention reads JPTO, and the capture holds its holiday table.
+    assert!(captured_inputs(&built)
+        .calendars
+        .iter()
+        .any(|table| table.pin.id.as_str() == "JPTO"));
 
-    // Only the FX convention reads JPTO; the 1Y forward delivers past its coverage.
-    let held = rates.calendar_mut("JPTO");
-    held.coverage_until = BusinessDate::parse("2027-06-30").unwrap();
+    // A 7Y forward delivers last: JPTO covers it, but not 400 days on.
+    let seven_years = fx_points(
+        &mut rates,
+        CurrencyPair::usdjpy(),
+        Tenor::Years(7),
+        "USDJPY-FX",
+        "-2840",
+    );
+    let mut long = nodes;
+    long.push(calibrated_node(seven_years.as_str(), "7Y"));
+    let long = group_of(long);
+    build_group(&rates, long.clone()).unwrap();
+    rates.calendar_mut("JPTO").coverage_until = BusinessDate::parse("2033-12-31").unwrap();
+    assert!(matches!(
+        build_group(&rates, long),
+        Err(CurveInstanceError::Invalid(
+            "a capture's calendars cover its dates and 400 days either side"
+        ))
+    ));
+    // The 1Y forward delivers past JPTO's coverage.
+    rates.calendar_mut("JPTO").coverage_until = BusinessDate::parse("2027-06-30").unwrap();
     assert!(matches!(
         build_group(&rates, group),
         Err(CurveInstanceError::Invalid(
@@ -375,15 +417,11 @@ fn fx_and_cross_currency_nodes_fit_only_a_curve_under_foreign_collateral() {
         &rates,
         "a curve under another currency's collateral is fitted only from FX and cross-currency nodes",
     );
-    let gbpusd = rates.quote(
-        ObservableKind::FxSwapPoints {
-            pair: CurrencyPair::gbpusd(),
-        },
-        Some(ObservableSchedule::Spot {
-            tenor: Tenor::Years(1),
-        }),
-        Some("EURUSD-FX"),
-        PortsUnit::ForwardPoints,
+    let gbpusd = fx_points(
+        &mut rates,
+        CurrencyPair::gbpusd(),
+        Tenor::Years(1),
+        "EURUSD-FX",
         "90",
     );
     let mut nodes = eur_under_usd().nodes;
@@ -402,15 +440,11 @@ fn fx_and_cross_currency_nodes_fit_only_a_curve_under_foreign_collateral() {
     refused(&with_nodes(nodes), &rates, spot_rule);
     let mut other = rates.clone();
     other.copy_convention("EURUSD-FX", "EURUSD-FX-NY");
-    let ny = other.quote(
-        ObservableKind::FxSwapPoints {
-            pair: CurrencyPair::eurusd(),
-        },
-        Some(ObservableSchedule::Spot {
-            tenor: Tenor::Months(9),
-        }),
-        Some("EURUSD-FX-NY"),
-        PortsUnit::ForwardPoints,
+    let ny = fx_points(
+        &mut other,
+        CurrencyPair::eurusd(),
+        Tenor::Months(9),
+        "EURUSD-FX-NY",
         "105",
     );
     let mut nodes = eur_under_usd().nodes;
@@ -419,6 +453,27 @@ fn fx_and_cross_currency_nodes_fit_only_a_curve_under_foreign_collateral() {
         &with_nodes(nodes),
         &other,
         "an FX forward's convention is its spot's",
+    );
+    // A tenor of days counts business days on both calendars, at most 366 of them.
+    let in_days = |rates: &mut Rates, days| {
+        let key = fx_points(
+            rates,
+            CurrencyPair::eurusd(),
+            Tenor::Days(days),
+            "EURUSD-FX",
+            "120",
+        );
+        let mut nodes = eur_under_usd().nodes;
+        nodes.push(calibrated_node(key.as_str(), "D"));
+        with_nodes(nodes)
+    };
+    let longest = in_days(&mut rates, 366);
+    admit_curve_definition(&longest, |key| Ok(&rates.observables[key])).unwrap();
+    let too_long = in_days(&mut rates, 367);
+    refused(
+        &too_long,
+        &rates,
+        "an FX forward's tenor of days is at most 366 business days",
     );
     // A curve of basis swaps alone needs no spot.
     let mut nodes = eur_under_usd().nodes;
