@@ -13,7 +13,7 @@
 use std::collections::BTreeMap;
 
 use convex_core::{
-    cashflows::CashflowError,
+    cashflows::{CashRounding, CashflowError},
     contracts::{FiniteF64, IndexId, ModelDecimalRate, TradeId, UtcTimestamp, Version},
     fixings::FixingRequirement,
     Currency, Date,
@@ -137,6 +137,12 @@ impl CrossCurrencyBasisSwapTerms {
                 return Err(SwapError::Unsupported {
                     feature: "notional reset",
                     reason: "only the collateral currency's leg resets without a model of the FX rate and its basis",
+                });
+            }
+            if leg.floating.leg().rounding != CashRounding::Unrounded {
+                return Err(SwapError::Unsupported {
+                    feature: "rounded cross-currency cash",
+                    reason: "each leg is valued per unit of its notional, and a resetting leg's notional is a forecast, so there is no cash amount to round",
                 });
             }
             if !matches!(leg.floating.leg().notionals.as_slice(), [n] if n.value > Decimal::ZERO) {
@@ -275,7 +281,7 @@ pub struct CrossCurrencyLegValuation {
 /// Par spreads on either leg, or why there is none.
 #[derive(Debug, Clone, Serialize)]
 pub enum CrossCurrencyParQuotes {
-    /// Unrounded linear cash with positive spread exposure on both legs.
+    /// Allow-negative cash with positive spread exposure on both legs.
     Available {
         /// Uniform paid-leg decimal spread that makes the swap worth nothing.
         pay_spread: ModelDecimalRate,
@@ -286,7 +292,7 @@ pub enum CrossCurrencyParQuotes {
         /// Additive shift to every received spread step that makes the swap worth nothing.
         receive_spread_shift: ModelDecimalRate,
     },
-    /// No inverse for rounded or clipped cash.
+    /// No inverse for a leg that rejects negative coupons or has no spread exposure left.
     Unavailable {
         /// Why the analytic inverse does not apply.
         reason: &'static str,
@@ -365,7 +371,7 @@ where
         }
     } else {
         CrossCurrencyParQuotes::Unavailable {
-            reason: "requires unrounded Allow-negative cash and positive remaining exposure on both legs",
+            reason: "requires Allow-negative cash and positive remaining exposure on both legs",
         }
     };
     Ok(CrossCurrencyBasisSwapValuation {
@@ -609,17 +615,17 @@ pub fn price_fx_forward(
     let collateral = |curve: &BuiltCurve, currency| match curve.recipe().role {
         CurveRole::Discount {
             collateral_currency,
-        } if curve.recipe().currency == currency => Some(collateral_currency),
-        _ => None,
+        } if curve.recipe().currency == currency => Ok(collateral_currency),
+        _ => Err(invalid(
+            "discount_curve",
+            "each currency's cash discounts on a discount curve in that currency",
+        )),
     };
-    match (collateral(base, terms.base), collateral(quote, terms.quote)) {
-        (Some(a), Some(b)) if a == b => (),
-        _ => {
-            return Err(invalid(
-                "discount_curve",
-                "each currency's cash discounted under one collateral",
-            ))
-        }
+    if collateral(base, terms.base)? != collateral(quote, terms.quote)? {
+        return Err(invalid(
+            "discount_curve",
+            "both currencies' cash discounted under one collateral",
+        ));
     }
     let pair = |curve| -> Result<[CurveQueryValue; 2], SwapError> {
         Ok([

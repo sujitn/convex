@@ -129,8 +129,10 @@ recipe without them refuses it. Each helper must map onto the curve:
   payment lag. A constant leg has `w_k = 1`. A resetting leg has
   `w_k = [P_other(a_k)/P_own(a_k)] / [P_other(s)/P_own(s)]`, its notional at the FX
   forward of each roll date, and exchanges each change on that date. The par basis on
-  a leg is the other leg's value less its own, over its spread annuity. A swap that
-  has started is refused.
+  a leg is the spread that values the swap at nothing: the other leg's value less
+  its own without its spread, over its spread annuity. The spread shift is the
+  amount to add to the leg's present spread: the two legs' difference, signed for
+  the leg, over its annuity. Rounded cash and a swap that has started are refused.
 
 QuantLib 1.40's cross-currency helpers lag the final principal exchange by the
 coupons' payment lag. The library does not, so the two differ by up to 0.5 bp on

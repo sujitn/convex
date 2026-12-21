@@ -621,6 +621,9 @@ def quantlib_values(swaps, forwards):
 
 
 def compare(swaps, forwards, quantlib):
+    for table, rows in (('cross_currency_swaps', swaps), ('fx_forwards', forwards)):
+        if [q['id'] for q in quantlib[table]] != [row['id'] for row in rows]:
+            raise SystemExit(f"QuantLib's {table} do not list the reference's cases")
     problems = []
     for row, q in zip(swaps, quantlib['cross_currency_swaps']):
         if abs(D(q['library_form_on_quantlib']) - D(row['par_basis'])) > QUANTLIB_BOUND['basis']:

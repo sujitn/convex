@@ -3,6 +3,7 @@
 #[path = "support/cross_currency.rs"]
 mod cross_currency_support;
 mod support;
+use convex_core::cashflows::{CashRounding, NegativeCouponPolicy};
 use convex_core::fixings::FixingSeries;
 use convex_core::Date;
 use convex_rates::cross_currency::{
@@ -11,7 +12,7 @@ use convex_rates::cross_currency::{
     LegNotional,
 };
 use convex_rates::pricing::SwapValuationInputs;
-use convex_rates::SwapError;
+use convex_rates::{FloatingLegTerms, LegTerms, SwapError};
 use cross_currency_support::*;
 use serde_json::{json, Value};
 use support::{context, d as date, publication};
@@ -168,15 +169,21 @@ fn a_basis_quoted_on_either_leg_reprices_the_swap_to_nothing() {
     }
 }
 
+/// The leg's own cash terms.
+fn leg_terms(leg: &mut CrossCurrencyLegTerms) -> &mut LegTerms {
+    match &mut leg.floating {
+        FloatingLegTerms::Overnight(t) => &mut t.leg,
+        FloatingLegTerms::Term(t) => &mut t.leg,
+    }
+}
+
 #[test]
-fn a_leg_with_rounded_cash_has_no_par_basis() {
+fn a_leg_rejecting_negative_coupons_has_no_par_basis() {
     let pack = reference();
     let calendars = Calendars::new(&pack);
     let case = &pack["cross_currency_swaps"][0];
     let mut terms = swap_terms(&pack, &calendars, case);
-    let mut rounded = serde_json::to_value(&terms.receive).unwrap();
-    rounded["floating"]["leg"]["rounding"] = json!({ "NearestEven": 2 });
-    terms.receive = serde_json::from_value(rounded).unwrap();
+    leg_terms(&mut terms.receive).negative_coupons = NegativeCouponPolicy::Reject;
     let v = priced(&pack, &calendars, case, terms).unwrap();
     assert!(matches!(v.par, CrossCurrencyParQuotes::Unavailable { .. }));
 }
@@ -188,10 +195,20 @@ fn terms_with_spread(leg: &CrossCurrencyLegTerms, spread: f64) -> CrossCurrencyL
 }
 
 #[test]
-fn a_reset_off_the_collateral_currency_a_started_swap_and_one_currency_are_refused() {
+fn a_reset_off_the_collateral_currency_rounded_cash_a_started_swap_and_one_currency_are_refused() {
     let pack = reference();
     let calendars = Calendars::new(&pack);
     let case = row(&pack, "cross_currency_swaps", "eurusd.2y.constant");
+    let mut terms = swap_terms(&pack, &calendars, case);
+    leg_terms(&mut terms.receive).rounding = CashRounding::NearestEven(2);
+    assert!(matches!(
+        terms.clone().build(&calendars.cross_currency(&terms)),
+        Err(SwapError::Unsupported {
+            feature: "rounded cross-currency cash",
+            ..
+        })
+    ));
+
     let mut terms = swap_terms(&pack, &calendars, case);
     terms.pay.notional = LegNotional::ResetsToFxForward;
     let error = priced(&pack, &calendars, case, terms).unwrap_err();
@@ -278,12 +295,30 @@ fn fx_forward_points_before_spot_another_pair_and_mixed_collateral_are_refused()
     };
     assert!(price_fx_forward(&terms, &other, &curves, valuation).is_err());
 
-    // EUR cash under EUR collateral against USD cash under USD collateral.
-    let mut mixed = terms.clone();
-    mixed.base_discount_curve =
+    // EUR cash on a projection curve, not a discount curve.
+    let mut projected = terms.clone();
+    projected.base_discount_curve =
         serde_json::from_value(json!({ "id": "eur_ois", "version": "v1" })).unwrap();
-    assert!(price_fx_forward(&mixed, &spot, &curves, valuation)
+    assert!(price_fx_forward(&projected, &spot, &curves, valuation)
         .unwrap_err()
         .to_string()
-        .contains("one collateral"));
+        .contains("a discount curve in that currency"));
+
+    // EUR cash under EUR collateral against USD cash under USD collateral.
+    let mut eur_collateral = market_recipes(&pack, text(forward, "valuation_date"))
+        .into_iter()
+        .find(|r| r["key"]["id"] == "eur_ois")
+        .unwrap();
+    eur_collateral["key"]["id"] = json!("eur_ois_discount");
+    eur_collateral["role"] = discount("EUR");
+    let with_eur_collateral = build_curves(vec![eur_collateral], &curves);
+    let mut mixed = terms.clone();
+    mixed.base_discount_curve =
+        serde_json::from_value(json!({ "id": "eur_ois_discount", "version": "v1" })).unwrap();
+    assert!(
+        price_fx_forward(&mixed, &spot, &with_eur_collateral, valuation)
+            .unwrap_err()
+            .to_string()
+            .contains("one collateral")
+    );
 }
