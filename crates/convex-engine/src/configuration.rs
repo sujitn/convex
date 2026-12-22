@@ -539,18 +539,8 @@ impl ConfigurationUseCases {
                 issue(report, "assembly.curve_recipes", "INVALID_CURVE_RECIPE", "Complete native curve graph must reconstruct without missing versions or unsupported terms");
             }
         }
-        let configured = &document.pricing.analytics_curves;
-        let mut required = vec![configured.discount_curve.as_str()];
-        required.extend(
-            [
-                &configured.government_curve,
-                &configured.swap_curve,
-                &configured.frn_reference_curve,
-            ]
-            .into_iter()
-            .flatten()
-            .map(|id| id.as_str()),
-        );
+        let configured = document.pricing.curve_ids();
+        let mut required: Vec<_> = configured.iter().map(|id| id.as_str()).collect();
         required.extend(
             document
                 .assembly

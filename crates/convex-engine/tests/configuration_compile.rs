@@ -752,6 +752,195 @@ async fn a_yield_yield_spread_needs_a_dated_swap_on_its_index() {
     );
 }
 
+/// The records and curves a USD bond's basis into EUR reads beside the showcase's dated
+/// swap: a €STR index, a second version of the SOFR index, basis conventions on the
+/// showcase's calendar, and curves copied from the showcase's with another key, currency
+/// and role.
+async fn seed_basis_records(storage: &StorageAdapter) {
+    let seed = seed();
+    let commands = seed["references"].as_array().unwrap();
+    let dated_swap_records = &commands
+        .iter()
+        .find(|command| command["command"]["idempotency_key"] == "showcase-dated-swap")
+        .unwrap()["command"]["master_changes"];
+    let sofr = &dated_swap_records[0]["definition"]["definition"];
+    let ois = &dated_swap_records[1]["definition"]["definition"];
+    let created = |kind: &str, definition: &Value| {
+        json!({"expected_version": null,
+            "definition": {"kind": kind, "definition": definition}})
+    };
+    let mut estr = sofr.clone();
+    estr["rate_index_id"] = "eur-estr".into();
+    estr["index_id"] = "EUR.ESTR".into();
+    estr["currency"] = "EUR".into();
+    let mut revised_sofr = sofr.clone();
+    revised_sofr["publication_lag_business_days"] = 2.into();
+    // A convention's two legs, each paying an index version, and the leg that resets.
+    let basis = |convention_id: &str, legs: [(&str, u64); 2], resetting: Option<usize>| {
+        let mut convention = ois.clone();
+        convention["convention_id"] = convention_id.into();
+        for (leg, (rate_index_id, version)) in legs.into_iter().enumerate() {
+            let terms = &mut convention["settings"]["rates"]["legs"][leg];
+            terms["rate"] = json!({"kind": "floating",
+                "rate_index": {"id": rate_index_id, "version": version}});
+            if resetting == Some(leg) {
+                terms["notional"] = "resets_to_fx_forward".into();
+            }
+        }
+        created("convention", &convention)
+    };
+    let (estr_leg, sofr_leg) = (("eur-estr", 1), ("usd-sofr", 1));
+    let revised = json!({"expected_version": 1,
+        "definition": {"kind": "rate_index", "definition": revised_sofr}});
+    let command: ReferenceCommand = serde_json::from_value(json!({
+        "idempotency_key": "basis-records", "changes": [],
+        "master_changes": [
+            created("rate_index", &estr),
+            revised,
+            basis("eurusd-xccy", [estr_leg, sofr_leg], None),
+            basis("eurusd-xccy-usd-resets", [estr_leg, sofr_leg], Some(1)),
+            basis("eurusd-xccy-revised-sofr", [estr_leg, ("usd-sofr", 2)], None),
+        ],
+    }))
+    .unwrap();
+    storage
+        .bonds
+        .commit(&command, at("2026-10-07T12:30:00Z"))
+        .await
+        .unwrap();
+
+    let copy = |from: &str, id: &str, currency: &str, role: Value| {
+        let curves = seed["curves"].as_array().unwrap();
+        let source = curves.iter().find(|curve| curve["curve_id"] == from);
+        let mut curve = source.unwrap().clone();
+        curve["curve_id"] = id.into();
+        curve["recipe"]["key"]["id"] = id.into();
+        curve["recipe"]["currency"] = currency.into();
+        curve["recipe"]["role"] = role;
+        serde_json::from_value::<SnapshotCurveRecipe>(curve).unwrap()
+    };
+    let discount =
+        |collateral: &str| json!({"kind": "Discount", "collateral_currency": collateral});
+    for recipe in [
+        copy("D.OIS", "D.ESTR", "EUR", discount("EUR")),
+        copy("D.OIS", "D.EURUSD", "EUR", discount("USD")),
+        copy("D.OIS", "D.USDEUR", "USD", discount("EUR")),
+        copy("D.OIS", "D.EURGBP", "EUR", discount("GBP")),
+        copy("D.OIS", "D.USDGBP", "USD", discount("GBP")),
+        copy(
+            "P.SOFR",
+            "P.ESTR",
+            "EUR",
+            json!({"kind": "Projection", "index_id": "EUR.ESTR"}),
+        ),
+    ] {
+        storage.curves.save_recipe(&recipe).await.unwrap();
+    }
+}
+
+/// A cross-currency basis compiles under either leg's collateral and its curves join the
+/// plan's required ones. One no valuation prices is refused, each reason by name.
+#[tokio::test]
+async fn a_cross_currency_basis_is_on_the_dated_swaps_index_under_one_legs_collateral() {
+    type Basis = convex_ports::storage::CrossCurrencyBasisConfig;
+    let dir = tempfile::tempdir().unwrap();
+    let (storage, _) = storage(&dir).await;
+    seed_basis_records(&storage).await;
+    let mut pricing: BondPricingConfig =
+        serde_json::from_value(seed()["pricing_configs"][0].clone()).unwrap();
+    let under = |bond_discount: &str, funding_discount: &str| -> Basis {
+        serde_json::from_value(json!({
+            "convention_id": "eurusd-xccy",
+            "collateral_agreement": {"id": "eurusd-csa", "version": 1},
+            "bond_discount_curve": bond_discount,
+            "funding_discount_curve": funding_discount,
+            "funding_projection_curve": "P.ESTR"
+        }))
+        .unwrap()
+    };
+    let on = |convention_id: &str, basis: Basis| Basis {
+        convention_id: ReferenceDataId::new(convention_id).unwrap(),
+        ..basis
+    };
+    let usd_collateral = under("D.OIS", "D.EURUSD");
+    let eur_collateral = under("D.USDEUR", "D.ESTR");
+
+    for (basis, required) in [
+        (
+            usd_collateral.clone(),
+            ["D.OIS", "P.SOFR", "D.EURUSD", "P.ESTR"].as_slice(),
+        ),
+        (
+            on("eurusd-xccy-usd-resets", usd_collateral.clone()),
+            &["D.OIS", "P.SOFR", "D.EURUSD", "P.ESTR"],
+        ),
+        (
+            eur_collateral.clone(),
+            &["D.OIS", "P.SOFR", "D.USDEUR", "D.ESTR", "P.ESTR"],
+        ),
+    ] {
+        pricing.version += 1;
+        pricing.cross_currency_basis = Some(basis);
+        storage.configs.save(&pricing).await.unwrap();
+        let document = compile(&storage, &selection(), "showcase-feed")
+            .await
+            .unwrap();
+        assert_eq!(document.pricing, pricing);
+        let curves = &document.assembly.required_curves;
+        assert_eq!(
+            curves.iter().map(|id| id.as_str()).collect::<Vec<_>>(),
+            required
+        );
+    }
+
+    let one_collateral = "the cross-currency basis's two discount curves are under one collateral currency, that of one of its legs";
+    let own_currency =
+        "the cross-currency basis's discount curves each discount their own leg's currency";
+    let discounts =
+        "the cross-currency basis's bond and funding discount curves are discount curves";
+    let mut projected = usd_collateral.clone();
+    projected.funding_projection_curve = "P.SOFR".into();
+    for (basis, reason) in [
+        (
+            on("eurusd-libor", usd_collateral.clone()),
+            "no version of the cross-currency basis's convention is in force",
+        ),
+        (
+            on("convention-example", usd_collateral.clone()),
+            "a swap's convention is a rates convention",
+        ),
+        (
+            on("usd-sofr-ois", usd_collateral.clone()),
+            "a cross-currency basis swap's legs are floating",
+        ),
+        (
+            on("eurusd-xccy-revised-sofr", usd_collateral.clone()),
+            "one leg of the cross-currency basis swap pays the dated swap's index, at the version that swap pins",
+        ),
+        (under("P.SOFR", "D.EURUSD"), discounts),
+        (under("D.OIS", "P.ESTR"), discounts),
+        (under("D.EURUSD", "D.OIS"), own_currency),
+        (under("D.OIS", "D.ESTR"), one_collateral),
+        (under("D.USDGBP", "D.EURGBP"), one_collateral),
+        (
+            on("eurusd-xccy-usd-resets", eur_collateral),
+            "only the cross-currency basis's leg in its collateral currency resets its notional",
+        ),
+        (
+            projected,
+            "the cross-currency basis's funding projection curve projects its funding leg's index, in its currency",
+        ),
+        (
+            under("D.OIS", "D.EURCHF"),
+            "a configured curve has no fresh recipe of its role at the cutoff",
+        ),
+    ] {
+        pricing.cross_currency_basis = Some(basis);
+        assert_eq!(refused_under(&storage, &pricing).await, reason);
+        pricing.version += 1;
+    }
+}
+
 /// Benchmarks are quoted by price, at the versions their set pins, from a composed
 /// provider; a compile that cannot give them that is refused.
 #[tokio::test]

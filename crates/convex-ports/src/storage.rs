@@ -699,6 +699,10 @@ pub struct BondPricingConfig {
     /// bond quoted by it is refused.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dated_swap: Option<DatedSwapConfig>,
+    /// The cross-currency basis swap a fixed bullet's cross-currency yield-yield asset swap
+    /// spread adds to its yield-yield spread, so it needs a `dated_swap`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cross_currency_basis: Option<CrossCurrencyBasisConfig>,
     /// Explicit priority (higher wins); if None, uses filter specificity
     pub priority: Option<i32>,
     /// Is this config active
@@ -768,6 +772,29 @@ pub enum TermRatePeriod {
     IndexTenor,
 }
 
+/// A cross-currency basis swap from a bond's settlement to its maturity, on a rates
+/// convention: what brings a yield-yield asset swap spread into another currency, the
+/// funding currency. One leg pays the dated swap's index in the bonds' currency, projected
+/// on the configuration's swap curve, and the other an index in the funding currency. Each
+/// leg's cash is discounted under one collateral currency, one of the two.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CrossCurrencyBasisConfig {
+    /// The rates convention, read at the cutoff: two legs on one calendar, each floating on
+    /// an overnight index. Its spot lag is not used.
+    pub convention_id: ReferenceDataId,
+    /// The collateral agreement the swap is under. No master holds agreements, so it is
+    /// recorded, not checked.
+    pub collateral_agreement: ReferencePin,
+    /// Discounts the bonds' currency under the swap's collateral: usually the configuration's
+    /// own discount curve when the collateral is in that currency.
+    pub bond_discount_curve: CurveId,
+    /// Discounts the funding currency under the swap's collateral.
+    pub funding_discount_curve: CurveId,
+    /// Projects the funding leg's index.
+    pub funding_projection_curve: CurveId,
+}
+
 impl DatedSwapConfig {
     fn validate(&self) -> Result<(), TraitError> {
         let Some(resets) = &self.term_resets else {
@@ -795,6 +822,31 @@ impl BondPricingConfig {
     pub fn effective_priority(&self) -> i32 {
         self.priority
             .unwrap_or_else(|| self.applies_to.specificity() as i32)
+    }
+
+    /// Every curve the configuration values bonds on, each once: its analytics curves, the
+    /// discount curve first, then its cross-currency basis's.
+    pub fn curve_ids(&self) -> Vec<&CurveId> {
+        let analytics = &self.analytics_curves;
+        let basis = self.cross_currency_basis.iter().flat_map(|basis| {
+            [
+                &basis.bond_discount_curve,
+                &basis.funding_discount_curve,
+                &basis.funding_projection_curve,
+            ]
+        });
+        let mut curve_ids = Vec::new();
+        for id in std::iter::once(&analytics.discount_curve)
+            .chain(&analytics.government_curve)
+            .chain(&analytics.swap_curve)
+            .chain(&analytics.frn_reference_curve)
+            .chain(basis)
+        {
+            if !curve_ids.contains(&id) {
+                curve_ids.push(id);
+            }
+        }
+        curve_ids
     }
 }
 
@@ -1245,7 +1297,9 @@ pub fn validate_pricing_config(config: &BondPricingConfig) -> Result<(), TraitEr
         .applies_to
         .validate()
         .map_err(TraitError::InvalidInput)?;
-    validate_id(config.analytics_curves.discount_curve.as_str())?;
+    for id in config.curve_ids() {
+        validate_id(id.as_str())?;
+    }
     if let Some(model) = &config.option_model {
         if !(0.0..=10.0).contains(&model.mean_reversion)
             || !(0.0..=1.0).contains(&model.volatility)
@@ -1265,15 +1319,10 @@ pub fn validate_pricing_config(config: &BondPricingConfig) -> Result<(), TraitEr
         }
         dated_swap.validate()?;
     }
-    for id in [
-        &config.analytics_curves.government_curve,
-        &config.analytics_curves.swap_curve,
-        &config.analytics_curves.frn_reference_curve,
-    ]
-    .into_iter()
-    .flatten()
-    {
-        validate_id(id.as_str())?;
+    if config.cross_currency_basis.is_some() && config.dated_swap.is_none() {
+        return Err(TraitError::InvalidInput(
+            "a cross-currency basis is added to a spread over the configuration's dated swap",
+        ));
     }
     let valid = match &config.pricing_spec {
         PricingSpec::Auto | PricingSpec::MarketQuote { .. } => true,

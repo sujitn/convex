@@ -18,6 +18,7 @@ use convex_engine::{
 use convex_ports::{
     fixing::{FixingRepository, PublishedFixing},
     reference_repository::ReferenceCommand,
+    snapshot::SnapshotRepository,
 };
 use products::published;
 use serde_json::{json, Value};
@@ -236,4 +237,81 @@ async fn a_carried_swap_fixing_makes_the_swaps_measures_indicative() {
     }
     assert_eq!(quality_of(&result, "ytm_mid"), result.quality());
     assert_ne!(result.quality(), DataQuality::Indicative);
+}
+
+/// The snapshot a runtime values holds the configured basis on the dated swap's index,
+/// which moves no measure. When the convention in force then pays another version of that
+/// index, the basis is left out and the dated swap kept.
+#[tokio::test]
+async fn a_snapshot_holds_the_configured_cross_currency_basis_beside_the_dated_swap() {
+    let without = run(&bullet_setup(published()).await).await;
+    for (sofr_version, is_held) in [(1, true), (2, false)] {
+        let mut setup = bullet_setup(published()).await;
+        let bonds = &setup.storage.bonds;
+        let bond = fixture::bond();
+        let sofr = products::index(&bond);
+        let mut estr = serde_json::to_value(&sofr).unwrap();
+        let index = &mut estr["definition"]["definition"];
+        index["rate_index_id"] = "eur-estr".into();
+        index["index_id"] = "EUR-ESTR".into();
+        index["currency"] = "EUR".into();
+        let mut revised = serde_json::to_value(&sofr).unwrap();
+        revised["expected_version"] = 1.into();
+        let leg = |rate_index_id: &str, version: u64| {
+            json!({"rate": {"kind": "floating",
+                    "rate_index": {"id": rate_index_id, "version": version}},
+                "frequency": "Quarterly", "day_count": "Act360",
+                "business_day_convention": "ModifiedFollowing",
+                "calendar": bond.contractual_terms.as_ref().unwrap().calendar_id,
+                "payment_lag_business_days": 2, "end_of_month": false, "stub": "none"})
+        };
+        let command: ReferenceCommand = serde_json::from_value(json!({
+            "idempotency_key": "basis-records", "changes": [],
+            "master_changes": [estr, revised, {"expected_version": null, "definition": {
+                "kind": "convention", "definition": {
+                    "convention_id": "eurusd-xccy",
+                    "settings": {"rates": {"spot_lag_business_days": 2,
+                        "legs": [leg("eur-estr", 1), leg("usd-sofr", sofr_version)]}},
+                    "effective": {"from": "2025-01-01T00:00:00Z", "until": null},
+                    "provenance": {"source": "fictional-fixture",
+                        "evidence_reference": "cross-currency-basis"},
+                }}}],
+        }))
+        .unwrap();
+        bonds
+            .commit(&command, fixture::time("2025-07-01T00:00:00Z"))
+            .await
+            .unwrap();
+        let configs = &setup.storage.configs;
+        let id = setup.plan.assembly.configuration.id.as_str();
+        let mut config = configs.get(id).await.unwrap().unwrap();
+        config.version = 3;
+        config.cross_currency_basis = serde_json::from_value(json!({
+            "convention_id": "eurusd-xccy",
+            "collateral_agreement": {"id": "eurusd-csa", "version": 1},
+            "bond_discount_curve": config.analytics_curves.discount_curve,
+            "funding_discount_curve": "D.EURUSD",
+            "funding_projection_curve": "P.ESTR",
+        }))
+        .unwrap();
+        configs.save(&config).await.unwrap();
+        setup.plan.assembly.configuration.version = fixture::version(3);
+
+        let result = run(&setup).await;
+        assert_eq!(result.status(), ResultStatus::Complete);
+        assert_eq!(result.results(), without.results());
+        let snapshot_id = &result.provenance().snapshot_id;
+        let snapshot = setup.snapshots.get(snapshot_id).await.unwrap().unwrap();
+        let content = snapshot.content();
+        assert!(content.dated_swap.is_some());
+        let currencies = content.cross_currency_basis.as_ref().map(|basis| {
+            let terms = basis.terms().unwrap();
+            (
+                terms.bond_rate_index.currency,
+                terms.funding_rate_index.currency,
+            )
+        });
+        let held = is_held.then_some((convex_core::Currency::USD, convex_core::Currency::EUR));
+        assert_eq!(currencies, held);
+    }
 }

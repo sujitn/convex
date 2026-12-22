@@ -1515,6 +1515,12 @@ the changes that matter when you upgrade.
   it, differ from the last build's: a checkpoint committed by an earlier build, for a
   runtime holding a calibrated rate curve, rebuilds to another snapshot, so its recovery
   reports a conflict.
+- **The compile checks a configuration's cross-currency basis.** Its convention has two legs
+  on one calendar, each floating on an overnight index: one the dated swap's, the other in
+  another currency. Its two discount curves discount the two legs' currencies under one
+  collateral currency, that of one leg, and only that leg may reset its notional. Its funding
+  projection curve projects the other index. Its curves are required, as every configured
+  curve is.
 - **A dated swap prices yield-yield asset swap spreads.** The configuration's dated swap is
   built once for each settlement and its par rate kept while its curves' inputs and its
   fixings hold. Its fixings are read as a floating rate note's, so a new one revalues the
@@ -1839,6 +1845,17 @@ the changes that matter when you upgrade.
 
 ### convex-ports
 
+- **Breaking:** `BondPricingConfig` gains `cross_currency_basis`, a `CrossCurrencyBasisConfig`:
+  the cross-currency basis swap that brings a yield-yield spread into another currency, by its
+  rates convention, collateral agreement and three curves. It needs a `dated_swap`.
+  `SnapshotContent` holds it resolved, a `ResolvedCrossCurrencyBasis`. Both are left out when
+  absent, so other configurations and snapshots keep their bytes and ids. No measure reads it
+  yet.
+- **`ReferenceRepository::cross_currency_basis_reading`** resolves it beside the dated swap,
+  whose index version one leg must pay.
+- **`BondPricingConfig::curve_ids`** lists every curve a configuration names, each once.
+- **`configuration_diff` names a changed dated swap or cross-currency basis.** A change to
+  the dated swap alone was reported as no change. What needs a restart is unchanged.
 - **Breaking:** `LevelMeasure::Spread` holds a `SpreadType`. `LevelSpread` and
   `PendingSpreadType` are removed, since the library now names every spread type a bond level
   can. The wire form and the keys are unchanged.

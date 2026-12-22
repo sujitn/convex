@@ -2,7 +2,12 @@
 mod fixture;
 
 use convex_core::contracts::*;
+use convex_ports::level_pricing::{ResolvedCrossCurrencyBasis, ResolvedDatedSwap};
+use convex_ports::reference_master::*;
+use convex_ports::reference_repository::ReferenceError;
+use convex_ports::storage::{CrossCurrencyBasisConfig, DatedSwapConfig};
 use convex_ports::{fixing::select_fixing_at, snapshot::*};
+use std::sync::Arc;
 
 #[test]
 fn model_values_roundtrip_bit_exactly_for_content_identity() {
@@ -988,13 +993,7 @@ fn a_snapshot_writes_each_calendar_once() {
 }
 
 /// A configuration's annual SOFR OIS dated swap, resolved on the fixture bond's calendar.
-fn dated_swap(
-    content: &SnapshotContent,
-) -> (
-    convex_ports::storage::DatedSwapConfig,
-    convex_ports::level_pricing::ResolvedDatedSwap,
-) {
-    use convex_ports::reference_master::*;
+fn dated_swap(content: &SnapshotContent) -> (DatedSwapConfig, ResolvedDatedSwap) {
     let calendar = content.references.iter().next().unwrap().calendar.clone();
     let MasterDefinition::Calendar(definition) = &calendar.definition else {
         panic!("the fixture bond names a calendar");
@@ -1114,4 +1113,216 @@ fn a_snapshot_holds_its_configurations_dated_swap() {
         refused(doubled),
         convex_ports::TraitError::InvalidInput(_)
     ));
+}
+
+/// A cross-currency basis into EUR on `swap`'s calendar: its USD leg pays `swap`'s index and
+/// its EUR leg €STR, whose calendar is `swap`'s too.
+fn cross_currency_basis(
+    swap: &ResolvedDatedSwap,
+) -> (CrossCurrencyBasisConfig, ResolvedCrossCurrencyBasis) {
+    let MasterDefinition::RateIndex(sofr) = &swap.rate_index.definition else {
+        panic!("the dated swap pays a rate index");
+    };
+    let mut estr = sofr.clone();
+    estr.rate_index_id = ReferenceDataId::new("eur-estr").unwrap();
+    estr.index_id = IndexId::new("EUR-ESTR").unwrap();
+    estr.currency = convex_core::Currency::EUR;
+    let estr_pin = ReferencePin {
+        id: estr.rate_index_id.clone(),
+        version: fixture::version(1),
+    };
+    let convention_id = ReferenceDataId::new("eurusd-xccy").unwrap();
+    let mut convention = swap.convention.clone();
+    let MasterDefinition::Convention(definition) = &mut convention.definition else {
+        panic!("the dated swap is on a convention");
+    };
+    definition.convention_id = convention_id.clone();
+    let ConventionSettings::Rates(rates) = &mut definition.settings else {
+        panic!("the dated swap is on a rates convention");
+    };
+    rates.legs[0].rate = LegRate::Floating {
+        rate_index: estr_pin,
+    };
+    rates.legs[1].notional = LegNotional::ResetsToFxForward;
+    let basis = ResolvedCrossCurrencyBasis {
+        convention,
+        bond_rate_index: swap.rate_index.clone(),
+        funding_rate_index: MasterRecord {
+            definition: MasterDefinition::RateIndex(estr),
+            ..swap.rate_index.clone()
+        },
+        calendars: swap.calendars.clone(),
+    };
+    let config = CrossCurrencyBasisConfig {
+        convention_id,
+        collateral_agreement: ReferencePin {
+            id: ReferenceDataId::new("usd-csa").unwrap(),
+            version: fixture::version(1),
+        },
+        bond_discount_curve: "D.OIS".into(),
+        funding_discount_curve: "D.EURUSD".into(),
+        funding_projection_curve: "P.ESTR".into(),
+    };
+    (config, basis)
+}
+
+/// A snapshot whose configuration names both swaps, holding both.
+fn content_with_basis() -> SnapshotContent {
+    let mut content = fixture::content();
+    let (swap_config, swap) = dated_swap(&content);
+    let (basis_config, basis) = cross_currency_basis(&swap);
+    content.configuration.analytics_curves.swap_curve = Some("P.SOFR".into());
+    content.configuration.dated_swap = Some(swap_config);
+    content.configuration.cross_currency_basis = Some(basis_config);
+    content.dated_swap = Some(Arc::new(swap));
+    content.cross_currency_basis = Some(Arc::new(basis));
+    content
+}
+
+/// The basis is written, read back and hashed with the snapshot. One left out, as when its
+/// convention is not in force, is another snapshot, which a frame comparison tells apart.
+#[test]
+fn a_snapshot_holds_its_configurations_cross_currency_basis() {
+    let content = content_with_basis();
+    let snapshot = MarketSnapshot::new(content.clone()).unwrap();
+    let read =
+        serde_json::from_slice::<MarketSnapshot>(&snapshot.canonical_bytes().unwrap()).unwrap();
+    assert_eq!(read, snapshot);
+    assert_eq!(read.id(), snapshot.id());
+    assert_eq!(
+        read.content().cross_currency_basis,
+        content.cross_currency_basis
+    );
+    assert!(snapshot.same_frame(&read));
+
+    let mut without = content;
+    without.cross_currency_basis = None;
+    assert!(!snapshot.follows(&without));
+    let without = MarketSnapshot::new(without).unwrap();
+    assert_ne!(without.id(), snapshot.id());
+    assert!(!snapshot.same_frame(&without));
+}
+
+/// A snapshot's basis is the one its configuration names, on the index of the dated swap
+/// beside it. One derived from a snapshot holding it is checked against its own
+/// configuration.
+#[test]
+fn a_snapshot_refuses_a_cross_currency_basis_its_configuration_or_dated_swap_does_not_match() {
+    let content = content_with_basis();
+    let snapshot = MarketSnapshot::new(content.clone()).unwrap();
+    let refusal = |result: Result<MarketSnapshot, convex_ports::TraitError>| match result {
+        Err(convex_ports::TraitError::InvalidInput(reason)) => reason,
+        other => panic!("{:?}", other.map(|snapshot| snapshot.id().clone())),
+    };
+    let mut unnamed = content.clone();
+    unnamed.configuration.cross_currency_basis = None;
+    let not_named = "a snapshot's cross-currency basis is the one its configuration names";
+    assert_eq!(refusal(MarketSnapshot::new(unnamed.clone())), not_named);
+    assert_eq!(refusal(snapshot.next(unnamed)), not_named);
+
+    let not_paid = "a snapshot's cross-currency basis pays its dated swap's index";
+    let mut alone = content.clone();
+    alone.dated_swap = None;
+    assert_eq!(refusal(MarketSnapshot::new(alone)), not_paid);
+    let mut elsewhere = content;
+    let swap = Arc::make_mut(elsewhere.dated_swap.as_mut().unwrap());
+    let MasterDefinition::RateIndex(index) = &mut swap.rate_index.definition else {
+        panic!("the dated swap pays a rate index");
+    };
+    index.publication_lag_business_days = 2;
+    assert_eq!(refusal(MarketSnapshot::new(elsewhere)), not_paid);
+}
+
+/// The terms no valuation prices, each refused by name.
+#[test]
+fn a_cross_currency_basis_floats_on_two_currencies_overnight_indices_on_one_calendar() {
+    let (_, swap) = dated_swap(&fixture::content());
+    let (_, basis) = cross_currency_basis(&swap);
+    let known_at = fixture::time("2026-10-02T15:00:00Z");
+    basis.validate(known_at).unwrap();
+    let terms = basis.terms().unwrap();
+    assert_eq!(
+        (
+            terms.bond_rate_index.currency,
+            terms.funding_rate_index.currency
+        ),
+        (convex_core::Currency::USD, convex_core::Currency::EUR)
+    );
+    assert_eq!(terms.legs.bond.notional, LegNotional::ResetsToFxForward);
+    assert_eq!(terms.legs.funding.notional, LegNotional::Constant);
+
+    fn legs(basis: &mut ResolvedCrossCurrencyBasis) -> &mut Vec<LegConvention> {
+        match &mut basis.convention.definition {
+            MasterDefinition::Convention(convention) => match &mut convention.settings {
+                ConventionSettings::Rates(rates) => &mut rates.legs,
+                _ => panic!("a rates convention"),
+            },
+            _ => panic!("a convention"),
+        }
+    }
+    fn funding_index(basis: &mut ResolvedCrossCurrencyBasis) -> &mut RateIndexDefinition {
+        match &mut basis.funding_rate_index.definition {
+            MasterDefinition::RateIndex(index) => index,
+            _ => panic!("a rate index"),
+        }
+    }
+    // The legs in the other order are the same swap.
+    let mut reversed = basis.clone();
+    legs(&mut reversed).reverse();
+    assert_eq!(
+        reversed.terms().unwrap().legs.funding,
+        basis.terms().unwrap().legs.funding
+    );
+
+    type Change = fn(&mut ResolvedCrossCurrencyBasis);
+    let refused: [(Change, &str); 10] = [
+        (
+            |basis| legs(basis).truncate(1),
+            "a cross-currency basis swap's convention has two legs",
+        ),
+        (
+            |basis| legs(basis)[0].rate = LegRate::Fixed,
+            "a cross-currency basis swap's legs are floating",
+        ),
+        (
+            |basis| legs(basis)[0].calendar_id = ReferenceDataId::new("target2").unwrap(),
+            "a cross-currency basis swap's legs are on one calendar",
+        ),
+        (
+            |basis| basis.bond_rate_index.version = fixture::version(2),
+            "one leg of the cross-currency basis swap pays the dated swap's index, at the version that swap pins",
+        ),
+        (
+            |basis| basis.funding_rate_index.version = fixture::version(2),
+            "a swap holds the rate index version its floating leg pins",
+        ),
+        (
+            |basis| funding_index(basis).kind = RateIndexKind::Term,
+            "a cross-currency basis swap's legs pay overnight indices",
+        ),
+        (
+            |basis| funding_index(basis).currency = convex_core::Currency::USD,
+            "a cross-currency basis swap's legs are in two currencies",
+        ),
+        (
+            |basis| basis.convention = basis.calendars[0].clone(),
+            "a swap's convention is a convention",
+        ),
+        (
+            |basis| funding_index(basis).calendar_id = ReferenceDataId::new("target2").unwrap(),
+            "a swap holds each calendar its legs and indices name, once, in order",
+        ),
+        (
+            |basis| basis.funding_rate_index.recorded_at = fixture::time("2026-10-02T15:00:01Z"),
+            "a swap's records are recorded by the cutoff",
+        ),
+    ];
+    for (change, reason) in refused {
+        let mut basis = basis.clone();
+        change(&mut basis);
+        assert_eq!(
+            basis.validate(known_at),
+            Err(ReferenceError::InvalidInput(reason))
+        );
+    }
 }

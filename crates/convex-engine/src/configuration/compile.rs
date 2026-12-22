@@ -11,14 +11,23 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use convex_core::contracts::*;
+use convex_curves::contracts::{CurveRecipe, CurveRole};
 use convex_ports::{
     configuration::*,
-    level_pricing::{LevelCurve, PricingMethod, ResolvedBenchmarkSet, MAX_SNAPSHOT_BENCHMARK_SETS},
+    level_pricing::{
+        LevelCurve, PricingMethod, ResolvedBenchmarkSet, ResolvedDatedSwap,
+        MAX_SNAPSHOT_BENCHMARK_SETS,
+    },
     quote_event::{QuoteField, QuoteKey},
-    reference_master::{BookId, MasterDefinition, MasterKey, RateIndexKind, ReferenceLookup},
+    reference_master::{
+        BookId, LegNotional, MasterDefinition, MasterKey, RateIndexDefinition, RateIndexKind,
+        ReferenceLookup,
+    },
     reference_repository::{CalendarReads, ReferenceError, ReferenceRepository},
     snapshot::QuoteRequirement,
-    storage::{AnalyticsCurves, ConfigStore, CurveStore, DatedSwapConfig},
+    storage::{
+        AnalyticsCurves, ConfigStore, CrossCurrencyBasisConfig, CurveStore, DatedSwapConfig,
+    },
 };
 use serde::{Deserialize, Serialize};
 
@@ -316,24 +325,12 @@ pub async fn assemble_from_repository(
     }
 
     let roles = &pricing.analytics_curves;
-    let mut roots = vec![roles.discount_curve.clone()];
-    for id in [
-        &roles.government_curve,
-        &roles.swap_curve,
-        &roles.frn_reference_curve,
-    ]
-    .into_iter()
-    .flatten()
-    {
-        if !roots.contains(id) {
-            roots.push(id.clone());
-        }
-    }
+    let roots: Vec<_> = pricing.curve_ids().into_iter().cloned().collect();
     let resolved = resolve_curves(curves, &roots, selection.known_at)
         .await
         .map_err(curve_error)?;
     if let Some(dated_swap) = &pricing.dated_swap {
-        check_dated_swap(
+        let dated_swap = check_dated_swap(
             references,
             dated_swap,
             roles,
@@ -342,6 +339,9 @@ pub async fn assemble_from_repository(
             lookup,
         )
         .await?;
+        if let Some(basis) = &pricing.cross_currency_basis {
+            check_cross_currency_basis(references, basis, &dated_swap, &resolved, lookup).await?;
+        }
     }
 
     let mode_capability = match selection.mode {
@@ -442,7 +442,7 @@ pub async fn assemble_from_repository(
     Ok(document)
 }
 
-/// Check the configuration's dated swap against the records in force at `lookup` and the
+/// The configuration's dated swap, checked against the records in force at `lookup` and the
 /// curves `resolved` read: its convention has a fixed and a floating leg; the floating
 /// leg's index is in every bond's currency in `currencies`, and a term index has reset
 /// rules while an overnight one has none; the swap curve projects that index, and the
@@ -454,8 +454,7 @@ async fn check_dated_swap(
     resolved: &ResolvedCurves,
     currencies: &std::collections::HashSet<convex_core::Currency>,
     lookup: ReferenceLookup,
-) -> Result<(), ConfigurationError> {
-    use convex_curves::contracts::CurveRole;
+) -> Result<ResolvedDatedSwap, ConfigurationError> {
     let read = references
         .dated_swap_reading(&dated_swap.convention_id, &mut CalendarReads::at(lookup))
         .await
@@ -499,23 +498,14 @@ async fn check_dated_swap(
         .ok_or(ConfigurationError::Invalid(
             "a dated swap needs the configuration's swap curve",
         ))?;
-    let recipe = |id| {
-        resolved
-            .native(id)
-            .map(|curve| curve.recipe())
-            .map_err(curve_error)
-    };
     // The swap is priced on these curves only as the swap pricer takes them.
-    let projection = recipe(swap_curve)?;
-    if projection.currency != index.currency
-        || !matches!(&projection.role, CurveRole::Projection { index_id } if index_id == index.index_id.as_str())
-    {
+    if !projects(recipe(resolved, swap_curve)?, index) {
         return Err(ConfigurationError::Invalid(
             "the swap curve projects the dated swap's index, in its currency",
         ));
     }
     if !crate::curve_resolution::pricing_role_matches(
-        recipe(&roles.discount_curve)?,
+        recipe(resolved, &roles.discount_curve)?,
         true,
         index.currency,
     ) {
@@ -523,7 +513,98 @@ async fn check_dated_swap(
             "the discount curve discounts the dated swap's currency, collateralized in it",
         ));
     }
+    Ok(read)
+}
+
+/// Check the configuration's cross-currency basis swap against the records in force at
+/// `lookup` and the curves `resolved` read. Its convention has two legs on one calendar,
+/// each floating on an overnight index; one pays exactly `dated_swap`'s index, which the
+/// swap curve projects in every bond's currency, and the other an index in another
+/// currency. The two discount curves each discount one leg's currency under one collateral
+/// currency, one of the two; only that currency's leg may reset its notional; and the
+/// funding projection curve projects the funding leg's index.
+async fn check_cross_currency_basis(
+    references: &dyn ReferenceRepository,
+    basis: &CrossCurrencyBasisConfig,
+    dated_swap: &ResolvedDatedSwap,
+    resolved: &ResolvedCurves,
+    lookup: ReferenceLookup,
+) -> Result<(), ConfigurationError> {
+    let refusal = |error| match error {
+        ReferenceError::InvalidInput(reason) => ConfigurationError::Invalid(reason),
+        other => reference_error(other),
+    };
+    let read = references
+        .cross_currency_basis_reading(
+            &basis.convention_id,
+            dated_swap,
+            &mut CalendarReads::at(lookup),
+        )
+        .await
+        .map_err(refusal)?;
+    read.validate(lookup.known_at).map_err(refusal)?;
+    let terms = read.terms().map_err(refusal)?;
+    let (bond, funding) = (terms.bond_rate_index, terms.funding_rate_index);
+    let bond_discount = recipe(resolved, &basis.bond_discount_curve)?;
+    let funding_discount = recipe(resolved, &basis.funding_discount_curve)?;
+    let (
+        CurveRole::Discount {
+            collateral_currency,
+        },
+        CurveRole::Discount {
+            collateral_currency: funding_collateral,
+        },
+    ) = (&bond_discount.role, &funding_discount.role)
+    else {
+        return Err(ConfigurationError::Invalid(
+            "the cross-currency basis's bond and funding discount curves are discount curves",
+        ));
+    };
+    if bond_discount.currency != bond.currency || funding_discount.currency != funding.currency {
+        return Err(ConfigurationError::Invalid(
+            "the cross-currency basis's discount curves each discount their own leg's currency",
+        ));
+    }
+    if collateral_currency != funding_collateral
+        || ![bond.currency, funding.currency].contains(collateral_currency)
+    {
+        return Err(ConfigurationError::Invalid(
+            "the cross-currency basis's two discount curves are under one collateral currency, that of one of its legs",
+        ));
+    }
+    if [(terms.legs.bond, bond), (terms.legs.funding, funding)]
+        .iter()
+        .any(|(leg, index)| {
+            leg.notional == LegNotional::ResetsToFxForward && index.currency != *collateral_currency
+        })
+    {
+        return Err(ConfigurationError::Invalid(
+            "only the cross-currency basis's leg in its collateral currency resets its notional",
+        ));
+    }
+    if !projects(recipe(resolved, &basis.funding_projection_curve)?, funding) {
+        return Err(ConfigurationError::Invalid(
+            "the cross-currency basis's funding projection curve projects its funding leg's index, in its currency",
+        ));
+    }
     Ok(())
+}
+
+/// The recipe `resolved` read for the configured curve `id`.
+fn recipe<'c>(
+    resolved: &'c ResolvedCurves,
+    id: &convex_core::ids::CurveId,
+) -> Result<&'c CurveRecipe, ConfigurationError> {
+    resolved
+        .native(id)
+        .map(|curve| curve.recipe())
+        .map_err(curve_error)
+}
+
+/// Whether `recipe` projects `index`, in the index's currency.
+fn projects(recipe: &CurveRecipe, index: &RateIndexDefinition) -> bool {
+    recipe.currency == index.currency
+        && matches!(&recipe.role, CurveRole::Projection { index_id } if index_id == index.index_id.as_str())
 }
 
 fn reference_error(error: ReferenceError) -> ConfigurationError {

@@ -15,8 +15,8 @@ use std::sync::{Arc, OnceLock};
 use crate::calibration::SnapshotCalibration;
 use crate::fixing::{FixingKey, PublishedFixing};
 use crate::level_pricing::{
-    BenchmarkSecurity, PricingMethod, ResolvedBenchmarkSet, ResolvedDatedSwap, ResolvedPricingRule,
-    MAX_SNAPSHOT_BENCHMARK_SETS, NOT_AN_OAS_CALLABLE,
+    BenchmarkSecurity, PricingMethod, ResolvedBenchmarkSet, ResolvedCrossCurrencyBasis,
+    ResolvedDatedSwap, ResolvedPricingRule, MAX_SNAPSHOT_BENCHMARK_SETS, NOT_AN_OAS_CALLABLE,
 };
 use crate::market_override::AppliedOverride;
 use crate::quote_event::{
@@ -25,7 +25,8 @@ use crate::quote_event::{
 #[cfg(doc)]
 use crate::reference_master::validate_resolved_bond_at;
 use crate::reference_master::{
-    validate_resolved_bond, EffectiveInterval, ReferenceLookup, ResolvedBondReference,
+    validate_resolved_bond, EffectiveInterval, MasterDefinition, MasterRecord, ReferenceLookup,
+    ResolvedBondReference,
 };
 use crate::storage::BondPricingConfig;
 use crate::TraitError;
@@ -644,6 +645,11 @@ pub struct SnapshotContent {
     /// every tick's snapshot shares it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dated_swap: Option<Arc<ResolvedDatedSwap>>,
+    /// The configuration's cross-currency basis swap, resolved with the dated swap, whose
+    /// index it pays; none when the configuration names none, its records are not in force,
+    /// or the snapshot holds no dated swap. Pinned and shared as the dated swap is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cross_currency_basis: Option<Arc<ResolvedCrossCurrencyBasis>>,
 }
 
 /// The resolved references of a snapshot: one shared, immutable section. A Live
@@ -1244,7 +1250,8 @@ impl MarketSnapshot {
             || content.known_at < then.known_at
             || !content.references.ptr_eq(&then.references)
             || !same_sets(&content.benchmark_sets, &then.benchmark_sets)
-            || !same_dated_swap(&content.dated_swap, &then.dated_swap)
+            || !same_section(&content.dated_swap, &then.dated_swap)
+            || !same_section(&content.cross_currency_basis, &then.cross_currency_basis)
             || content.quotes.len() != then.quotes.len()
             || content.configuration_capture != then.configuration_capture
         {
@@ -1376,8 +1383,10 @@ impl MarketSnapshot {
             && now.configuration_capture == then.configuration_capture
             && (same_sets(&now.benchmark_sets, &then.benchmark_sets)
                 || now.benchmark_sets == then.benchmark_sets)
-            && (same_dated_swap(&now.dated_swap, &then.dated_swap)
+            && (same_section(&now.dated_swap, &then.dated_swap)
                 || now.dated_swap == then.dated_swap)
+            && (same_section(&now.cross_currency_basis, &then.cross_currency_basis)
+                || now.cross_currency_basis == then.cross_currency_basis)
     }
     /// Whether one instrument's valuation reads the same inputs here as in `previous`:
     /// its reference, its quotes, the fixings in `fixings`, and each curve in
@@ -1799,6 +1808,8 @@ struct ContentFrame<'a> {
     benchmark_sets: &'a [ResolvedBenchmarkSet],
     #[serde(skip_serializing_if = "Option::is_none")]
     dated_swap: Option<&'a ResolvedDatedSwap>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    cross_currency_basis: Option<&'a ResolvedCrossCurrencyBasis>,
 }
 
 impl<'a> ContentFrame<'a> {
@@ -1817,6 +1828,7 @@ impl<'a> ContentFrame<'a> {
             max_source_skew_ms: content.max_source_skew_ms,
             benchmark_sets: &content.benchmark_sets,
             dated_swap: content.dated_swap.as_deref(),
+            cross_currency_basis: content.cross_currency_basis.as_deref(),
         }
     }
 }
@@ -2009,7 +2021,7 @@ fn validate_content(content: &SnapshotContent) -> Result<(), TraitError> {
         }
     }
     validate_benchmark_sets(content)?;
-    validate_dated_swap(content)?;
+    validate_swaps(content)?;
     validate_inputs(content)
 }
 
@@ -2021,7 +2033,7 @@ fn validate_content(content: &SnapshotContent) -> Result<(), TraitError> {
 fn derive(content: &mut SnapshotContent, rebuilt: &[usize]) -> Result<(), TraitError> {
     normalize_inputs(content)?;
     validate_configuration(content, false)?;
-    validate_dated_swap_is_configured(content)?;
+    validate_swaps_are_configured(content)?;
     content.references.validate(ReferenceLookup {
         as_of: content.as_of,
         known_at: content.known_at,
@@ -2046,11 +2058,8 @@ fn same_sets(now: &Arc<[ResolvedBenchmarkSet]>, then: &Arc<[ResolvedBenchmarkSet
     Arc::ptr_eq(now, then) || (now.is_empty() && then.is_empty())
 }
 
-/// Whether two snapshots hold the same dated swap: one pinned section, or none.
-fn same_dated_swap(
-    now: &Option<Arc<ResolvedDatedSwap>>,
-    then: &Option<Arc<ResolvedDatedSwap>>,
-) -> bool {
+/// Whether two snapshots hold the same swap: one pinned section, or none.
+fn same_section<T>(now: &Option<Arc<T>>, then: &Option<Arc<T>>) -> bool {
     match (now, then) {
         (Some(now), Some(then)) => Arc::ptr_eq(now, then),
         (None, None) => true,
@@ -2058,37 +2067,52 @@ fn same_dated_swap(
     }
 }
 
-/// A snapshot's dated swap is valid and recorded by the cutoff
-/// ([`ResolvedDatedSwap::validate`]), on the convention its configuration names.
-fn validate_dated_swap(content: &SnapshotContent) -> Result<(), TraitError> {
+/// A snapshot's dated swap and cross-currency basis are valid and recorded by the cutoff
+/// ([`ResolvedDatedSwap::validate`], [`ResolvedCrossCurrencyBasis::validate`]), the basis
+/// beside the dated swap whose index it pays, each on the convention its configuration names.
+fn validate_swaps(content: &SnapshotContent) -> Result<(), TraitError> {
     if let Some(swap) = &content.dated_swap {
         swap.validate(content.known_at)
             .map_err(|_| TraitError::InvalidInput("invalid snapshot dated swap"))?;
     }
-    validate_dated_swap_is_configured(content)
+    if let Some(basis) = &content.cross_currency_basis {
+        basis
+            .validate(content.known_at)
+            .map_err(|_| TraitError::InvalidInput("invalid snapshot cross-currency basis"))?;
+        if content.dated_swap.as_ref().map(|swap| &swap.rate_index) != Some(&basis.bond_rate_index)
+        {
+            return Err(TraitError::InvalidInput(
+                "a snapshot's cross-currency basis pays its dated swap's index",
+            ));
+        }
+    }
+    validate_swaps_are_configured(content)
 }
 
-/// A snapshot's dated swap, if it holds one, is on the convention its configuration names.
-/// A snapshot derived from another keeps its swap, which was validated then, but its
-/// configuration is checked again.
-fn validate_dated_swap_is_configured(content: &SnapshotContent) -> Result<(), TraitError> {
-    let Some(swap) = &content.dated_swap else {
-        return Ok(());
+/// A snapshot's dated swap and cross-currency basis, where it holds them, are on the
+/// conventions its configuration names. A snapshot derived from another keeps its swaps,
+/// which were validated then, but its configuration is checked again.
+fn validate_swaps_are_configured(content: &SnapshotContent) -> Result<(), TraitError> {
+    let is_on = |record: &MasterRecord, named: Option<&ReferenceDataId>| {
+        matches!(&record.definition, MasterDefinition::Convention(convention)
+            if Some(&convention.convention_id) == named)
     };
-    let named = content
-        .configuration
-        .dated_swap
-        .as_ref()
-        .map(|config| &config.convention_id);
-    let crate::reference_master::MasterDefinition::Convention(convention) =
-        &swap.convention.definition
-    else {
-        return Err(TraitError::InvalidInput("invalid snapshot dated swap"));
-    };
-    if named != Some(&convention.convention_id) {
-        return Err(TraitError::InvalidInput(
-            "a snapshot's dated swap is the one its configuration names",
-        ));
+    let configuration = &content.configuration;
+    if let Some(swap) = &content.dated_swap {
+        let named = configuration.dated_swap.as_ref();
+        if !is_on(&swap.convention, named.map(|config| &config.convention_id)) {
+            return Err(TraitError::InvalidInput(
+                "a snapshot's dated swap is the one its configuration names",
+            ));
+        }
+    }
+    if let Some(basis) = &content.cross_currency_basis {
+        let named = configuration.cross_currency_basis.as_ref();
+        if !is_on(&basis.convention, named.map(|config| &config.convention_id)) {
+            return Err(TraitError::InvalidInput(
+                "a snapshot's cross-currency basis is the one its configuration names",
+            ));
+        }
     }
     Ok(())
 }

@@ -403,7 +403,7 @@ impl SnapshotAssembler {
     }
     /// The pinned references `request` selects, each with its pricing rule in force, each
     /// benchmark set the rules name that is in force too, once, and the configuration's
-    /// dated swap.
+    /// dated swap and cross-currency basis.
     async fn references(
         &self,
         request: &SnapshotAssembly,
@@ -478,24 +478,27 @@ impl SnapshotAssembler {
                 benchmark_sets.push(set);
             }
         }
-        // A dated swap whose convention is not in force is left out, and only what it
-        // prices fails.
         let dated_swap = match &configuration.dated_swap {
             None => None,
-            Some(config) => match self
-                .references
-                .dated_swap_reading(&config.convention_id, &mut calendars)
-                .await
-            {
-                Ok(swap) => Some(Arc::new(swap)),
-                Err(convex_ports::reference_repository::ReferenceError::InvalidInput(_)) => None,
-                Err(error) => return Err(reference_error(error)),
-            },
+            Some(config) => priceable_swap(
+                self.references
+                    .dated_swap_reading(&config.convention_id, &mut calendars)
+                    .await,
+            )?,
+        };
+        let cross_currency_basis = match (&configuration.cross_currency_basis, &dated_swap) {
+            (Some(config), Some(dated_swap)) => priceable_swap(
+                self.references
+                    .cross_currency_basis_reading(&config.convention_id, dated_swap, &mut calendars)
+                    .await,
+            )?,
+            _ => None,
         };
         Ok(ResolvedReferences {
             references: SnapshotReferences::new(references),
             benchmark_sets: benchmark_sets.into(),
             dated_swap,
+            cross_currency_basis,
         })
     }
     /// Resolve the exact configuration and the pinned references `request` selects, at its
@@ -657,6 +660,7 @@ impl SnapshotAssembler {
             references,
             benchmark_sets,
             dated_swap,
+            cross_currency_basis,
         } = resolved;
         let RequiredFixings { keys, carries } = required_fixings(
             request,
@@ -685,6 +689,7 @@ impl SnapshotAssembler {
             max_source_skew_ms: request.max_source_skew_ms,
             benchmark_sets,
             dated_swap,
+            cross_currency_basis,
         })
     }
 
@@ -735,13 +740,26 @@ impl SnapshotAssembler {
     }
 }
 
-/// A selection's resolved references and the benchmark sets their rules name: what a
-/// Live activation pins.
+/// A configured swap as `read`, or none when its records are not in force or give no swap a
+/// valuation prices: then only what it prices fails.
+fn priceable_swap<T>(
+    read: Result<T, convex_ports::reference_repository::ReferenceError>,
+) -> Result<Option<Arc<T>>, TraitError> {
+    match read {
+        Ok(swap) => Ok(Some(Arc::new(swap))),
+        Err(convex_ports::reference_repository::ReferenceError::InvalidInput(_)) => Ok(None),
+        Err(error) => Err(reference_error(error)),
+    }
+}
+
+/// A selection's resolved references, the benchmark sets their rules name and the
+/// configuration's swaps: what a Live activation pins.
 #[derive(Clone)]
 pub(crate) struct ResolvedReferences {
     references: SnapshotReferences,
     benchmark_sets: Arc<[convex_ports::level_pricing::ResolvedBenchmarkSet]>,
     dated_swap: Option<Arc<convex_ports::level_pricing::ResolvedDatedSwap>>,
+    cross_currency_basis: Option<Arc<convex_ports::level_pricing::ResolvedCrossCurrencyBasis>>,
 }
 
 /// Quote state ingested once per event in delivery order. Replay rebuilds it from a
@@ -1152,14 +1170,20 @@ impl PinnedInputs {
     }
 }
 
-/// The calendars `references` read, each at its version: each bond's, and each floating
-/// note's index calendar.
+/// The calendars `resolved` read, each at its version: each bond's, each floating note's
+/// index calendar, and those of the configuration's dated swap and cross-currency basis.
 fn calendar_versions(resolved: &ResolvedReferences) -> BTreeMap<ReferenceDataId, Version> {
     resolved
         .references
         .iter()
         .flat_map(ResolvedBondReference::calendar_records)
         .chain(resolved.dated_swap.iter().flat_map(|swap| &swap.calendars))
+        .chain(
+            resolved
+                .cross_currency_basis
+                .iter()
+                .flat_map(|basis| &basis.calendars),
+        )
         .filter_map(|record| match &record.definition {
             MasterDefinition::Calendar(calendar) => {
                 Some((calendar.calendar_id.clone(), record.version))
@@ -3085,6 +3109,37 @@ mod tests {
                 [curves.discount_curve.as_str()]
             );
         }
+    }
+
+    /// A Live activation pins the calendars its configured swaps read with its bonds', so
+    /// a revision of any of them is read again: here the €STR index's own, which no bond and
+    /// no leg names.
+    #[test]
+    fn a_cross_currency_basis_calendar_is_pinned_with_the_references() {
+        let dated_swap = crate::dated_swap::tests::resolved_swap();
+        let mut target2 = dated_swap.calendars[0].clone();
+        target2.version = Version::new(4).unwrap();
+        let MasterDefinition::Calendar(calendar) = &mut target2.definition else {
+            panic!("the dated swap holds a calendar");
+        };
+        Arc::make_mut(calendar).calendar_id = ReferenceDataId::new("target2").unwrap();
+        let basis = convex_ports::level_pricing::ResolvedCrossCurrencyBasis {
+            convention: dated_swap.convention.clone(),
+            bond_rate_index: dated_swap.rate_index.clone(),
+            funding_rate_index: dated_swap.rate_index.clone(),
+            calendars: vec![dated_swap.calendars[0].clone(), target2],
+        };
+        let mut resolved = ResolvedReferences {
+            references: SnapshotReferences::new(vec![]),
+            benchmark_sets: Vec::new().into(),
+            dated_swap: Some(Arc::new(dated_swap)),
+            cross_currency_basis: None,
+        };
+        assert_eq!(calendar_versions(&resolved).len(), 1);
+        resolved.cross_currency_basis = Some(Arc::new(basis));
+        let pinned = calendar_versions(&resolved);
+        assert_eq!(pinned.len(), 2);
+        assert_eq!(pinned[&ReferenceDataId::new("target2").unwrap()].get(), 4);
     }
 
     fn key(instrument: &str) -> QuoteKey {

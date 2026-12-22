@@ -533,6 +533,17 @@ impl SwapLegs<'_> {
     }
 }
 
+/// A cross-currency basis swap convention's legs, by the bond it funds.
+#[derive(Debug, Clone, Copy)]
+pub struct CrossCurrencyBasisLegs<'a> {
+    /// The leg in the bond's currency.
+    pub bond: &'a LegConvention,
+    /// The leg in the funding currency.
+    pub funding: &'a LegConvention,
+    /// The rate index the funding leg pins.
+    pub funding_rate_index: &'a ReferencePin,
+}
+
 impl RatesConvention {
     /// Its two legs as a swap's, one fixed and one floating, in either order.
     pub fn swap_legs(&self) -> Result<SwapLegs<'_>, &'static str> {
@@ -549,6 +560,40 @@ impl RatesConvention {
                 floating: first,
             }),
             _ => Err("a swap's convention has a fixed and a floating leg"),
+        }
+    }
+
+    /// Its two legs as a cross-currency basis swap's, in either order: floating, on one
+    /// calendar, the bond's paying exactly `bond_rate_index` and the other another index.
+    pub fn cross_currency_basis_legs(
+        &self,
+        bond_rate_index: &ReferencePin,
+    ) -> Result<CrossCurrencyBasisLegs<'_>, &'static str> {
+        let [first, second] = self.legs.as_slice() else {
+            return Err("a cross-currency basis swap's convention has two legs");
+        };
+        let (LegRate::Floating { rate_index: one }, LegRate::Floating { rate_index: other }) =
+            (&first.rate, &second.rate)
+        else {
+            return Err("a cross-currency basis swap's legs are floating");
+        };
+        if first.calendar_id != second.calendar_id {
+            return Err("a cross-currency basis swap's legs are on one calendar");
+        }
+        match (one == bond_rate_index, other == bond_rate_index) {
+            (true, false) => Ok(CrossCurrencyBasisLegs {
+                bond: first,
+                funding: second,
+                funding_rate_index: other,
+            }),
+            (false, true) => Ok(CrossCurrencyBasisLegs {
+                bond: second,
+                funding: first,
+                funding_rate_index: one,
+            }),
+            _ => Err(
+                "one leg of the cross-currency basis swap pays the dated swap's index, at the version that swap pins",
+            ),
         }
     }
 

@@ -1498,3 +1498,43 @@ async fn a_client_tier_change_activates_hot_and_the_next_request_reads_it() {
     )
     .is_err());
 }
+
+/// A change to a configured swap alone is reported by name, and is no reason to restart.
+#[test]
+fn a_changed_swap_is_reported_by_name() {
+    let first = fixture::document(1);
+    let swap = |convention_id: &str| {
+        serde_json::json!({
+            "convention_id": convention_id,
+            "collateral_agreement": {"id": "usd-csa", "version": 1}
+        })
+    };
+    let reported = |previous: &ConfigurationDocument, next: &ConfigurationDocument| {
+        configuration_diff(previous, next)
+            .into_iter()
+            .filter(|change| change.field.contains("swap") || change.field.contains("basis"))
+            .map(|change| (change.field, change.reload))
+            .collect::<Vec<_>>()
+    };
+    let mut swapped = first.clone();
+    swapped.pricing.dated_swap = serde_json::from_value(swap("usd-sofr-ois")).unwrap();
+    assert_eq!(
+        reported(&first, &swapped),
+        [("pricing.dated_swap".to_owned(), ReloadClass::Hot)]
+    );
+    let mut funded = swapped.clone();
+    let mut basis = swap("eurusd-xccy");
+    for (role, curve_id) in [
+        ("bond_discount_curve", "D.OIS"),
+        ("funding_discount_curve", "D.EURUSD"),
+        ("funding_projection_curve", "P.ESTR"),
+    ] {
+        basis[role] = curve_id.into();
+    }
+    funded.pricing.cross_currency_basis = serde_json::from_value(basis).unwrap();
+    assert_eq!(
+        reported(&swapped, &funded),
+        [("pricing.cross_currency_basis".to_owned(), ReloadClass::Hot)]
+    );
+    assert_eq!(reported(&funded, &funded), []);
+}

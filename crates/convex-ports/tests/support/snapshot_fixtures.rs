@@ -174,6 +174,7 @@ pub fn content() -> SnapshotContent {
         max_source_skew_ms: 1000,
         benchmark_sets: Default::default(),
         dated_swap: None,
+        cross_currency_basis: None,
     }
 }
 pub fn snapshot() -> MarketSnapshot {

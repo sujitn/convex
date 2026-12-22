@@ -34,8 +34,9 @@ use crate::quote_event::QuoteField;
 use crate::reference_data::{BondReferenceData, BondType, IssuerType};
 use crate::reference_master::{
     bond_at_commit, ensure_master_exists, is_mandatory_sinker, CallStyle, ConventionSettings,
-    EffectiveInterval, MasterDefinition, MasterKey, MasterRecord, RateIndexDefinition,
-    ReferenceProvenance, SwapLegs,
+    CrossCurrencyBasisLegs, EffectiveInterval, MasterDefinition, MasterKey, MasterRecord,
+    RateIndexDefinition, RateIndexKind, RatesConvention, ReferencePin, ReferenceProvenance,
+    SwapLegs,
 };
 use crate::reference_repository::{ReferenceCommit, ReferenceError, ReferenceRecord};
 
@@ -578,16 +579,70 @@ pub struct DatedSwapTerms<'a> {
     pub rate_index: &'a RateIndexDefinition,
 }
 
+/// The rates convention `record` holds, as a swap's is.
+pub(crate) fn rates_convention_of(
+    record: &MasterRecord,
+) -> Result<&RatesConvention, ReferenceError> {
+    match &record.definition {
+        MasterDefinition::Convention(convention) => match &convention.settings {
+            ConventionSettings::Rates(rates) => Ok(rates),
+            _ => Err(invalid("a swap's convention is a rates convention")),
+        },
+        _ => Err(invalid("a swap's convention is a convention")),
+    }
+}
+
 /// The legs of the swap convention `record` holds: a rates convention of two legs, one
 /// fixed and one floating.
 pub fn swap_legs_of(record: &MasterRecord) -> Result<SwapLegs<'_>, ReferenceError> {
-    let MasterDefinition::Convention(convention) = &record.definition else {
-        return Err(invalid("a dated swap's convention is a convention"));
+    rates_convention_of(record)?.swap_legs().map_err(invalid)
+}
+
+/// The rate index `record` holds, when it is the version `pin` names.
+fn pinned_index<'r>(
+    record: &'r MasterRecord,
+    pin: &ReferencePin,
+) -> Result<&'r RateIndexDefinition, ReferenceError> {
+    let MasterDefinition::RateIndex(rate_index) = &record.definition else {
+        return Err(invalid("a swap's floating leg pays a rate index"));
     };
-    let ConventionSettings::Rates(rates) = &convention.settings else {
-        return Err(invalid("a dated swap's convention is a rates convention"));
-    };
-    rates.swap_legs().map_err(invalid)
+    if rate_index.rate_index_id != pin.id || record.version != pin.version {
+        return Err(invalid(
+            "a swap holds the rate index version its floating leg pins",
+        ));
+    }
+    Ok(rate_index)
+}
+
+/// Check a resolved swap's records: `calendars` are exactly the calendars `named`, each
+/// once, in order of id, and they and `others` are recorded by `known_at`.
+fn check_swap_records(
+    others: &[&MasterRecord],
+    calendars: &[MasterRecord],
+    named: &BTreeSet<&ReferenceDataId>,
+    known_at: UtcTimestamp,
+) -> Result<(), ReferenceError> {
+    let held = calendars
+        .iter()
+        .map(|record| match &record.definition {
+            MasterDefinition::Calendar(calendar) => Ok(&calendar.calendar_id),
+            _ => Err(invalid("a swap's calendar is a calendar")),
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    if !held.iter().eq(named) {
+        return Err(invalid(
+            "a swap holds each calendar its legs and indices name, once, in order",
+        ));
+    }
+    if others
+        .iter()
+        .copied()
+        .chain(calendars)
+        .any(|record| record.recorded_at > known_at)
+    {
+        return Err(invalid("a swap's records are recorded by the cutoff"));
+    }
+    Ok(())
 }
 
 impl ResolvedDatedSwap {
@@ -595,18 +650,9 @@ impl ResolvedDatedSwap {
     /// the version of the index that leg pins.
     pub fn terms(&self) -> Result<DatedSwapTerms<'_>, ReferenceError> {
         let legs = swap_legs_of(&self.convention)?;
-        let MasterDefinition::RateIndex(rate_index) = &self.rate_index.definition else {
-            return Err(invalid("a dated swap's floating leg pays a rate index"));
-        };
-        let pin = legs.rate_index();
-        if rate_index.rate_index_id != pin.id || self.rate_index.version != pin.version {
-            return Err(invalid(
-                "a dated swap holds the rate index version its floating leg pins",
-            ));
-        }
         Ok(DatedSwapTerms {
             legs,
-            rate_index: rate_index.as_ref(),
+            rate_index: pinned_index(&self.rate_index, legs.rate_index())?,
         })
     }
 
@@ -622,35 +668,112 @@ impl ResolvedDatedSwap {
     /// name, in order of id; each record recorded by the cutoff. They are pinned with the
     /// references, so their effective intervals are not compared with later cutoffs.
     pub fn validate(&self, known_at: UtcTimestamp) -> Result<(), ReferenceError> {
-        let terms = self.terms()?;
-        let named: BTreeSet<&ReferenceDataId> = [
-            &terms.legs.fixed.calendar_id,
-            &terms.legs.floating.calendar_id,
-            &terms.rate_index.calendar_id,
-        ]
-        .into_iter()
-        .collect();
-        let held = self
-            .calendars
-            .iter()
-            .map(|record| match &record.definition {
-                MasterDefinition::Calendar(calendar) => Ok(&calendar.calendar_id),
-                _ => Err(invalid("a dated swap's calendar is a calendar")),
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-        if !held.iter().copied().eq(named.iter().copied()) {
+        check_swap_records(
+            &[&self.convention, &self.rate_index],
+            &self.calendars,
+            &self.terms()?.calendar_ids(),
+            known_at,
+        )
+    }
+}
+
+impl<'a> DatedSwapTerms<'a> {
+    /// The calendars its legs and its index name, each once.
+    pub(crate) fn calendar_ids(&self) -> BTreeSet<&'a ReferenceDataId> {
+        BTreeSet::from([
+            &self.legs.fixed.calendar_id,
+            &self.legs.floating.calendar_id,
+            &self.rate_index.calendar_id,
+        ])
+    }
+}
+
+/// A configuration's cross-currency basis swap as resolved at a cutoff: its rates convention
+/// in force, the rate index each leg pins, and each calendar in force that the legs and the
+/// indices name, once. A snapshot holds it beside the dated swap, whose index its leg in the
+/// bonds' currency pays.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ResolvedCrossCurrencyBasis {
+    /// The rates convention.
+    pub convention: MasterRecord,
+    /// The rate index its leg in the bonds' currency pins: the dated swap's.
+    pub bond_rate_index: MasterRecord,
+    /// The rate index its leg in the funding currency pins.
+    pub funding_rate_index: MasterRecord,
+    /// The calendars its legs and its indices name, each once.
+    pub calendars: Vec<MasterRecord>,
+}
+
+/// A resolved cross-currency basis swap's legs and rate indices.
+#[derive(Debug, Clone, Copy)]
+pub struct CrossCurrencyBasisTerms<'a> {
+    /// Its two legs.
+    pub legs: CrossCurrencyBasisLegs<'a>,
+    /// The rate index the bond leg pins.
+    pub bond_rate_index: &'a RateIndexDefinition,
+    /// The rate index the funding leg pins.
+    pub funding_rate_index: &'a RateIndexDefinition,
+}
+
+impl<'a> CrossCurrencyBasisTerms<'a> {
+    /// The calendars its legs and its indices name, each once.
+    pub(crate) fn calendar_ids(&self) -> BTreeSet<&'a ReferenceDataId> {
+        BTreeSet::from([
+            &self.legs.bond.calendar_id,
+            &self.legs.funding.calendar_id,
+            &self.bond_rate_index.calendar_id,
+            &self.funding_rate_index.calendar_id,
+        ])
+    }
+}
+
+impl ResolvedCrossCurrencyBasis {
+    /// Its legs and indices: a rates convention of two legs on one calendar, each floating on
+    /// an overnight index, in two currencies.
+    pub fn terms(&self) -> Result<CrossCurrencyBasisTerms<'_>, ReferenceError> {
+        let MasterDefinition::RateIndex(index) = &self.bond_rate_index.definition else {
+            return Err(invalid("a swap's floating leg pays a rate index"));
+        };
+        let bond_pin = ReferencePin {
+            id: index.rate_index_id.clone(),
+            version: self.bond_rate_index.version,
+        };
+        let legs = rates_convention_of(&self.convention)?
+            .cross_currency_basis_legs(&bond_pin)
+            .map_err(invalid)?;
+        let terms = CrossCurrencyBasisTerms {
+            legs,
+            bond_rate_index: index,
+            funding_rate_index: pinned_index(&self.funding_rate_index, legs.funding_rate_index)?,
+        };
+        let indices = [terms.bond_rate_index, terms.funding_rate_index];
+        if indices.map(|index| index.kind) != [RateIndexKind::Overnight; 2] {
             return Err(invalid(
-                "a dated swap holds each calendar its legs and index name, once, in order",
+                "a cross-currency basis swap's legs pay overnight indices",
             ));
         }
-        if [&self.convention, &self.rate_index]
-            .into_iter()
-            .chain(&self.calendars)
-            .any(|record| record.recorded_at > known_at)
-        {
-            return Err(invalid("a dated swap's records are recorded by the cutoff"));
+        if terms.bond_rate_index.currency == terms.funding_rate_index.currency {
+            return Err(invalid(
+                "a cross-currency basis swap's legs are in two currencies",
+            ));
         }
-        Ok(())
+        Ok(terms)
+    }
+
+    /// Check the records on their own and against `known_at`, the cutoff they were
+    /// resolved by, as [`ResolvedDatedSwap::validate`] does.
+    pub fn validate(&self, known_at: UtcTimestamp) -> Result<(), ReferenceError> {
+        check_swap_records(
+            &[
+                &self.convention,
+                &self.bond_rate_index,
+                &self.funding_rate_index,
+            ],
+            &self.calendars,
+            &self.terms()?.calendar_ids(),
+            known_at,
+        )
     }
 }
 
