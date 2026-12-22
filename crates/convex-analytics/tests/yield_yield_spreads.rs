@@ -1,14 +1,14 @@
 //! Yield-yield asset swap spreads against the independent reference
 //! `tests/scripts/yield_yield_reference.py`: first from the reference's own dated swap, then
 //! from the swap `price_swap` values on the same terms, curves and fixings.
+#[path = "support/yield_yield.rs"]
+mod yield_yield_support;
 use convex_analytics::spreads::{DatedSwapRate, FixedLegPeriod, YieldYieldAssetSwap};
 use convex_bonds::instruments::FixedRateBond;
-use convex_bonds::traits::{Bond, BondAnalytics};
-use convex_bonds::types::CalendarId;
-use convex_core::calendars::{BusinessDayConvention, Calendar};
+use convex_bonds::traits::BondAnalytics;
+use convex_core::calendars::Calendar;
 use convex_core::cashflows::{CashflowError, PaymentDateEntitlement};
 use convex_core::contracts::{IndexId, UtcTimestamp};
-use convex_core::daycounts::DayCountConvention;
 use convex_core::fixings::{
     FixingContext, FixingObservation, FixingSeries, UnpublishedFixingPolicy,
 };
@@ -23,10 +23,6 @@ use rust_decimal::{prelude::ToPrimitive, Decimal};
 use rust_decimal_macros::dec;
 use serde_json::{json, Value};
 use std::collections::BTreeSet;
-use std::str::FromStr;
-
-/// A spread is published to 0.0001 bp, so it is within half of that of the reference.
-const HALF_A_PUBLISHED_UNIT: Decimal = dec!(0.00005000001);
 
 fn reference() -> Value {
     serde_json::from_str(include_str!("fixtures/yield-yield-spreads.json")).unwrap()
@@ -44,70 +40,22 @@ fn number(row: &Value, key: &str) -> f64 {
     text(row, key).parse().unwrap()
 }
 
-fn day_count(name: &str) -> DayCountConvention {
-    match name {
-        "30/360 US" => DayCountConvention::Thirty360US,
-        "30E/360" => DayCountConvention::Thirty360E,
-        "ACT/360" => DayCountConvention::Act360,
-        "ACT/365F" => DayCountConvention::Act365Fixed,
-        "ACT/ACT ICMA" => DayCountConvention::ActActIcma,
-        other => panic!("{other}"),
-    }
-}
-
-fn frequency(periods: u64) -> Frequency {
-    match periods {
-        1 => Frequency::Annual,
-        2 => Frequency::SemiAnnual,
-        other => panic!("{other}"),
-    }
-}
-
-/// The case's bond, paying on its unadjusted coupon dates as the reference's does.
 fn bond(case: &Value) -> FixedRateBond {
-    let terms = &case["bond"];
-    FixedRateBond::builder()
-        .cusip_unchecked("YIELDYIELD")
-        .coupon_rate(Decimal::from_str(text(case, "coupon_rate_paid")).unwrap())
-        .issue_date(date(text(terms, "issue_date")))
-        .maturity(date(text(terms, "maturity_date")))
-        .us_corporate()
-        .frequency(frequency(terms["frequency"].as_u64().unwrap()))
-        .day_count(day_count(text(terms, "day_count")))
-        .calendar(CalendarId::weekend_only())
-        .business_day_convention(BusinessDayConvention::Unadjusted)
-        .build()
-        .unwrap()
+    yield_yield_support::bond(&case["bond"], text(case, "coupon_rate_paid"))
 }
 
 fn clean_price(case: &Value) -> Price {
-    let bond = bond(case);
-    Price::new(
-        Decimal::from_str(text(&case["bond"], "clean_price")).unwrap(),
-        bond.currency(),
-    )
+    yield_yield_support::clean_price(&bond(case), text(&case["bond"], "clean_price"))
 }
 
 /// The reference's own dated swap: its par rate on its fixed leg's adjusted dates.
 fn reference_swap(case: &Value) -> DatedSwapRate {
-    let settlement = date(text(case, "settlement"));
-    let fixed_day_count = day_count(text(&case["swap"], "fixed_day_count")).to_day_count();
-    let mut start = settlement;
-    let periods = case["fixed_dates"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|end| {
-            let end = date(end.as_str().unwrap());
-            let period = FixedLegPeriod {
-                accrual_end: end,
-                year_fraction: fixed_day_count.year_fraction(start, end).to_f64().unwrap(),
-            };
-            start = end;
-            period
-        })
-        .collect();
-    DatedSwapRate::new(settlement, number(case, "par_rate"), periods).unwrap()
+    yield_yield_support::dated_swap(
+        date(text(case, "settlement")),
+        number(case, "par_rate"),
+        text(&case["swap"], "fixed_day_count"),
+        case["fixed_dates"].as_array().unwrap(),
+    )
 }
 
 struct Holidays(BTreeSet<Date>);
@@ -327,14 +275,7 @@ fn priced_swap(pack: &Value, case: &Value) -> SwapValuation {
 }
 
 fn assert_spread(case: &Value, spread: Spread) {
-    assert_eq!(spread.spread_type(), SpreadType::AssetSwapYieldYield);
-    let expected = Decimal::from_str(text(case, "spread_bp")).unwrap();
-    assert!(
-        (spread.as_bps() - expected).abs() <= HALF_A_PUBLISHED_UNIT,
-        "{}: {} bp, reference {expected} bp",
-        text(case, "id"),
-        spread.as_bps()
-    );
+    yield_yield_support::assert_spread(case, spread, SpreadType::AssetSwapYieldYield);
 }
 
 #[test]
@@ -625,17 +566,22 @@ fn a_fixed_leg_out_of_order_or_without_accrual_is_refused() {
 fn the_level_route_refuses_a_yield_yield_mark_saying_why() {
     let pack = reference();
     let case = &pack["cases"][0];
-    let mark = convex_core::types::Mark::Spread {
-        value: Spread::new(dec!(69), SpreadType::AssetSwapYieldYield),
-        benchmark: "dated swap".into(),
-    };
-    let refused = convex_analytics::pricing::price_from_mark(
-        &bond(case),
-        date(text(case, "settlement")),
-        &mark,
-        None,
-        Frequency::SemiAnnual,
-    )
-    .unwrap_err();
-    assert!(refused.to_string().contains("dated swap"), "{refused}");
+    for spread_type in [
+        SpreadType::AssetSwapYieldYield,
+        SpreadType::CrossCurrencyAssetSwapYieldYield,
+    ] {
+        let mark = convex_core::types::Mark::Spread {
+            value: Spread::new(dec!(69), spread_type),
+            benchmark: "dated swap".into(),
+        };
+        let refused = convex_analytics::pricing::price_from_mark(
+            &bond(case),
+            date(text(case, "settlement")),
+            &mark,
+            None,
+            Frequency::SemiAnnual,
+        )
+        .unwrap_err();
+        assert!(refused.to_string().contains("dated swap"), "{refused}");
+    }
 }

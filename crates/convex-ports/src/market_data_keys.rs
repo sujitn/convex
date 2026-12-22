@@ -82,27 +82,7 @@ pub enum LevelMeasure {
     /// Yield to the bond's own workout, as a decimal.
     Yield,
     /// A spread of the named type, in basis points.
-    Spread(LevelSpread),
-}
-
-/// A quoted spread type. The library's types, plus those a desk can already name but
-/// the library cannot yet compute. A pending type is written as the library variant will
-/// be, so it moves into [`SpreadType`] with no change to stored definitions, and until
-/// then it is accepted as configuration and refused when built.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(untagged)]
-pub enum LevelSpread {
-    /// A spread type the library computes.
-    Library(SpreadType),
-    /// A spread type the library does not compute yet.
-    Pending(PendingSpreadType),
-}
-
-/// Spread types a definition may name before the library computes them.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub enum PendingSpreadType {
-    /// Foreign-currency bond yield less the foreign swap rate plus cross-currency basis.
-    CrossCurrencyAssetSwapYieldYield,
+    Spread(SpreadType),
 }
 
 /// A curve value an upstream curve system publishes.
@@ -724,19 +704,17 @@ impl LevelMeasure {
         match self {
             Self::Price => "price",
             Self::Yield => "yield",
-            Self::Spread(LevelSpread::Library(spread)) => match spread {
+            Self::Spread(spread) => match spread {
                 SpreadType::ZSpread => "z_spread",
                 SpreadType::GSpread => "g_spread",
                 SpreadType::ISpread => "i_spread",
                 SpreadType::AssetSwapPar => "asw_par",
                 SpreadType::AssetSwapProceeds => "asw_proceeds",
                 SpreadType::AssetSwapYieldYield => "asw_yield_yield",
+                SpreadType::CrossCurrencyAssetSwapYieldYield => "xccy_asw_yield_yield",
                 SpreadType::OAS => "oas",
                 SpreadType::Credit => "credit",
                 SpreadType::DiscountMargin => "discount_margin",
-            },
-            Self::Spread(LevelSpread::Pending(spread)) => match spread {
-                PendingSpreadType::CrossCurrencyAssetSwapYieldYield => "xccy_asw_yield_yield",
             },
         }
     }

@@ -133,7 +133,8 @@ recipe without them refuses it. Each helper must map onto the curve:
   a leg is the spread that values the swap at nothing: the other leg's value less
   its own without its spread, over its spread annuity. The spread shift is the
   amount to add to the leg's present spread: the two legs' difference, signed for
-  the leg, over its annuity. Rounded cash and a swap that has started are refused.
+  the leg, over its annuity. A swap may start on the valuation date, the day its
+  notionals are exchanged. Rounded cash and a swap that started earlier are refused.
 
 QuantLib 1.40's cross-currency helpers lag the final principal exchange by the
 coupons' payment lag. The library does not, so the two differ by up to 0.5 bp on

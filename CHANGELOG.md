@@ -205,7 +205,8 @@ the changes that matter when you upgrade.
 - **`fixings::PublicationRule`**, an index administrator's publication rule: a lag in
   business days on the index's calendar and a UTC time of day, with `expected_publication`.
 - **`SpreadType::AssetSwapYieldYield`**, the yield-yield asset swap spread, labelled
-  `ASW (Yield-Yield)`.
+  `ASW (Yield-Yield)`, and **`SpreadType::CrossCurrencyAssetSwapYieldYield`**, the same for a
+  bond swapped into another currency, labelled `Cross-Currency ASW (Yield-Yield)`.
 - **Breaking: a payment lag counts from the adjusted accrual end,** as QuantLib counts it, not
   from the contractual end, in every `CouponSchedule`. `DateRules::payment_date`, which took
   the contractual end, is no longer public. Where an accrual end moves off a weekend or
@@ -490,11 +491,16 @@ the changes that matter when you upgrade.
   - The collateral currency's leg may reset its notional to the FX forward on each roll date
     and exchange the change (`LegNotional::ResetsToFxForward`); the other leg's reset is refused.
   - `price_cross_currency_basis_swap` values both legs at the start date, with par spreads on
-    either leg. It refuses a swap that has started.
+    either leg (`par_spread` finds a leg's by its currency). A swap may start on the valuation
+    date; one that started earlier is refused.
   - `price_fx_forward` gives the forward and its points by covered interest parity on two
     curves under one collateral, from a spot (`FxSpot`) and the forward's spot date.
   - QuantLib 1.40's helpers lag the final principal exchange with the coupon; the library does
     not. On the reference curves they differ by up to 0.5 bp.
+- **A two-leg basis swap asks only for the fixings it prices.** `price_basis_swap` and
+  `price_cross_currency_basis_swap` ask for one publication time for each overnight period
+  priced from two curve points, where they asked for one a day. No value moves. A ten-year
+  quarterly basis swap prices in about 0.21 ms, where it took 3.1 ms.
 - **`SwapContract::projection_requests`** lists a swap's outstanding floating observations
   with the rate interval each fixes, beside `fixing_requirements`.
 - **`price_swap` prices an overnight period wholly after valuation from two curve points.**
@@ -538,6 +544,12 @@ the changes that matter when you upgrade.
   matches all 12 cases of `tests/scripts/yield_yield_reference.py`, which QuantLib 1.40
   agrees with (see [BOND-QUOTES](docs/BOND-QUOTES.md#yield-yield-asset-swap-spreads)).
   The level route refuses a yield-yield mark, since it holds one curve and no dated swap.
+- **A cross-currency yield-yield asset swap spread.** `spreads::CrossCurrencyYieldYieldAssetSwap`
+  adds the par spread on the funding currency's leg of a cross-currency basis swap to the
+  yield-yield spread, with no conversion factor, and `implied_price` takes it back to a clean
+  price. It matches all 13 cases of `tests/scripts/cross_currency_yield_yield_reference.py`,
+  which QuantLib 1.40 agrees with (see
+  [BOND-QUOTES](docs/BOND-QUOTES.md#cross-currency-yield-yield-asset-swap-spreads)).
 - **Breaking: a swap's expected cashflows list the rates its valuation holds.** `workflow::cashflows`
   goes through `convex_rates::pricing::expected_cashflows`. An overnight period wholly after valuation
   is now one window rate with `CouponEvidence::TelescopedOvernight`, where it was one rate per
@@ -814,8 +826,9 @@ the changes that matter when you upgrade.
 
 ### convex-ffi
 
-- **A yield-yield asset swap spread is refused** on its spread type: it needs a rates
-  convention and two curves, and the C ABI takes one curve and no convention.
+- **A yield-yield asset swap spread is refused** on its spread type, in one currency or across
+  two: it needs rates conventions and curves of its own, and the C ABI takes one curve and no
+  convention.
 - **A fixed, callable or sinking-fund bond with a `face_value` other than 100 redeems at that
   face,** as does one from Excel's `CX.BOND`. It redeemed at 100: a ten-year 5% bond of face
   1,000 at 99.5 yielded -8.18%, and yields 5.06%. Explicit `terms` already gave their own
@@ -1826,6 +1839,9 @@ the changes that matter when you upgrade.
 
 ### convex-ports
 
+- **Breaking:** `LevelMeasure::Spread` holds a `SpreadType`. `LevelSpread` and
+  `PendingSpreadType` are removed, since the library now names every spread type a bond level
+  can. The wire form and the keys are unchanged.
 - **Breaking:** `ConventionSettings` gains `Fx(FxConvention)`, written under `fx`: its
   currency pair, a spot lag of at most 5 days, counted on its base and quote calendars, and
   a points scale, a power of ten up to 10^8. An FX spot or forward's observable must name

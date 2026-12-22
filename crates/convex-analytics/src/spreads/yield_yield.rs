@@ -1,4 +1,5 @@
-//! Yield-yield asset swap spread of a fixed-coupon bond against a dated swap.
+//! Yield-yield asset swap spreads of a fixed-coupon bond against a dated swap, in its own
+//! currency or swapped into another.
 //!
 //! The swap runs from the bond's settlement to its maturity on a stated rates convention,
 //! and its par rate is priced on the swap's own projection and discount curves
@@ -18,6 +19,13 @@
 //! one on the bond's flat yield and one on the swap's curves, so neither a compounding
 //! conversion nor a ratio of day counts is needed, and a bond paying the swap's own fixed
 //! leg at par reads zero.
+//!
+//! The cross-currency spread adds the par spread on the funding currency's leg of a
+//! cross-currency basis swap over the same dates
+//! ([`price_cross_currency_basis_swap`](convex_rates::cross_currency::price_cross_currency_basis_swap)).
+//! No factor converts the bond currency's basis points into the funding currency's, so it is
+//! the sum of two spreads a desk can check. It differs from the spread of a full package by
+//! that conversion of the yield-yield part.
 
 use convex_bonds::traits::{Bond, BondAnalytics};
 use convex_bonds::FixedRateBond;
@@ -145,14 +153,20 @@ impl DatedSwapRate {
 /// Yield-yield asset swap spread calculator.
 #[derive(Debug, Clone, Copy)]
 pub struct YieldYieldAssetSwap<'a> {
-    swap: &'a DatedSwapRate,
+    over_par_rate: YieldOverRate<'a>,
 }
 
 impl<'a> YieldYieldAssetSwap<'a> {
     /// A calculator against `swap`, which starts on the bond's settlement.
     #[must_use]
     pub fn new(swap: &'a DatedSwapRate) -> Self {
-        Self { swap }
+        Self {
+            over_par_rate: YieldOverRate {
+                swap,
+                rate: swap.par_rate,
+                spread_type: SpreadType::AssetSwapYieldYield,
+            },
+        }
     }
 
     /// The yield-yield spread of `bond` at `clean_price`, to 0.0001 bp: its street yield at
@@ -168,15 +182,7 @@ impl<'a> YieldYieldAssetSwap<'a> {
         clean_price: Price,
         settlement: Date,
     ) -> AnalyticsResult<Spread> {
-        let basis = FlatYieldBasis::new(bond, self.swap, settlement)?;
-        let ytm = bond
-            .yield_to_maturity(
-                settlement,
-                clean_price.as_percentage(),
-                basis.coupon_frequency,
-            )?
-            .yield_value;
-        self.spread_from(&basis, ytm)
+        self.over_par_rate.calculate(bond, clean_price, settlement)
     }
 
     /// The yield-yield spread of `bond` at its street yield `ytm`, a decimal compounded at
@@ -191,7 +197,7 @@ impl<'a> YieldYieldAssetSwap<'a> {
         ytm: f64,
         settlement: Date,
     ) -> AnalyticsResult<Spread> {
-        self.spread_from(&FlatYieldBasis::new(bond, self.swap, settlement)?, ytm)
+        self.over_par_rate.spread_at_yield(bond, ytm, settlement)
     }
 
     /// The bond's street yield `ytm` on the swap's fixed-leg basis: that leg's par rate on
@@ -206,7 +212,7 @@ impl<'a> YieldYieldAssetSwap<'a> {
         ytm: f64,
         settlement: Date,
     ) -> AnalyticsResult<f64> {
-        FlatYieldBasis::new(bond, self.swap, settlement)?.par_rate(ytm)
+        FlatYieldBasis::new(bond, self.over_par_rate.swap, settlement)?.par_rate(ytm)
     }
 
     /// The clean price at which [`calculate`](Self::calculate) gives `spread`: the yield
@@ -222,19 +228,142 @@ impl<'a> YieldYieldAssetSwap<'a> {
         spread: Spread,
         settlement: Date,
     ) -> AnalyticsResult<Price> {
+        self.over_par_rate.implied_price(bond, spread, settlement)
+    }
+}
+
+/// Cross-currency yield-yield asset swap spread calculator, for a bond swapped into another
+/// currency, its funding currency.
+#[derive(Debug, Clone, Copy)]
+pub struct CrossCurrencyYieldYieldAssetSwap<'a> {
+    over_par_rate_less_basis: YieldOverRate<'a>,
+}
+
+impl<'a> CrossCurrencyYieldYieldAssetSwap<'a> {
+    /// A calculator against `swap`, in the bond's currency from its settlement, and
+    /// `funding_leg_basis`: the par spread, as a decimal, on the funding currency's leg of a
+    /// cross-currency basis swap over the same dates
+    /// ([`par_spread`](convex_rates::cross_currency::CrossCurrencyBasisSwapValuation::par_spread)).
+    /// Its bond currency's leg pays the dated swap's floating index; over another index, the
+    /// sum would leave out the basis between the two.
+    ///
+    /// # Errors
+    ///
+    /// When the basis is not finite.
+    pub fn new(swap: &'a DatedSwapRate, funding_leg_basis: f64) -> AnalyticsResult<Self> {
+        if !funding_leg_basis.is_finite() {
+            return Err(invalid("the funding leg's basis is not finite"));
+        }
+        Ok(Self {
+            over_par_rate_less_basis: YieldOverRate {
+                swap,
+                rate: swap.par_rate - funding_leg_basis,
+                spread_type: SpreadType::CrossCurrencyAssetSwapYieldYield,
+            },
+        })
+    }
+
+    /// The cross-currency yield-yield spread of `bond` at `clean_price`, to 0.0001 bp: its
+    /// yield-yield spread plus the funding leg's basis, rounded once.
+    ///
+    /// # Errors
+    ///
+    /// As [`YieldYieldAssetSwap::calculate`].
+    pub fn calculate(
+        &self,
+        bond: &FixedRateBond,
+        clean_price: Price,
+        settlement: Date,
+    ) -> AnalyticsResult<Spread> {
+        self.over_par_rate_less_basis
+            .calculate(bond, clean_price, settlement)
+    }
+
+    /// The cross-currency yield-yield spread of `bond` at its street yield `ytm`, a decimal
+    /// compounded at its coupon frequency.
+    ///
+    /// # Errors
+    ///
+    /// As [`calculate`](Self::calculate).
+    pub fn spread_at_yield(
+        &self,
+        bond: &FixedRateBond,
+        ytm: f64,
+        settlement: Date,
+    ) -> AnalyticsResult<Spread> {
+        self.over_par_rate_less_basis
+            .spread_at_yield(bond, ytm, settlement)
+    }
+
+    /// The clean price at which [`calculate`](Self::calculate) gives `spread`.
+    ///
+    /// # Errors
+    ///
+    /// As [`calculate`](Self::calculate), or when no yield gives the spread.
+    pub fn implied_price(
+        &self,
+        bond: &FixedRateBond,
+        spread: Spread,
+        settlement: Date,
+    ) -> AnalyticsResult<Price> {
+        self.over_par_rate_less_basis
+            .implied_price(bond, spread, settlement)
+    }
+}
+
+/// A spread that is a bond's yield on a dated swap's fixed-leg basis, less a rate.
+#[derive(Debug, Clone, Copy)]
+struct YieldOverRate<'a> {
+    swap: &'a DatedSwapRate,
+    rate: f64,
+    spread_type: SpreadType,
+}
+
+impl YieldOverRate<'_> {
+    fn calculate(
+        &self,
+        bond: &FixedRateBond,
+        clean_price: Price,
+        settlement: Date,
+    ) -> AnalyticsResult<Spread> {
         let basis = FlatYieldBasis::new(bond, self.swap, settlement)?;
-        let target = self.swap.par_rate + spread.as_decimal_f64()?;
-        let ytm = basis.yield_at(target)?;
+        let ytm = bond
+            .yield_to_maturity(
+                settlement,
+                clean_price.as_percentage(),
+                basis.coupon_frequency,
+            )?
+            .yield_value;
+        self.spread_on(&basis, ytm)
+    }
+
+    fn spread_at_yield(
+        &self,
+        bond: &FixedRateBond,
+        ytm: f64,
+        settlement: Date,
+    ) -> AnalyticsResult<Spread> {
+        self.spread_on(&FlatYieldBasis::new(bond, self.swap, settlement)?, ytm)
+    }
+
+    fn implied_price(
+        &self,
+        bond: &FixedRateBond,
+        spread: Spread,
+        settlement: Date,
+    ) -> AnalyticsResult<Price> {
+        let basis = FlatYieldBasis::new(bond, self.swap, settlement)?;
+        let ytm = basis.yield_at(self.rate + spread.as_decimal_f64()?)?;
         let clean = bond.clean_price_from_yield(settlement, ytm, basis.coupon_frequency)?;
         let clean = Decimal::from_f64_retain(clean)
             .ok_or_else(|| invalid("the yield-yield price is out of range"))?;
         Ok(Price::new(clean, bond.currency()))
     }
 
-    fn spread_from(&self, basis: &FlatYieldBasis, ytm: f64) -> AnalyticsResult<Spread> {
+    fn spread_on(&self, basis: &FlatYieldBasis, ytm: f64) -> AnalyticsResult<Spread> {
         rounded_spread(
-            (basis.par_rate(ytm)? - self.swap.par_rate) * 10_000.0,
-            SpreadType::AssetSwapYieldYield,
+            (basis.par_rate(ytm)? - self.rate) * 10_000.0,
+            self.spread_type,
         )
     }
 }

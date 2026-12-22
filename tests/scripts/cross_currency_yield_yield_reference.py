@@ -413,8 +413,8 @@ def document(rows, packages, compared):
     return {'schema_version': 1,
             'provenance': 'Evaluated by tests/scripts/cross_currency_yield_yield_reference.py from '
                           'the stated terms; no library import or output.',
-            'holidays': xccy.holidays(), 'markets': xccy.markets(), 'cases': rows,
-            'packages': packages,
+            'holidays': xccy.holidays(), 'markets': xccy.markets(), 'indices': xccy.INDICES,
+            'cases': rows, 'packages': packages,
             'quantlib': {'version': QUANTLIB_VERSION,
                          'bounds': {name: str(bound) for name, bound in QUANTLIB_BOUND.items()},
                          'cases': compared}}

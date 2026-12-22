@@ -1772,6 +1772,23 @@
    }
   }
  ],
+ "indices": {
+  "USD.SOFR": {
+   "currency": "USD",
+   "day_count": "ACT/360",
+   "projection": "usd_ois"
+  },
+  "EUR.ESTR": {
+   "currency": "EUR",
+   "day_count": "ACT/360",
+   "projection": "eur_ois"
+  },
+  "JPY.TONA": {
+   "currency": "JPY",
+   "day_count": "ACT/365F",
+   "projection": "jpy_ois"
+  }
+ },
  "cases": [
   {
    "id": "eur-into-usd",

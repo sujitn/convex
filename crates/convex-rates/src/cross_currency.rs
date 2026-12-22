@@ -318,9 +318,38 @@ pub struct CrossCurrencyBasisSwapValuation {
     pub par: CrossCurrencyParQuotes,
 }
 
+impl CrossCurrencyBasisSwapValuation {
+    /// The uniform decimal spread on `currency`'s leg, paid or received, that makes the swap
+    /// worth nothing.
+    ///
+    /// # Errors
+    ///
+    /// When neither leg pays `currency`, or the swap has no par spreads.
+    pub fn par_spread(&self, currency: Currency) -> Result<ModelDecimalRate, SwapError> {
+        let CrossCurrencyParQuotes::Available {
+            pay_spread,
+            receive_spread,
+            ..
+        } = &self.par
+        else {
+            return Err(SwapError::Unsupported {
+                feature: "cross-currency par spread",
+                reason: "a leg rejects negative coupons or has no spread exposure left",
+            });
+        };
+        if currency == self.pay.currency {
+            Ok(*pay_spread)
+        } else if currency == self.receive.currency {
+            Ok(*receive_spread)
+        } else {
+            Err(invalid("currency", "neither leg pays this currency"))
+        }
+    }
+}
+
 /// Value both legs at the start date. Publication times are frozen once per index and date,
-/// and both histories are resolved before either leg is forecast. A swap that has started is
-/// refused: its value needs the FX rate its notionals were exchanged at.
+/// and both histories are resolved before either leg is forecast. A swap that started before
+/// the valuation date is refused: its value needs the FX rate its notionals were exchanged at.
 pub fn price_cross_currency_basis_swap<P>(
     contract: &CrossCurrencyBasisSwapContract,
     inputs: &SwapValuationInputs<'_>,
@@ -330,7 +359,7 @@ pub fn price_cross_currency_basis_swap<P>(
 where
     P: FnMut(&IndexId, Date) -> Result<UtcTimestamp, CashflowError>,
 {
-    if contract.start_date <= context.fixings.valuation_date {
+    if contract.start_date < context.fixings.valuation_date {
         return Err(SwapError::Unsupported {
             feature: "started cross-currency swap",
             reason: "its value needs the FX rate its notionals were exchanged at",

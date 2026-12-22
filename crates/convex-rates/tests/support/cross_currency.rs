@@ -180,31 +180,34 @@ pub fn curves(pack: &Value, valuation: &str) -> CurveSet {
     build_curves(market_recipes(pack, valuation), &CurveSet::new())
 }
 
-fn span(start: Date, end: Date, value: &str) -> Value {
+/// One value over a leg's adjusted accrual dates, its start and its end.
+fn span([start, end]: [Date; 2], value: &str) -> Value {
     json!([{ "start": start, "end": end, "value": value }])
 }
 
-/// The unadjusted end and the Modified Following accrual end, a whole number of years on.
-fn ends(calendar: &Holidays, start: Date, years: i64) -> (Date, Date) {
-    let end = start.add_months(12 * years as i32).unwrap();
-    let adjusted = calendar
-        .adjust(end, BusinessDayConvention::ModifiedFollowing)
-        .unwrap();
-    (end, adjusted)
+/// The unadjusted end a whole number of years after `start`.
+fn years_after(start: Date, years: i64) -> Date {
+    start.add_months(12 * years as i32).unwrap()
 }
 
-/// The fields of the leg both swap kinds share: from spot to the tenor after it, rolled back
-/// from the unadjusted maturity, Modified Following, paid the lag after each end.
+/// The fields of the leg both swap kinds share, and its adjusted accrual start and end: rolled
+/// back from the unadjusted end with a short first period, Modified Following, paid the lag
+/// after each end.
 fn leg_terms(
     calendar: &str,
     calendars: &Calendars,
     start: Date,
-    years: i64,
+    end: Date,
     frequency_months: u64,
     payment_lag: u64,
     day_count: &str,
-) -> (Value, Date) {
-    let (end, adjusted) = ends(calendars.get(calendar), start, years);
+) -> (Value, [Date; 2]) {
+    let accrual = [start, end].map(|day| {
+        calendars
+            .get(calendar)
+            .adjust(day, BusinessDayConvention::ModifiedFollowing)
+            .unwrap()
+    });
     let pin = json!({ "id": calendar, "version": 1 });
     let leg = json!({
         "schedule": {
@@ -220,10 +223,10 @@ fn leg_terms(
         },
         "calendars": { "accrual": pin, "payment": pin },
         "day_count": day_count,
-        "notionals": span(start, adjusted, "1000000"),
+        "notionals": span(accrual, "1000000"),
         "rounding": "Unrounded", "negative_coupons": "Allow",
     });
-    (leg, adjusted)
+    (leg, accrual)
 }
 
 fn day_count(pack: &Value, index: &str) -> &'static str {
@@ -242,15 +245,15 @@ pub fn overnight_leg(
     index: &str,
     projection_curve: &str,
     start: Date,
-    years: i64,
+    end: Date,
     frequency_months: u64,
     payment_lag: u64,
 ) -> Value {
-    let (leg, adjusted) = leg_terms(
+    let (leg, accrual) = leg_terms(
         calendar,
         calendars,
         start,
-        years,
+        end,
         frequency_months,
         payment_lag,
         day_count(pack, index),
@@ -263,27 +266,39 @@ pub fn overnight_leg(
         "convention": {
             "lookback_business_days": 0, "observation_shift": false, "lockout_business_days": 0,
         },
-        "profiles": { "spreads": span(start, adjusted, "0"), "gearings": span(start, adjusted, "1") },
+        "profiles": { "spreads": span(accrual, "0"), "gearings": span(accrual, "1") },
         "projection_curve": { "id": projection_curve, "version": "v1" },
         "fixing_policy": { "unpublished": "Forecast", "final_only": true },
     })
 }
 
-/// A case of the pack's shape: `pair`, `spot_date`, `tenor_years`, `frequency_months`,
-/// `payment_lag`, `quoted_leg` (a currency), `usd_notional` and, per currency, the leg's
-/// `index`, `discount_curve` and `projection_curve`. The quoted leg is paid, as a basis is
-/// paid over the other leg's index; a USD index projecting on `usd_ois` reads its own copy.
+/// A case of the pack's shape, for a whole number of years from spot: `spot_date`,
+/// `tenor_years` and what [`swap_terms_between`] reads.
 pub fn swap_terms(
     pack: &Value,
     calendars: &Calendars,
     case: &Value,
 ) -> CrossCurrencyBasisSwapTerms {
+    let start = d(text(case, "spot_date"));
+    let end = years_after(start, case["tenor_years"].as_i64().unwrap());
+    swap_terms_between(pack, calendars, case, start, end)
+}
+
+/// A swap between two unadjusted dates, from a case's `pair`, `frequency_months`,
+/// `payment_lag`, `quoted_leg` (a currency), `usd_notional` and, per currency, the leg's
+/// `index`, `discount_curve` and `projection_curve`. The quoted leg is paid, as a basis is
+/// paid over the other leg's index; a USD index projecting on `usd_ois` reads its own copy.
+pub fn swap_terms_between(
+    pack: &Value,
+    calendars: &Calendars,
+    case: &Value,
+    start: Date,
+    end: Date,
+) -> CrossCurrencyBasisSwapTerms {
     let pair = text(case, "pair");
     let quoted = text(case, "quoted_leg");
     let [a, b] = currencies(pair);
     let other = if quoted == a { b } else { a };
-    let start = d(text(case, "spot_date"));
-    let years = case["tenor_years"].as_i64().unwrap();
     let leg = |currency: &str| {
         let spec = &case["legs"][currency];
         let projection = match text(spec, "projection_curve") {
@@ -293,7 +308,7 @@ pub fn swap_terms(
         json!({
             "currency": currency,
             "floating": overnight_leg(
-                pack, calendars, &joint_pin(pair), text(spec, "index"), projection, start, years,
+                pack, calendars, &joint_pin(pair), text(spec, "index"), projection, start, end,
                 case["frequency_months"].as_u64().unwrap(), case["payment_lag"].as_u64().unwrap(),
             ),
             "discount_curve": { "id": text(spec, "discount_curve"), "version": "v1" },
@@ -303,12 +318,21 @@ pub fn swap_terms(
     serde_json::from_value(json!({
         "schema_version": 1, "trade_id": case["id"], "version": 1,
         "effective_date": start,
-        "maturity_date": start.add_months(12 * years as i32).unwrap(),
+        "maturity_date": end,
         "pay": leg(quoted),
         "receive": leg(other),
         "collateral": { "agreement": { "id": "CSA", "version": 1 }, "currency": "USD" },
     }))
     .unwrap()
+}
+
+/// A currency's overnight index swap: its index, curves and payment lag.
+pub struct OvernightSwap<'a> {
+    pub currency: &'a str,
+    pub index: &'a str,
+    pub discount_curve: &'a str,
+    pub projection_curve: &'a str,
+    pub payment_lag: u64,
 }
 
 /// A USD SOFR OIS at a fixed rate, discounted on `usd_ois` and projected on its own view.
@@ -320,16 +344,49 @@ pub fn ois_terms(
     years: i64,
     rate: &str,
 ) -> SwapTerms {
-    let (fixed, adjusted) = leg_terms("USD", calendars, start, years, 12, 2, "Act360");
+    let sofr = OvernightSwap {
+        currency: "USD",
+        index: "USD.SOFR",
+        discount_curve: "usd_ois",
+        projection_curve: "usd_ois.sofr",
+        payment_lag: 2,
+    };
+    let end = years_after(start, years);
+    overnight_swap_terms(pack, calendars, id, &sofr, start, end, rate)
+}
+
+/// An overnight index swap between two unadjusted dates, both legs annual on its currency's
+/// calendar and its index's day count.
+pub fn overnight_swap_terms(
+    pack: &Value,
+    calendars: &Calendars,
+    id: &str,
+    swap: &OvernightSwap<'_>,
+    start: Date,
+    end: Date,
+    rate: &str,
+) -> SwapTerms {
+    let currency = swap.currency;
+    let (fixed, accrual) = leg_terms(
+        currency,
+        calendars,
+        start,
+        end,
+        12,
+        swap.payment_lag,
+        day_count(pack, swap.index),
+    );
     serde_json::from_value(json!({
-        "schema_version": 1, "trade_id": id, "version": 1, "currency": "USD",
-        "side": "PayFixed", "effective_date": start,
-        "maturity_date": start.add_months(12 * years as i32).unwrap(),
-        "fixed": { "leg": fixed, "rates": span(start, adjusted, rate) },
-        "floating": overnight_leg(pack, calendars, "USD", "USD.SOFR", "usd_ois.sofr", start, years, 12, 2),
+        "schema_version": 1, "trade_id": id, "version": 1, "currency": currency,
+        "side": "PayFixed", "effective_date": start, "maturity_date": end,
+        "fixed": { "leg": fixed, "rates": span(accrual, rate) },
+        "floating": overnight_leg(
+            pack, calendars, currency, swap.index, swap.projection_curve, start, end, 12,
+            swap.payment_lag,
+        ),
         "collateral": {
-            "agreement": { "id": "CSA", "version": 1 }, "currency": "USD",
-            "discount_curve": { "id": "usd_ois", "version": "v1" },
+            "agreement": { "id": "CSA", "version": 1 }, "currency": currency,
+            "discount_curve": { "id": swap.discount_curve, "version": "v1" },
         },
     }))
     .unwrap()

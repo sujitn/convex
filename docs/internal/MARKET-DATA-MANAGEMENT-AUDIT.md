@@ -488,7 +488,7 @@ wire form the library variant will later take (decision 2):
 - **Spread types (ports, Phase 1).** A `BondLevel` spread measure is an untagged
   `LevelSpread`: either `Library(SpreadType)` or one of the pending names
   `AssetSwapYieldYield` and `CrossCurrencyAssetSwapYieldYield`. The library now names
-  `AssetSwapYieldYield`, so only `CrossCurrencyAssetSwapYieldYield` is still pending.
+  both, so `LevelSpread` is gone and the measure holds a `SpreadType`, written as before.
 - **Curve roles (engine admission, Phase 2).** A definition's role decodes as
   `Library(CurveRole)` or a pending `Inflation { index_id }`.
 - **When Phase 7 adds the library variant,** its pending twin is deleted and stored bytes

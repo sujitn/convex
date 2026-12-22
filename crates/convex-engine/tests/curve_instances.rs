@@ -958,9 +958,7 @@ fn each_unbuilt_instrument_is_admitted_and_refused_at_build_with_its_reason() {
             cash,
             ObservableKind::BondLevel {
                 instrument_id: InstrumentId::new("ACME-2031").unwrap(),
-                measure: LevelMeasure::Spread(LevelSpread::Library(
-                    convex_core::types::SpreadType::ZSpread,
-                )),
+                measure: LevelMeasure::Spread(convex_core::types::SpreadType::ZSpread),
             },
             None,
             PortsUnit::SpreadBasisPoints,

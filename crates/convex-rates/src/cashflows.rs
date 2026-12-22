@@ -235,6 +235,24 @@ impl SwapContract {
             .collect())
     }
 
+    /// The requirements [`price_swap`](crate::pricing::price_swap) resolves: one for each
+    /// overnight period priced from two curve points, and one for each observation of any
+    /// other period.
+    pub(crate) fn priced_requirements<P>(
+        &self,
+        context: CashflowContext,
+        publication: P,
+    ) -> Result<Vec<FixingRequirement>, SwapError>
+    where
+        P: FnMut(&IndexId, Date) -> Result<UtcTimestamp, CashflowError>,
+    {
+        Ok(self
+            .requests(context, publication, OvernightForecast::Telescoped)?
+            .into_values()
+            .map(|r| r.requirement)
+            .collect())
+    }
+
     /// Every unique outstanding floating observation in date order, each with the rate
     /// interval it fixes, before valuation: a term rate's starts at its reset, which its
     /// fixing date may precede; an overnight rate's on its observation date.
