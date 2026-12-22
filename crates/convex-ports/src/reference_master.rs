@@ -397,13 +397,15 @@ pub struct ConventionDefinition {
     pub provenance: ReferenceProvenance,
 }
 
-/// A convention pack's settings: a bond's, or a rates instrument's. A bond's are written
-/// bare, as they always were; a rates instrument's under `rates`.
+/// A convention pack's settings: a bond's, a rates instrument's or an FX pair's. A bond's
+/// are written bare; a rates instrument's under `rates`, and an FX pair's under `fx`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ConventionSettings {
     /// Rates instrument legs and spot lag.
     Rates(RatesConvention),
+    /// An FX pair's spot lag, calendars and forward points' scale.
+    Fx(FxConvention),
     /// Bond schedule and settlement settings.
     #[serde(untagged)]
     Bond(BondConvention),
@@ -415,6 +417,7 @@ impl ConventionSettings {
         match self {
             Self::Bond(settings) => settings.validate(),
             Self::Rates(settings) => settings.validate(),
+            Self::Fx(settings) => settings.validate(),
         }
     }
 }
@@ -425,20 +428,75 @@ struct RatesSettings {
     rates: RatesConvention,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FxSettings {
+    fx: FxConvention,
+}
+
 impl<'de> Deserialize<'de> for ConventionSettings {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         use serde::de::Error;
         let value = serde_json::Value::deserialize(deserializer)?;
-        let rates = value
-            .as_object()
-            .is_some_and(|object| object.len() == 1 && object.contains_key("rates"));
-        if rates {
+        let is_tagged = |tag: &str| {
+            value
+                .as_object()
+                .is_some_and(|object| object.len() == 1 && object.contains_key(tag))
+        };
+        if is_tagged("rates") {
             serde_json::from_value::<RatesSettings>(value)
                 .map(|settings| Self::Rates(settings.rates))
+        } else if is_tagged("fx") {
+            serde_json::from_value::<FxSettings>(value).map(|settings| Self::Fx(settings.fx))
         } else {
             serde_json::from_value(value).map(Self::Bond)
         }
         .map_err(D::Error::custom)
+    }
+}
+
+/// The largest forward points' scale: 10^8 points to one unit of the rate.
+pub const MAX_FX_POINTS_SCALE: u32 = 100_000_000;
+
+/// An FX pair's conventions. Spot is the spot lag counted in days that are business days
+/// on both calendars, and a forward's points are its rate less spot, times the scale.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FxConvention {
+    /// The pair it dates and scales, in its quoted order: an FX spot or forward on it is of
+    /// this pair.
+    pub pair: convex_core::ids::CurrencyPair,
+    /// Business days on both calendars from trade date to spot; at most 5.
+    pub spot_lag_business_days: u32,
+    /// The base currency's calendar, read at the cutoff.
+    #[serde(rename = "base_calendar")]
+    pub base_calendar_id: ReferenceDataId,
+    /// The quote currency's calendar, read at the cutoff.
+    #[serde(rename = "quote_calendar")]
+    pub quote_calendar_id: ReferenceDataId,
+    /// Points per unit of the rate: a power of ten up to 10^8, such as 10,000 for EURUSD
+    /// and 100 for USDJPY.
+    pub points_scale: u32,
+}
+
+impl FxConvention {
+    /// A pair of two currencies, a spot lag of at most 5 days, and a points scale that is a
+    /// power of ten up to 10^8.
+    pub fn validate(&self) -> Result<(), ReferenceError> {
+        crate::market_data_keys::check_currency_pair(&self.pair)?;
+        if self.spot_lag_business_days > 5 {
+            return Err(ReferenceError::InvalidInput(
+                "an FX spot lag is at most 5 business days",
+            ));
+        }
+        let is_power_of_ten =
+            (0..=MAX_FX_POINTS_SCALE.ilog10()).any(|e| 10u32.pow(e) == self.points_scale);
+        if !is_power_of_ten {
+            return Err(ReferenceError::InvalidInput(
+                "an FX points scale is a power of ten up to 10^8",
+            ));
+        }
+        Ok(())
     }
 }
 
@@ -494,11 +552,33 @@ impl RatesConvention {
         }
     }
 
-    /// One or two legs, a spot lag of at most 5 and a payment lag of at most 10 days.
+    /// Whether a leg's notional resets to the FX forward, as only a cross-currency swap's
+    /// may.
+    pub fn is_resetting(&self) -> bool {
+        self.legs
+            .iter()
+            .any(|leg| leg.notional == LegNotional::ResetsToFxForward)
+    }
+
+    /// One or two legs, a spot lag of at most 5 and a payment lag of at most 10 days. A
+    /// resetting notional is on one floating leg of two floating legs.
     pub fn validate(&self) -> Result<(), ReferenceError> {
         if self.legs.is_empty() || self.legs.len() > MAX_CONVENTION_LEGS {
             return Err(ReferenceError::InvalidInput(
                 "a rates convention has one or two legs",
+            ));
+        }
+        let resetting = self
+            .legs
+            .iter()
+            .filter(|leg| leg.notional == LegNotional::ResetsToFxForward)
+            .count();
+        let is_floating = |leg: &LegConvention| matches!(leg.rate, LegRate::Floating { .. });
+        if resetting > 1
+            || (resetting == 1 && (self.legs.len() != 2 || !self.legs.iter().all(is_floating)))
+        {
+            return Err(ReferenceError::InvalidInput(
+                "a resetting notional is on one leg of a two-leg floating convention",
             ));
         }
         if self.spot_lag_business_days > 5
@@ -549,6 +629,29 @@ pub struct LegConvention {
     pub end_of_month: bool,
     /// Irregular-period policy.
     pub stub: BondStub,
+    /// Constant, or reset to the FX forward on a cross-currency swap's leg; omitted when
+    /// constant.
+    #[serde(default, skip_serializing_if = "LegNotional::is_constant")]
+    pub notional: LegNotional,
+}
+
+/// A leg's notional over its life.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LegNotional {
+    /// The starting notional throughout.
+    #[default]
+    Constant,
+    /// Reset on each roll date to the other leg's notional at the FX forward for that
+    /// date: a cross-currency swap's leg in its collateral currency.
+    ResetsToFxForward,
+}
+
+impl LegNotional {
+    /// Whether the notional stays at its start.
+    pub fn is_constant(&self) -> bool {
+        *self == Self::Constant
+    }
 }
 
 /// External identity namespace. Provider identifiers retain an explicit namespace.

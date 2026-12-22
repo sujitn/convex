@@ -1,11 +1,15 @@
 //! A curve definition's construction, decoded strictly into the library's vocabulary, and
 //! its admission at commit.
 
+use convex_core::calendars::checked::MAX_BUSINESS_DAY_OFFSET;
 use convex_core::daycounts::DayCountConvention;
+use convex_core::ids::Tenor;
 use convex_curves::contracts::{CalibrationMode, CurveRepresentation, CurveRole, FraSettlement};
 use convex_curves::{ExtrapolationMethod, InterpolationMethod};
 use convex_ports::curve_definition::{CurveDefinition, CurveForm, NodeDateRule};
-use convex_ports::market_data_keys::{CurveValueMeasure, ObservableDefinition, ObservableKind};
+use convex_ports::market_data_keys::{
+    CurveValueMeasure, ObservableDefinition, ObservableKind, ObservableSchedule,
+};
 use convex_ports::quote_event::QuoteUnit;
 use convex_ports::reference_repository::ReferenceError;
 use rust_decimal::Decimal;
@@ -95,10 +99,8 @@ pub fn library_unit(unit: QuoteUnit) -> Option<convex_curves::contracts::QuoteUn
         QuoteUnit::UpfrontFraction => Some(Library::UpfrontFraction),
         QuoteUnit::DiscountFactor => Some(Library::DiscountFactor),
         QuoteUnit::SurvivalProbability => Some(Library::SurvivalProbability),
-        QuoteUnit::FaceAmount
-        | QuoteUnit::ForwardPoints
-        | QuoteUnit::ExchangeRate
-        | QuoteUnit::IndexLevel => None,
+        QuoteUnit::ForwardPoints => Some(Library::FxForwardPoints),
+        QuoteUnit::FaceAmount | QuoteUnit::ExchangeRate | QuoteUnit::IndexLevel => None,
     }
 }
 
@@ -120,7 +122,11 @@ pub(super) fn measure_of(representation: CurveRepresentation) -> Option<CurveVal
 /// - an origin is a discount factor or survival probability of 1;
 /// - each supplied curve value is the measure its representation reads;
 /// - an FRA curve declares its settlement, and a fit suits its role;
-/// - a piecewise repo curve's node sits at its loan's end date, where the library fits it.
+/// - a piecewise repo curve's node sits at its loan's end date, where the library fits it;
+/// - FX and cross-currency nodes fit only a discount curve under another currency's
+///   collateral, which no other node fits. Each pairs the curve's currency with its
+///   collateral's, and a curve with FX forwards has one FX spot, of their convention and
+///   so of their pair. A forward's tenor of days is at most 366 business days.
 ///
 /// A role, an instrument or a unit the library cannot build yet is admitted, and refused
 /// when built. Returns the decoded construction, which a build uses. The build admits each
@@ -167,8 +173,10 @@ pub fn admit_curve_definition<'o>(
         }
     }
     let measure = measure_of(construction.representation);
+    let mut observables = Vec::with_capacity(definition.nodes.len());
     for node in &definition.nodes {
         let observable = observable(&node.market_data_key)?;
+        observables.push(observable);
         definition.check_node(node, observable)?;
         // A zero spread curve's one node is a zero spread, as its form already requires.
         if let ObservableKind::CurveValue {
@@ -199,10 +207,96 @@ pub fn admit_curve_definition<'o>(
             ));
         }
     }
+    if definition.form == CurveForm::Calibrated {
+        admit_cross_currency_nodes(definition, &construction, &observables)?;
+    }
     if let Some(fit) = &construction.fit {
         fit.admit(&construction)?;
     }
     Ok(construction)
+}
+
+/// The collateral currency of a discount curve collateralised in another currency.
+pub(super) fn foreign_collateral(
+    construction: &Construction,
+    definition: &CurveDefinition,
+) -> Option<convex_core::Currency> {
+    match construction.role {
+        DefinitionRole::Library(CurveRole::Discount {
+            collateral_currency,
+        }) if collateral_currency != definition.currency => Some(collateral_currency),
+        _ => None,
+    }
+}
+
+/// Admit a calibrated curve's FX and cross-currency nodes: they fit only a discount curve
+/// under another currency's collateral, and no other node fits it. Each node's pair is the
+/// curve's currency and its collateral's. FX forwards run from the curve's one FX spot,
+/// under its convention, which a commit ties to their pair, and a curve without forwards
+/// has no spot. A forward's tenor of days counts at most 366 business days, the most a
+/// calendar steps. `observables` are its nodes', in order.
+fn admit_cross_currency_nodes(
+    definition: &CurveDefinition,
+    construction: &Construction,
+    observables: &[&ObservableDefinition],
+) -> Result<(), ReferenceError> {
+    let collateral = foreign_collateral(construction, definition);
+    let mut spots = Vec::new();
+    let mut forwards = Vec::new();
+    for &observable in observables {
+        let pair = match &observable.kind {
+            ObservableKind::FxSpot { pair } => {
+                spots.push(observable);
+                pair
+            }
+            ObservableKind::FxSwapPoints { pair } => {
+                if matches!(
+                    &observable.schedule,
+                    Some(ObservableSchedule::Spot { tenor: Tenor::Days(days) })
+                        if *days > MAX_BUSINESS_DAY_OFFSET.unsigned_abs()
+                ) {
+                    return Err(invalid(
+                        "an FX forward's tenor of days is at most 366 business days",
+                    ));
+                }
+                forwards.push(observable);
+                pair
+            }
+            ObservableKind::CrossCurrencyBasis { pair, .. } => pair,
+            _ if collateral.is_some() => {
+                return Err(invalid(
+                    "a curve under another currency's collateral is fitted only from FX and cross-currency nodes",
+                ))
+            }
+            _ => continue,
+        };
+        let Some(collateral) = collateral else {
+            return Err(invalid(
+                "FX and cross-currency nodes fit only a discount curve under another currency's collateral",
+            ));
+        };
+        let pairs = |one, other| (pair.base, pair.quote) == (one, other);
+        if !pairs(definition.currency, collateral) && !pairs(collateral, definition.currency) {
+            return Err(invalid(
+                "an FX or cross-currency node pairs its curve's currency with its collateral's",
+            ));
+        }
+    }
+    match (spots.as_slice(), forwards.is_empty()) {
+        ([], true) => Ok(()),
+        ([spot], false) => {
+            if forwards
+                .iter()
+                .any(|forward| forward.convention != spot.convention)
+            {
+                return Err(invalid("an FX forward's convention is its spot's"));
+            }
+            Ok(())
+        }
+        _ => Err(invalid(
+            "a curve with FX forwards has one FX spot, and a curve without them none",
+        )),
+    }
 }
 
 pub(super) fn invalid(reason: &'static str) -> ReferenceError {

@@ -41,6 +41,8 @@ fn definition(
                 | ObservableKind::RepoRate { .. }
                 | ObservableKind::InflationZeroCoupon { .. }
                 | ObservableKind::InflationYearOnYear { .. }
+                | ObservableKind::FxSpot { .. }
+                | ObservableKind::FxSwapPoints { .. }
         )
         .then(|| ReferencePin {
             id: ReferenceDataId::new("CONVENTION").unwrap(),
@@ -347,6 +349,94 @@ fn a_bond_convention_is_written_bare_and_a_rates_convention_under_rates() {
     assert!(matches!(&settings, ConventionSettings::Rates(r) if r.legs.len() == 1));
     assert_eq!(serde_json::to_value(&settings).unwrap(), rates);
     settings.validate().unwrap();
+}
+
+/// An FX pair's convention is written under `fx`, naming a pair of two currencies, its
+/// points scale a power of ten up to 10^8. A leg's notional is written only when it resets, as one floating leg of a
+/// two-leg floating convention may.
+#[test]
+fn an_fx_convention_is_written_under_fx_and_a_resetting_leg_names_its_notional() {
+    let fx = json!({"fx": {
+        "pair": {"base": "EUR", "quote": "USD"},
+        "spot_lag_business_days": 2,
+        "base_calendar": "TARGET",
+        "quote_calendar": "USNY",
+        "points_scale": 10000
+    }});
+    let settings: ConventionSettings = serde_json::from_value(fx.clone()).unwrap();
+    assert!(matches!(&settings, ConventionSettings::Fx(f) if f.points_scale == 10_000));
+    assert_eq!(serde_json::to_value(&settings).unwrap(), fx);
+    settings.validate().unwrap();
+    let ConventionSettings::Fx(convention) = settings else {
+        unreachable!()
+    };
+    for scale in [1, 100, 100_000_000] {
+        FxConvention {
+            points_scale: scale,
+            ..convention.clone()
+        }
+        .validate()
+        .unwrap();
+    }
+    for scale in [0, 3, 1_000_000_000] {
+        assert_eq!(
+            FxConvention {
+                points_scale: scale,
+                ..convention.clone()
+            }
+            .validate(),
+            Err(ReferenceError::InvalidInput(
+                "an FX points scale is a power of ten up to 10^8"
+            )),
+            "{scale}"
+        );
+    }
+    assert!(FxConvention {
+        spot_lag_business_days: 6,
+        ..convention.clone()
+    }
+    .validate()
+    .is_err());
+    assert_eq!(
+        FxConvention {
+            pair: CurrencyPair::new(Currency::EUR, Currency::EUR),
+            ..convention
+        }
+        .validate(),
+        Err(ReferenceError::InvalidInput(
+            "a currency pair names two currencies"
+        ))
+    );
+
+    let leg = |rate: serde_json::Value| {
+        json!({
+            "rate": rate, "frequency": "Quarterly", "day_count": "Act360",
+            "business_day_convention": "ModifiedFollowing", "calendar": "USNY",
+            "payment_lag_business_days": 2, "end_of_month": false, "stub": "short_first",
+        })
+    };
+    let floating =
+        |index: &str| json!({"kind": "floating", "rate_index": {"id": index, "version": 1}});
+    let mut resetting = leg(floating("USD.SOFR"));
+    resetting["notional"] = json!("resets_to_fx_forward");
+    let cross_currency = json!({"rates": {"spot_lag_business_days": 2, "legs": [leg(floating("EUR.ESTR")), resetting.clone()]}});
+    let settings: ConventionSettings = serde_json::from_value(cross_currency.clone()).unwrap();
+    assert_eq!(serde_json::to_value(&settings).unwrap(), cross_currency);
+    settings.validate().unwrap();
+    let refused = |legs: Vec<serde_json::Value>| {
+        let settings: ConventionSettings =
+            serde_json::from_value(json!({"rates": {"spot_lag_business_days": 2, "legs": legs}}))
+                .unwrap();
+        assert_eq!(
+            settings.validate(),
+            Err(ReferenceError::InvalidInput(
+                "a resetting notional is on one leg of a two-leg floating convention"
+            ))
+        );
+    };
+    refused(vec![resetting.clone(), resetting.clone()]);
+    refused(vec![leg(json!({"kind": "fixed"})), resetting.clone()]);
+    refused(vec![resetting]);
 }
 
 #[test]

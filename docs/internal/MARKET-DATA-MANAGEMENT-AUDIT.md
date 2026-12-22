@@ -617,8 +617,8 @@ two outputs:
 | Definition source | Output | Store | Replay |
 |---|---|---|---|
 | `CurveValue` nodes, or dated `Deposit`/`Fra` (MoneyMarket chain), or a spread, view or projection over another curve | `SnapshotCurveRecipe`, with `input_versions` naming the definition version, the set version and each override | `CurveStore` (unchanged) | `rebuild_curve_recipes` (unchanged) |
-| `Ois`, `OisFuture`, `Swap`, `RateFuture`, `TenorBasis`, `CdsParSpread`, `CdsUpfront`, `BondLevel`, `RepoRate` | the existing calibration capture (`LibraryInputs.calibration`: rates, credit, cash), with exact pins | inside the frozen set's snapshot | `CalibrationReplay` (unchanged) |
-| `FxSpot`, `FxSwapPoints`, `CrossCurrencyBasis` (Discount with foreign collateral), `InflationZeroCoupon`, `InflationYearOnYear`, Volatility role | — | — | Accepted at commit. Refused at build with `Unsupported { kind, reason }`. Never approximated. |
+| `Ois`, `OisFuture`, `Swap`, `RateFuture`, `TenorBasis`, `CdsParSpread`, `CdsUpfront`, `BondLevel`, `RepoRate`; `FxSpot`, `FxSwapPoints`, `CrossCurrencyBasis` (Discount with foreign collateral, since Phase 7) | the existing calibration capture (`LibraryInputs.calibration`: rates, credit, cash), with exact pins | inside the frozen set's snapshot | `CalibrationReplay` (unchanged) |
+| `InflationZeroCoupon`, `InflationYearOnYear`, Volatility role | — | — | Accepted at commit. Refused at build with `Unsupported { kind, reason }`. Never approximated. |
 
 **Coverage against the brief's table:**
 
@@ -634,8 +634,20 @@ two outputs:
   - `CashCalibrationHelper::Repo` (`:210`);
   - it is built in `build_cash_curve_set`, with collateral, calendar and date checks
     (`crates/convex-analytics/src/cash_calibration/build.rs:118,243-262`).
-- **Cross-currency** is refused in `crates/convex-rates/src/contract.rs:85-89` and
-  `crates/convex-curves/src/contracts/grid.rs:51-55`.
+- **Cross-currency** was refused in `crates/convex-rates/src/contract.rs:85-89` and
+  `crates/convex-curves/src/contracts/grid.rs:51-55`. **Done in Phase 7:**
+  - `convex_rates::cross_currency` prices cross-currency basis swaps and FX forwards;
+  - rate calibration fits a discount curve under another currency's collateral from them
+    and an FX spot;
+  - the engine builds it from definitions, frozen and Live. FX conventions, each of one
+    pair, date the spot and forwards on both calendars, and a basis swap's convention marks
+    the leg that resets its notional.
+
+  Every reader that discounts cash still refuses the curve: a request for its role, a
+  snapshot as a role or currency mismatch. A configuration naming it as a bond's discount
+  curve is accepted, since compile checks a role only for a dated swap, and refused when
+  priced. A forward-starting basis swap, a reset outside the collateral currency and FX
+  points not from spot are refused at build.
 - **Inflation** has no role and no construction.
 
 **What Phase 2 built.**

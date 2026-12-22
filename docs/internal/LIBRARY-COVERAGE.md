@@ -444,3 +444,22 @@ method restrictions and failure assertions. The facade directly preserves the
 original29construction and9parametric-fit failures. All forty LC-015 records
 remain Planned for independent approval. Native evidence cannot replace a
 required JSON/C operation or qualify broader models, markets or production.
+
+Version 163 records [cross-currency curves](../RATE-CALIBRATION.md#cross-currency-curves)
+as a partial observation. `convex::rates::cross_currency` prices cross-currency basis
+swaps, constant or resetting on the collateral currency's leg, and FX forwards, each
+leg on its own projection and discount curves under one collateral currency. Rate
+calibration fits a discount curve of one currency's cash under another's collateral
+from them and a supplied FX spot. The engine builds that curve from
+[curve definitions](../CURVE-DEFINITIONS.md#curves-under-another-currencys-collateral),
+frozen and Live, and every reader that discounts cash refuses it. The evidence:
+
+- `tests/scripts/cross_currency_reference.py` values 18 swaps and 12 forwards by hand
+  on QuantLib 1.40's legs and curves, and the library matches it to 1e-12 in basis and
+  1e-8 in points;
+- analytics, engine and server tests fit EUR and JPY curves under USD collateral.
+
+Cross-currency trades, their risk beyond quote risk, lifecycle and host dispatch are not
+built. The `OUT/cross_currency_swap` exclusion therefore stays `Deferred`: the
+inventory admits no change to an exclusion without a scope review. All 2,154 mandatory
+records remain Planned.

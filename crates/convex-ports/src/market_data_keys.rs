@@ -614,21 +614,25 @@ impl ObservableKind {
         }
     }
 
-    /// How many legs this kind's rates convention has: one for a deposit, FRA or repo,
-    /// two for the other swapped kinds, and `None` for a kind that takes no convention.
-    fn convention_legs(&self) -> Option<usize> {
+    /// The convention this kind's dates come from: a rates convention of one leg for a
+    /// deposit, FRA or repo and two for the other swapped kinds, an FX convention for an FX
+    /// spot or forward, and `None` for a kind that takes no convention.
+    fn required_convention(&self) -> Option<RequiredConvention<'_>> {
         match self {
-            Self::Deposit { .. } | Self::Fra { .. } | Self::RepoRate { .. } => Some(1),
+            Self::Deposit { .. } | Self::Fra { .. } | Self::RepoRate { .. } => {
+                Some(RequiredConvention::Rates { legs: 1 })
+            }
             Self::Ois { .. }
             | Self::Swap { .. }
             | Self::TenorBasis { .. }
             | Self::CrossCurrencyBasis { .. }
             | Self::InflationZeroCoupon { .. }
-            | Self::InflationYearOnYear { .. } => Some(2),
+            | Self::InflationYearOnYear { .. } => Some(RequiredConvention::Rates { legs: 2 }),
+            Self::FxSpot { pair } | Self::FxSwapPoints { pair } => {
+                Some(RequiredConvention::Fx { pair })
+            }
             Self::OisFuture { .. }
             | Self::RateFuture { .. }
-            | Self::FxSpot { .. }
-            | Self::FxSwapPoints { .. }
             | Self::CdsParSpread { .. }
             | Self::CdsUpfront { .. }
             | Self::BondLevel { .. }
@@ -698,11 +702,7 @@ impl ObservableKind {
         match self {
             Self::CrossCurrencyBasis { pair, .. }
             | Self::FxSpot { pair }
-            | Self::FxSwapPoints { pair }
-                if pair.base == pair.quote =>
-            {
-                Err(invalid("a currency pair names two currencies"))
-            }
+            | Self::FxSwapPoints { pair } => check_currency_pair(pair),
             Self::CdsUpfront {
                 running_coupon_bps, ..
             } if *running_coupon_bps == 0 || *running_coupon_bps > 10_000 => {
@@ -822,9 +822,14 @@ impl ObservableDefinition {
         if !self.kind.sides().contains(&self.sides) {
             return Err(invalid("a curve value or a fixing is a mid"));
         }
-        match (self.kind.convention_legs(), &self.convention) {
-            (Some(_), None) => Err(invalid("the observable's kind requires a rates convention")),
-            (None, Some(_)) => Err(invalid("the observable's kind takes no rates convention")),
+        match (self.kind.required_convention(), &self.convention) {
+            (Some(RequiredConvention::Rates { .. }), None) => {
+                Err(invalid("the observable's kind requires a rates convention"))
+            }
+            (Some(RequiredConvention::Fx { .. }), None) => {
+                Err(invalid("an FX spot or forward requires an FX convention"))
+            }
+            (None, Some(_)) => Err(invalid("the observable's kind takes no convention")),
             _ => Ok(()),
         }
     }
@@ -946,10 +951,82 @@ fn invalid(reason: &'static str) -> ReferenceError {
     ReferenceError::InvalidInput(reason)
 }
 
+/// The convention an observable kind's dates come from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RequiredConvention<'k> {
+    /// A rates convention of this many legs.
+    Rates { legs: usize },
+    /// The convention of this FX pair.
+    Fx { pair: &'k CurrencyPair },
+}
+
+/// Refuse a pair whose base and quote are one currency.
+pub(crate) fn check_currency_pair(pair: &CurrencyPair) -> Result<(), ReferenceError> {
+    if pair.base == pair.quote {
+        return Err(invalid("a currency pair names two currencies"));
+    }
+    Ok(())
+}
+
+/// A cross-currency basis swap leg's rate index.
+fn floating_index(
+    leg: &crate::reference_master::LegConvention,
+) -> Result<&crate::reference_master::ReferencePin, ReferenceError> {
+    match &leg.rate {
+        crate::reference_master::LegRate::Floating { rate_index } => Ok(rate_index),
+        crate::reference_master::LegRate::Fixed => {
+            Err(invalid("a cross-currency basis swap's legs are floating"))
+        }
+    }
+}
+
+/// Check a cross-currency basis swap's convention: two floating legs, one paying the
+/// spread index and the other an index in the pair's other currency.
+fn check_cross_currency_legs(
+    rates: &crate::reference_master::RatesConvention,
+    pair: &CurrencyPair,
+    spread_index_id: &ReferenceDataId,
+    resource: &mut impl FnMut(
+        &crate::reference_master::MasterKey,
+        convex_core::contracts::Version,
+    ) -> Result<crate::reference_master::MasterRecord, ReferenceError>,
+) -> Result<(), ReferenceError> {
+    use crate::reference_master::{MasterDefinition, MasterKey};
+    // The caller has checked the convention's two legs.
+    let [one, other] = rates.legs.as_slice() else {
+        return Err(invalid("a cross-currency basis swap has two legs"));
+    };
+    let (one, other) = (floating_index(one)?, floating_index(other)?);
+    if (&one.id == spread_index_id) == (&other.id == spread_index_id) {
+        return Err(invalid(
+            "one leg of a cross-currency basis swap pays its spread index",
+        ));
+    }
+    let mut currency = |pin: &crate::reference_master::ReferencePin| match resource(
+        &MasterKey::RateIndex(pin.id.clone()),
+        pin.version,
+    )?
+    .definition
+    {
+        MasterDefinition::RateIndex(index) => Ok(index.currency),
+        _ => Err(invalid("a floating leg pins a rate index resource")),
+    };
+    let currencies = (currency(one)?, currency(other)?);
+    if currencies != (pair.base, pair.quote) && currencies != (pair.quote, pair.base) {
+        return Err(invalid(
+            "a cross-currency basis swap's legs pay an index in each of its pair's currencies",
+        ));
+    }
+    Ok(())
+}
+
 /// Check market data definitions against the resources they name, at commit:
 /// - an observable's rate indices, listed contract, entity and bond exist;
-/// - its rates convention is a rates convention of the kind's leg count, whose floating
-///   legs pay one of the kind's rate indices;
+/// - an FX spot or forward's convention is an FX convention of its pair;
+/// - any other observable's convention is a rates convention of the kind's leg count,
+///   whose floating legs pay one of the kind's rate indices, but for a cross-currency
+///   basis swap's, whose two floating legs pay an index in each of the pair's currencies;
+/// - only a cross-currency basis swap's convention resets a leg's notional;
 /// - a rates convention's indices exist;
 /// - a binding's observable exists.
 pub(crate) fn validate_market_data_links(
@@ -1024,20 +1101,49 @@ pub(crate) fn validate_market_data_links(
                             "an observable's convention is a convention resource",
                         ));
                     };
-                    let ConventionSettings::Rates(rates) = &convention.settings else {
-                        return Err(invalid("an observable's convention is a rates convention"));
-                    };
-                    if Some(rates.legs.len()) != observable.kind.convention_legs() {
-                        return Err(invalid(
-                            "a deposit, FRA or repo convention has one leg, and every other two",
-                        ));
-                    }
-                    if rates.legs.iter().any(|leg| {
-                        matches!(&leg.rate, LegRate::Floating { rate_index } if !indices.contains(&&rate_index.id))
-                    }) {
-                        return Err(invalid(
-                            "a floating leg pays one of the observable's rate indices",
-                        ));
+                    match (&convention.settings, observable.kind.required_convention()) {
+                        (ConventionSettings::Fx(fx), Some(RequiredConvention::Fx { pair })) => {
+                            if *pair != fx.pair {
+                                return Err(invalid(
+                                    "an FX spot or forward's pair is its convention's",
+                                ));
+                            }
+                        }
+                        (_, Some(RequiredConvention::Fx { .. })) => {
+                            return Err(invalid(
+                                "an FX spot or forward's convention is an FX convention",
+                            ))
+                        }
+                        (
+                            ConventionSettings::Rates(rates),
+                            Some(RequiredConvention::Rates { legs }),
+                        ) => {
+                            if rates.legs.len() != legs {
+                                return Err(invalid(
+                                    "a deposit, FRA or repo convention has one leg, and every other two",
+                                ));
+                            }
+                            if let ObservableKind::CrossCurrencyBasis {
+                                pair,
+                                rate_index_id,
+                            } = &observable.kind
+                            {
+                                check_cross_currency_legs(rates, pair, rate_index_id, resource)?;
+                            } else if rates.is_resetting() {
+                                return Err(invalid(
+                                    "only a cross-currency basis swap's leg resets its notional",
+                                ));
+                            } else if rates.legs.iter().any(|leg| {
+                                matches!(&leg.rate, LegRate::Floating { rate_index } if !indices.contains(&&rate_index.id))
+                            }) {
+                                return Err(invalid(
+                                    "a floating leg pays one of the observable's rate indices",
+                                ));
+                            }
+                        }
+                        _ => {
+                            return Err(invalid("an observable's convention is a rates convention"))
+                        }
                     }
                 }
             }

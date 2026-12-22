@@ -98,7 +98,7 @@ definition, never market data.
 | `date_rule` | Where the pillar sits (below) |
 | `clash` | Optional: `{min_gap_days, drop: this_node \| other_node}` |
 | `declared_spread` | Optional: added to the value, in the observable's unit |
-| `tolerance` | The repricing tolerance in the observable's unit; required on a `money_market` or `calibrated` node, refused elsewhere |
+| `tolerance` | The repricing tolerance in the observable's unit; required on a `money_market` or `calibrated` node but an FX spot, which nothing reprices, and refused elsewhere |
 | `required` | Whether the curve cannot be built without the node's value; an optional node with no value is left out |
 
 Date rules:
@@ -121,7 +121,8 @@ is inferred from a currency or an index name.
 
 A build refuses to take a date from a pinned calendar that does not cover it. Each calendar
 in a capture also covers 400 days before the reference date and 400 days after the last
-instrument date.
+instrument date. An FX convention's two calendars are in the capture of any curve whose
+forwards they date, and each forward's delivery is among its instrument dates.
 
 The terms no rates convention holds are the definition's declared `fit`, by library
 family:
@@ -145,7 +146,8 @@ family:
 Each family has its own fit settings:
 
 - **`rates`** fits discount and projection curves from deposits, FRAs, OIS, swaps and
-  tenor basis swaps.
+  tenor basis swaps, and a discount curve under another currency's collateral from FX
+  forwards and cross-currency basis swaps ([below](#curves-under-another-currencys-collateral)).
   - A piecewise fit has a `bootstrap` bracket.
   - Swaps take the declared `swaps` terms. A floating leg projects on the curve itself, or
     on the first projection curve for its index that the curve depends on. A fitted
@@ -172,6 +174,59 @@ A build writes each curve once:
 A capture of rate curves prices in a snapshot whose `as_of` is the instant the build was
 given or later on the same UTC date. A product or risk operation replays it only at that
 instant.
+
+### Curves under another currency's collateral
+
+A discount curve whose collateral is another currency's, such as EUR cash under USD
+collateral, is fitted from an FX spot, FX forwards and cross-currency basis swaps, and
+from nothing else:
+
+```json
+{"curve_id": "D.EURUSD", "currency": "EUR", "form": {"kind": "calibrated"},
+ "construction": {"role": {"kind": "Discount", "collateral_currency": "USD"},
+   "calibration": "Piecewise", "fit": {"family": "rates", "...": "..."}, "...": "..."},
+ "nodes": [
+   {"label": "SPOT", "market_data_key": "fx_spot:EURUSD", "side": "mid",
+    "date_rule": {"kind": "end_date"}, "required": true},
+   {"label": "1Y", "market_data_key": "fx_points:EURUSD:1Y", "side": "mid",
+    "date_rule": {"kind": "end_date"}, "tolerance": "0.0000001", "required": true},
+   {"label": "5Y", "market_data_key": "xccy_basis:EURUSD/EUR.ESTR:5Y", "side": "mid",
+    "date_rule": {"kind": "end_date"}, "tolerance": "0.0000001", "required": true}],
+ "depends_on": ["D.OIS", "P.SOFR", "P.ESTR"]}
+```
+
+- **Its nodes.** Every node pairs the curve's currency with its collateral's, in either
+  order: a USD/JPY forward fits a JPY curve under USD collateral. A curve with FX forwards
+  has one FX spot node, of the forwards' FX convention and so of their pair; a curve
+  without them has none. No other curve takes these nodes.
+- **The spot.** Its node sits at its settlement date, with no tolerance and no clash:
+  the forwards run from it, and no helper reprices it. Its value is in the capture, and
+  its source time and quality count toward the curve's.
+- **FX dates.** Spot is the convention's lag counted in days open on both its calendars. A
+  tenor of days counts such days from spot, at most 366 of them. Weeks count calendar
+  days and months and years add months, each then moved by modified following on both
+  calendars; from a spot on its month's last business day, months and years deliver on
+  their month's last. An explicitly dated forward must start at spot.
+- **Basis swaps.** The swap's legs are its convention's, both floating, and start at the
+  rates convention's spot; its pillar is its last payment. The spread is on the leg that
+  pays the key's index, whichever leg that is. Only the collateral currency's leg may
+  reset its notional to the FX forward.
+- **The curves it reads.** It depends on exactly the curves its instruments read:
+  - the discount curve of its collateral's currency, collateralised in that currency, for
+    that currency's cash;
+  - for each basis swap leg, the projection of its index in the index's currency.
+
+  The curve discounts its own currency's cash. The library refuses a dependency no
+  instrument reads.
+- **Nothing discounts cash on it.** A bond or note in the curve's currency asks for a
+  discount curve collateralised in that currency. A configuration naming the curve as a
+  bond's discount curve prices nothing: a request refuses its role, and a snapshot refuses
+  it as a role or currency mismatch.
+
+One group holds both currencies' curves, within its 128 calibrated nodes. A Live runtime
+fits it again on any node's change, the spot's included. In a release build, a group of
+the USD and €STR OIS curves at three tenors fits and replays in about 3 ms; with the EUR
+curve under USD collateral beside them, in about 32 ms.
 
 ## Groups
 
@@ -212,7 +267,7 @@ The reference master refuses, in both repositories and in the file importer:
 - a node whose observable is a kind its form cannot read, a side it does not consume, or
   a schedule its date rule does not fit;
 - a node whose instrument or rate index is in another currency than the curve, except a
-  cross-currency basis;
+  cross-currency basis or an FX spot or forward;
 - a dependency with no definition, or one whose current definitions lead back to the
   curve within a group's size;
 - a group with an undefined curve, a member depending on a non-member, or more nodes than
@@ -240,7 +295,12 @@ Engine admission runs before any commit through the server and the seed importer
 - the origin's value;
 - that an FRA curve declares its settlement;
 - that the fit family suits the role;
-- that a piecewise repo curve's nodes sit at their loans' end dates.
+- that a piecewise repo curve's nodes sit at their loans' end dates;
+- that FX and cross-currency nodes fit only a calibrated discount curve under another
+  currency's collateral, which no other node fits; that each pairs the curve's currency
+  with its collateral's; that a curve with FX forwards has one FX spot, of the forwards'
+  convention, and one without them none; and that a forward's tenor of days is
+  at most 366 business days.
 
 The offline file importer cannot depend on the engine, so it applies the reference
 master's checks only. A build runs the engine's checks again, so a financial error in a
@@ -296,7 +356,9 @@ naming what is missing. Nothing is approximated.
 | `cds_spread`, `cds_upfront` | A CDS's dates and terms come from a CDS convention, which the convention master does not hold yet |
 | `bond` levels on a government or issuer curve | Bond-level nodes are not yet built into cash helpers from their bonds |
 | `meeting_dated` schedules | The end is the next policy meeting, and no master holds meeting dates |
-| `xccy_basis`, `fx_spot`, `fx_points` | The library prices and fits them ([rate calibration](RATE-CALIBRATION.md#cross-currency-curves)), but the engine does not build them into its helpers yet |
+| A forward-starting `xccy_basis` | The library prices a basis swap only from spot |
+| A basis swap whose resetting leg is outside the collateral currency | The library resets only the collateral currency's leg |
+| `fx_points` dated from another day than spot | The library prices FX forwards only from the curve's spot |
 | `inflation_zc`, `inflation_yoy`, the inflation role | The library has no inflation construction yet |
 | A calibrated group reading more than 32,768 fixings | The fit freezes each fixing's publication once, at most 32,768 in a group: about 130 years of one overnight index's daily fixings. SOFR and €STR curves to 50 years build; to 70 years they are refused with `ResourceLimit` |
 | A native curve over a calibrated one | A calibrated curve exists only in its capture, which no stored recipe reads |
@@ -433,11 +495,11 @@ its curves are read as stored until it is built again.
 
 - **Stored-recipe fixtures** (`crates/convex-engine/tests/curve_instances.rs`).
   - Covered: the six showcase curves, the curve replay fixture, its discount view, and
-    1,673 cases of the library's curve pack.
+    1,676 cases of the library's curve pack.
   - Each is built from a definition plus its supplied values.
   - Its canonical recipe must equal the fixture's, and every query at its pillars and
     midpoints must give the same answer, refusals included.
-  - Uncovered pack cases are counted by reason: 355 are expected library refusals, and
+  - Uncovered pack cases are counted by reason: 352 are expected library refusals, and
     535 use sources a definition does not express (UFR tails, parametric models,
     delegated ranges, segments and rolled curves).
 - **Calibration fixture.** A calibrated two-deposit curve builds exactly the inputs the
@@ -449,6 +511,24 @@ its curves are read as stored until it is built again.
 - **Refusals.** The commit check accepts every instrument kind at its end date on a
   calibrated curve. Each one the library cannot build yet passes engine admission under its
   role and is refused at build with its reason.
+- **Curves under another currency's collateral**
+  (`crates/convex-engine/tests/cross_currency_curves.rs`).
+  - A EUR curve under USD collateral is fitted from a spot, two FX forwards and two
+    resetting €STR/SOFR basis swaps, each repriced within its tolerance, and replays. Each
+    instrument reads its curves by currency and collateral. The swap's legs fit the same
+    curve in either order.
+  - A JPY curve under USD collateral is fitted from USD/JPY forwards alone, with its
+    currency on the pair's quote side.
+  - FX spot counts days open in both centres, and a forward from a month-end spot
+    delivers at month end.
+  - Admission's refusals, and the build's: a resetting leg outside the collateral currency,
+    a forward-starting swap, FX points not from spot, a forward without its spot, and
+    dependencies other than those read.
+  - A EUR bond is refused on the curve, in a request and in a snapshot, and priced on the
+    €STR curve.
+  - The server builds the curve from a frozen desk close
+    (`crates/convex-server/tests/market_data_sets.rs`), and Live, fitting it again when only
+    the spot ticks (`live_curves.rs`).
 - **Largest definitions.** Every form of supplied values builds at its most nodes.
 - **Live curves** (`crates/convex-server/tests/live_curves.rs`, and the runtime's unit
   tests).

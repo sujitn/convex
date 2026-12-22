@@ -739,6 +739,7 @@ pub(crate) mod tests {
             payment_lag_business_days: 2,
             end_of_month: false,
             stub: BondStub::None,
+            notional: convex_ports::reference_master::LegNotional::Constant,
         };
         let convention = ConventionDefinition {
             convention_id: ReferenceDataId::new("usd-sofr-ois").unwrap(),

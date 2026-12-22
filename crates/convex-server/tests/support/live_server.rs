@@ -174,10 +174,27 @@ impl Running {
     /// Post `source`'s image of each key at its decimal rate, observed `age_ms` ago, as
     /// `sequence`.
     pub async fn observe(&self, source: &str, sequence: u64, age_ms: i64, rates: &[(&str, &str)]) {
-        let source_time_ms = chrono::Utc::now().timestamp_millis() - age_ms;
-        let events: Vec<Value> = rates
+        let values: Vec<_> = rates
             .iter()
-            .map(|(key, rate)| {
+            .map(|(key, rate)| (*key, *rate, "decimal_rate"))
+            .collect();
+        self.observe_in_units(source, sequence, age_ms, &values)
+            .await;
+    }
+
+    /// Post `source`'s image of each key at its value in its unit, observed `age_ms` ago, as
+    /// `sequence`: each is a key, a value and a unit.
+    pub async fn observe_in_units(
+        &self,
+        source: &str,
+        sequence: u64,
+        age_ms: i64,
+        values: &[(&str, &str, &str)],
+    ) {
+        let source_time_ms = chrono::Utc::now().timestamp_millis() - age_ms;
+        let events: Vec<Value> = values
+            .iter()
+            .map(|(key, value, unit)| {
                 json!({
                     "schema_version": 2,
                     "key": {"market_data_key": key, "source": source},
@@ -186,7 +203,7 @@ impl Running {
                     "receive_time_ms": 0, "quality": "live", "entitled": true,
                     "entitlement_tags": [], "evidence_reference": null,
                     "event": {"kind": "image", "fields": [{"field": "mid", "update":
-                        {"action": "set", "value": {"value": rate, "unit": "decimal_rate"}}}]},
+                        {"action": "set", "value": {"value": value, "unit": unit}}}]},
                 })
             })
             .collect();

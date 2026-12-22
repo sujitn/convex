@@ -917,7 +917,7 @@ fn admission_refuses_a_construction_its_nodes_cannot_build() {
 /// admission under its curve's role, and is refused when built with the reason it waits on.
 #[test]
 fn each_unbuilt_instrument_is_admitted_and_refused_at_build_with_its_reason() {
-    use convex_core::ids::{CurrencyPair, Tenor, YearMonth};
+    use convex_core::ids::{Tenor, YearMonth};
     let id = |text: &str| ReferenceDataId::new(text).unwrap();
     let spot = Some(ObservableSchedule::Spot {
         tenor: Tenor::Years(5),
@@ -978,33 +978,6 @@ fn each_unbuilt_instrument_is_admitted_and_refused_at_build_with_its_reason() {
             }),
             PortsUnit::FuturePrice100MinusRate,
             "rate future node",
-        ),
-        (
-            discount.clone(),
-            rate_fit(),
-            ObservableKind::CrossCurrencyBasis {
-                pair: CurrencyPair {
-                    base: convex_core::Currency::EUR,
-                    quote: convex_core::Currency::USD,
-                },
-                rate_index_id: id("USD.SOFR"),
-            },
-            spot.clone(),
-            PortsUnit::SpreadBasisPoints,
-            "cross-currency node",
-        ),
-        (
-            discount.clone(),
-            rate_fit(),
-            ObservableKind::FxSpot {
-                pair: CurrencyPair {
-                    base: convex_core::Currency::EUR,
-                    quote: convex_core::Currency::USD,
-                },
-            },
-            None,
-            PortsUnit::ExchangeRate,
-            "cross-currency node",
         ),
         (
             discount.clone(),
@@ -1966,107 +1939,6 @@ fn a_holiday_added_to_a_table_moves_the_pillars_on_it() {
 /// The OIS tenors, in years, of the 30-year SOFR and €STR group.
 const LONG_GROUP_YEARS: [u32; 4] = [1, 2, 5, 30];
 
-/// €STR's index, calendar and OIS convention, and its OIS quotes at the long group's
-/// tenors.
-fn with_estr(rates: &mut Rates) {
-    use convex_core::daycounts::DayCountConvention::Act360;
-    use convex_core::types::Frequency::Annual;
-    let mut put = |key: MasterKey, definition: MasterDefinition| {
-        rates
-            .references
-            .insert((key, Version::new(1).unwrap()), definition);
-    };
-    put(
-        MasterKey::Calendar(ReferenceDataId::new("TARGET").unwrap()),
-        calendar("TARGET", BondCalendar::Target2),
-    );
-    put(
-        MasterKey::RateIndex(ReferenceDataId::new("EUR.ESTR").unwrap()),
-        MasterDefinition::RateIndex(Box::new(RateIndexDefinition {
-            rate_index_id: ReferenceDataId::new("EUR.ESTR").unwrap(),
-            index_id: IndexId::new("EUR.ESTR").unwrap(),
-            currency: convex_core::Currency::EUR,
-            kind: RateIndexKind::Overnight,
-            fixing_source: SourceId::new("official-fixings").unwrap(),
-            calendar_id: ReferenceDataId::new("TARGET").unwrap(),
-            publication_lag_business_days: 1,
-            publication_utc_seconds: 7 * 3_600,
-            conventions: FloatingConventions::default(),
-            effective: effective(),
-            provenance: provenance(),
-        })),
-    );
-    let on_target = |mut leg: LegConvention| {
-        leg.calendar_id = ReferenceDataId::new("TARGET").unwrap();
-        leg
-    };
-    put(
-        MasterKey::Convention(ReferenceDataId::new("EUR-ESTR-OIS").unwrap()),
-        MasterDefinition::Convention(Box::new(ConventionDefinition {
-            convention_id: ReferenceDataId::new("EUR-ESTR-OIS").unwrap(),
-            settings: ConventionSettings::Rates(RatesConvention {
-                spot_lag_business_days: 2,
-                legs: vec![
-                    on_target(leg(LegRate::Fixed, Annual, Act360)),
-                    on_target(leg(floating("EUR.ESTR"), Annual, Act360)),
-                ],
-            }),
-            effective: effective(),
-            provenance: provenance(),
-        })),
-    );
-    for year in LONG_GROUP_YEARS {
-        rates.quote(
-            ObservableKind::Ois {
-                rate_index_id: ReferenceDataId::new("EUR.ESTR").unwrap(),
-            },
-            Some(ObservableSchedule::Spot {
-                tenor: convex_core::ids::Tenor::Years(year),
-            }),
-            Some("EUR-ESTR-OIS"),
-            PortsUnit::DecimalRate,
-            "0.02",
-        );
-    }
-}
-
-/// A SOFR discount curve and its projection, and a €STR discount curve and its
-/// projection, each to 30 years.
-fn sofr_and_estr_group() -> Vec<CurveDefinition> {
-    let years = LONG_GROUP_YEARS;
-    let mut group = usd_group();
-    group.truncate(2);
-    group[0].nodes = years
-        .iter()
-        .map(|y| calibrated_node(&format!("ois:USD.SOFR:{y}Y"), &format!("{y}Y")))
-        .collect();
-    let mut discount = rate_curve(
-        "D.ESTR",
-        json!({"kind": "Discount", "collateral_currency": "EUR"}),
-        CurveForm::Calibrated,
-        Some(rate_fit()),
-        years
-            .iter()
-            .map(|y| calibrated_node(&format!("ois:EUR.ESTR:{y}Y"), &format!("{y}Y")))
-            .collect(),
-        &[],
-    );
-    discount.currency = convex_core::Currency::EUR;
-    let mut projection = rate_curve(
-        "P.ESTR",
-        json!({"kind": "Projection", "index_id": "EUR.ESTR"}),
-        CurveForm::OvernightProjection {
-            discount: CurveId::new("D.ESTR").unwrap(),
-        },
-        None,
-        vec![],
-        &["D.ESTR"],
-    );
-    projection.currency = convex_core::Currency::EUR;
-    group.extend([discount, projection]);
-    group
-}
-
 /// A group of SOFR and €STR curves to 30 years builds and replays. Its fit reads some
 /// 15,000 daily fixings, and its capture holds each index's publication rule, not a
 /// decision for each.
@@ -2084,8 +1956,8 @@ fn a_thirty_year_sofr_and_estr_group_builds_and_replays() {
         PortsUnit::DecimalRate,
         "0.036",
     );
-    with_estr(&mut rates);
-    let capture = build_group(&rates, sofr_and_estr_group())
+    with_estr(&mut rates, &LONG_GROUP_YEARS);
+    let capture = build_group(&rates, sofr_and_estr_group(&LONG_GROUP_YEARS))
         .unwrap()
         .calibration
         .unwrap();

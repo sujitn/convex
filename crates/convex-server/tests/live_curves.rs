@@ -6,10 +6,13 @@
 //! and a bond prices on its capture; a holiday table approved for its calendar reaches the
 //! curve, and so does the table's revision. A bond's own calendar approved as a holiday
 //! table prices the bond, and the table's revision prices it from the instant it takes
-//! effect.
+//! effect. A EUR curve under USD collateral is fitted in the calibrated group, and fitted again
+//! when the EURUSD spot ticks.
 #[allow(dead_code)] // This suite grants through it, and calls a running server.
 #[path = "support/approval_routes.rs"]
 mod approval_routes;
+#[path = "support/cross_currency_resources.rs"]
+mod cross_currency_resources;
 #[allow(dead_code)] // This suite uses the issuer and policy subset.
 #[path = "support/access_fixture.rs"]
 mod fixture;
@@ -21,6 +24,7 @@ mod support;
 use convex_server::access::identity::{AccessMode, AccessSettings, TlsBoundary};
 use convex_server::access::*;
 use convex_server::ServerConfig;
+use cross_currency_resources::{eur_under_usd_resources, quotes_with_spot, EUR_UNDER_USD, FX_SPOT};
 use live_server::{
     built_curve_live_setup, calibrated_curve_live_setup, master_change as change, Running,
     OVERRIDE_SET,
@@ -384,6 +388,31 @@ fn ois_at(rate: &str) -> Vec<(&'static str, &str)> {
     OIS.iter().map(|(key, _)| (*key, rate)).collect()
 }
 
+/// The input versions of the bond's result over its curve at `version`.
+async fn inputs_at(server: &Running, version: u64) -> Value {
+    server
+        .wait_for_result(|record| {
+            let result = &record["result"];
+            (curve_version(result) == Some(version))
+                .then(|| result["provenance"]["input_versions"].clone())
+        })
+        .await
+}
+
+/// The input `id` of `kind` that `inputs` name, if any.
+fn named_input<'a>(inputs: &'a Value, kind: &str, id: &str) -> Option<&'a Value> {
+    inputs
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|input| input["kind"] == kind && input["id"] == id)
+}
+
+/// Whether `inputs` name the input `id` of `kind`.
+fn is_named(inputs: &Value, kind: &str, id: &str) -> bool {
+    named_input(inputs, kind, id).is_some()
+}
+
 #[tokio::test]
 async fn a_calibrated_group_is_fitted_off_the_loop_and_a_bond_prices_on_its_capture() {
     let (_dir, config) = calibrated_curve_live_setup().await;
@@ -411,22 +440,9 @@ async fn a_calibrated_group_is_fitted_off_the_loop_and_a_bond_prices_on_its_capt
     );
 
     // The bond's result names the capture it priced on, and the fitted projection is in it.
-    let inputs = server
-        .wait_for_result(|record| {
-            let result = &record["result"];
-            (curve_version(result) == Some(second_version))
-                .then(|| result["provenance"]["input_versions"].clone())
-        })
-        .await;
-    let named = |kind: &str, id: &str| {
-        inputs
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|input| input["kind"] == kind && input["id"] == id)
-    };
-    assert!(named("calibration", "USD"), "{inputs}");
-    assert!(named("curve", "P.SOFR"), "{inputs}");
+    let inputs = inputs_at(&server, second_version).await;
+    assert!(is_named(&inputs, "calibration", "USD"), "{inputs}");
+    assert!(is_named(&inputs, "curve", "P.SOFR"), "{inputs}");
 
     // Each fit is timed on its path, and each tick records how old its capture is.
     let metrics = server.metrics().await;
@@ -450,6 +466,55 @@ async fn a_calibrated_group_is_fitted_off_the_loop_and_a_bond_prices_on_its_capt
                 .then_some(())
         })
         .await;
+    server.stop().await;
+}
+
+/// A EUR curve under USD collateral is fitted Live in the one calibrated group, beside the USD
+/// curve the bond prices on. A tick of the EURUSD spot alone fits the group again: the bond's
+/// result names the new capture, and its spread over the USD curve, which the spot does not
+/// move, holds.
+#[tokio::test]
+async fn a_eur_curve_under_usd_collateral_is_fitted_live_and_again_on_a_spot_tick() {
+    let (_dir, config) = calibrated_curve_live_setup().await;
+    let server = Running::start(config).await;
+    let mut resources = eur_under_usd_resources(SOURCE, "USD", "USD-FIXTURE");
+    resources.push(set(1, &["USD"]));
+    server.commit("cross-currency-curves", resources).await;
+    let prices = live_server::images(&[support::fixture::quote_requirement().key], 1, "99.25");
+    assert_eq!(
+        server.post_quotes(prices).await.status(),
+        StatusCode::ACCEPTED
+    );
+
+    server
+        .observe_in_units(SOURCE, 1, 0, &quotes_with_spot("1.10"))
+        .await;
+    let (first_spread, first_version) = priced_after(&server, None).await;
+    let inputs = inputs_at(&server, first_version).await;
+    assert!(is_named(&inputs, "calibration", "USD"), "{inputs}");
+    assert!(is_named(&inputs, "curve", EUR_UNDER_USD), "{inputs}");
+
+    server
+        .observe_in_units(SOURCE, 2, 0, &[(FX_SPOT, "1.12", "exchange_rate")])
+        .await;
+    let (second_spread, second_version) = priced_after(&server, Some(first_version)).await;
+    assert!(second_version > first_version);
+    assert!(
+        (second_spread - first_spread).abs() < 1e-9,
+        "{second_spread} {first_spread}"
+    );
+    // The bond's result names a later capture.
+    let capture_version = |inputs: &Value| {
+        named_input(inputs, "calibration", "USD")
+            .and_then(|input| input["version"].as_u64())
+            .expect("a live price names its group's capture")
+    };
+    let later = inputs_at(&server, second_version).await;
+    assert!(
+        capture_version(&later) > capture_version(&inputs),
+        "{later}"
+    );
+    assert!(is_named(&later, "curve", EUR_UNDER_USD), "{later}");
     server.stop().await;
 }
 

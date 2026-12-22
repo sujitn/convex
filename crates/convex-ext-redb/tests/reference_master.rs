@@ -253,6 +253,12 @@ async fn observables_and_bindings_link_to_their_resources() {
 }
 
 #[tokio::test]
+async fn fx_and_cross_currency_observables_link_to_their_conventions() {
+    let (_dir, repo) = repository();
+    conformance::fx_and_cross_currency_observables_link_to_their_conventions(repo).await;
+}
+
+#[tokio::test]
 async fn an_observable_keeps_its_listed_contract() {
     let (_dir, repo) = repository();
     conformance::an_observable_keeps_its_listed_contract(repo).await;

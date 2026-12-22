@@ -79,8 +79,8 @@ Each kind takes only its own schedules, units and sides:
 | `fra` | forward start, explicit | decimal or percent rate | rates, one leg |
 | `ois_future`, `rate_future` | IMM month | 100 minus rate | none |
 | `tenor_basis`, `xccy_basis` | spot, forward start, explicit | basis points | rates, two legs |
-| `fx_spot` | none | exchange rate | none |
-| `fx_points` | spot, explicit | forward points | none |
+| `fx_spot` | none | exchange rate | FX |
+| `fx_points` | spot, explicit | forward points | FX |
 | `cds_spread` | spot, explicit | basis points | none |
 | `cds_upfront` | spot, explicit | upfront fraction | none |
 | `inflation_zc`, `inflation_yoy` | spot, explicit | decimal or percent rate | rates, two legs |
@@ -96,8 +96,13 @@ the library variant will be, so stored definitions do not change when the librar
 it, and it is refused only when something is built from it.
 
 At commit, the definition's resources must exist: its rate indices, its listed contract,
-its CDS reference entity and its bond. Its convention must be a rates convention with
-the kind's leg count, whose floating legs pay one of the kind's rate indices.
+its CDS reference entity and its bond. An FX spot or forward's convention must be an FX
+convention. Any other kind's must be a rates convention with the kind's leg count, whose
+floating legs pay one of the kind's rate indices:
+
+- **A cross-currency basis swap's** two legs are floating. One pays the key's index, and
+  the two legs' indices are in the pair's two currencies.
+- **Only a cross-currency basis swap's leg** may reset its notional.
 
 A `bond` level's values are the bond's own quotes, and a `fixing`'s are published
 fixings. Neither arrives as an observation, so they are refused at the observation route.
@@ -105,8 +110,8 @@ Phase 2 reads them where they already live.
 
 ## Rates conventions
 
-A convention pack's settings are either a bond's, written bare as they always were, or
-a rates instrument's, under `rates`:
+A convention pack's settings are a bond's, written bare as they always were, a rates
+instrument's, under `rates`, or an FX pair's, under `fx` ([below](#fx-conventions)):
 
 ```json
 {"convention_id": "USD-SOFR-OIS",
@@ -128,6 +133,47 @@ force at the cutoff; the calendar must be in force when the convention starts. A
 leg pins its rate index, whose own conventions (lookback, shift, lockout, fixing offset)
 apply. Dates come from these rules and the observable's schedule; none is
 inferred from a currency or an index name.
+
+A leg's `notional` is `constant`, the default, which is left out when written, or
+`resets_to_fx_forward`. A resetting leg is one leg of a two-floating-leg convention, and
+only a cross-currency basis swap may have one: a EUR/USD basis convention whose SOFR leg
+resets each period to the FX forward, beside a constant €STR leg, is written
+
+```json
+{"convention_id": "EURUSD-XCCY",
+ "settings": {"rates": {"spot_lag_business_days": 2, "legs": [
+   {"rate": {"kind": "floating", "rate_index": {"id": "EUR.ESTR", "version": 1}},
+    "frequency": "Quarterly", "day_count": "Act360", "business_day_convention": "ModifiedFollowing",
+    "calendar": "USNY", "payment_lag_business_days": 2, "end_of_month": false,
+    "stub": "short_first"},
+   {"rate": {"kind": "floating", "rate_index": {"id": "USD.SOFR", "version": 1}},
+    "frequency": "Quarterly", "day_count": "Act360", "business_day_convention": "ModifiedFollowing",
+    "calendar": "USNY", "payment_lag_business_days": 2, "end_of_month": false,
+    "stub": "short_first", "notional": "resets_to_fx_forward"}]}}}
+```
+
+The spread is quoted on the leg that pays the key's index, whichever leg that is.
+
+### FX conventions
+
+An FX convention dates a pair's spot and forwards, and scales its points:
+
+```json
+{"convention_id": "EURUSD-FX",
+ "settings": {"fx": {"pair": {"base": "EUR", "quote": "USD"}, "spot_lag_business_days": 2,
+   "base_calendar": "TARGET", "quote_calendar": "USNY", "points_scale": 10000}}}
+```
+
+- **`pair`** names two currencies in their quoted order. A commit refuses an FX spot or
+  forward of any other pair on it, a USD/EUR forward on a EUR/USD convention included.
+- **`spot_lag_business_days`** is at most 5, counted in days open on both calendars.
+- **`base_calendar` and `quote_calendar`** name the pair's two calendars by id. Each must be
+  in force when the convention starts.
+- **`points_scale`** turns the forward less spot into points: points are that difference
+  times the scale, a power of ten up to 10^8. It is 10,000 for EUR/USD and 100 for USD/JPY.
+
+How a curve dates FX forwards from it is in
+[curve definitions](CURVE-DEFINITIONS.md#curves-under-another-currencys-collateral).
 
 ## Source bindings
 
