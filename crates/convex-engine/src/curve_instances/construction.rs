@@ -125,8 +125,8 @@ pub(super) fn measure_of(representation: CurveRepresentation) -> Option<CurveVal
 /// - a piecewise repo curve's node sits at its loan's end date, where the library fits it;
 /// - FX and cross-currency nodes fit only a discount curve under another currency's
 ///   collateral, which no other node fits. Each pairs the curve's currency with its
-///   collateral's, and a curve with FX forwards has one FX spot, of their convention. A
-///   forward's tenor of days is at most 366 business days.
+///   collateral's, and a curve with FX forwards has one FX spot, of their pair and
+///   convention. A forward's tenor of days is at most 366 business days.
 ///
 /// A role, an instrument or a unit the library cannot build yet is admitted, and refused
 /// when built. Returns the decoded construction, which a build uses. The build admits each
@@ -231,10 +231,10 @@ pub(super) fn foreign_collateral(
 
 /// Admit a calibrated curve's FX and cross-currency nodes: they fit only a discount curve
 /// under another currency's collateral, and no other node fits it. Each node's pair is the
-/// curve's currency and its collateral's. FX forwards run from the curve's one FX spot,
-/// under its convention, and a curve without forwards has no spot. A forward's tenor of
-/// days counts at most 366 business days, the most a calendar steps. `observables` are its
-/// nodes', in order.
+/// curve's currency and its collateral's. FX forwards run from the curve's one FX spot, of
+/// their pair and convention, and a curve without forwards has no spot. A forward's tenor
+/// of days counts at most 366 business days, the most a calendar steps. `observables` are
+/// its nodes', in order.
 fn admit_cross_currency_nodes(
     definition: &CurveDefinition,
     construction: &Construction,
@@ -246,7 +246,7 @@ fn admit_cross_currency_nodes(
     for &observable in observables {
         let pair = match &observable.kind {
             ObservableKind::FxSpot { pair } => {
-                spots.push(observable);
+                spots.push((pair, &observable.convention));
                 pair
             }
             ObservableKind::FxSwapPoints { pair } => {
@@ -259,7 +259,7 @@ fn admit_cross_currency_nodes(
                         "an FX forward's tenor of days is at most 366 business days",
                     ));
                 }
-                forwards.push(observable);
+                forwards.push((pair, &observable.convention));
                 pair
             }
             ObservableKind::CrossCurrencyBasis { pair, .. } => pair,
@@ -285,11 +285,10 @@ fn admit_cross_currency_nodes(
     match (spots.as_slice(), forwards.is_empty()) {
         ([], true) => Ok(()),
         ([spot], false) => {
-            if forwards
-                .iter()
-                .any(|forward| forward.convention != spot.convention)
-            {
-                return Err(invalid("an FX forward's convention is its spot's"));
+            if forwards.iter().any(|forward| forward != spot) {
+                return Err(invalid(
+                    "an FX forward's pair and convention are its spot's",
+                ));
             }
             Ok(())
         }

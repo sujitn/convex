@@ -197,8 +197,8 @@ from nothing else:
 
 - **Its nodes.** Every node pairs the curve's currency with its collateral's, in either
   order: a USD/JPY forward fits a JPY curve under USD collateral. A curve with FX forwards
-  has one FX spot node under the forwards' FX convention; a curve without them has none.
-  No other curve takes these nodes.
+  has one FX spot node, of the forwards' pair and convention; a curve without them has
+  none. No other curve takes these nodes.
 - **The spot.** Its node sits at its settlement date, with no tolerance and no clash:
   the forwards run from it, and no helper reprices it. Its value is in the capture, and
   its source time and quality count toward the curve's.
@@ -298,8 +298,8 @@ Engine admission runs before any commit through the server and the seed importer
 - that a piecewise repo curve's nodes sit at their loans' end dates;
 - that FX and cross-currency nodes fit only a calibrated discount curve under another
   currency's collateral, which no other node fits; that each pairs the curve's currency
-  with its collateral's; that a curve with FX forwards has one FX spot, under the
-  forwards' convention, and one without them none; and that a forward's tenor of days is
+  with its collateral's; that a curve with FX forwards has one FX spot, of the forwards'
+  pair and convention, and one without them none; and that a forward's tenor of days is
   at most 366 business days.
 
 The offline file importer cannot depend on the engine, so it applies the reference

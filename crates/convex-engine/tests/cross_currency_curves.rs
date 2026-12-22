@@ -387,7 +387,7 @@ fn a_curve_on_the_quote_side_is_fitted_from_fx_forwards_alone() {
 
 /// FX and cross-currency nodes fit only a discount curve under another currency's
 /// collateral, and no other node fits it. Each pairs the curve's currency with its
-/// collateral's, and forwards run from the curve's one spot, under its convention.
+/// collateral's, and forwards run from the curve's one spot, of their pair and convention.
 #[test]
 fn fx_and_cross_currency_nodes_fit_only_a_curve_under_foreign_collateral() {
     let mut rates = Rates::new();
@@ -449,11 +449,19 @@ fn fx_and_cross_currency_nodes_fit_only_a_curve_under_foreign_collateral() {
     );
     let mut nodes = eur_under_usd().nodes;
     nodes.push(calibrated_node(ny.as_str(), "9M"));
-    refused(
-        &with_nodes(nodes),
-        &other,
-        "an FX forward's convention is its spot's",
+    let pair_rule = "an FX forward's pair and convention are its spot's";
+    refused(&with_nodes(nodes), &other, pair_rule);
+    // A USD/EUR forward does not run from a EUR/USD spot, even under its convention.
+    let inverted = fx_points(
+        &mut rates,
+        CurrencyPair::new(Currency::USD, Currency::EUR),
+        Tenor::Months(9),
+        "EURUSD-FX",
+        "-105",
     );
+    let mut nodes = eur_under_usd().nodes;
+    nodes.push(calibrated_node(inverted.as_str(), "9M"));
+    refused(&with_nodes(nodes), &rates, pair_rule);
     // A tenor of days counts business days on both calendars, at most 366 of them.
     let in_days = |rates: &mut Rates, days| {
         let key = fx_points(
