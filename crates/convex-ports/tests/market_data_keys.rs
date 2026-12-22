@@ -351,12 +351,13 @@ fn a_bond_convention_is_written_bare_and_a_rates_convention_under_rates() {
     settings.validate().unwrap();
 }
 
-/// An FX pair's convention is written under `fx`, its points scale a power of ten up to
-/// 10^8. A leg's notional is written only when it resets, as one floating leg of a
+/// An FX pair's convention is written under `fx`, naming a pair of two currencies, its
+/// points scale a power of ten up to 10^8. A leg's notional is written only when it resets, as one floating leg of a
 /// two-leg floating convention may.
 #[test]
 fn an_fx_convention_is_written_under_fx_and_a_resetting_leg_names_its_notional() {
     let fx = json!({"fx": {
+        "pair": {"base": "EUR", "quote": "USD"},
         "spot_lag_business_days": 2,
         "base_calendar": "TARGET",
         "quote_calendar": "USNY",
@@ -392,10 +393,20 @@ fn an_fx_convention_is_written_under_fx_and_a_resetting_leg_names_its_notional()
     }
     assert!(FxConvention {
         spot_lag_business_days: 6,
-        ..convention
+        ..convention.clone()
     }
     .validate()
     .is_err());
+    assert_eq!(
+        FxConvention {
+            pair: CurrencyPair::new(Currency::EUR, Currency::EUR),
+            ..convention
+        }
+        .validate(),
+        Err(ReferenceError::InvalidInput(
+            "a currency pair names two currencies"
+        ))
+    );
 
     let leg = |rate: serde_json::Value| {
         json!({

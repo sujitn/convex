@@ -813,6 +813,7 @@ pub fn with_eurusd(rates: &mut Rates) {
         (
             "EURUSD-FX",
             ConventionSettings::Fx(FxConvention {
+                pair: CurrencyPair::eurusd(),
                 spot_lag_business_days: 2,
                 base_calendar_id: ReferenceDataId::new("TARGET").unwrap(),
                 quote_calendar_id: ReferenceDataId::new("USNY").unwrap(),

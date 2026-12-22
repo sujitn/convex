@@ -231,12 +231,14 @@ pub fn eur_under_usd_resources(source: &str, group_id: &str, usd_discount_id: &s
         leg["notional"] = json!("resets_to_fx_forward");
         leg
     };
+    let pair = json!({"base": "EUR", "quote": "USD"});
     changes.push(change(
         None,
         "convention",
         json!({
             "convention_id": "EURUSD-FX",
-            "settings": {"fx": {"spot_lag_business_days": 2, "base_calendar": "TARGET",
+            "settings": {"fx": {"pair": pair,
+                "spot_lag_business_days": 2, "base_calendar": "TARGET",
                 "quote_calendar": "USNY", "points_scale": 10000}},
         }),
     ));
@@ -251,7 +253,6 @@ pub fn eur_under_usd_resources(source: &str, group_id: &str, usd_discount_id: &s
             ]}},
         }),
     ));
-    let pair = json!({"base": "EUR", "quote": "USD"});
     let spot = |tenor: Value| Some(json!({"kind": "spot", "tenor": tenor}));
     changes.push(observable(
         FX_SPOT,

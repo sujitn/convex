@@ -160,10 +160,12 @@ An FX convention dates a pair's spot and forwards, and scales its points:
 
 ```json
 {"convention_id": "EURUSD-FX",
- "settings": {"fx": {"spot_lag_business_days": 2, "base_calendar": "TARGET",
-   "quote_calendar": "USNY", "points_scale": 10000}}}
+ "settings": {"fx": {"pair": {"base": "EUR", "quote": "USD"}, "spot_lag_business_days": 2,
+   "base_calendar": "TARGET", "quote_calendar": "USNY", "points_scale": 10000}}}
 ```
 
+- **`pair`** names two currencies in their quoted order. A commit refuses an FX spot or
+  forward of any other pair on it, a USD/EUR forward on a EUR/USD convention included.
 - **`spot_lag_business_days`** is at most 5, counted in days open on both calendars.
 - **`base_calendar` and `quote_calendar`** name the pair's two calendars by id. Each must be
   in force when the convention starts.

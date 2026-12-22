@@ -463,6 +463,9 @@ pub const MAX_FX_POINTS_SCALE: u32 = 100_000_000;
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct FxConvention {
+    /// The pair it dates and scales, in its quoted order: an FX spot or forward on it is of
+    /// this pair.
+    pub pair: convex_core::ids::CurrencyPair,
     /// Business days on both calendars from trade date to spot; at most 5.
     pub spot_lag_business_days: u32,
     /// The base currency's calendar, read at the cutoff.
@@ -477,8 +480,10 @@ pub struct FxConvention {
 }
 
 impl FxConvention {
-    /// A spot lag of at most 5 days, and a points scale that is a power of ten up to 10^8.
+    /// A pair of two currencies, a spot lag of at most 5 days, and a points scale that is a
+    /// power of ten up to 10^8.
     pub fn validate(&self) -> Result<(), ReferenceError> {
+        crate::market_data_keys::check_currency_pair(&self.pair)?;
         if self.spot_lag_business_days > 5 {
             return Err(ReferenceError::InvalidInput(
                 "an FX spot lag is at most 5 business days",

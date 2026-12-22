@@ -1931,6 +1931,7 @@ fn eurusd_resources(effective: EffectiveInterval) -> Vec<MasterChange> {
             ConventionDefinition {
                 convention_id: id("EURUSD-FX"),
                 settings: ConventionSettings::Fx(FxConvention {
+                    pair: pair(),
                     spot_lag_business_days: 2,
                     base_calendar_id: id("TARGET"),
                     quote_calendar_id: id("USNY"),
@@ -1982,7 +1983,8 @@ fn eurusd_resources(effective: EffectiveInterval) -> Vec<MasterChange> {
     ]
 }
 
-/// An FX spot or forward is dated by an FX convention on two stored calendars. A
+/// An FX spot or forward is dated by an FX convention of its own pair, on two stored
+/// calendars. A
 /// cross-currency basis swap's two floating legs pay its spread index and an index in its
 /// pair's other currency, and only its convention resets a leg's notional. A wrong
 /// convention refuses the whole command.
@@ -2009,8 +2011,9 @@ pub async fn fx_and_cross_currency_observables_link_to_their_conventions(
     let mut all = rates_resources(effective);
     all.truncate(3);
     all.extend(eurusd_resources(effective));
-    // The FX convention, the cross-currency convention, the spot and the basis swap.
-    let (fx, cross_currency, spot, basis) = (5, 6, 7, 9);
+    // The FX convention, the cross-currency convention, the spot, the forward and the basis
+    // swap.
+    let (fx, cross_currency, spot, forward, basis) = (5, 6, 7, 8, 9);
     let pin = |text: &str| ReferencePin {
         id: ReferenceDataId::new(text).unwrap(),
         version: version(1),
@@ -2052,6 +2055,27 @@ pub async fn fx_and_cross_currency_observables_link_to_their_conventions(
             }),
         ),
         "an observable's convention is a rates convention",
+    )
+    .await;
+    // A USD/JPY spot, and a USD/EUR forward, on the EUR/USD convention.
+    let pair_rule = "an FX spot or forward's pair is its convention's";
+    let usdjpy = ObservableDefinition {
+        kind: ObservableKind::FxSpot {
+            pair: CurrencyPair::usdjpy(),
+        },
+        ..observable(spot)
+    };
+    refused("fx-other-pair", replaced(spot, keyed(usdjpy)), pair_rule).await;
+    let usdeur = ObservableDefinition {
+        kind: ObservableKind::FxSwapPoints {
+            pair: CurrencyPair::new(convex_core::Currency::USD, convex_core::Currency::EUR),
+        },
+        ..observable(forward)
+    };
+    refused(
+        "fx-inverted-pair",
+        replaced(forward, keyed(usdeur)),
+        pair_rule,
     )
     .await;
     // An FX convention on a calendar nobody stored.

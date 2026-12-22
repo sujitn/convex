@@ -1824,9 +1824,10 @@ the changes that matter when you upgrade.
 
 ### convex-ports
 
-- **Breaking:** `ConventionSettings` gains `Fx(FxConvention)`, written under `fx`: a spot lag
-  of at most 5 days, counted on its base and quote calendars, and a points scale, a power of
-  ten up to 10^8. An FX spot or forward's observable must name one.
+- **Breaking:** `ConventionSettings` gains `Fx(FxConvention)`, written under `fx`: its
+  currency pair, a spot lag of at most 5 days, counted on its base and quote calendars, and
+  a points scale, a power of ten up to 10^8. An FX spot or forward's observable must name
+  one of its own pair, in the same order.
 - **Breaking:** `LegConvention` gains `notional`, a `LegNotional`: `Constant`, the default
   and left out when written, or `ResetsToFxForward`. A resetting leg is one leg of a
   two-floating-leg convention, and only a cross-currency basis swap's leg may reset.

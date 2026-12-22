@@ -639,9 +639,9 @@ two outputs:
   - `convex_rates::cross_currency` prices cross-currency basis swaps and FX forwards;
   - rate calibration fits a discount curve under another currency's collateral from them
     and an FX spot;
-  - the engine builds it from definitions, frozen and Live. FX conventions date the spot
-    and forwards on both calendars, and a basis swap's convention marks the leg that resets
-    its notional.
+  - the engine builds it from definitions, frozen and Live. FX conventions, each of one
+    pair, date the spot and forwards on both calendars, and a basis swap's convention marks
+    the leg that resets its notional.
 
   Every reader that discounts cash still refuses the curve: a request for its role, a
   snapshot as a role or currency mismatch. A configuration naming it as a bond's discount

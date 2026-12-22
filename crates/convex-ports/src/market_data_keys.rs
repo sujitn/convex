@@ -617,7 +617,7 @@ impl ObservableKind {
     /// The convention this kind's dates come from: a rates convention of one leg for a
     /// deposit, FRA or repo and two for the other swapped kinds, an FX convention for an FX
     /// spot or forward, and `None` for a kind that takes no convention.
-    fn required_convention(&self) -> Option<RequiredConvention> {
+    fn required_convention(&self) -> Option<RequiredConvention<'_>> {
         match self {
             Self::Deposit { .. } | Self::Fra { .. } | Self::RepoRate { .. } => {
                 Some(RequiredConvention::Rates { legs: 1 })
@@ -628,7 +628,9 @@ impl ObservableKind {
             | Self::CrossCurrencyBasis { .. }
             | Self::InflationZeroCoupon { .. }
             | Self::InflationYearOnYear { .. } => Some(RequiredConvention::Rates { legs: 2 }),
-            Self::FxSpot { .. } | Self::FxSwapPoints { .. } => Some(RequiredConvention::Fx),
+            Self::FxSpot { pair } | Self::FxSwapPoints { pair } => {
+                Some(RequiredConvention::Fx { pair })
+            }
             Self::OisFuture { .. }
             | Self::RateFuture { .. }
             | Self::CdsParSpread { .. }
@@ -700,11 +702,7 @@ impl ObservableKind {
         match self {
             Self::CrossCurrencyBasis { pair, .. }
             | Self::FxSpot { pair }
-            | Self::FxSwapPoints { pair }
-                if pair.base == pair.quote =>
-            {
-                Err(invalid("a currency pair names two currencies"))
-            }
+            | Self::FxSwapPoints { pair } => check_currency_pair(pair),
             Self::CdsUpfront {
                 running_coupon_bps, ..
             } if *running_coupon_bps == 0 || *running_coupon_bps > 10_000 => {
@@ -828,7 +826,7 @@ impl ObservableDefinition {
             (Some(RequiredConvention::Rates { .. }), None) => {
                 Err(invalid("the observable's kind requires a rates convention"))
             }
-            (Some(RequiredConvention::Fx), None) => {
+            (Some(RequiredConvention::Fx { .. }), None) => {
                 Err(invalid("an FX spot or forward requires an FX convention"))
             }
             (None, Some(_)) => Err(invalid("the observable's kind takes no convention")),
@@ -955,11 +953,19 @@ fn invalid(reason: &'static str) -> ReferenceError {
 
 /// The convention an observable kind's dates come from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum RequiredConvention {
+enum RequiredConvention<'k> {
     /// A rates convention of this many legs.
     Rates { legs: usize },
-    /// An FX pair's convention.
-    Fx,
+    /// The convention of this FX pair.
+    Fx { pair: &'k CurrencyPair },
+}
+
+/// Refuse a pair whose base and quote are one currency.
+pub(crate) fn check_currency_pair(pair: &CurrencyPair) -> Result<(), ReferenceError> {
+    if pair.base == pair.quote {
+        return Err(invalid("a currency pair names two currencies"));
+    }
+    Ok(())
 }
 
 /// A cross-currency basis swap leg's rate index.
@@ -1016,7 +1022,7 @@ fn check_cross_currency_legs(
 
 /// Check market data definitions against the resources they name, at commit:
 /// - an observable's rate indices, listed contract, entity and bond exist;
-/// - an FX spot or forward's convention is an FX convention;
+/// - an FX spot or forward's convention is an FX convention of its pair;
 /// - any other observable's convention is a rates convention of the kind's leg count,
 ///   whose floating legs pay one of the kind's rate indices, but for a cross-currency
 ///   basis swap's, whose two floating legs pay an index in each of the pair's currencies;
@@ -1096,8 +1102,14 @@ pub(crate) fn validate_market_data_links(
                         ));
                     };
                     match (&convention.settings, observable.kind.required_convention()) {
-                        (ConventionSettings::Fx(_), Some(RequiredConvention::Fx)) => {}
-                        (_, Some(RequiredConvention::Fx)) => {
+                        (ConventionSettings::Fx(fx), Some(RequiredConvention::Fx { pair })) => {
+                            if *pair != fx.pair {
+                                return Err(invalid(
+                                    "an FX spot or forward's pair is its convention's",
+                                ));
+                            }
+                        }
+                        (_, Some(RequiredConvention::Fx { .. })) => {
                             return Err(invalid(
                                 "an FX spot or forward's convention is an FX convention",
                             ))
