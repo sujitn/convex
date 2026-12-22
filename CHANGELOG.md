@@ -1483,9 +1483,11 @@ the changes that matter when you upgrade.
   collateral among those the curve depends on. FX spot counts the lag in days open on both
   of the convention's calendars, and a forward from a month-end spot delivers at month end.
   Admission refuses FX and cross-currency nodes on any other curve, any other node on such a
-  curve, a node not pairing the curve's currency with its collateral's, and forwards without
-  their one spot. A forward-starting basis swap, a reset outside the collateral currency and
-  FX points not from spot are refused at build. In a release build, a group of the USD and
+  curve, a node not pairing the curve's currency with its collateral's, forwards without
+  their one spot, and a forward's tenor of more than 366 business days. A forward-starting
+  basis swap, a reset outside the collateral currency and FX points not from spot are
+  refused at build. A capture holds the FX convention's two calendars, and each forward's
+  delivery is among its dates, so both cover 400 days either side. In a release build, a group of the USD and
   €STR OIS curves fits and replays in about 3 ms, and in about 32 ms with the EUR curve
   under USD collateral.
 - **Nothing discounts cash on such a curve:** a request refuses it for its role, and a
