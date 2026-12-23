@@ -1684,16 +1684,92 @@ mod tests {
             let mut baseline = Baseline::first(&first, &pins, reads.clone()).unwrap();
             let mut content = first.content().clone();
             content.generation = fixture::version(2);
-            let moved = content
-                .curve_recipes
-                .iter_mut()
-                .find(|record| record.curve_id.as_str() == curve_id)
-                .unwrap();
-            moved.version = fixture::version(2);
+            curve_mut(&mut content, curve_id).version = fixture::version(2);
             let snapshot = Arc::new(MarketSnapshot::new(content).unwrap());
             let listed = snapshot.changed_quotes(&first);
             let advanced = baseline.advance(&snapshot, &pins, listed, |_| Ok(()));
             assert_eq!(advanced.unwrap(), valued, "{curve_id}");
+        }
+    }
+
+    fn curve_mut<'a>(
+        content: &'a mut SnapshotContent,
+        curve_id: &str,
+    ) -> &'a mut SnapshotCurveRecipe {
+        let mut records = content.curve_recipes.iter_mut();
+        records
+            .find(|record| record.curve_id.as_str() == curve_id)
+            .unwrap()
+    }
+
+    /// A projection curve built on another curve moves when that one does, though its own
+    /// record is unchanged: a new revision under the native version it names values the bond
+    /// again, and both swaps are priced on it, not kept from before.
+    #[test]
+    fn a_revised_curve_that_a_swap_curve_is_built_on_reprices_the_swap() {
+        let (over_flat_curves, pins, mut plan, _) = bullet_over_a_basis_swap();
+        let mut content = over_flat_curves.content().clone();
+        content.quotes = fixture::content().quotes;
+        let mut estr = content.fixings.clone();
+        for held in &mut estr {
+            held.key.index_id = convex_core::contracts::IndexId::new("EUR-ESTR").unwrap();
+            held.fixing.as_mut().unwrap().key = held.key.clone();
+        }
+        content.fixings.extend(estr);
+        // The swaps are priced from Friday, on a discount curve with a recipe.
+        content.curves.clear();
+        let mut discount = curve_mut(&mut content, "D.EURUSD").clone();
+        discount.curve_id = CurveId::new("USD-FIXTURE").unwrap();
+        discount.recipe["key"]["id"] = "USD-FIXTURE".into();
+        discount.recipe["currency"] = "USD".into();
+        content.curve_recipes.push(discount);
+        for record in &mut content.curve_recipes {
+            record.recipe["reference_date"] = "2026-10-02".into();
+            record.recipe["source"]["FlatForward"]["nodes"][0]["pillar"]["Date"] =
+                "2026-10-02".into();
+        }
+        let base_ids = ["SOFR-BASE", "ESTR-BASE"];
+        for (curve_id, base_id) in ["USD-SOFR-PROJECTION", "P.ESTR"].into_iter().zip(base_ids) {
+            let projection = curve_mut(&mut content, curve_id);
+            let [view, base] = fixture::built_on(projection.clone(), base_id);
+            *projection = view;
+            content.required_curves.push(base.curve_id.clone());
+            content.curve_recipes.push(base);
+        }
+        let measures = ["dated_swap_rate_mid", "xccy_funding_leg_basis_mid"]
+            .map(|measure| MeasureId::new(measure).unwrap());
+        plan.measures = measures.to_vec();
+        let first = Arc::new(MarketSnapshot::new(content).unwrap());
+        let new_valuator = || SnapshotValuator::new(plan.build_id.clone(), 1).unwrap();
+        let swap_rates = |valuator: &SnapshotValuator, snapshot: &MarketSnapshot| {
+            let context = context(&plan, snapshot, &pins[0], &Default::default()).unwrap();
+            let request = RequestId::new("swap-rates").unwrap();
+            let known_at = snapshot.content().known_at;
+            let result = valuator.value(snapshot, &context, request, known_at);
+            let result = result.unwrap();
+            let result = result.envelope();
+            assert!(result.errors().is_empty(), "{:?}", result.errors());
+            measures
+                .each_ref()
+                .map(|measure| result.results()[measure].value.clone())
+        };
+        let running = new_valuator();
+        let reads = Reads::new(&plan, &first, &running).unwrap();
+        let before = swap_rates(&running, &first);
+        for (moved, base_id) in base_ids.into_iter().enumerate() {
+            let mut content = first.content().clone();
+            content.generation = fixture::version(2);
+            let base = curve_mut(&mut content, base_id);
+            base.version = fixture::version(2);
+            fixture::set_flat_rate(&mut base.recipe, 0.05);
+            let snapshot = Arc::new(MarketSnapshot::new(content).unwrap());
+            let after = swap_rates(&running, &snapshot);
+            assert_ne!(after[moved], before[moved], "{base_id}");
+            assert_eq!(after, swap_rates(&new_valuator(), &snapshot), "{base_id}");
+            let mut baseline = Baseline::first(&first, &pins, reads.clone()).unwrap();
+            let listed = snapshot.changed_quotes(&first);
+            let advanced = baseline.advance(&snapshot, &pins, listed, |_| Ok(()));
+            assert_eq!(advanced.unwrap(), [0], "{base_id}");
         }
     }
 

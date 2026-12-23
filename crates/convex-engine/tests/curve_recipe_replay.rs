@@ -112,7 +112,7 @@ async fn actual_file_reopen_preserves_recipe_quotes_models_and_queries() {
     let key: CurveKey = serde_json::from_value(recipe()["key"].clone()).unwrap();
     let native = built.curves.get(&key).unwrap();
     let curve =
-        BuiltCurve::from_recipe(&reopened.content().curve_recipes[0], native.clone()).unwrap();
+        BuiltCurve::from_recipe(&reopened.content().curve_recipes[0], &[], native.clone()).unwrap();
     let date = Date::parse("2028-10-02").unwrap();
     assert_eq!(
         curve.date_to_tenor(date).unwrap().to_bits(),
@@ -244,7 +244,11 @@ fn dependency_metadata_identity_and_atomic_native_failures_survive() {
     wrong_record.recipe["extrapolation"] = "Flat".into();
     let key: CurveKey = serde_json::from_value(derived["key"].clone()).unwrap();
     assert!(matches!(
-        BuiltCurve::from_recipe(&wrong_record, original.curves.get(&key).unwrap().clone()),
+        BuiltCurve::from_recipe(
+            &wrong_record,
+            &records,
+            original.curves.get(&key).unwrap().clone()
+        ),
         Err(TraitError::Conflict(_))
     ));
 }

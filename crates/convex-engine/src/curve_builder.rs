@@ -50,14 +50,23 @@ pub struct BuiltCurve {
     pub inner: Option<Arc<BuiltCurveModel>>,
 }
 
-/// The hash of a stored recipe curve's inputs ([`BuiltCurve::inputs_hash`]): its record.
+/// The hash of a stored recipe curve's inputs ([`BuiltCurve::inputs_hash`]): `record` and
+/// every record it is built on, which `records` must hold.
 pub(crate) fn recipe_inputs_hash(
     record: &convex_ports::snapshot::SnapshotCurveRecipe,
+    records: &[convex_ports::snapshot::SnapshotCurveRecipe],
 ) -> Result<String, convex_ports::TraitError> {
-    let bytes = serde_json::to_vec(record)
+    let find = |id: &str| records.iter().find(|held| held.curve_id.as_str() == id);
+    let consumed =
+        record
+            .self_and_dependencies(find)
+            .ok_or(convex_ports::TraitError::InvalidInput(
+                "a curve is built on a record not held with it",
+            ))?;
+    let bytes = serde_json::to_vec(&consumed)
         .map_err(|_| convex_ports::TraitError::InvalidInput("curve serialization failed"))?;
     Ok(convex_ports::snapshot::content_digest(
-        b"convex.supplied-curve-recipe.v1\0",
+        b"convex.supplied-curve-recipe.v2\0",
         &bytes,
     ))
 }
@@ -137,9 +146,11 @@ impl BuiltCurve {
         }
     }
 
-    /// Retain the original full checked curve without a fabricated sampled grid.
+    /// Retain the original full checked curve without a fabricated sampled grid. `records`
+    /// must hold every record `record` is built on; the inputs hash covers them all.
     pub fn from_recipe(
         record: &convex_ports::snapshot::SnapshotCurveRecipe,
+        records: &[convex_ports::snapshot::SnapshotCurveRecipe],
         curve: Arc<convex_curves::contracts::BuiltCurve>,
     ) -> Result<Self, convex_ports::TraitError> {
         record.validate()?;
@@ -162,7 +173,7 @@ impl BuiltCurve {
             reference_date: supplied.reference_date,
             points: vec![],
             built_at: record.recorded_at.datetime().timestamp_millis(),
-            inputs_hash: recipe_inputs_hash(record)?,
+            inputs_hash: recipe_inputs_hash(record, records)?,
             extrapolation: supplied.extrapolation,
             inner: Some(Arc::new(BuiltCurveModel::Recipe(model))),
         })

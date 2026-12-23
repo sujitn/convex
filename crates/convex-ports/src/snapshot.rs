@@ -225,6 +225,39 @@ pub struct SnapshotCurveRecipe {
 }
 
 impl SnapshotCurveRecipe {
+    /// The curves this one is built on, by id with the native version named for each; `None`
+    /// where it names none.
+    pub fn dependencies(&self) -> impl Iterator<Item = (&str, Option<&str>)> {
+        let keys = self
+            .recipe
+            .get("dependencies")
+            .and_then(|keys| keys.as_array());
+        keys.into_iter()
+            .flatten()
+            .filter_map(|key| Some((key["id"].as_str()?, key["version"].as_str())))
+    }
+
+    /// This record and every record it is built on, directly or through another curve, each
+    /// once and this one first. `None` when `find` lacks one. A recipe names its dependencies
+    /// by native version, and a later revision can keep that version, so comparing this record
+    /// alone misses the change.
+    pub fn self_and_dependencies<'a>(
+        &'a self,
+        find: impl Fn(&str) -> Option<&'a Self>,
+    ) -> Option<Vec<&'a Self>> {
+        let mut records = vec![self];
+        let mut next = 0;
+        while let Some(&record) = records.get(next) {
+            for (id, _) in record.dependencies() {
+                if !records.iter().any(|held| held.curve_id.as_str() == id) {
+                    records.push(find(id)?);
+                }
+            }
+            next += 1;
+        }
+        Some(records)
+    }
+
     /// Bounded structural admission. Financial validation belongs to the native
     /// engine decoder, which rejects unknown/unsupported economics atomically.
     pub fn validate(&self) -> Result<(), TraitError> {
@@ -1399,9 +1432,9 @@ impl MarketSnapshot {
     }
     /// Whether one instrument's valuation reads the same inputs here as in `previous`:
     /// its reference, its quotes, the fixings in `fixings`, and each curve in
-    /// `curves` with its record, recipe or calibration. A recipe pins the versions of
-    /// the curves it is built on. The frame is compared once, by `same_frame`. A shared
-    /// reference section or quote entry is the same one, so it is not compared.
+    /// `curves` with its record, its recipe and those it is built on, or its calibration.
+    /// The frame is compared once, by `same_frame`. A shared reference section or quote
+    /// entry is the same one, so it is not compared.
     pub fn same_inputs(
         &self,
         previous: &MarketSnapshot,
@@ -1426,20 +1459,30 @@ impl MarketSnapshot {
                 .iter()
                 .all(|id| self.curve_data(id) == previous.curve_data(id))
     }
-    /// What one required curve resolves to: its record, its recipe and the calibration
-    /// that holds it, shared, so two snapshots holding one section compare by pointer.
+    /// What one required curve resolves to: its record, its recipe with each it is built on,
+    /// and the calibration that holds it, shared, so two snapshots holding one section compare
+    /// by pointer.
     fn curve_data(
         &self,
         id: &CurveId,
     ) -> (
         Option<&SnapshotCurve>,
-        Option<&SnapshotCurveRecipe>,
+        Option<Vec<&SnapshotCurveRecipe>>,
         Option<&SharedCalibration>,
     ) {
         let content = &self.0.content;
+        let recipe_of = |id: &str| {
+            let mut recipes = content.curve_recipes.iter();
+            recipes.find(|c| c.curve_id.as_str() == id)
+        };
+        // A recipe that lacks a curve it is built on is compared alone.
+        let recipes = recipe_of(id.as_str()).map(|recipe| {
+            let recipes = recipe.self_and_dependencies(recipe_of);
+            recipes.unwrap_or_else(|| vec![recipe])
+        });
         (
             content.curves.iter().find(|c| &c.curve_id == id),
-            content.curve_recipes.iter().find(|c| &c.curve_id == id),
+            recipes,
             content
                 .calibration
                 .as_ref()

@@ -1022,7 +1022,7 @@ impl PricingEngine {
             .map_err(curve_failure)?;
         let inputs = context.basis_inputs.get_or_init(&context.config, |id| {
             let record = curves.record(&CurveId::new(id)).map_err(curve_failure)?;
-            curve_builder::recipe_inputs_hash(record)
+            curve_builder::recipe_inputs_hash(record, curves.records())
                 .map_err(|e| curve_failure(curve_resolution::CurveResolutionError::Port(e)))
         })?;
         let known_at = context.known_at;

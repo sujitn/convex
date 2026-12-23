@@ -1925,13 +1925,12 @@ impl SnapshotValuator {
                             "snapshot pricing curve role/currency mismatch",
                         ));
                     }
-                    if let Some(record) = snapshot
-                        .content()
-                        .curve_recipes
-                        .iter()
-                        .find(|r| r.curve_id.as_str() == id.as_str())
+                    let records = &snapshot.content().curve_recipes;
+                    if let Some(record) =
+                        records.iter().find(|r| r.curve_id.as_str() == id.as_str())
                     {
-                        return BuiltCurve::from_recipe(record, selected.clone()).map(Some);
+                        return BuiltCurve::from_recipe(record, records, selected.clone())
+                            .map(Some);
                     }
                     let capture = snapshot
                         .content()

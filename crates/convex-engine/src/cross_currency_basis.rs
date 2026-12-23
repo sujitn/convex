@@ -129,7 +129,7 @@ fn inputs_hash(content: &SnapshotContent, curve_id: &str) -> Result<String, Fail
         .iter()
         .find(|record| record.curve_id.as_str() == curve_id);
     let hash = match (record, &content.calibration) {
-        (Some(record), _) => recipe_inputs_hash(record),
+        (Some(record), _) => recipe_inputs_hash(record, &content.curve_recipes),
         (None, Some(capture)) => match capture
             .curves
             .iter()

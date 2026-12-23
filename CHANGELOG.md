@@ -1558,6 +1558,13 @@ the changes that matter when you upgrade.
     `PricingEngine::cross_currency_basis` prices it at request time, and
     `RequestContext::level_pins` lists the curves one level is priced on.
   - The compile refuses a bond quoted by the spread when the configuration names no basis.
+- **A price follows every curve beneath the ones it reads.** A curve can be built on another,
+  which it names by its native version, and that one can be stored again under the same
+  version. A running engine then kept its dated swap rates, at request time and in a snapshot,
+  and a Live runtime did not value the bonds on such a curve again, whatever their measures.
+  Both now read the new revision.
+- **Breaking:** `BuiltCurve::from_recipe` takes the records its curve is built on, which its
+  `inputs_hash` covers.
 - **A fixing awaited before a calibrated projection curve starts is carried.** A dated swap or
   a floating rate note on a curve its configuration calibrates refused the observation as
   missing, since the curve's start was read from supplied recipes alone. It now carries the
@@ -1881,6 +1888,9 @@ the changes that matter when you upgrade.
 
 ### convex-ports
 
+- **`SnapshotCurveRecipe::dependencies`** lists the curves a recipe is built on, and
+  `self_and_dependencies` their records after its own. `MarketSnapshot::same_inputs` compares
+  all of them, where it compared the curve's own.
 - **Breaking:** `BondPricingConfig` gains `cross_currency_basis`, a `CrossCurrencyBasisConfig`:
   the cross-currency basis swap that brings a yield-yield spread into another currency, by its
   rates convention, collateral agreement and three curves. It needs a `dated_swap`.

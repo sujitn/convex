@@ -96,6 +96,7 @@ impl ResolvedCurves {
     pub fn curve(&self, id: &CurveId) -> Result<BuiltCurve, CurveResolutionError> {
         Ok(BuiltCurve::from_recipe(
             self.record(id)?,
+            &self.records,
             self.native(id)?.clone(),
         )?)
     }
@@ -247,7 +248,11 @@ async fn gather(
     }
     let mut next = 0;
     while next < records.len() {
-        for (id, label) in dependencies(&records[next]) {
+        let dependencies: Vec<_> = records[next]
+            .dependencies()
+            .map(|(id, label)| (CurveId::new(id), label.map(str::to_owned)))
+            .collect();
+        for (id, label) in dependencies {
             if records.iter().any(|r| r.curve_id.as_str() == id.as_str()) {
                 continue; // a different pinned version fails the native build below
             }
@@ -342,23 +347,4 @@ async fn dependency_record(
         }
     }
     Ok(store.recipe_at(id, known_at).await?.filter(exact))
-}
-
-/// Dependencies named by the native recipe, with their native key version
-/// labels; `None` when a dependency names no version.
-pub(crate) fn dependencies(record: &SnapshotCurveRecipe) -> Vec<(CurveId, Option<String>)> {
-    let Some(items) = record.recipe.get("dependencies").and_then(|v| v.as_array()) else {
-        return Vec::new();
-    };
-    items
-        .iter()
-        .filter_map(|item| {
-            let id = item.get("id")?.as_str()?;
-            let label = item
-                .get("version")
-                .and_then(|v| v.as_str())
-                .map(str::to_owned);
-            Some((CurveId::new(id), label))
-        })
-        .collect()
 }

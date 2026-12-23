@@ -321,12 +321,7 @@ fn funding_curves() -> [SnapshotCurveRecipe; 2] {
         recipe["key"]["id"] = curve_id.into();
         recipe["currency"] = "EUR".into();
         recipe["role"] = role;
-        for node in recipe["source"]["FlatForward"]["nodes"]
-            .as_array_mut()
-            .unwrap()
-        {
-            node["quote"] = json!({"unit": "DecimalRate", "value": rate});
-        }
+        fixture::set_flat_rate(&mut recipe, rate);
         recipes::record(recipe)
     };
     let discount = json!({"kind": "Discount", "collateral_currency": "USD"});
@@ -382,6 +377,71 @@ async fn a_runtime_publishes_the_cross_currency_spread_beside_the_yield_yield_on
             let code = ErrorCode::MissingMarketData;
             assert_eq!(failed, CROSS_CURRENCY_BASIS_MEASURES.map(|m| (m, code)));
         }
+    }
+}
+
+/// A running engine prices both swaps of a request on the curves stored now. Each projection
+/// curve is a view of another stored curve, and a new revision of that one, under the native
+/// version the view names, gives the rates a new engine gives.
+#[tokio::test]
+async fn a_revised_curve_that_a_projection_is_built_on_reprices_a_requests_swaps() {
+    use convex_engine::pricing_router::{CrossCurrencyBasisInput, DatedSwapInput};
+    use convex_engine::{PricingEngine, PricingEngineBuilder};
+    let mut setup = bullet_setup(published()).await;
+    let config = configure_basis(&mut setup, 1).await;
+    let [funding_discount, estr] = funding_curves();
+    let [discount, sofr] = &setup.plan.assembly.curve_recipes[..2] else {
+        panic!("the discount and the SOFR projection")
+    };
+    let [sofr, sofr_base] = fixture::built_on(sofr.clone(), "SOFR-BASE");
+    let [estr, estr_base] = fixture::built_on(estr, "ESTR-BASE");
+    for record in [
+        discount,
+        &funding_discount,
+        &sofr,
+        &sofr_base,
+        &estr,
+        &estr_base,
+    ] {
+        setup.storage.curves.save_recipe(record).await.unwrap();
+    }
+    configuration::activate_pricing(&setup, &config).await;
+    let new_engine = || {
+        let builder = PricingEngineBuilder::new().with_storage(setup.storage.clone());
+        builder.build().unwrap()
+    };
+    let bond = fixture::bond();
+    let settlement = Date::parse("2026-10-06").unwrap();
+    let known_at = fixture::time("2026-10-02T15:00:00Z");
+    let configuration_id = SourceId::new(&config.config_id).unwrap();
+    // The dated swap's par rate and the basis.
+    let swap_rates = async |engine: &PricingEngine| {
+        let context = engine.request_context(Some(&configuration_id), known_at);
+        let mut context = context.await.unwrap();
+        let curves = context.curves_for(&bond).await.unwrap();
+        let swap = engine.dated_swap(&mut context, &curves, &bond, settlement);
+        let Some(DatedSwapInput::Priced { rate, .. }) = swap.await else {
+            panic!("the dated swap is priced")
+        };
+        let basis = engine.cross_currency_basis(&mut context, &bond, settlement);
+        let Some(CrossCurrencyBasisInput::Priced {
+            funding_leg_basis, ..
+        }) = basis.await
+        else {
+            panic!("the basis swap is priced")
+        };
+        [rate.par_rate(), funding_leg_basis]
+    };
+    let running = new_engine();
+    let mut before = swap_rates(&running).await;
+    for (moved, mut base) in [sofr_base, estr_base].into_iter().enumerate() {
+        base.version = fixture::version(8);
+        fixture::set_flat_rate(&mut base.recipe, 0.05);
+        setup.storage.curves.save_recipe(&base).await.unwrap();
+        let after = swap_rates(&running).await;
+        assert_ne!(after[moved], before[moved]);
+        assert_eq!(after, swap_rates(&new_engine()).await);
+        before = after;
     }
 }
 
