@@ -1832,4 +1832,102 @@ mod tests {
             Vec::<usize>::new()
         );
     }
+
+    /// A curve beneath one a bond's basis swap follows is followed too: when it is not good
+    /// the swap is refused, and the bond's own quality stands. The result expires with it.
+    #[test]
+    fn a_curve_beneath_a_followed_one_is_followed() {
+        use crate::snapshot::followed_quality;
+        let (over_flat_curves, pins, plan, reads) = bullet_over_a_basis_swap();
+        let mut content = over_flat_curves.content().clone();
+        let projection = curve_mut(&mut content, "P.ESTR");
+        let [view, mut base] = fixture::built_on(projection.clone(), "ESTR-BASE");
+        *projection = view;
+        base.max_age_ms = 7_000;
+        content.required_curves.push(base.curve_id.clone());
+        content.curve_recipes.push(base);
+        let snapshot = MarketSnapshot::new(content.clone()).unwrap();
+        let valued = context(&plan, &snapshot, &pins[0], &Default::default()).unwrap();
+        let observed = reads.by_pin[0].observed.as_ref();
+        assert_eq!(
+            live_expiry(&snapshot, &valued, observed).unwrap(),
+            Some(fixture::time("2026-10-02T15:00:02Z"))
+        );
+        let followed = ["D.EURUSD", "P.ESTR"];
+        let quality = followed_quality(&snapshot, &followed, false).map_err(|r| r.code);
+        assert_eq!(quality, Ok(DataQuality::Valid));
+
+        curve_mut(&mut content, "ESTR-BASE").quality = DataQuality::Invalid;
+        let snapshot = MarketSnapshot::new(content).unwrap();
+        let quality = followed_quality(&snapshot, &followed, false).map_err(|r| r.code);
+        assert_eq!(quality, Err(ErrorCode::MissingMarketData));
+        let judged = reads.by_pin[0].judged_curves.iter().map(String::as_str);
+        let inputs = snapshot.inputs("BOND-001", &judged.collect::<Vec<_>>(), &[]);
+        assert_eq!(snapshot.quality_of(&inputs).quality, DataQuality::Valid);
+    }
+
+    /// A bond whose swap curve is built on another curve is judged on that one too. Its
+    /// result expires when the lower curve does, the tick at which that one ages out values
+    /// it again, and it is then refused as stale. A lower curve that is not valid refuses it
+    /// from the start, but for a demonstration curve in a demonstration composition.
+    #[test]
+    fn a_bond_is_judged_on_the_curve_its_swap_curve_is_built_on() {
+        use fixture::time;
+        let mut content = fixture::content();
+        let quotes = content.quotes.clone();
+        let swap_curve = friday_sofr_market(&mut content);
+        content.quotes = quotes;
+        content.configuration.analytics_curves.swap_curve = Some(swap_curve);
+        let [view, mut base] = fixture::built_on(content.curve_recipes.remove(0), "SOFR-BASE");
+        // Half its ten seconds are left, and the quote has all of its own.
+        (base.source_time, base.max_age_ms) = (time("2026-10-02T14:59:55Z"), 10_000);
+        base.recorded_at = base.source_time;
+        content.required_curves.push(base.curve_id.clone());
+        content.curve_recipes = vec![view, base];
+        let pins = reversed_pins(&content);
+        let plan = live_plan(&content, &pins, &["i_spread_mid"]);
+        let valuator = SnapshotValuator::new(plan.build_id.clone(), 1).unwrap();
+        let valued = |snapshot: &MarketSnapshot, demo: bool| {
+            let context = context(&plan, snapshot, &pins[0], &Default::default()).unwrap();
+            let calculated = snapshot.content().known_at;
+            let request = RequestId::new("judged-on-the-base").unwrap();
+            let input = Input::Supplied(snapshot);
+            let result = value(&valuator, input, &context, None, request, calculated, demo);
+            let result = result.unwrap().envelope().clone();
+            let error = result.errors().first().map(|error| error.code());
+            let expiry = live_expiry(snapshot, &context, None).unwrap();
+            (result.status(), result.quality(), error, expiry)
+        };
+        let deadline = time("2026-10-02T15:00:05Z");
+        let (complete, failed) = (ResultStatus::Complete, ResultStatus::Failed);
+        let first = Arc::new(MarketSnapshot::new(content).unwrap());
+        assert_eq!(
+            valued(&first, false),
+            (complete, DataQuality::Valid, None, Some(deadline))
+        );
+
+        let reads = Reads::new(&plan, &first, &valuator).unwrap();
+        let mut baseline = Baseline::first(&first, &pins, reads).unwrap();
+        let mut tick = |at, generation| tick_by_time(&mut baseline, &pins, at, generation);
+        assert_eq!(tick(deadline, 2), Vec::<usize>::new());
+        assert_eq!(tick(time("2026-10-02T15:00:05.001Z"), 3), vec![0]);
+        let (status, quality, error, _) = valued(&baseline.snapshot, false);
+        assert_eq!(
+            (status, quality, error),
+            (failed, DataQuality::Stale, Some(ErrorCode::StaleInput))
+        );
+
+        for (quality, demo, expected) in [
+            (DataQuality::Invalid, false, failed),
+            (DataQuality::Invalid, true, failed),
+            (DataQuality::Indicative, false, failed),
+            (DataQuality::Demo, false, failed),
+            (DataQuality::Demo, true, complete),
+        ] {
+            let mut content = first.content().clone();
+            curve_mut(&mut content, "SOFR-BASE").quality = quality;
+            let (status, judged, ..) = valued(&MarketSnapshot::new(content).unwrap(), demo);
+            assert_eq!((status, judged), (expected, quality), "demo {demo}");
+        }
+    }
 }

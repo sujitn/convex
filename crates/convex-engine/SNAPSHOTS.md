@@ -134,6 +134,11 @@ explicit. Gap, invalid, closed, stale, delayed, indicative/manual, preliminary,
 unentitled, demo and source-skew states cannot become `Valid`. A gapped snapshot
 can retain all required values and still have invalid quality.
 
+An instrument is judged on the inputs its own valuation reads: its quotes, its
+fixings, its curves, and every curve those are built on. One curve that is stale or
+not valid therefore lowers every instrument priced on it, directly or through another
+curve, and no other.
+
 `require_execution_quality_at(decision_time)` is a necessary data condition for
 an executable hedge. It refuses incomplete/nonvalid snapshots, decisions before
 the context and observations that have since become stale. It grants no strategy,

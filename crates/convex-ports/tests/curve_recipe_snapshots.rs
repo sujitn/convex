@@ -38,6 +38,85 @@ fn a_snapshot_holds_recipes() {
     );
 }
 
+/// Records of `VIEW`, built on `MIDDLE`, built on `BASE`, and of `OTHER`, built on `BASE` too.
+fn chain() -> [SnapshotCurveRecipe; 4] {
+    [
+        ("VIEW", Some("MIDDLE")),
+        ("MIDDLE", Some("BASE")),
+        ("BASE", None),
+        ("OTHER", Some("BASE")),
+    ]
+    .map(|(id, dependency)| {
+        let mut record = record();
+        record.curve_id = CurveId::new(id).unwrap();
+        record.recipe["key"]["id"] = id.into();
+        record.recipe["dependencies"] = dependency
+            .iter()
+            .map(|id| serde_json::json!({"id": id, "version": "v1"}))
+            .collect();
+        record
+    })
+}
+
+/// A valuation reads the curves its own are built on, however far down, each once and in
+/// snapshot order: one that is invalid or too old lowers its quality, and the first to age
+/// ends the window that quality holds in. A curve it does not read lowers nothing.
+#[test]
+fn a_valuation_is_judged_on_the_curves_its_own_are_built_on() {
+    let view =
+        |snapshot: &MarketSnapshot| snapshot.judge(&snapshot.inputs("BOND-001", &["VIEW"], &[]));
+    let good = MarketSnapshot::new(content(chain().to_vec())).unwrap();
+    assert_eq!(view(&good).0.quality, DataQuality::Valid);
+    let both = good.inputs("BOND-001", &["VIEW", "OTHER"], &[]);
+    let read: Vec<_> = both.curves().iter().map(|id| id.as_str()).collect();
+    assert_eq!(read, ["BASE", "MIDDLE", "OTHER", "VIEW"]);
+
+    for (position, record) in chain().iter().enumerate() {
+        let id = record.curve_id.as_str();
+        let lowered = |change: &dyn Fn(&mut SnapshotCurveRecipe)| {
+            let mut records = chain();
+            change(&mut records[position]);
+            MarketSnapshot::new(content(records.to_vec())).unwrap()
+        };
+        let issue = |reason| SnapshotIssue {
+            dependency: format!("curve:{id}"),
+            reason,
+        };
+        let invalid = lowered(&|record| record.quality = DataQuality::Invalid);
+        let stale = lowered(&|record| record.source_time = fixture::time("2026-10-02T14:59:49Z"));
+        if id == "OTHER" {
+            assert_eq!(view(&invalid).0.quality, DataQuality::Valid);
+            assert_eq!(view(&stale).0.quality, DataQuality::Valid);
+            continue;
+        }
+        assert_eq!(view(&invalid).0.quality, DataQuality::Invalid, "{id}");
+        assert_eq!(view(&invalid).0.issues, [issue(SnapshotIssueKind::Invalid)]);
+        assert_eq!(invalid.curve_quality("VIEW"), DataQuality::Invalid, "{id}");
+        assert_eq!(view(&stale).0.quality, DataQuality::Stale, "{id}");
+        assert_eq!(view(&stale).0.issues, [issue(SnapshotIssueKind::Stale)]);
+
+        // Five seconds old of ten: the others and the quote are as old as the snapshot.
+        let ageing = lowered(&|record| record.source_time = fixture::time("2026-10-02T14:59:55Z"));
+        let (quality, window) = view(&ageing);
+        assert_eq!(quality.quality, DataQuality::Valid, "{id}");
+        let deadline = fixture::time("2026-10-02T15:00:05Z").datetime();
+        assert_eq!(window.until_ms(), Some(deadline.timestamp_millis()), "{id}");
+    }
+}
+
+/// Curves built on each other, or on one the snapshot does not hold, are refused when they
+/// are built, so judging them only has to end.
+#[test]
+fn judging_a_curve_ends_whatever_its_recipe_names() {
+    let mut records = chain();
+    records[2].recipe["dependencies"] = serde_json::json!([{"id": "VIEW", "version": "v1"}]);
+    let cyclic = MarketSnapshot::new(content(records.to_vec())).unwrap();
+    assert_eq!(cyclic.inputs("BOND-001", &["VIEW"], &[]).curves().len(), 3);
+    let without_base = MarketSnapshot::new(content(chain()[..2].to_vec())).unwrap();
+    let inputs = without_base.inputs("BOND-001", &["VIEW"], &[]);
+    assert_eq!(inputs.curves().len(), 1);
+}
+
 #[test]
 fn record_and_aggregate_bounds_are_shared_with_original_zero_records() {
     let mut r = record();
@@ -98,23 +177,7 @@ fn content_without_recipes_leaves_them_out_and_a_record_schema_is_checked() {
 /// an unrelated curve is not.
 #[test]
 fn a_valuation_reads_the_curves_its_own_are_built_on() {
-    let built_on = |id: &str, dependencies: &[&str]| {
-        let keys = dependencies.iter();
-        let keys: Vec<_> = keys
-            .map(|id| serde_json::json!({"id": id, "version": "v1"}))
-            .collect();
-        let mut record = record();
-        record.curve_id = CurveId::new(id).unwrap();
-        record.recipe["key"]["id"] = id.into();
-        record.recipe["dependencies"] = keys.into();
-        record
-    };
-    let records = [
-        built_on("VIEW", &["MIDDLE"]),
-        built_on("MIDDLE", &["BASE"]),
-        built_on("BASE", &[]),
-        built_on("OTHER", &["BASE"]),
-    ];
+    let records = chain();
     let previous = MarketSnapshot::new(content(records.to_vec())).unwrap();
     for (revised, is_same) in [(0, false), (1, false), (2, false), (3, true)] {
         let mut records = records.clone();
