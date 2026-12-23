@@ -1840,6 +1840,10 @@ the changes that matter when you upgrade.
 - **Breaking:** `PricingMethod` gains `AssetSwapYieldYield`, and `level_curve` becomes
   `level_curves` and `spread_curve`. `BondPricingConfig` gains `dated_swap`, and
   `SnapshotContent` the resolved swap it pins.
+- **`configuration_diff` names a changed option model,** as `pricing.option_model`. A new
+  mean reversion, volatility or reason was reported as no change. It still activates hot: a
+  running runtime revalues its callables under it. The published configuration schema admits
+  the setting, which it refused.
 - **Breaking:** `PricingMethod` gains `AssetSwapProceeds`.
 - **`ApprovalRule::has_lapsed`** says whether a proposal has been open longer than the rule
   allows; `refusal` reads it.

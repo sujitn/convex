@@ -552,6 +552,12 @@ pub fn configuration_diff(
         selections(previous) != selections(next),
         RestartRequired,
     );
+    // A snapshot pins its configuration, so an activation revalues every callable under it.
+    check(
+        "pricing.option_model",
+        previous.pricing.option_model != next.pricing.option_model,
+        Hot,
+    );
     check(
         "pricing.method_and_conventions",
         previous.pricing.pricing_spec != next.pricing.pricing_spec
