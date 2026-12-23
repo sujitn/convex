@@ -1,7 +1,8 @@
 //! A discount curve for one currency's cash under another currency's collateral: fitted
 //! from an FX spot, FX forwards and cross-currency basis swaps, admitted only where its
 //! collateral is foreign, and refused where its instruments need what no source supplies.
-//! Nothing discounts a bond's cash on it, in a request or in a snapshot.
+//! Nothing discounts a bond's cash on it, in a request or in a snapshot; a USD bond's
+//! cross-currency basis swap into EUR reads it.
 #[path = "support/configuration_setup.rs"]
 mod configuration;
 #[path = "support/rates_fixtures.rs"]
@@ -679,6 +680,268 @@ async fn a_eur_bond_is_not_discounted_on_a_curve_under_usd_collateral() {
         }
         other => panic!("{:?}", other.map(|valued| valued.status())),
     }
+}
+
+/// Name the SOFR OIS and the EURUSD basis swap of [`with_eurusd`] in `configuration`, on the
+/// curves of [`eurusd_group`]: a USD bond's, funded into EUR under USD collateral.
+fn fund_into_eur(configuration: &mut convex_ports::storage::BondPricingConfig) {
+    let collateral = json!({"id": "CSA", "version": 1});
+    configuration.analytics_curves.discount_curve = "D.OIS".into();
+    configuration.analytics_curves.swap_curve = Some("P.SOFR".into());
+    configuration.dated_swap = serde_json::from_value(json!({
+        "convention_id": "USD-SOFR-OIS", "collateral_agreement": collateral,
+    }))
+    .unwrap();
+    configuration.cross_currency_basis = serde_json::from_value(json!({
+        "convention_id": "EURUSD-XCCY", "collateral_agreement": collateral,
+        "bond_discount_curve": "D.OIS", "funding_discount_curve": "D.EURUSD",
+        "funding_projection_curve": "P.ESTR",
+    }))
+    .unwrap();
+}
+
+/// A USD bond funded into EUR reads its basis swap's four curves from the capture: settling
+/// at the curves' spot and maturing where a basis swap is quoted, its funding leg's basis is
+/// that quote. Its spread is its yield-yield spread and the quote, and the result names the
+/// capture and the curves in it.
+#[tokio::test]
+async fn a_usd_bonds_funding_leg_basis_is_the_quote_its_curve_is_fitted_to() {
+    use convex_engine::context::{ValuationContext, ValuationContextSpec};
+    use convex_engine::snapshot::{
+        SnapshotValuator, CROSS_CURRENCY_BASIS_MEASURES, YIELD_YIELD_MEASURES,
+    };
+    use convex_ports::level_pricing::{ResolvedCrossCurrencyBasis, ResolvedDatedSwap};
+    use convex_ports::snapshot::MarketSnapshot;
+    let mut rates = Rates::new();
+    with_eurusd(&mut rates);
+    let capture = build_group_on(&rates, eurusd_group(), "2026-10-02")
+        .unwrap()
+        .calibration
+        .unwrap();
+    let held = |key: MasterKey| MasterRecord {
+        schema_version: SchemaVersion::V2,
+        version: Version::FIRST,
+        recorded_at: fixture::time("2025-01-01T00:00:00Z"),
+        definition: rates.references[&(key, Version::FIRST)].clone(),
+    };
+    let id = |id: &str| ReferenceDataId::new(id).unwrap();
+    let sofr = held(MasterKey::RateIndex(id("USD.SOFR")));
+    let usny = held(MasterKey::Calendar(id("USNY")));
+    let dated_swap = ResolvedDatedSwap {
+        convention: held(MasterKey::Convention(id("USD-SOFR-OIS"))),
+        rate_index: sofr.clone(),
+        calendars: vec![usny.clone()],
+    };
+    let basis = ResolvedCrossCurrencyBasis {
+        convention: held(MasterKey::Convention(id("EURUSD-XCCY"))),
+        bond_rate_index: sofr,
+        funding_rate_index: held(MasterKey::RateIndex(id("EUR.ESTR"))),
+        calendars: vec![held(MasterKey::Calendar(id("TARGET"))), usny],
+    };
+    let valued_to = |maturity: &str| {
+        let mut content = fixture::content();
+        let bond = content.references.make_mut()[0]
+            .record
+            .bond
+            .as_mut()
+            .unwrap();
+        bond.issue_date = date("2021-10-06");
+        bond.maturity_date = Some(date(maturity));
+        bond.contractual_terms.as_mut().unwrap().dated_date =
+            BusinessDate::parse("2021-10-06").unwrap();
+        fund_into_eur(&mut content.configuration);
+        content.dated_swap = Some(std::sync::Arc::new(dated_swap.clone()));
+        content.cross_currency_basis = Some(std::sync::Arc::new(basis.clone()));
+        content.curves.clear();
+        content.required_curves = capture
+            .curves
+            .iter()
+            .map(|pin| pin.curve_id.clone())
+            .collect();
+        content.calibration = Some(capture.clone());
+        let snapshot = MarketSnapshot::new(content).unwrap();
+        let content = snapshot.content();
+        let build_id = ModelId::new("cross-currency-basis").unwrap();
+        let context = ValuationContext::new(ValuationContextSpec {
+            snapshot_id: snapshot.id().clone(),
+            generation: content.generation,
+            subject: serde_json::from_value(json!({
+                "kind": "instrument_version", "instrument_id": "BOND-001", "version": 1,
+            }))
+            .unwrap(),
+            valuation_time: content.as_of,
+            known_at: content.known_at,
+            // Two days open in New York and on TARGET after Friday 2 October.
+            settlement_date: BusinessDate::parse("2026-10-06").unwrap(),
+            configuration: convex_ports::configuration::ConfigurationPin {
+                id: SourceId::new(&content.configuration.config_id).unwrap(),
+                version: Version::new(content.configuration.version).unwrap(),
+            },
+            model_id: ModelId::new(convex_engine::snapshot::BOND_SNAPSHOT_MODEL).unwrap(),
+            build_id: build_id.clone(),
+            reporting_currency: Currency::USD,
+            fixing_known_at: content.known_at,
+            scenario: convex_engine::context::ValuationScenario::Base,
+            numerical_settings: convex_ports::configuration::NumericalSettings {
+                policy_id: ModelId::new(convex_engine::snapshot::BOND_NUMERICAL_POLICY).unwrap(),
+                bump_bps: FiniteF64::new(10.0).unwrap(),
+            },
+            measures: CROSS_CURRENCY_BASIS_MEASURES
+                .iter()
+                .chain(&YIELD_YIELD_MEASURES)
+                .map(|measure| MeasureId::new(*measure).unwrap())
+                .collect(),
+        })
+        .unwrap();
+        SnapshotValuator::new(build_id, 1)
+            .unwrap()
+            .value(
+                &snapshot,
+                &context,
+                RequestId::new("calibrated-basis").unwrap(),
+                content.known_at,
+            )
+            .unwrap()
+            .envelope()
+            .clone()
+    };
+    for (maturity, quoted) in [("2028-10-06", -10.0), ("2031-10-06", -12.0)] {
+        let result = valued_to(maturity);
+        assert_eq!(
+            result.status(),
+            ResultStatus::Complete,
+            "{:?}",
+            result.errors()
+        );
+        let read = |measure: &str| configuration::measure(&result, measure);
+        // The fit reprices each quote to a tenth of its node's tolerance or better.
+        let basis = read("xccy_funding_leg_basis_mid");
+        assert!((basis - quoted).abs() < 1e-3, "{maturity}: {basis}");
+        let sum = read("asw_yield_yield_mid") + basis;
+        assert!((read("xccy_asw_yield_yield_mid") - sum).abs() < 2e-4);
+        let inputs = &result.provenance().input_versions;
+        let is_named = |kind: &str| inputs.iter().any(|input| input.kind.as_str() == kind);
+        assert!(is_named("calibration"), "{inputs:?}");
+        for curve_id in ["D.OIS", "P.SOFR", "D.EURUSD", "P.ESTR"] {
+            assert!(
+                inputs
+                    .iter()
+                    .any(|input| input.kind.as_str() == "curve" && input.id.as_str() == curve_id),
+                "{curve_id} in {inputs:?}"
+            );
+        }
+    }
+}
+
+/// A runtime's snapshot over a calibrated group holds the fixing each swap carries, and only
+/// what is read from the swap that carries one is indicative: €STR is read by the basis swap
+/// alone, SOFR by both.
+#[tokio::test]
+async fn a_fixing_awaited_before_a_calibrated_projection_starts_is_carried() {
+    use convex_engine::snapshot::{CROSS_CURRENCY_BASIS_MEASURES, YIELD_YIELD_MEASURES};
+    for (index_id, yield_yield) in [
+        ("EUR.ESTR", DataQuality::Valid),
+        ("USD.SOFR", DataQuality::Indicative),
+    ] {
+        let result = valued_awaiting_a_fixing_of(index_id).await;
+        let errors = result.errors();
+        assert_eq!(
+            result.status(),
+            ResultStatus::Complete,
+            "{index_id}: {errors:?}"
+        );
+        for (measures, expected) in [
+            (CROSS_CURRENCY_BASIS_MEASURES, DataQuality::Indicative),
+            (YIELD_YIELD_MEASURES, yield_yield),
+        ] {
+            for measure in measures {
+                let read = &result.results()[&MeasureId::new(measure).unwrap()];
+                assert_eq!(read.quality, expected, "{index_id}: {measure}");
+            }
+        }
+    }
+}
+
+/// A USD bond funded into EUR, valued on [`eurusd_group`] at 15:00 on Friday 2 October 2026.
+/// `index_id` is observed a day back and published at 16:00 the next day, so the rate for
+/// Thursday, before the group's projection curves start, awaits its fixing: Wednesday's, due
+/// on Thursday, stands in for it. A projection curve is derived from the discount curve the
+/// group fits, and starts where that one does.
+async fn valued_awaiting_a_fixing_of(index_id: &str) -> ResultEnvelope {
+    use convex_engine::snapshot::{CROSS_CURRENCY_BASIS_MEASURES, YIELD_YIELD_MEASURES};
+    use convex_ports::fixing::FixingRepository;
+    use convex_ports::reference_repository::ReferenceCommand;
+    let mut rates = Rates::new();
+    with_eurusd(&mut rates);
+    let capture = build_group_on(&rates, eurusd_group(), "2026-10-02")
+        .unwrap()
+        .calibration
+        .unwrap();
+    let key = MasterKey::RateIndex(ReferenceDataId::new(index_id).unwrap());
+    let Some(MasterDefinition::RateIndex(index)) = rates.references.get_mut(&(key, Version::FIRST))
+    else {
+        panic!("the fixtures hold {index_id}");
+    };
+    index.conventions.lookback_business_days = Some(1);
+    index.publication_utc_seconds = 16 * 3_600;
+
+    let mut setup = runtime::setup().await;
+    let command = ReferenceCommand {
+        idempotency_key: RequestId::new("calibrated-basis-records").unwrap(),
+        changes: vec![],
+        master_changes: rates
+            .references
+            .values()
+            .map(|definition| MasterChange {
+                expected_version: None,
+                definition: definition.clone(),
+            })
+            .collect(),
+    };
+    let committed_at = fixture::time("2025-06-01T00:00:00Z");
+    setup
+        .storage
+        .bonds
+        .commit(&command, committed_at)
+        .await
+        .unwrap();
+    let mut wednesday =
+        fixture::fixing(1, "2026-10-01T16:00:00Z", "2026-10-01T16:00:00Z", "0.0193");
+    wednesday.key.index_id = IndexId::new(index_id).unwrap();
+    wednesday.key.observation_date = BusinessDate::parse("2026-09-30").unwrap();
+    wednesday.key.source = SourceId::new("official-fixings").unwrap();
+    setup.fixings.publish(&[wednesday]).await.unwrap();
+
+    let mut config = fixture::config();
+    config.version = 2;
+    fund_into_eur(&mut config);
+    setup.storage.configs.save(&config).await.unwrap();
+    let plan = &mut setup.plan;
+    plan.settlement_date = BusinessDate::parse("2026-10-02").unwrap();
+    plan.assembly.configuration.version = fixture::version(2);
+    plan.assembly.curves.clear();
+    plan.assembly.required_curves = capture
+        .curves
+        .iter()
+        .map(|pin| pin.curve_id.clone())
+        .collect();
+    plan.assembly.calibration = Some(capture);
+    plan.measures = CROSS_CURRENCY_BASIS_MEASURES
+        .iter()
+        .chain(&YIELD_YIELD_MEASURES)
+        .map(|measure| MeasureId::new(*measure).unwrap())
+        .collect();
+    let engine = runtime::make_engine(
+        &setup,
+        runtime::archive(&setup),
+        setup.plan.clone(),
+        setup.store.clone(),
+        convex_engine::RuntimeInput::Captured,
+    );
+    engine.start().await.unwrap();
+    let result = engine.runtime_results()[0].result.clone();
+    engine.shutdown().await.unwrap();
+    result
 }
 
 /// A request context's read of a EUR bond's curves, under a configuration naming

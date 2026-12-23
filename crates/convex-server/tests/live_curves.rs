@@ -26,8 +26,8 @@ use convex_server::access::*;
 use convex_server::ServerConfig;
 use cross_currency_resources::{eur_under_usd_resources, quotes_with_spot, EUR_UNDER_USD, FX_SPOT};
 use live_server::{
-    built_curve_live_setup, calibrated_curve_live_setup, master_change as change, Running,
-    OVERRIDE_SET,
+    built_curve_live_setup, calibrated_curve_live_setup, configured_curve_live_setup,
+    master_change as change, Running, OVERRIDE_SET,
 };
 use reqwest::{Method, StatusCode};
 use serde_json::{json, Value};
@@ -519,6 +519,77 @@ async fn a_eur_curve_under_usd_collateral_is_fitted_live_and_again_on_a_spot_tic
 }
 
 /// A client sending `subject`'s token, which is its name.
+/// A bond funded into EUR reads the calibrated group's EUR curve in its basis swap alone. A
+/// tick of the EURUSD spot moves the basis and the cross-currency spread together, and
+/// leaves its yield-yield spread, on the USD curves, where it was.
+#[tokio::test]
+async fn a_spot_tick_moves_a_bonds_cross_currency_spread_and_not_its_yield_yield_one() {
+    let (_dir, config) = configured_curve_live_setup(
+        eur_under_usd_resources(SOURCE, "USD", "USD-FIXTURE"),
+        |pricing| {
+            let collateral = json!({"id": "usd-csa", "version": 1});
+            pricing.analytics_curves.swap_curve = Some("P.SOFR".into());
+            pricing.dated_swap = serde_json::from_value(json!({
+                "convention_id": "USD.SOFR-OIS", "collateral_agreement": collateral,
+            }))
+            .unwrap();
+            pricing.cross_currency_basis = serde_json::from_value(json!({
+                "convention_id": "EURUSD-XCCY", "collateral_agreement": collateral,
+                "bond_discount_curve": "USD-FIXTURE", "funding_discount_curve": EUR_UNDER_USD,
+                "funding_projection_curve": "P.ESTR",
+            }))
+            .unwrap();
+        },
+        &[
+            "asw_yield_yield_mid",
+            "xccy_asw_yield_yield_mid",
+            "xccy_funding_leg_basis_mid",
+        ],
+    )
+    .await;
+    let server = Running::start(config).await;
+    server
+        .commit("read-the-group", vec![set(1, &["USD"])])
+        .await;
+    let prices = live_server::images(&[support::fixture::quote_requirement().key], 1, "99.25");
+    assert_eq!(
+        server.post_quotes(prices).await.status(),
+        StatusCode::ACCEPTED
+    );
+    let spreads_after = |previous: Option<u64>| {
+        let server = &server;
+        async move {
+            server
+                .wait_for_result(|record| {
+                    let result = &record["result"];
+                    let version = curve_version(result).filter(|v| Some(*v) != previous)?;
+                    let read = |name: &str| result["results"][name]["value"]["value"].as_f64();
+                    let basis = read("xccy_funding_leg_basis_mid")?;
+                    let spread = read("xccy_asw_yield_yield_mid")?;
+                    Some((read("asw_yield_yield_mid")?, basis, spread, version))
+                })
+                .await
+        }
+    };
+    server
+        .observe_in_units(SOURCE, 1, 0, &quotes_with_spot("1.10"))
+        .await;
+    let (yield_yield, basis, spread, version) = spreads_after(None).await;
+    // The group's basis swaps are quoted at -10 and -12 basis points either side.
+    assert!((-13.0..-9.0).contains(&basis), "{basis}");
+    assert!((yield_yield + basis - spread).abs() < 2e-4);
+
+    server
+        .observe_in_units(SOURCE, 2, 0, &[(FX_SPOT, "1.30", "exchange_rate")])
+        .await;
+    let (later_yield_yield, later_basis, later_spread, _) = spreads_after(Some(version)).await;
+    assert!((later_yield_yield - yield_yield).abs() < 1e-9);
+    let moved = later_basis - basis;
+    assert!(moved.abs() > 1e-3, "{basis} to {later_basis}");
+    assert!((later_spread - spread - moved).abs() < 2e-4);
+    server.stop().await;
+}
+
 fn client_of(subject: &str) -> reqwest::Client {
     let mut headers = reqwest::header::HeaderMap::new();
     let token = format!("Bearer {subject}").parse().unwrap();

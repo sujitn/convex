@@ -98,6 +98,9 @@ impl From<crate::convention_swap::SwapTermsError> for CurveInstanceError {
     fn from(error: crate::convention_swap::SwapTermsError) -> Self {
         match error {
             crate::convention_swap::SwapTermsError::Invalid(reason) => Self::Invalid(reason),
+            crate::convention_swap::SwapTermsError::Unsupported { kind, reason } => {
+                Self::Unsupported { kind, reason }
+            }
             crate::convention_swap::SwapTermsError::Swap(error) => Self::Swap(error),
         }
     }

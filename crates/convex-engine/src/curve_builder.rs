@@ -50,6 +50,32 @@ pub struct BuiltCurve {
     pub inner: Option<Arc<BuiltCurveModel>>,
 }
 
+/// The hash of a stored recipe curve's inputs ([`BuiltCurve::inputs_hash`]): its record.
+pub(crate) fn recipe_inputs_hash(
+    record: &convex_ports::snapshot::SnapshotCurveRecipe,
+) -> Result<String, convex_ports::TraitError> {
+    let bytes = serde_json::to_vec(record)
+        .map_err(|_| convex_ports::TraitError::InvalidInput("curve serialization failed"))?;
+    Ok(convex_ports::snapshot::content_digest(
+        b"convex.supplied-curve-recipe.v1\0",
+        &bytes,
+    ))
+}
+
+/// The hash of a calibrated curve's inputs ([`BuiltCurve::inputs_hash`]): the capture's
+/// digest, computed once per shared section, and its pin.
+pub(crate) fn calibration_inputs_hash(
+    capture: &convex_ports::snapshot::SharedCalibration,
+    pin: &convex_ports::calibration::CalibrationCurvePin,
+) -> Result<String, convex_ports::TraitError> {
+    let bytes = serde_json::to_vec(&(capture.digest()?, pin))
+        .map_err(|_| convex_ports::TraitError::InvalidInput("calibration serialization failed"))?;
+    Ok(convex_ports::snapshot::content_digest(
+        b"convex.calibrated-curve.v2\0",
+        &bytes,
+    ))
+}
+
 impl BuiltCurve {
     /// Original continuous-zero query. Invalid/unbuilt values return NaN;
     /// numerical callers should use the checked RateCurveDyn queries.
@@ -131,17 +157,12 @@ impl BuiltCurve {
                 "unsupported snapshot rate pricing representation",
             )
         })?;
-        let bytes = serde_json::to_vec(record)
-            .map_err(|_| convex_ports::TraitError::InvalidInput("curve serialization failed"))?;
         Ok(Self {
             curve_id: record.curve_id.clone().into(),
             reference_date: supplied.reference_date,
             points: vec![],
             built_at: record.recorded_at.datetime().timestamp_millis(),
-            inputs_hash: convex_ports::snapshot::content_digest(
-                b"convex.supplied-curve-recipe.v1\0",
-                &bytes,
-            ),
+            inputs_hash: recipe_inputs_hash(record)?,
             extrapolation: supplied.extrapolation,
             inner: Some(Arc::new(BuiltCurveModel::Recipe(model))),
         })
@@ -167,18 +188,12 @@ impl BuiltCurve {
         let model = crate::curve_replay::RecipeRateCurve::new(curve).map_err(|_| {
             convex_ports::TraitError::InvalidInput("unsupported calibrated rate representation")
         })?;
-        let bytes = serde_json::to_vec(&(record.digest()?, pin)).map_err(|_| {
-            convex_ports::TraitError::InvalidInput("calibration serialization failed")
-        })?;
         Ok(Self {
             curve_id: pin.curve_id.clone().into(),
             reference_date,
             points: vec![],
             built_at: record.recorded_at.datetime().timestamp_millis(),
-            inputs_hash: convex_ports::snapshot::content_digest(
-                b"convex.calibrated-curve.v2\0",
-                &bytes,
-            ),
+            inputs_hash: calibration_inputs_hash(record, pin)?,
             extrapolation,
             inner: Some(Arc::new(BuiltCurveModel::Recipe(model))),
         })

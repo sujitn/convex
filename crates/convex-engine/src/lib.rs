@@ -55,8 +55,10 @@ pub mod builder;
 pub mod calc_graph;
 pub mod calendars;
 pub mod calibration_replay;
+mod configured_swap;
 mod convention_swap;
 pub mod core_workflow;
+mod cross_currency_basis;
 pub mod curve_builder;
 pub mod curve_instances;
 pub mod curve_replay;
@@ -145,8 +147,9 @@ impl PricingCurves {
 
 /// The most curve sets one request context resolves. Each set is the roots a product
 /// path reads from the configuration's roles: a bullet's discount and swap curves, a
-/// callable's discount curve, and a note's discount and FRN reference curves.
-const MAX_CURVE_SETS: usize = 3;
+/// callable's discount curve, a note's discount and FRN reference curves, and the four curves
+/// of a cross-currency basis swap.
+const MAX_CURVE_SETS: usize = 4;
 
 /// One curve set's resolution, kept by its context, failure included.
 type CurveRead =
@@ -174,6 +177,8 @@ pub struct RequestContext {
     benchmark_sets: level_pricing::BenchmarkSetReads,
     /// The configuration's dated swap, as read at `known_at`, once one is.
     dated_swap: Option<Arc<ports::level_pricing::ResolvedDatedSwap>>,
+    /// Its cross-currency basis swap, as read at `known_at`, once one is.
+    cross_currency_basis: Option<Arc<ports::level_pricing::ResolvedCrossCurrencyBasis>>,
 }
 
 impl RequestContext {
@@ -290,6 +295,18 @@ impl RequestContext {
     }
 }
 
+/// Why a configured swap reads no curve it is priced on.
+fn curve_failure(error: curve_resolution::CurveResolutionError) -> optional_valuation::Failure {
+    use convex_core::contracts::ErrorCode;
+    use curve_resolution::CurveResolutionError;
+    let code = match &error {
+        CurveResolutionError::Stale(_) => ErrorCode::StaleInput,
+        CurveResolutionError::Role(_) => ErrorCode::InvalidInput,
+        _ => ErrorCode::MissingMarketData,
+    };
+    optional_valuation::failure(code, error.to_string())
+}
+
 /// The main pricing engine.
 pub struct PricingEngine {
     /// Engine configuration
@@ -324,9 +341,9 @@ pub struct PricingEngine {
     observations: Option<Arc<dyn ports::market_data_rules::ObservationSource>>,
     /// Benchmark yields shared by request-time level quotes.
     benchmark_yield_cache: level_pricing::BenchmarkYieldCache,
-    /// The dated swap request-time yield-yield spreads are taken against, built once for
-    /// each configuration and its records, with the swaps it has priced.
-    dated_swaps: dated_swap::DatedSwaps,
+    /// The configured swaps request-time yield-yield spreads are taken against, each built
+    /// once for each configuration and its records, with what it has priced.
+    swaps: configured_swap::ConfiguredSwaps,
     /// Each calendar version request-time quotes read, resolved once and shared by them.
     calendars: calendars::ResolvedCalendars,
 }
@@ -366,7 +383,7 @@ impl PricingEngine {
             market_data_set_id: None,
             observations: None,
             benchmark_yield_cache: Default::default(),
-            dated_swaps: Default::default(),
+            swaps: Default::default(),
             calendars: Default::default(),
         }
     }
@@ -628,6 +645,7 @@ impl PricingEngine {
             held: Vec::new(),
             benchmark_sets: level_pricing::BenchmarkSetReads::default(),
             dated_swap: None,
+            cross_currency_basis: None,
         })
     }
 
@@ -891,73 +909,23 @@ impl PricingEngine {
         maturity: convex_core::Date,
         settlement: convex_core::Date,
     ) -> Result<dated_swap::PricedDatedSwap, optional_valuation::Failure> {
-        use convex_core::contracts::ErrorCode;
-        use optional_valuation::failure;
-        let resolved = match &context.dated_swap {
-            Some(resolved) => resolved.clone(),
-            None => {
-                let convention_id = context
-                    .config
-                    .dated_swap
-                    .as_ref()
-                    .map(|swap| swap.convention_id.clone())
-                    .ok_or_else(|| {
-                        failure(
-                            ErrorCode::InvalidInput,
-                            "the configuration names no dated swap",
-                        )
-                    })?;
-                let mut calendars =
-                    ports::reference_repository::CalendarReads::at(context.lookup());
-                let read = self
-                    .storage
-                    .bonds
-                    .dated_swap_reading(&convention_id, &mut calendars)
-                    .await
-                    .map_err(|e| {
-                        failure(ErrorCode::MissingReference, format!("the dated swap: {e}"))
-                    })?;
-                let read = Arc::new(read);
-                context.dated_swap = Some(read.clone());
-                read
-            }
-        };
+        let resolved = self.resolved_dated_swap(context).await?;
         let swap = self
+            .swaps
             .dated_swaps
             .of(&context.config, Some(&resolved), &self.calendars)?;
         let projection = curves.benchmark.as_ref().ok_or_else(|| {
-            failure(
-                ErrorCode::MissingMarketData,
+            optional_valuation::failure(
+                convex_core::contracts::ErrorCode::MissingMarketData,
                 "a dated swap needs the configuration's swap curve",
             )
         })?;
-        let swap_curve = convex_core::ids::CurveId::new(projection.curve_id.as_str());
-        let projection_start = curves
-            .resolved
-            .native(&swap_curve)
-            .map_err(|e| failure(ErrorCode::MissingMarketData, e.to_string()))?
-            .recipe()
-            .reference_date;
         let known_at = context.known_at;
         let valuation_date = convex_core::Date::from(known_at.datetime().date_naive());
-        let observed =
-            dated_swap::SwapFixings::new(swap.clone(), settlement, maturity, valuation_date)?;
-        let due = observed.due_fixings(known_at)?;
-        let carry = observed.carry(known_at, Some(projection_start))?;
-        let fixings = if due.is_empty() && carry.is_none() {
-            Vec::new()
-        } else {
-            let reader = self.request.as_ref().ok_or_else(|| {
-                failure(
-                    ErrorCode::MissingMarketData,
-                    "the dated swap reads its index's fixings, which only a runtime reads",
-                )
-            })?;
-            reader
-                .read_with_carries(due, carry.as_slice(), known_at)
-                .await
-                .map_err(|e| failure(ErrorCode::MissingMarketData, e.to_string()))?
-        };
+        let observed = swap.observed_by(settlement, maturity, valuation_date)?;
+        let fixings = self
+            .swap_fixings(&[observed], &curves.resolved, known_at)
+            .await?;
         swap.par_rate(
             settlement,
             maturity,
@@ -970,6 +938,176 @@ impl PricingEngine {
                 known_at,
             },
         )
+    }
+
+    /// The configuration's cross-currency basis swap from `settlement` to `bond`'s maturity,
+    /// priced at the context's cutoff on its four curves and on both its indices' fixings due
+    /// by then, or why it is not. Its curves are read as a set of their own, so one that is
+    /// missing or stale refuses this swap and leaves the bond's price. None when the
+    /// configuration names no basis swap, or `bond` is not a plain bullet.
+    pub async fn cross_currency_basis(
+        &self,
+        context: &mut RequestContext,
+        bond: &ports::reference_data::BondReferenceData,
+        settlement: convex_core::Date,
+    ) -> Option<pricing_router::CrossCurrencyBasisInput> {
+        let maturity = bond.maturity_date?;
+        context.config.cross_currency_basis.as_ref()?;
+        if !ports::level_pricing::is_plain_bullet(bond) {
+            return None;
+        }
+        let priced = self
+            .price_cross_currency_basis(context, maturity, settlement)
+            .await;
+        Some(pricing_router::CrossCurrencyBasisInput::of(priced))
+    }
+
+    async fn price_cross_currency_basis(
+        &self,
+        context: &mut RequestContext,
+        maturity: convex_core::Date,
+        settlement: convex_core::Date,
+    ) -> Result<cross_currency_basis::PricedCrossCurrencyBasis, optional_valuation::Failure> {
+        use convex_core::ids::CurveId;
+        let resolved = self.resolved_cross_currency_basis(context).await?;
+        let basis = self.swaps.cross_currency_bases.of(
+            &context.config,
+            Some(&resolved),
+            &self.calendars,
+        )?;
+        let curve_ids = cross_currency_basis::BasisCurves::of(&context.config)
+            .ok_or_else(cross_currency_basis::not_named)?
+            .try_map(|id| Ok::<_, optional_valuation::Failure>(CurveId::new(*id)))?;
+        let curves = context
+            .read(&curve_ids.clone().into_array())
+            .await
+            .map_err(curve_failure)?;
+        let inputs = curve_ids.try_map(|id| {
+            let record = curves.record(id).map_err(curve_failure)?;
+            curve_builder::recipe_inputs_hash(record)
+                .map_err(|e| curve_failure(curve_resolution::CurveResolutionError::Port(e)))
+        })?;
+        let known_at = context.known_at;
+        let valuation_date = convex_core::Date::from(known_at.datetime().date_naive());
+        let observed = basis.observed_by(settlement, maturity, valuation_date)?;
+        let fixings = self
+            .swap_fixings(&[observed.bond, observed.funding], &curves, known_at)
+            .await?;
+        basis.par_spread(
+            settlement,
+            maturity,
+            cross_currency_basis::CrossCurrencyBasisMarket {
+                curves: curves.curve_set(),
+                inputs: &inputs,
+                fixings: &fixings,
+                valuation_date,
+                known_at,
+            },
+        )
+    }
+
+    /// The records of the configuration's dated swap at the context's cutoff, read once.
+    async fn resolved_dated_swap(
+        &self,
+        context: &mut RequestContext,
+    ) -> Result<Arc<ports::level_pricing::ResolvedDatedSwap>, optional_valuation::Failure> {
+        use convex_core::contracts::ErrorCode;
+        use optional_valuation::failure;
+        if let Some(resolved) = &context.dated_swap {
+            return Ok(resolved.clone());
+        }
+        let convention_id = context
+            .config
+            .dated_swap
+            .as_ref()
+            .map(|swap| swap.convention_id.clone())
+            .ok_or_else(|| {
+                failure(
+                    ErrorCode::InvalidInput,
+                    "the configuration names no dated swap",
+                )
+            })?;
+        let mut calendars = ports::reference_repository::CalendarReads::at(context.lookup());
+        let resolved = self
+            .storage
+            .bonds
+            .dated_swap_reading(&convention_id, &mut calendars)
+            .await
+            .map_err(|e| failure(ErrorCode::MissingReference, format!("the dated swap: {e}")))?;
+        let resolved = Arc::new(resolved);
+        context.dated_swap = Some(resolved.clone());
+        Ok(resolved)
+    }
+
+    /// The records of the configuration's cross-currency basis swap at the context's cutoff,
+    /// beside those of the dated swap whose index one leg pays, read once.
+    async fn resolved_cross_currency_basis(
+        &self,
+        context: &mut RequestContext,
+    ) -> Result<Arc<ports::level_pricing::ResolvedCrossCurrencyBasis>, optional_valuation::Failure>
+    {
+        if let Some(resolved) = &context.cross_currency_basis {
+            return Ok(resolved.clone());
+        }
+        let dated_swap = self.resolved_dated_swap(context).await?;
+        let convention_id = context
+            .config
+            .cross_currency_basis
+            .as_ref()
+            .map(|basis| basis.convention_id.clone())
+            .ok_or_else(cross_currency_basis::not_named)?;
+        let mut calendars = ports::reference_repository::CalendarReads::at(context.lookup());
+        let resolved = self
+            .storage
+            .bonds
+            .cross_currency_basis_reading(&convention_id, &dated_swap, &mut calendars)
+            .await
+            .map_err(|e| {
+                optional_valuation::failure(
+                    convex_core::contracts::ErrorCode::MissingReference,
+                    format!("the cross-currency basis swap: {e}"),
+                )
+            })?;
+        let resolved = Arc::new(resolved);
+        context.cross_currency_basis = Some(resolved.clone());
+        Ok(resolved)
+    }
+
+    /// The fixings `observed` read at `known_at`: each due by then, and each one its index
+    /// carries for an observation whose rate starts before its projection curve in `curves`.
+    async fn swap_fixings(
+        &self,
+        observed: &[configured_swap::SwapFixings],
+        curves: &curve_resolution::ResolvedCurves,
+        known_at: convex_core::contracts::UtcTimestamp,
+    ) -> Result<Vec<ports::snapshot::SnapshotFixing>, optional_valuation::Failure> {
+        use convex_core::contracts::ErrorCode;
+        use optional_valuation::failure;
+        let mut due = Vec::new();
+        let mut carries = Vec::new();
+        for observed in observed {
+            let projection = convex_core::ids::CurveId::new(observed.projection_curve());
+            let start = curves
+                .native(&projection)
+                .map_err(curve_failure)?
+                .recipe()
+                .reference_date;
+            due.extend(observed.due_fixings(known_at)?);
+            carries.extend(observed.carry(known_at, Some(start))?);
+        }
+        if due.is_empty() && carries.is_empty() {
+            return Ok(Vec::new());
+        }
+        let reader = self.request.as_ref().ok_or_else(|| {
+            failure(
+                ErrorCode::MissingMarketData,
+                "a configured swap reads its indices' fixings, which only a runtime reads",
+            )
+        })?;
+        reader
+            .read_with_carries(due, &carries, known_at)
+            .await
+            .map_err(|e| failure(ErrorCode::MissingMarketData, e.to_string()))
     }
 
     /// The level stage at request time under `in_force`, from [`Self::rule_in_force`],

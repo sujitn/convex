@@ -941,6 +941,46 @@ async fn a_cross_currency_basis_is_on_the_dated_swaps_index_under_one_legs_colla
     }
 }
 
+/// A bond quoted by a cross-currency yield-yield spread compiles only under a configured
+/// cross-currency basis swap: the dated swap alone does not price it.
+#[tokio::test]
+async fn a_cross_currency_yield_yield_spread_needs_the_configured_basis_swap() {
+    let dir = tempfile::tempdir().unwrap();
+    let (storage, instrument) = storage(&dir).await;
+    seed_basis_records(&storage).await;
+    let method = json!({"kind": "cross_currency_asset_swap_yield_yield"});
+    let command = ReferenceCommand {
+        idempotency_key: RequestId::new("cross-currency-yield-yield-rule").unwrap(),
+        changes: vec![],
+        master_changes: vec![products::pricing_rule(&instrument, method)],
+    };
+    storage
+        .bonds
+        .commit(&command, at("2026-10-07T12:30:00Z"))
+        .await
+        .unwrap();
+    let mut pricing: BondPricingConfig =
+        serde_json::from_value(seed()["pricing_configs"][0].clone()).unwrap();
+    assert!(pricing.dated_swap.is_some());
+    pricing.cross_currency_basis = None;
+    assert_eq!(
+        refused_under(&storage, &pricing).await,
+        "a bond quoted by a cross-currency yield-yield asset swap spread needs the configuration's cross-currency basis swap"
+    );
+    pricing.version += 2;
+    pricing.cross_currency_basis = serde_json::from_value(json!({
+        "convention_id": "eurusd-xccy",
+        "collateral_agreement": {"id": "eurusd-csa", "version": 1},
+        "bond_discount_curve": "D.OIS",
+        "funding_discount_curve": "D.EURUSD",
+        "funding_projection_curve": "P.ESTR"
+    }))
+    .unwrap();
+    storage.configs.save(&pricing).await.unwrap();
+    let document = compile(&storage, &selection(), "showcase-feed").await;
+    assert_eq!(quote_reads(&document.unwrap())[0].2, ["mid_spread"]);
+}
+
 /// Benchmarks are quoted by price, at the versions their set pins, from a composed
 /// provider; a compile that cannot give them that is refused.
 #[tokio::test]

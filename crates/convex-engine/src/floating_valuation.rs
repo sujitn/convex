@@ -114,6 +114,7 @@ impl FloatingQuote {
             | PricingMethod::AssetSwapPar {}
             | PricingMethod::AssetSwapProceeds {}
             | PricingMethod::AssetSwapYieldYield {}
+            | PricingMethod::CrossCurrencyAssetSwapYieldYield {}
             | PricingMethod::BenchmarkSpread { .. }
             | PricingMethod::Oas {} => Err(LevelError::Refused(format!(
                 "a floating rate note is valued from a price or a discount margin, not a {}",

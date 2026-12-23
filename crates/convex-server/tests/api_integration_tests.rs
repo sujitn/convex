@@ -954,6 +954,8 @@ fn create_test_quote(id: &str, clean_price: Decimal) -> BondQuoteOutput {
         asw_ask: None,
         asw_yield_yield_mid: None,
         dated_swap_rate_mid: None,
+        xccy_asw_yield_yield_mid: None,
+        xccy_funding_leg_basis_mid: None,
         oas_bid: None,
         oas_mid: None,
         oas_ask: None,

@@ -584,16 +584,32 @@ pub async fn level_live_setup_from(
 /// settles on the fixture's past date, so its curves start on that date, and also computes
 /// the Z-spread, which reads the discount curve.
 pub async fn built_curve_live_setup() -> (tempfile::TempDir, ServerConfig) {
-    built_curve_setup(false).await
+    built_curve_setup(false, Vec::new(), |_| {}, &[]).await
 }
 
 /// [`built_curve_live_setup`] whose runtime settles today, as a desk's does, so it may fit
 /// a calibrated group.
 pub async fn calibrated_curve_live_setup() -> (tempfile::TempDir, ServerConfig) {
-    built_curve_setup(true).await
+    built_curve_setup(true, Vec::new(), |_| {}, &[]).await
 }
 
-async fn built_curve_setup(settles_today: bool) -> (tempfile::TempDir, ServerConfig) {
+/// [`calibrated_curve_live_setup`] with the master changes `resources` committed before the
+/// server starts, its configuration changed by `configure`, and its runtime computing
+/// `measures` too.
+pub async fn configured_curve_live_setup(
+    resources: Vec<Value>,
+    configure: impl FnOnce(&mut convex_engine::ports::storage::BondPricingConfig),
+    measures: &[&str],
+) -> (tempfile::TempDir, ServerConfig) {
+    built_curve_setup(true, resources, configure, measures).await
+}
+
+async fn built_curve_setup(
+    settles_today: bool,
+    resources: Vec<Value>,
+    configure: impl FnOnce(&mut convex_engine::ports::storage::BondPricingConfig),
+    measures: &[&str],
+) -> (tempfile::TempDir, ServerConfig) {
     use convex_core::contracts::{BusinessDate, MeasureId, RequestId};
     use convex_engine::ports::reference_repository::ReferenceCommand;
     let s = setup().await;
@@ -603,7 +619,17 @@ async fn built_curve_setup(settles_today: bool) -> (tempfile::TempDir, ServerCon
         let today = chrono::Utc::now().date_naive().to_string();
         plan.settlement_date = BusinessDate::parse(&today).unwrap();
     }
-    plan.measures.push(MeasureId::new("z_spread_mid").unwrap());
+    for measure in ["z_spread_mid"].iter().chain(measures) {
+        plan.measures.push(MeasureId::new(*measure).unwrap());
+    }
+    let configuration = &mut plan.assembly.configuration;
+    let configs = &s.storage.configs;
+    let stored = configs.get(configuration.id.as_str()).await.unwrap();
+    let mut pricing = stored.unwrap();
+    configure(&mut pricing);
+    pricing.version += 1;
+    configs.save(&pricing).await.unwrap();
+    configuration.version = convex_core::contracts::Version::new(pricing.version).unwrap();
     let set = serde_json::from_value(json!({
         "expected_version": null,
         "definition": {"kind": "market_data_set", "definition": {
@@ -619,7 +645,13 @@ async fn built_curve_setup(settles_today: bool) -> (tempfile::TempDir, ServerCon
             &ReferenceCommand {
                 idempotency_key: RequestId::new("built-curve-set").unwrap(),
                 changes: vec![],
-                master_changes: vec![set],
+                master_changes: std::iter::once(set)
+                    .chain(
+                        resources
+                            .into_iter()
+                            .map(|change| serde_json::from_value(change).unwrap()),
+                    )
+                    .collect(),
             },
             fixture::time("2025-06-01T00:00:00Z"),
         )

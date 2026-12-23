@@ -1102,6 +1102,17 @@ impl QualityWindow {
     pub fn until_ms(&self) -> Option<i64> {
         self.until_ms
     }
+    /// The times in both this window and `other`: over them the inputs judged in either keep
+    /// their quality.
+    pub fn shared_with(self, other: Self) -> Self {
+        Self {
+            judged_at: self.judged_at.max(other.judged_at),
+            until_ms: match (self.until_ms, other.until_ms) {
+                (Some(one), Some(other)) => Some(one.min(other)),
+                (one, other) => one.or(other),
+            },
+        }
+    }
 }
 
 /// Verified immutable content-addressed information set. Every value
@@ -1505,23 +1516,30 @@ impl MarketSnapshot {
         }
         Some(changed)
     }
+    /// The curves among `curves` this snapshot requires, as an input set of their own.
+    pub fn curve_inputs(&self, curves: &[&str]) -> InputSet<'_> {
+        InputSet {
+            own_quotes: &[],
+            own_level: OwnLevel::Rule(None),
+            benchmark_quotes: Vec::new(),
+            fixings: Vec::new(),
+            unheld_fixings: Vec::new(),
+            curves: self
+                .0
+                .content
+                .required_curves
+                .iter()
+                .filter(|id| curves.contains(&id.as_str()))
+                .collect(),
+        }
+    }
     /// Quality of one curve alone; a curve the snapshot does not require is `Invalid`.
     pub fn curve_quality(&self, curve_id: &str) -> DataQuality {
-        let curves = &self.0.content.required_curves;
-        match curves.iter().find(|id| id.as_str() == curve_id) {
-            Some(id) => {
-                self.quality_of(&InputSet {
-                    own_quotes: &[],
-                    own_level: OwnLevel::Rule(None),
-                    benchmark_quotes: Vec::new(),
-                    fixings: Vec::new(),
-                    unheld_fixings: Vec::new(),
-                    curves: vec![id],
-                })
-                .quality
-            }
-            None => DataQuality::Invalid,
+        let inputs = self.curve_inputs(&[curve_id]);
+        if inputs.curves.is_empty() {
+            return DataQuality::Invalid;
         }
+        self.quality_of(&inputs).quality
     }
     /// Re-derive identity and quality from the content and compare. A value made by
     /// [`MarketSnapshot::new`] or read from its wire passes by construction.

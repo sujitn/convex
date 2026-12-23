@@ -13,6 +13,8 @@ use convex_curves::{
 use convex_ports::{snapshot::*, TraitError};
 use std::{collections::BTreeSet, sync::Arc};
 
+use crate::cross_currency_basis::BasisCurveInputs;
+
 /// Reconstruction errors retain original native fields, dependency versions,
 /// cycles, residuals and unsupported-model reasons for numerical callers.
 #[derive(Debug, thiserror::Error)]
@@ -107,6 +109,7 @@ pub fn replay_snapshot_curves(
 pub struct BuiltSnapshot {
     snapshot: Arc<MarketSnapshot>,
     curves: CurveBuildOutput,
+    basis_inputs: BasisCurveInputs,
 }
 impl BuiltSnapshot {
     /// Build the snapshot's curves, recorded as the `graph` curve build.
@@ -117,6 +120,7 @@ impl BuiltSnapshot {
         Ok(Self {
             snapshot,
             curves: curves?,
+            basis_inputs: BasisCurveInputs::default(),
         })
     }
     /// The snapshot these curves belong to.
@@ -126,6 +130,10 @@ impl BuiltSnapshot {
     /// Its built curves.
     pub fn curves(&self) -> &CurveBuildOutput {
         &self.curves
+    }
+    /// What its cross-currency basis swap's curves are built from.
+    pub(crate) fn basis_inputs(&self) -> &BasisCurveInputs {
+        &self.basis_inputs
     }
 }
 

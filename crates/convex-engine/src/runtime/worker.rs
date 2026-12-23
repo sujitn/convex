@@ -12,10 +12,7 @@ use convex_core::contracts::*;
 use convex_ports::{
     configuration::InstrumentPin,
     runtime::{PublishedValuation, RuntimeCheckpoint},
-    snapshot::{
-        InputSet, MarketSnapshot, QualityWindow, SnapshotIssueKind, SnapshotQuality,
-        SnapshotReferences,
-    },
+    snapshot::{InputSet, MarketSnapshot, QualityWindow, SnapshotQuality, SnapshotReferences},
 };
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
@@ -42,16 +39,15 @@ pub(super) fn context(
         .as_ref()
         .ok_or(RuntimeError::RecoveryConflict)?;
     // Each instrument requests only the plan measures its own model publishes, a G-spread
-    // only when it is priced against a benchmark set it reads within, and the yield-yield
-    // measures only for a plain bullet whose configuration names a dated swap.
+    // only when it is priced against a benchmark set it reads within, and a measure against
+    // a configured swap only for a plain bullet whose configuration names the swap.
     let model = product_model(bond, reference.pricing_method());
     let measures: Vec<_> = plan
         .measures
         .iter()
         .filter(|measure| {
             product_measures(model).contains(&measure.as_str())
-                || (crate::snapshot::YIELD_YIELD_MEASURES.contains(&measure.as_str())
-                    && crate::snapshot::is_yield_yield_published(snapshot, bond))
+                || crate::snapshot::is_swap_measure_published(snapshot, bond, measure.as_str())
                 || (measure.as_str() == crate::snapshot::G_SPREAD_MEASURE
                     && crate::level_pricing::is_g_spread_published(
                         snapshot,
@@ -160,7 +156,7 @@ pub(super) fn rebind(
 pub(super) struct Baseline {
     snapshot: Arc<MarketSnapshot>,
     reads: Reads,
-    qualities: Vec<SnapshotQuality>,
+    qualities: Vec<PinQuality>,
     windows: Vec<QualityWindow>,
     /// A floating note's read fixings move with the cutoff when its carry ends, from one
     /// held fixing to another, so a pin's are compared with those it last read, not only
@@ -175,13 +171,25 @@ pub(super) struct Baseline {
     ends: BTreeSet<(i64, usize)>,
     starts: BTreeSet<(UtcTimestamp, usize)>,
 }
+/// One pin's derived quality.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PinQuality {
+    /// Of the inputs it is judged on.
+    judged: SnapshotQuality,
+    /// Of the curves it follows, which marks only what is read from them; none when it
+    /// follows none.
+    followed: Option<SnapshotQuality>,
+}
 /// What one pin's valuation reads while the frame and the pinned reference section hold:
 /// its curves, from its model, the plan's measures and the configured curves, and the
-/// observations of a floating note or of a plain bullet's dated swap, which the fixings it
-/// reads at each snapshot's cutoff follow from.
+/// observations of a floating note or of a plain bullet's configured swaps, which the
+/// fixings it reads at each snapshot's cutoff follow from.
 #[cfg_attr(test, derive(Clone))]
 struct PinReads {
-    curves: Vec<String>,
+    /// The curves it is judged on.
+    judged_curves: Vec<String>,
+    /// The curves it follows ([`crate::snapshot::CurveReads`]).
+    followed_curves: Vec<String>,
     observed: Option<ObservedFixings>,
 }
 /// What each pin's valuation reads, by plan index. With them, the plan indices sorted by
@@ -203,7 +211,7 @@ impl Reads {
         snapshot: &MarketSnapshot,
         valuator: &SnapshotValuator,
     ) -> Result<Self, RuntimeError> {
-        let configured = &snapshot.content().configuration.analytics_curves;
+        let named = |curves: Vec<&str>| curves.into_iter().map(str::to_owned).collect();
         let by_pin = plan
             .assembly
             .instruments
@@ -211,16 +219,10 @@ impl Reads {
             .map(|pin| {
                 let ctx = context(plan, snapshot, pin, valuator.calendars())?;
                 let spec = ctx.spec();
-                let curves = crate::snapshot::read_curve_ids(
-                    spec.model_id.as_str(),
-                    &spec.measures,
-                    snapshot
-                        .pricing_rule(pin.instrument_id.as_str())
-                        .map(|rule| &rule.method),
-                    configured,
-                );
+                let curves = crate::snapshot::curve_reads(snapshot, spec);
                 Ok(PinReads {
-                    curves: curves.into_iter().map(str::to_owned).collect(),
+                    judged_curves: named(curves.judged),
+                    followed_curves: named(curves.followed),
                     observed: crate::snapshot::valued_fixings(snapshot, spec, valuator),
                 })
             })
@@ -250,7 +252,8 @@ impl Reads {
         let by_pin = curves
             .into_iter()
             .map(|curves| PinReads {
-                curves,
+                judged_curves: curves,
+                followed_curves: Vec::new(),
                 observed: None,
             })
             .collect();
@@ -280,12 +283,41 @@ impl Reads {
             .ok()
             .map(|found| self.by_instrument[found])
     }
+    /// Every curve pin `index` reads, judged or followed.
     fn curves(&self, index: usize) -> Vec<&str> {
-        self.by_pin[index]
-            .curves
+        let pin = &self.by_pin[index];
+        pin.judged_curves
             .iter()
+            .chain(&pin.followed_curves)
             .map(String::as_str)
             .collect()
+    }
+    /// Pin `index`'s quality on `snapshot`, with `fixings` the ones it reads there, and the
+    /// window it holds in: a followed curve that ages leaves it as a judged input does.
+    fn judge(
+        &self,
+        index: usize,
+        instrument: &str,
+        snapshot: &MarketSnapshot,
+        fixings: &FixingReads,
+    ) -> (PinQuality, QualityWindow) {
+        fn named(curves: &[String]) -> Vec<&str> {
+            curves.iter().map(String::as_str).collect()
+        }
+        let pin = &self.by_pin[index];
+        let (judged, window) = snapshot.judge(&snapshot.inputs(
+            instrument,
+            &named(&pin.judged_curves),
+            fixings.judged(),
+        ));
+        if pin.followed_curves.is_empty() {
+            let followed = None;
+            return (PinQuality { judged, followed }, window);
+        }
+        let (followed, follows) =
+            snapshot.judge(&snapshot.curve_inputs(&named(&pin.followed_curves)));
+        let followed = Some(followed);
+        (PinQuality { judged, followed }, window.shared_with(follows))
     }
     fn fixings(&self, index: usize, snapshot: &MarketSnapshot) -> FixingReads {
         crate::snapshot::fixing_reads(snapshot, self.by_pin[index].observed.as_ref())
@@ -309,11 +341,7 @@ impl Baseline {
             .zip(&fixings)
             .enumerate()
             .map(|(index, (pin, fixings))| {
-                snapshot.judge(&snapshot.inputs(
-                    pin.instrument_id.as_str(),
-                    &reads.curves(index),
-                    fixings.judged(),
-                ))
+                reads.judge(index, pin.instrument_id.as_str(), snapshot, fixings)
             })
             .unzip();
         let carry_ends = fixings
@@ -477,8 +505,7 @@ impl Baseline {
             let instrument = pin.instrument_id.as_str();
             let curves = self.reads.curves(index);
             let fixings = self.reads.fixings(index, snapshot);
-            let (quality, window) =
-                snapshot.judge(&snapshot.inputs(instrument, &curves, fixings.judged()));
+            let (quality, window) = self.reads.judge(index, instrument, snapshot, &fixings);
             if self.qualities[index] != quality
                 || moved.contains(&index)
                 || self.fixings[index].keys() != fixings.keys()
@@ -579,7 +606,8 @@ fn failed(
     let reference = snapshot
         .reference(instrument_id.as_str())
         .ok_or(RuntimeError::RecoveryConflict)?;
-    let input_versions = crate::snapshot::consumed_versions(snapshot, reference, None)?;
+    let input_versions =
+        crate::snapshot::consumed_versions(snapshot, reference, Default::default())?;
     let envelope = ResultEnvelope::new(
         request,
         ResultStatus::Failed,
@@ -608,14 +636,12 @@ fn failed(
 const UNAVAILABLE: &str =
     "Required runtime inputs or valuation are unavailable; no value substituted";
 fn quality_error(quality: &SnapshotQuality) -> ErrorCode {
-    use SnapshotIssueKind as K;
-    match quality.issues.first().map(|i| i.reason) {
-        Some(K::Stale) => ErrorCode::StaleInput,
-        Some(K::Gap | K::Closed | K::AwaitingImage) => ErrorCode::DataGap,
-        Some(K::Unauthorized) => ErrorCode::EntitlementDenied,
-        Some(K::MissingCurve) => ErrorCode::CalibrationFailed,
-        _ => ErrorCode::MissingMarketData,
-    }
+    quality
+        .issues
+        .first()
+        .map_or(ErrorCode::MissingMarketData, |issue| {
+            crate::snapshot::issue_code(issue.reason)
+        })
 }
 /// `Valid`, or `Demo` in an explicit demonstration composition.
 pub(crate) fn accepted(quality: DataQuality, demo: bool) -> bool {
@@ -687,9 +713,10 @@ pub(super) fn value(
                 request.clone(),
                 calculated,
                 quality.quality,
+                demo,
             ),
             Input::Supplied(snapshot) => {
-                valuator.value(snapshot, context, request.clone(), calculated)
+                valuator.value_composed(snapshot, context, request.clone(), calculated, demo)
             }
         };
         match valued {
@@ -943,8 +970,9 @@ pub(super) fn restore_results(
 }
 
 /// When a Live record of `context` valued on `snapshot` expires: when its own instrument's
-/// inputs stop being fresh ([`expiry`]), or when the fixing its note or dated swap carries
-/// moves.
+/// inputs stop being fresh ([`expiry`]), when the quality of the curves it follows may turn,
+/// or when a fixing its note or a configured swap carries moves. A curve it follows that is
+/// stale already has no turn left, so what was valued without it does not expire for it.
 fn live_expiry(
     snapshot: &MarketSnapshot,
     context: &ValuationContext,
@@ -952,9 +980,20 @@ fn live_expiry(
 ) -> Result<Option<UtcTimestamp>, RuntimeError> {
     let fixings = crate::snapshot::fixing_reads(snapshot, observed);
     let inputs = crate::snapshot::valuation_inputs(snapshot, context.spec(), fixings.judged())?;
+    let followed = crate::snapshot::curve_reads(snapshot, context.spec()).followed;
+    let (_, follows) = snapshot.judge(&snapshot.curve_inputs(&followed));
+    let turns_at = follows
+        .until_ms()
+        .map(|until| {
+            chrono::DateTime::from_timestamp_millis(until)
+                .and_then(|at| UtcTimestamp::from_datetime(at).ok())
+                .ok_or(RuntimeError::Configuration("curve deadline overflow"))
+        })
+        .transpose()?;
     Ok(expiry(snapshot, &inputs)?
         .into_iter()
         .chain(fixings.carry_ends_at)
+        .chain(turns_at)
         .min())
 }
 
@@ -1562,8 +1601,159 @@ mod tests {
         let reads = Reads::new(&plan, &first, &valuator).unwrap();
         assert!(matches!(
             reads.by_pin[0].observed,
-            Some(ObservedFixings::DatedSwap(_))
+            Some(ObservedFixings::Swaps(_))
         ));
         assert_valued_again_when_thursday_falls_due(&plan, &first, &pins, reads);
+    }
+
+    /// [`fixture::content`]'s bond, asked for its price and its cross-currency spread, over
+    /// a basis swap whose funding curves are 5 s old and fresh for 10 s.
+    fn bullet_over_a_basis_swap() -> (Arc<MarketSnapshot>, Vec<InstrumentPin>, RuntimePlan, Reads) {
+        let mut content = fixture::content();
+        content.configuration.analytics_curves.swap_curve = Some(friday_sofr_market(&mut content));
+        let sofr = content.curve_recipes[0].clone();
+        let recorded = fixture::time("2026-10-02T14:59:55Z");
+        for (curve_id, role) in [
+            (
+                "D.EURUSD",
+                serde_json::json!({"kind": "Discount", "collateral_currency": "USD"}),
+            ),
+            (
+                "P.ESTR",
+                serde_json::json!({"kind": "Projection", "index_id": "EUR-ESTR"}),
+            ),
+            // Held in the snapshot, and read by nothing.
+            (
+                "D.OTHER",
+                serde_json::json!({"kind": "Discount", "collateral_currency": "EUR"}),
+            ),
+        ] {
+            let mut record = sofr.clone();
+            record.curve_id = CurveId::new(curve_id).unwrap();
+            record.recipe["key"]["id"] = curve_id.into();
+            record.recipe["currency"] = "EUR".into();
+            record.recipe["role"] = role;
+            (record.source_time, record.recorded_at) = (recorded, recorded);
+            record.max_age_ms = 10_000;
+            content.required_curves.push(record.curve_id.clone());
+            content.curve_recipes.push(record);
+        }
+        let configured = crate::cross_currency_basis::tests::configuration();
+        content.configuration.dated_swap = configured.dated_swap;
+        content.configuration.cross_currency_basis = configured.cross_currency_basis;
+        content
+            .configuration
+            .cross_currency_basis
+            .as_mut()
+            .unwrap()
+            .bond_discount_curve = "USD-FIXTURE".into();
+        content.dated_swap = Some(Arc::new(crate::dated_swap::tests::resolved_swap()));
+        content.cross_currency_basis = Some(Arc::new(
+            crate::cross_currency_basis::tests::resolved_basis(),
+        ));
+        let first = Arc::new(MarketSnapshot::new(content).unwrap());
+        let pins = reversed_pins(first.content());
+        let plan = live_plan(
+            first.content(),
+            &pins,
+            &[
+                "clean_price_mid",
+                "xccy_asw_yield_yield_mid",
+                "xccy_funding_leg_basis_mid",
+            ],
+        );
+        let valuator = SnapshotValuator::new(plan.build_id.clone(), 1).unwrap();
+        let reads = Reads::new(&plan, &first, &valuator).unwrap();
+        (first, pins, plan, reads)
+    }
+
+    /// A curve only a bond's basis swap reads is followed: a later version of it values the
+    /// bond again, though the bond is not judged on it. Another curve's does not.
+    #[test]
+    fn a_bond_is_valued_again_when_a_curve_its_basis_swap_follows_moves() {
+        let (first, pins, _, reads) = bullet_over_a_basis_swap();
+        let pin = &reads.by_pin[0];
+        assert_eq!(pin.judged_curves, ["USD-FIXTURE", "USD-SOFR-PROJECTION"]);
+        assert_eq!(pin.followed_curves, ["D.EURUSD", "P.ESTR"]);
+        for (curve_id, valued) in [
+            ("D.EURUSD", vec![0]),
+            ("P.ESTR", vec![0]),
+            ("USD-SOFR-PROJECTION", vec![0]),
+            ("D.OTHER", vec![]),
+        ] {
+            let mut baseline = Baseline::first(&first, &pins, reads.clone()).unwrap();
+            let mut content = first.content().clone();
+            content.generation = fixture::version(2);
+            let moved = content
+                .curve_recipes
+                .iter_mut()
+                .find(|record| record.curve_id.as_str() == curve_id)
+                .unwrap();
+            moved.version = fixture::version(2);
+            let snapshot = Arc::new(MarketSnapshot::new(content).unwrap());
+            let listed = snapshot.changed_quotes(&first);
+            let advanced = baseline.advance(&snapshot, &pins, listed, |_| Ok(()));
+            assert_eq!(advanced.unwrap(), valued, "{curve_id}");
+        }
+    }
+
+    /// Demonstration curves are read in a demonstration composition and refused outside one,
+    /// as a bond's own are. A curve the snapshot does not hold is refused in either.
+    #[test]
+    fn a_followed_demonstration_curve_is_read_only_in_a_demonstration() {
+        use crate::snapshot::followed_quality;
+        let (first, ..) = bullet_over_a_basis_swap();
+        let followed = ["D.EURUSD", "P.ESTR"];
+        let quality = |snapshot: &MarketSnapshot, followed: &[&str], demo| {
+            followed_quality(snapshot, followed, demo).map_err(|refusal| refusal.code)
+        };
+        assert_eq!(quality(&first, &[], false), Ok(DataQuality::Valid));
+        assert_eq!(quality(&first, &followed, false), Ok(DataQuality::Valid));
+        let mut content = first.content().clone();
+        for record in &mut content.curve_recipes {
+            if record.curve_id.as_str() == "P.ESTR" {
+                record.quality = DataQuality::Demo;
+            }
+        }
+        let snapshot = MarketSnapshot::new(content).unwrap();
+        assert_eq!(quality(&snapshot, &followed, true), Ok(DataQuality::Demo));
+        assert_eq!(
+            quality(&snapshot, &followed, false),
+            Err(ErrorCode::MissingMarketData)
+        );
+        for demo in [true, false] {
+            assert_eq!(
+                quality(&snapshot, &["D.EURUSD", "P.TONA"], demo),
+                Err(ErrorCode::CalibrationFailed)
+            );
+        }
+    }
+
+    /// A followed curve that ages past its limit leaves the bond's window: the tick just
+    /// after it values the bond again, as judging every pin does, and none before does. Its
+    /// result expires at the limit. The bond's own quality holds throughout.
+    #[test]
+    fn a_bond_is_valued_again_when_a_curve_its_basis_swap_follows_goes_stale() {
+        let (first, pins, plan, reads) = bullet_over_a_basis_swap();
+        let limit = fixture::time("2026-10-02T15:00:05Z");
+        let valued = context(&plan, &first, &pins[0], &Default::default()).unwrap();
+        let observed = reads.by_pin[0].observed.as_ref();
+        assert_eq!(live_expiry(&first, &valued, observed).unwrap(), Some(limit));
+        let mut baseline = Baseline::first(&first, &pins, reads).unwrap();
+        let judged = baseline.qualities[0].judged.clone();
+        assert_eq!(
+            tick_by_time(&mut baseline, &pins, limit, 2),
+            Vec::<usize>::new()
+        );
+        let after = fixture::time("2026-10-02T15:00:05.001Z");
+        assert_eq!(tick_by_time(&mut baseline, &pins, after, 3), vec![0]);
+        assert_eq!(baseline.qualities[0].judged, judged);
+        let followed = baseline.qualities[0].followed.as_ref().unwrap();
+        assert_eq!(followed.quality, DataQuality::Stale);
+        let later = fixture::time("2026-10-02T15:00:06Z");
+        assert_eq!(
+            tick_by_time(&mut baseline, &pins, later, 4),
+            Vec::<usize>::new()
+        );
     }
 }

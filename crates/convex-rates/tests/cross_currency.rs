@@ -5,7 +5,7 @@ mod cross_currency_support;
 mod support;
 use convex_core::cashflows::{CashRounding, CashflowError, NegativeCouponPolicy};
 use convex_core::contracts::{IndexId, UtcTimestamp};
-use convex_core::fixings::FixingSeries;
+use convex_core::fixings::{FixingRequirement, FixingSeries};
 use convex_core::{Currency, Date};
 use convex_rates::cross_currency::{
     price_cross_currency_basis_swap, price_fx_forward, CrossCurrencyBasisSwapTerms,
@@ -236,6 +236,55 @@ fn a_swap_not_yet_started_asks_for_one_publication_a_period() {
     })
     .unwrap();
     assert_eq!(asked.len(), 16);
+}
+
+/// Asked for its observations by a date, a swap names those of its fixing requirements by
+/// then, and lists no later one: before it starts none, on its start each leg's first, and
+/// halfway through its second period every one so far.
+#[test]
+fn a_swaps_observations_by_a_date_are_its_requirements_up_to_it() {
+    let pack = reference();
+    let calendars = Calendars::new(&pack);
+    for case in pack["cross_currency_swaps"].as_array().unwrap() {
+        let id = text(case, "id");
+        let terms = swap_terms(&pack, &calendars, case);
+        let start = date(text(case, "spot_date"));
+        let contract = terms
+            .clone()
+            .build(&calendars.cross_currency(&terms))
+            .unwrap();
+        for (valuation, is_observed) in [
+            (date(text(case, "valuation_date")), false),
+            (start, true),
+            (start.add_days(1), true),
+            (start.add_months(4).unwrap(), true),
+        ] {
+            let mut required = contract
+                .fixing_requirements(context(valuation), publication)
+                .unwrap();
+            required.retain(|requirement| requirement.observation_date <= valuation);
+            // Listed a leg at a time, where the requirements are in index order.
+            let by_index = |requirement: &FixingRequirement| {
+                (requirement.index_id.clone(), requirement.observation_date)
+            };
+            let mut asked = 0;
+            let mut observed: Vec<_> = contract
+                .observed_requests(context(valuation), |index, at| {
+                    asked += 1;
+                    publication(index, at)
+                })
+                .unwrap()
+                .into_iter()
+                .map(|request| request.requirement)
+                .collect();
+            observed.sort_by_key(by_index);
+            required.sort_by_key(by_index);
+            assert_eq!(observed, required, "{id} at {valuation}");
+            assert_eq!(!observed.is_empty(), is_observed, "{id} at {valuation}");
+            // Each day of a period begun, at most a year on two legs, and one for each later one.
+            assert!(asked < 600, "{id} at {valuation}: {asked}");
+        }
+    }
 }
 
 /// On its start date a swap's notionals are being exchanged, so it needs no FX rate. The day's

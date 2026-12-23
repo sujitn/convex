@@ -270,6 +270,25 @@ impl SwapContract {
             .collect())
     }
 
+    /// The observations by the valuation date, in date order: those a valuation then reads
+    /// fixings for, each later one being forecast. They are [`Self::projection_requests`]'
+    /// up to that date, found without listing every day of a period that lies after it.
+    pub fn observed_requests<P>(
+        &self,
+        context: CashflowContext,
+        publication: P,
+    ) -> Result<Vec<ProjectionRequest>, SwapError>
+    where
+        P: FnMut(&IndexId, Date) -> Result<UtcTimestamp, CashflowError>,
+    {
+        // A period forecast at once is one whose observations all fall after the date.
+        Ok(self
+            .requests(context, publication, OvernightForecast::Telescoped)?
+            .into_values()
+            .filter(|r| r.requirement.observation_date <= context.fixings.valuation_date)
+            .collect())
+    }
+
     /// Generate validated expected leg cashflows. Preflight the entire leg's
     /// required history before invoking ANY forecast. Forecast each permitted
     /// unique observation once; published revisions are copied from history.

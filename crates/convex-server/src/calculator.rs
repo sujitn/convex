@@ -222,6 +222,7 @@ async fn calculate_by_router(
         QuotedOver {
             curve: curves.spread_curve(Some(&request.method)),
             dated_swap: dated_swap.as_ref(),
+            cross_currency_basis: None,
         },
     )?;
     let maturity_date = bond

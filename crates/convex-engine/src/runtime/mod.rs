@@ -140,7 +140,7 @@ impl RuntimePlan {
         for measure in &self.measures {
             if !measures.insert(measure)
                 || !(measure.as_str() == crate::snapshot::G_SPREAD_MEASURE
-                    || crate::snapshot::YIELD_YIELD_MEASURES.contains(&measure.as_str())
+                    || crate::snapshot::is_swap_measure(measure.as_str())
                     || crate::optional_valuation::PRODUCT_MODELS
                         .iter()
                         .any(|model| {

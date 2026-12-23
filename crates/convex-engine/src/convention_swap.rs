@@ -2,11 +2,12 @@
 //! coupon terms, and its floating leg's index terms.
 //!
 //! Calibration builds its swap helpers with it, and a pricing configuration's dated swap
-//! its swap to each bond's maturity. The caller reads the convention's calendars and rate
+//! and cross-currency basis swap their swaps to each bond's maturity. The caller reads the convention's calendars and rate
 //! index; nothing here reads a master. The terms no rates convention holds (notional,
 //! direction, rounding, fixing eligibility, collateral agreement, term reset rules) are the
 //! caller's [`SwapHelperTerms`].
 
+use convex::rates::cross_currency::{CrossCurrencyLegTerms, LegNotional as LibraryLegNotional};
 use convex::rates::{
     FixingPolicy, FloatingLegTerms, FloatingProfiles, LegCalendarPins, LegTerms, OvernightLegTerms,
     ReferencePin, SwapError, SwapSide, TermLegTerms, TermRatePeriod, TermResetTerms,
@@ -17,10 +18,11 @@ use convex_core::cashflows::{
     OvernightConvention, ScheduleSpec, StubType,
 };
 use convex_core::contracts::{ExactDecimal, ReferenceDataId};
-use convex_core::Date;
+use convex_core::{Currency, Date};
 use convex_curves::contracts::CurveKey;
 use convex_ports::reference_master::{
-    BondStub, LegConvention, RateIndexDefinition, RateIndexKind, RatesConvention, SwapLegs,
+    BondStub, LegConvention, LegNotional, RateIndexDefinition, RateIndexKind, RatesConvention,
+    SwapLegs,
 };
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
@@ -73,6 +75,13 @@ pub struct TermResetSettings {
 pub(crate) enum SwapTermsError {
     /// The convention or the declared terms cannot make the swap.
     Invalid(&'static str),
+    /// The swap needs what no model here holds.
+    Unsupported {
+        /// What is not priced.
+        kind: &'static str,
+        /// Why.
+        reason: &'static str,
+    },
     /// A leg's schedule cannot be generated.
     Swap(SwapError),
 }
@@ -267,5 +276,35 @@ pub(crate) fn floating_terms(
                 fixing_policy: swaps.fixing_policy,
             })
         }
+    })
+}
+
+/// A cross-currency basis swap's leg: `floating` in `currency`, whose cash `discount_curve`
+/// discounts under the swap's collateral. `notional` is its convention's: constant, or reset
+/// to the FX forward, on the leg in `collateral_currency` only.
+pub(crate) fn cross_currency_leg(
+    notional: LegNotional,
+    floating: FloatingLegTerms,
+    currency: Currency,
+    discount_curve: CurveKey,
+    collateral_currency: Currency,
+) -> Result<CrossCurrencyLegTerms, SwapTermsError> {
+    let notional = match notional {
+        LegNotional::Constant => LibraryLegNotional::Constant,
+        LegNotional::ResetsToFxForward if currency == collateral_currency => {
+            LibraryLegNotional::ResetsToFxForward
+        }
+        LegNotional::ResetsToFxForward => {
+            return Err(SwapTermsError::Unsupported {
+                kind: "resetting leg outside the collateral currency",
+                reason: "its value moves with the basis against the collateral currency's rates, which no model here holds",
+            })
+        }
+    };
+    Ok(CrossCurrencyLegTerms {
+        currency,
+        floating,
+        discount_curve,
+        notional,
     })
 }

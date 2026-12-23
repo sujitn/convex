@@ -35,8 +35,8 @@ use crate::{
         consumed_curves, finite, model_rate, number, price_swap, spread_profiles, unrounded,
         SwapParQuotes, SwapValuation, SwapValuationInputs,
     },
-    CashflowContext, CollateralTerms, FloatingLegTerms, ReferencePin, SwapContract, SwapError,
-    SwapSide, SwapTerms,
+    CashflowContext, CollateralTerms, FloatingLegTerms, ProjectionRequest, ReferencePin,
+    SwapContract, SwapError, SwapSide, SwapTerms,
 };
 
 /// How a cross-currency leg's notional moves over its life.
@@ -229,6 +229,21 @@ impl CrossCurrencyBasisSwapContract {
         P: FnMut(&IndexId, Date) -> Result<UtcTimestamp, CashflowError>,
     {
         two_leg_requirements([&self.pay, &self.receive], context, publication)
+    }
+
+    /// The paid leg's observations by the valuation date, then the received leg's, each in
+    /// date order ([`SwapContract::observed_requests`]).
+    pub fn observed_requests<P>(
+        &self,
+        context: CashflowContext,
+        mut publication: P,
+    ) -> Result<Vec<ProjectionRequest>, SwapError>
+    where
+        P: FnMut(&IndexId, Date) -> Result<UtcTimestamp, CashflowError>,
+    {
+        let mut requests = self.pay.observed_requests(context, &mut publication)?;
+        requests.extend(self.receive.observed_requests(context, &mut publication)?);
+        Ok(requests)
     }
 }
 

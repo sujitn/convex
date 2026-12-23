@@ -82,6 +82,11 @@ pub enum PricingMethod {
     /// sinks: its yield, on the fixed-leg basis of the configuration's dated swap to its
     /// maturity, less that swap's par rate on the configuration's discount and swap curves.
     AssetSwapYieldYield {},
+    /// A cross-currency yield-yield asset swap spread, in basis points, for a fixed-coupon
+    /// bond with no sinks: its [`Self::AssetSwapYieldYield`] spread and the par spread on the
+    /// funding currency's leg of the configuration's cross-currency basis swap to its
+    /// maturity.
+    CrossCurrencyAssetSwapYieldYield {},
     /// A floating rate note's discount margin, in basis points: the constant spread over
     /// the frozen projection of its index (the configuration's `frn_reference_curve`),
     /// discounted on the configuration's discount curve.
@@ -107,6 +112,7 @@ impl PricingMethod {
             Self::AssetSwapPar {} => "asset_swap_par",
             Self::AssetSwapProceeds {} => "asset_swap_proceeds",
             Self::AssetSwapYieldYield {} => "asset_swap_yield_yield",
+            Self::CrossCurrencyAssetSwapYieldYield {} => "cross_currency_asset_swap_yield_yield",
             Self::DiscountMargin {} => "discount_margin",
             Self::Oas {} => "oas",
         }
@@ -122,6 +128,7 @@ impl PricingMethod {
             | Self::AssetSwapPar {}
             | Self::AssetSwapProceeds {}
             | Self::AssetSwapYieldYield {}
+            | Self::CrossCurrencyAssetSwapYieldYield {}
             | Self::DiscountMargin {}
             | Self::Oas {} => QuoteField::MidSpread,
         }
@@ -154,9 +161,10 @@ impl PricingMethod {
                 is_quoted_against_set(bond) || (!names_benchmark_set && is_workout_callable(bond))
             }
             Self::BenchmarkSpread { .. } | Self::ZSpread {} => is_level_priced(bond),
-            Self::AssetSwapPar {} | Self::AssetSwapProceeds {} | Self::AssetSwapYieldYield {} => {
-                is_plain_bullet(bond)
-            }
+            Self::AssetSwapPar {}
+            | Self::AssetSwapProceeds {}
+            | Self::AssetSwapYieldYield {}
+            | Self::CrossCurrencyAssetSwapYieldYield {} => is_plain_bullet(bond),
             Self::DiscountMargin {} => {
                 !names_benchmark_set && bond.bond_type == BondType::FloatingRate
             }
@@ -174,6 +182,7 @@ impl PricingMethod {
             | Self::AssetSwapPar {}
             | Self::AssetSwapProceeds {}
             | Self::AssetSwapYieldYield {}
+            | Self::CrossCurrencyAssetSwapYieldYield {}
             | Self::DiscountMargin {}
             | Self::Oas {} => QuoteBasis::Spread,
         }
@@ -181,12 +190,15 @@ impl PricingMethod {
 
     /// The configured curves the level stage reads a level quoted this way over: the
     /// discount curve for a Z-spread, the swap curve for a par or proceeds asset swap
-    /// spread, and both for a yield-yield spread, whose dated swap they price.
+    /// spread, and both for a yield-yield spread, whose dated swap they price. The curves a
+    /// cross-currency yield-yield spread's basis swap adds are the configuration's basis's.
     pub fn level_curves(&self) -> &'static [LevelCurve] {
         match self {
             Self::ZSpread {} => &[LevelCurve::Discount],
             Self::AssetSwapPar {} | Self::AssetSwapProceeds {} => &[LevelCurve::Swap],
-            Self::AssetSwapYieldYield {} => &[LevelCurve::Discount, LevelCurve::Swap],
+            Self::AssetSwapYieldYield {} | Self::CrossCurrencyAssetSwapYieldYield {} => {
+                &[LevelCurve::Discount, LevelCurve::Swap]
+            }
             Self::Price {}
             | Self::Yield {}
             | Self::BenchmarkSpread { .. }
@@ -202,7 +214,8 @@ impl PricingMethod {
 
     /// The curve a level quoted this way is a constant spread over: the discount curve
     /// for a Z-spread and the swap curve for a par or proceeds asset swap spread. A
-    /// yield-yield spread is over none: it is taken against its dated swap's par rate.
+    /// yield-yield spread is over none: it is taken against its dated swap's par rate, and a
+    /// cross-currency one adds a par basis.
     pub fn spread_curve(&self) -> Option<LevelCurve> {
         match self {
             Self::ZSpread {} => Some(LevelCurve::Discount),
@@ -211,6 +224,7 @@ impl PricingMethod {
             | Self::Yield {}
             | Self::BenchmarkSpread { .. }
             | Self::AssetSwapYieldYield {}
+            | Self::CrossCurrencyAssetSwapYieldYield {}
             | Self::DiscountMargin {}
             | Self::Oas {} => None,
         }
@@ -232,6 +246,7 @@ impl PricingMethod {
             | Self::AssetSwapPar {}
             | Self::AssetSwapProceeds {}
             | Self::AssetSwapYieldYield {}
+            | Self::CrossCurrencyAssetSwapYieldYield {}
             | Self::DiscountMargin {}
             | Self::Oas {} => Ok(()),
         }

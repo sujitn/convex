@@ -493,6 +493,8 @@ the changes that matter when you upgrade.
   - `price_cross_currency_basis_swap` values both legs at the start date, with par spreads on
     either leg (`par_spread` finds a leg's by its currency). A swap may start on the valuation
     date; one that started earlier is refused.
+  - `observed_requests`, here and on `SwapContract`, lists the observations a swap reads
+    fixings for by a date, without listing every later day.
   - `price_fx_forward` gives the forward and its points by covered interest parity on two
     curves under one collateral, from a spot (`FxSpot`) and the forward's spot date.
   - QuantLib 1.40's helpers lag the final principal exchange with the coupon; the library does
@@ -1527,9 +1529,29 @@ the changes that matter when you upgrade.
   bonds whose swap reads it; a missing one, or one not entitled, fails only the two
   yield-yield measures, and a carried one makes them indicative. A result that read the swap names its convention,
   index and calendars. `PricingEngine::dated_swap` prices it at request time.
+- **The cross-currency basis prices cross-currency yield-yield asset swap spreads.** A plain
+  bullet whose configuration names one publishes `xccy_asw_yield_yield_mid` and
+  `xccy_funding_leg_basis_mid`, in basis points, when the plan asks for them, and can be
+  quoted by the spread. The basis swap runs from the bond's settlement to its unadjusted
+  maturity, and its basis is kept while its curves' inputs and its fixings hold, so a quote
+  tick prices no swap. In an optimized test build, valuing 1,024 distinct maturities again
+  on a spot tick takes about 145 ms on four threads, after the curves are fitted.
+  - Its funding curves and fixings are followed, not judged: a change to one values the bond
+    again, and a stale or invalid curve, or a missing fixing, fails only these two measures,
+    or the valuation of a bond quoted by the spread. A curve of a lower quality lowers only
+    what is read from it. A curve the snapshot cannot build still fails the whole snapshot,
+    as every configured curve does.
+  - A result that read the basis swap names its convention, both indices and their calendars.
+    `PricingEngine::cross_currency_basis` prices it at request time.
+  - The compile refuses a bond quoted by the spread when the configuration names no basis.
+- **A fixing awaited before a calibrated projection curve starts is carried.** A dated swap or
+  a floating rate note on a curve its configuration calibrates refused the observation as
+  missing, since the curve's start was read from supplied recipes alone. It now carries the
+  latest fixing due, marked indicative, as on a supplied curve.
 - **Breaking:** the level stage takes `QuotedOver`, the curve and dated swap a level is
-  quoted over, where it took the rule's curve. `PricingInput` gains `dated_swap`, and
-  `LevelError` gains `DatedSwapRefused`, carrying the swap's own code.
+  quoted over, where it took the rule's curve, with the cross-currency basis swap.
+  `PricingInput` gains `dated_swap` and `cross_currency_basis`, and `LevelError` gains
+  `SwapRefused`, carrying the swap's own code.
 - **A calibrated swap's pillar is its last payment as the swap pays it,** read from each leg's
   generated schedule. Broken dates were lagged from their unadjusted end, so with the lag now
   counted from the adjusted end such a swap paid after its pillar and was refused: dates ending
@@ -1849,8 +1871,11 @@ the changes that matter when you upgrade.
   the cross-currency basis swap that brings a yield-yield spread into another currency, by its
   rates convention, collateral agreement and three curves. It needs a `dated_swap`.
   `SnapshotContent` holds it resolved, a `ResolvedCrossCurrencyBasis`. Both are left out when
-  absent, so other configurations and snapshots keep their bytes and ids. No measure reads it
-  yet.
+  absent, so other configurations and snapshots keep their bytes and ids.
+- **`PricingMethod::CrossCurrencyAssetSwapYieldYield`** (`cross_currency_asset_swap_yield_yield`)
+  quotes a plain bullet by its cross-currency yield-yield asset swap spread.
+- **Breaking:** `BondQuoteOutput` gains `xccy_asw_yield_yield_mid` and
+  `xccy_funding_leg_basis_mid`.
 - **`ReferenceRepository::cross_currency_basis_reading`** resolves it beside the dated swap,
   whose index version one leg must pay.
 - **`BondPricingConfig::curve_ids`** lists every curve a configuration names, each once.

@@ -171,6 +171,8 @@ fn envelope_quote(
                 | "i_spread_mid"
                 | "asw_mid"
                 | "asw_yield_yield_mid"
+                | crate::snapshot::CROSS_CURRENCY_YIELD_YIELD_MEASURE
+                | crate::snapshot::FUNDING_LEG_BASIS_MEASURE
                 | "oas_mid"
                 | "discount_margin_mid",
                 MeasureValue::ModelBps(p),
@@ -208,6 +210,8 @@ fn envelope_quote(
         asw_mid: read("asw_mid")?,
         asw_yield_yield_mid: read("asw_yield_yield_mid")?,
         dated_swap_rate_mid: read("dated_swap_rate_mid")?,
+        xccy_asw_yield_yield_mid: read(crate::snapshot::CROSS_CURRENCY_YIELD_YIELD_MEASURE)?,
+        xccy_funding_leg_basis_mid: read(crate::snapshot::FUNDING_LEG_BASIS_MEASURE)?,
         oas_mid: read("oas_mid")?,
         discount_margin_mid: read("discount_margin_mid")?,
         modified_duration: read("modified_duration_mid")?,
@@ -643,6 +647,8 @@ mod tests {
                 asw_ask: None,
                 asw_yield_yield_mid: None,
                 dated_swap_rate_mid: None,
+                xccy_asw_yield_yield_mid: None,
+                xccy_funding_leg_basis_mid: None,
                 oas_bid: None,
                 oas_mid: None,
                 oas_ask: None,
@@ -704,6 +710,8 @@ mod tests {
                 asw_ask: None,
                 asw_yield_yield_mid: None,
                 dated_swap_rate_mid: None,
+                xccy_asw_yield_yield_mid: None,
+                xccy_funding_leg_basis_mid: None,
                 oas_bid: None,
                 oas_mid: None,
                 oas_ask: None,
@@ -765,6 +773,8 @@ mod tests {
                 asw_ask: None,
                 asw_yield_yield_mid: None,
                 dated_swap_rate_mid: None,
+                xccy_asw_yield_yield_mid: None,
+                xccy_funding_leg_basis_mid: None,
                 oas_bid: None,
                 oas_mid: None,
                 oas_ask: None,

@@ -123,6 +123,7 @@ fn create_pricing_inputs(
                 volatility: None,
                 bid_ask_config: None,
                 dated_swap: None,
+                cross_currency_basis: None,
             }
         })
         .collect()
@@ -164,6 +165,8 @@ fn create_test_quotes(count: usize) -> Vec<BondQuoteOutput> {
             asw_ask: None,
             asw_yield_yield_mid: None,
             dated_swap_rate_mid: None,
+            xccy_asw_yield_yield_mid: None,
+            xccy_funding_leg_basis_mid: None,
             oas_bid: None,
             oas_mid: None,
             oas_ask: None,
@@ -266,6 +269,7 @@ fn bench_single_bond_pricing(c: &mut Criterion) {
         volatility: None,
         bid_ask_config: None,
         dated_swap: None,
+        cross_currency_basis: None,
     };
 
     c.bench_function("single_bond_price", |b| {
@@ -291,6 +295,7 @@ fn bench_single_bond_no_curves(c: &mut Criterion) {
         volatility: None,
         bid_ask_config: None,
         dated_swap: None,
+        cross_currency_basis: None,
     };
 
     c.bench_function("single_bond_price_no_curves", |b| {

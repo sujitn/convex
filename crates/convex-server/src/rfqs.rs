@@ -606,6 +606,7 @@ impl Intake<'_> {
                         .as_ref()
                         .and_then(|curves| curves.spread_curve(method)),
                     dated_swap: dated_swap.as_ref(),
+                    cross_currency_basis: None,
                 },
             )
             .map_err(|error| error.to_string())?;

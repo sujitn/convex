@@ -619,6 +619,7 @@ async fn staged_input(
                     convex_engine::level_pricing::QuotedOver {
                         curve: curves.spread_curve(method),
                         dated_swap: dated_swap.as_ref(),
+                        cross_currency_basis: None,
                     },
                 )
                 .map(|pricing| (quoted, pricing))
