@@ -1106,7 +1106,8 @@ impl<'a> InputSet<'a> {
     pub fn unheld_fixings(&self) -> &[FixingKey] {
         &self.unheld_fixings
     }
-    /// Required curves read, those they are built on included.
+    /// Required curves read, in snapshot order: the ones the valuation names and every curve
+    /// those are built on, however far down.
     pub fn curves(&self) -> &[&'a CurveId] {
         &self.curves
     }
@@ -1350,8 +1351,8 @@ impl MarketSnapshot {
     }
     /// What one instrument's valuation reads: its selected quotes, the quotes of
     /// the benchmark securities its pricing rule's set names, the fixings named in
-    /// `fixings`, and the required curves named in `curves`, the ones its valuation reads,
-    /// with every curve those are built on.
+    /// `fixings`, and the required curves its valuation names in `curves`, with those they are
+    /// built on ([`InputSet::curves`]).
     /// A named fixing the snapshot does not hold is missing: the valuation reads it, so the
     /// snapshot was assembled for another. A named curve the snapshot does not require is
     /// not judged.
@@ -1376,27 +1377,29 @@ impl MarketSnapshot {
             }),
             fixings,
             unheld_fixings,
-            curves: self.curves_read(curves),
+            curves: self.required_with_dependencies(curves),
         }
     }
-    /// The required curves a valuation that names `curves` reads: those and every one each is
-    /// built on, once each in snapshot order. A recipe that lacks a curve it is built on is
-    /// read alone; no curve of its snapshot can be built.
-    fn curves_read(&self, curves: &[&str]) -> Vec<&CurveId> {
-        let content = &self.0.content;
-        let recipe_of = |id: &str| {
-            let mut recipes = content.curve_recipes.iter();
-            recipes.find(|recipe| recipe.curve_id.as_str() == id)
-        };
-        let built_on: Vec<_> = curves
+    /// The record of the curve `id` that holds a recipe, if this snapshot holds one.
+    fn curve_recipe(&self, id: &str) -> Option<&SnapshotCurveRecipe> {
+        let mut recipes = self.0.content.curve_recipes.iter();
+        recipes.find(|recipe| recipe.curve_id.as_str() == id)
+    }
+    /// [`InputSet::curves`] of a valuation that names `curves`. A recipe that lacks a curve it
+    /// is built on is read alone; no curve of its snapshot can be built.
+    fn required_with_dependencies(&self, curves: &[&str]) -> Vec<&CurveId> {
+        let with_dependencies: Vec<_> = curves
             .iter()
-            .filter_map(|id| recipe_of(id)?.self_and_dependencies(recipe_of))
+            .filter_map(|id| {
+                self.curve_recipe(id)?
+                    .self_and_dependencies(|id| self.curve_recipe(id))
+            })
             .flatten()
             .map(|recipe| &recipe.curve_id)
             .collect();
-        let required = content.required_curves.iter();
+        let required = self.0.content.required_curves.iter();
         required
-            .filter(|id| curves.contains(&id.as_str()) || built_on.contains(id))
+            .filter(|id| curves.contains(&id.as_str()) || with_dependencies.contains(id))
             .collect()
     }
     /// The fixings among `keys` this snapshot holds, and the keys it does not, each in key
@@ -1447,10 +1450,10 @@ impl MarketSnapshot {
             && now.cross_currency_basis == then.cross_currency_basis
     }
     /// Whether one instrument's valuation reads the same inputs here as in `previous`:
-    /// its reference, its quotes, the fixings in `fixings`, and each curve in
-    /// `curves`, and those it is built on, with its record, recipe or calibration. The
-    /// frame is compared once, by `same_frame`. A shared reference section or quote entry is
-    /// the same one, so it is not compared.
+    /// its reference, its quotes, the fixings in `fixings`, and the record, recipe or
+    /// calibration of each of its curves ([`InputSet::curves`]), named in `curves`. The frame
+    /// is compared once, by `same_frame`. A shared reference section or quote entry is the
+    /// same one, so it is not compared.
     pub fn same_inputs(
         &self,
         previous: &MarketSnapshot,
@@ -1459,8 +1462,8 @@ impl MarketSnapshot {
         fixings: &[FixingKey],
     ) -> bool {
         let (now, then) = (
-            self.inputs(instrument_id, curves, fixings),
-            previous.inputs(instrument_id, curves, fixings),
+            self.inputs(instrument_id, &[], fixings),
+            previous.inputs(instrument_id, &[], fixings),
         );
         let references = &self.0.content.references;
         (references.ptr_eq(&previous.0.content.references)
@@ -1469,11 +1472,15 @@ impl MarketSnapshot {
             && now.benchmark_quotes == then.benchmark_quotes
             && now.fixings == then.fixings
             && now.unheld_fixings == then.unheld_fixings
-            && now.curves == then.curves
-            && now
-                .curves
-                .iter()
-                .all(|id| self.curve_data(id) == previous.curve_data(id))
+            && {
+                // Last, since following recipes costs more than comparing the rest, and a
+                // tick's bonds differ mostly in their quotes.
+                let read = self.required_with_dependencies(curves);
+                read == previous.required_with_dependencies(curves)
+                    && read
+                        .iter()
+                        .all(|id| self.curve_data(id) == previous.curve_data(id))
+            }
     }
     /// What one required curve resolves to: its record, its recipe and the calibration
     /// that holds it, shared, so two snapshots holding one section compare by pointer.
@@ -1488,7 +1495,7 @@ impl MarketSnapshot {
         let content = &self.0.content;
         (
             content.curves.iter().find(|c| &c.curve_id == id),
-            content.curve_recipes.iter().find(|c| &c.curve_id == id),
+            self.curve_recipe(id.as_str()),
             content
                 .calibration
                 .as_ref()
@@ -1563,8 +1570,8 @@ impl MarketSnapshot {
         }
         Some(changed)
     }
-    /// The curves among `curves` this snapshot requires, with every curve those are built on,
-    /// as an input set of their own.
+    /// The curves among `curves` this snapshot requires, with those they are built on
+    /// ([`InputSet::curves`]), as an input set of their own.
     pub fn curve_inputs(&self, curves: &[&str]) -> InputSet<'_> {
         InputSet {
             own_quotes: &[],
@@ -1572,7 +1579,7 @@ impl MarketSnapshot {
             benchmark_quotes: Vec::new(),
             fixings: Vec::new(),
             unheld_fixings: Vec::new(),
-            curves: self.curves_read(curves),
+            curves: self.required_with_dependencies(curves),
         }
     }
     /// Quality of one curve and those it is built on; a curve the snapshot does not require is

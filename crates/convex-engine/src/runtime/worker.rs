@@ -1702,6 +1702,21 @@ mod tests {
             .unwrap()
     }
 
+    /// Build `curve_id` on a new curve `base_id` that holds what it held, and return the new
+    /// curve's record.
+    fn put_on_base<'a>(
+        content: &'a mut SnapshotContent,
+        curve_id: &str,
+        base_id: &str,
+    ) -> &'a mut SnapshotCurveRecipe {
+        let curve = curve_mut(content, curve_id);
+        let [view, base] = fixture::built_on(curve.clone(), base_id);
+        *curve = view;
+        content.required_curves.push(base.curve_id.clone());
+        content.curve_recipes.push(base);
+        curve_mut(content, base_id)
+    }
+
     /// A projection curve built on another curve moves when that one does, though its own
     /// record is unchanged: a new revision under the native version it names values the bond
     /// again, and both swaps are priced on it, not kept from before.
@@ -1730,11 +1745,7 @@ mod tests {
         }
         let base_ids = ["SOFR-BASE", "ESTR-BASE"];
         for (curve_id, base_id) in ["USD-SOFR-PROJECTION", "P.ESTR"].into_iter().zip(base_ids) {
-            let projection = curve_mut(&mut content, curve_id);
-            let [view, base] = fixture::built_on(projection.clone(), base_id);
-            *projection = view;
-            content.required_curves.push(base.curve_id.clone());
-            content.curve_recipes.push(base);
+            put_on_base(&mut content, curve_id, base_id);
         }
         let measures = ["dated_swap_rate_mid", "xccy_funding_leg_basis_mid"]
             .map(|measure| MeasureId::new(measure).unwrap());
@@ -1840,12 +1851,7 @@ mod tests {
         use crate::snapshot::followed_quality;
         let (over_flat_curves, pins, plan, reads) = bullet_over_a_basis_swap();
         let mut content = over_flat_curves.content().clone();
-        let projection = curve_mut(&mut content, "P.ESTR");
-        let [view, mut base] = fixture::built_on(projection.clone(), "ESTR-BASE");
-        *projection = view;
-        base.max_age_ms = 7_000;
-        content.required_curves.push(base.curve_id.clone());
-        content.curve_recipes.push(base);
+        put_on_base(&mut content, "P.ESTR", "ESTR-BASE").max_age_ms = 7_000;
         let snapshot = MarketSnapshot::new(content.clone()).unwrap();
         let valued = context(&plan, &snapshot, &pins[0], &Default::default()).unwrap();
         let observed = reads.by_pin[0].observed.as_ref();
@@ -1861,9 +1867,8 @@ mod tests {
         let snapshot = MarketSnapshot::new(content).unwrap();
         let quality = followed_quality(&snapshot, &followed, false).map_err(|r| r.code);
         assert_eq!(quality, Err(ErrorCode::MissingMarketData));
-        let judged = reads.by_pin[0].judged_curves.iter().map(String::as_str);
-        let inputs = snapshot.inputs("BOND-001", &judged.collect::<Vec<_>>(), &[]);
-        assert_eq!(snapshot.quality_of(&inputs).quality, DataQuality::Valid);
+        let own = crate::snapshot::valuation_quality(&snapshot, valued.spec(), observed);
+        assert_eq!(own.unwrap().quality, DataQuality::Valid);
     }
 
     /// A bond whose swap curve is built on another curve is judged on that one too. Its
@@ -1874,16 +1879,13 @@ mod tests {
     fn a_bond_is_judged_on_the_curve_its_swap_curve_is_built_on() {
         use fixture::time;
         let mut content = fixture::content();
-        let quotes = content.quotes.clone();
         let swap_curve = friday_sofr_market(&mut content);
-        content.quotes = quotes;
-        content.configuration.analytics_curves.swap_curve = Some(swap_curve);
-        let [view, mut base] = fixture::built_on(content.curve_recipes.remove(0), "SOFR-BASE");
+        content.quotes = fixture::content().quotes;
+        let base = put_on_base(&mut content, swap_curve.as_str(), "SOFR-BASE");
         // Half its ten seconds are left, and the quote has all of its own.
         (base.source_time, base.max_age_ms) = (time("2026-10-02T14:59:55Z"), 10_000);
         base.recorded_at = base.source_time;
-        content.required_curves.push(base.curve_id.clone());
-        content.curve_recipes = vec![view, base];
+        content.configuration.analytics_curves.swap_curve = Some(swap_curve);
         let pins = reversed_pins(&content);
         let plan = live_plan(&content, &pins, &["i_spread_mid"]);
         let valuator = SnapshotValuator::new(plan.build_id.clone(), 1).unwrap();
@@ -1895,25 +1897,23 @@ mod tests {
             let result = value(&valuator, input, &context, None, request, calculated, demo);
             let result = result.unwrap().envelope().clone();
             let error = result.errors().first().map(|error| error.code());
-            let expiry = live_expiry(snapshot, &context, None).unwrap();
-            (result.status(), result.quality(), error, expiry)
+            (result.status(), result.quality(), error)
         };
         let deadline = time("2026-10-02T15:00:05Z");
         let (complete, failed) = (ResultStatus::Complete, ResultStatus::Failed);
         let first = Arc::new(MarketSnapshot::new(content).unwrap());
-        assert_eq!(
-            valued(&first, false),
-            (complete, DataQuality::Valid, None, Some(deadline))
-        );
+        assert_eq!(valued(&first, false), (complete, DataQuality::Valid, None));
+        let context = context(&plan, &first, &pins[0], &Default::default()).unwrap();
+        let expiry = live_expiry(&first, &context, None).unwrap();
+        assert_eq!(expiry, Some(deadline));
 
         let reads = Reads::new(&plan, &first, &valuator).unwrap();
         let mut baseline = Baseline::first(&first, &pins, reads).unwrap();
         let mut tick = |at, generation| tick_by_time(&mut baseline, &pins, at, generation);
         assert_eq!(tick(deadline, 2), Vec::<usize>::new());
         assert_eq!(tick(time("2026-10-02T15:00:05.001Z"), 3), vec![0]);
-        let (status, quality, error, _) = valued(&baseline.snapshot, false);
         assert_eq!(
-            (status, quality, error),
+            valued(&baseline.snapshot, false),
             (failed, DataQuality::Stale, Some(ErrorCode::StaleInput))
         );
 
@@ -1926,7 +1926,7 @@ mod tests {
         ] {
             let mut content = first.content().clone();
             curve_mut(&mut content, "SOFR-BASE").quality = quality;
-            let (status, judged, ..) = valued(&MarketSnapshot::new(content).unwrap(), demo);
+            let (status, judged, _) = valued(&MarketSnapshot::new(content).unwrap(), demo);
             assert_eq!((status, judged), (expected, quality), "demo {demo}");
         }
     }

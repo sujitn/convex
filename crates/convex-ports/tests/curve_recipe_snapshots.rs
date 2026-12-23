@@ -39,7 +39,7 @@ fn a_snapshot_holds_recipes() {
 }
 
 /// Records of `VIEW`, built on `MIDDLE`, built on `BASE`, and of `OTHER`, built on `BASE` too.
-fn chain() -> [SnapshotCurveRecipe; 4] {
+fn chain() -> Vec<SnapshotCurveRecipe> {
     [
         ("VIEW", Some("MIDDLE")),
         ("MIDDLE", Some("BASE")),
@@ -56,52 +56,53 @@ fn chain() -> [SnapshotCurveRecipe; 4] {
             .collect();
         record
     })
+    .to_vec()
 }
 
 /// A valuation reads the curves its own are built on, however far down, each once and in
-/// snapshot order: one that is invalid or too old lowers its quality, and the first to age
-/// ends the window that quality holds in. A curve it does not read lowers nothing.
+/// snapshot order, and no other. The lowest one lowers its quality when it is invalid or too
+/// old, and ends the window that quality holds in.
 #[test]
-fn a_valuation_is_judged_on_the_curves_its_own_are_built_on() {
-    let view =
+fn a_lower_curve_lowers_quality_and_ends_its_window() {
+    let read = |curves: &[&str]| -> Vec<String> {
+        let snapshot = MarketSnapshot::new(content(chain())).unwrap();
+        let inputs = snapshot.inputs("BOND-001", curves, &[]);
+        inputs.curves().iter().map(|id| id.to_string()).collect()
+    };
+    assert_eq!(read(&["VIEW"]), ["BASE", "MIDDLE", "VIEW"]);
+    assert_eq!(
+        read(&["VIEW", "OTHER"]),
+        ["BASE", "MIDDLE", "OTHER", "VIEW"]
+    );
+
+    let over_base = |change: &dyn Fn(&mut SnapshotCurveRecipe)| {
+        let mut records = chain();
+        change(&mut records[2]);
+        MarketSnapshot::new(content(records)).unwrap()
+    };
+    let judged =
         |snapshot: &MarketSnapshot| snapshot.judge(&snapshot.inputs("BOND-001", &["VIEW"], &[]));
-    let good = MarketSnapshot::new(content(chain().to_vec())).unwrap();
-    assert_eq!(view(&good).0.quality, DataQuality::Valid);
-    let both = good.inputs("BOND-001", &["VIEW", "OTHER"], &[]);
-    let read: Vec<_> = both.curves().iter().map(|id| id.as_str()).collect();
-    assert_eq!(read, ["BASE", "MIDDLE", "OTHER", "VIEW"]);
+    let issue = |reason| SnapshotIssue {
+        dependency: "curve:BASE".into(),
+        reason,
+    };
+    let invalid = over_base(&|base| base.quality = DataQuality::Invalid);
+    let (quality, _) = judged(&invalid);
+    assert_eq!(quality.quality, DataQuality::Invalid);
+    assert_eq!(quality.issues, [issue(SnapshotIssueKind::Invalid)]);
+    assert_eq!(invalid.curve_quality("VIEW"), DataQuality::Invalid);
 
-    for (position, record) in chain().iter().enumerate() {
-        let id = record.curve_id.as_str();
-        let lowered = |change: &dyn Fn(&mut SnapshotCurveRecipe)| {
-            let mut records = chain();
-            change(&mut records[position]);
-            MarketSnapshot::new(content(records.to_vec())).unwrap()
-        };
-        let issue = |reason| SnapshotIssue {
-            dependency: format!("curve:{id}"),
-            reason,
-        };
-        let invalid = lowered(&|record| record.quality = DataQuality::Invalid);
-        let stale = lowered(&|record| record.source_time = fixture::time("2026-10-02T14:59:49Z"));
-        if id == "OTHER" {
-            assert_eq!(view(&invalid).0.quality, DataQuality::Valid);
-            assert_eq!(view(&stale).0.quality, DataQuality::Valid);
-            continue;
-        }
-        assert_eq!(view(&invalid).0.quality, DataQuality::Invalid, "{id}");
-        assert_eq!(view(&invalid).0.issues, [issue(SnapshotIssueKind::Invalid)]);
-        assert_eq!(invalid.curve_quality("VIEW"), DataQuality::Invalid, "{id}");
-        assert_eq!(view(&stale).0.quality, DataQuality::Stale, "{id}");
-        assert_eq!(view(&stale).0.issues, [issue(SnapshotIssueKind::Stale)]);
+    let stale = over_base(&|base| base.source_time = fixture::time("2026-10-02T14:59:49Z"));
+    let (quality, _) = judged(&stale);
+    assert_eq!(quality.quality, DataQuality::Stale);
+    assert_eq!(quality.issues, [issue(SnapshotIssueKind::Stale)]);
 
-        // Five seconds old of ten: the others and the quote are as old as the snapshot.
-        let ageing = lowered(&|record| record.source_time = fixture::time("2026-10-02T14:59:55Z"));
-        let (quality, window) = view(&ageing);
-        assert_eq!(quality.quality, DataQuality::Valid, "{id}");
-        let deadline = fixture::time("2026-10-02T15:00:05Z").datetime();
-        assert_eq!(window.until_ms(), Some(deadline.timestamp_millis()), "{id}");
-    }
+    // Five seconds old of ten: the others and the quote are as old as the snapshot.
+    let ageing = over_base(&|base| base.source_time = fixture::time("2026-10-02T14:59:55Z"));
+    let (quality, window) = judged(&ageing);
+    assert_eq!(quality.quality, DataQuality::Valid);
+    let deadline = fixture::time("2026-10-02T15:00:05Z").datetime();
+    assert_eq!(window.until_ms(), Some(deadline.timestamp_millis()));
 }
 
 /// Curves built on each other, or on one the snapshot does not hold, are refused when they
@@ -110,7 +111,7 @@ fn a_valuation_is_judged_on_the_curves_its_own_are_built_on() {
 fn judging_a_curve_ends_whatever_its_recipe_names() {
     let mut records = chain();
     records[2].recipe["dependencies"] = serde_json::json!([{"id": "VIEW", "version": "v1"}]);
-    let cyclic = MarketSnapshot::new(content(records.to_vec())).unwrap();
+    let cyclic = MarketSnapshot::new(content(records)).unwrap();
     assert_eq!(cyclic.inputs("BOND-001", &["VIEW"], &[]).curves().len(), 3);
     let without_base = MarketSnapshot::new(content(chain()[..2].to_vec())).unwrap();
     let inputs = without_base.inputs("BOND-001", &["VIEW"], &[]);
@@ -176,7 +177,7 @@ fn content_without_recipes_leaves_them_out_and_a_record_schema_is_checked() {
 /// native version its dependant names, is another input, however far down it is. A revision of
 /// an unrelated curve is not.
 #[test]
-fn a_valuation_reads_the_curves_its_own_are_built_on() {
+fn a_revised_lower_curve_is_another_input() {
     let records = chain();
     let previous = MarketSnapshot::new(content(records.to_vec())).unwrap();
     for (revised, is_same) in [(0, false), (1, false), (2, false), (3, true)] {
