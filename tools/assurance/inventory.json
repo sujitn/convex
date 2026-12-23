@@ -3650,6 +3650,7 @@
       "tests": [
         "crates/convex-engine/tests/curve_recipe_replay.rs",
         "crates/convex-engine/tests/curve_recipe_runtime.rs",
+        "crates/convex-ports/tests/configuration_contracts.rs",
         "crates/convex-ports/tests/curve_recipe_snapshots.rs",
         "crates/convex-server/tests/curve_recipe_context_tests.rs"
       ],
@@ -3662,7 +3663,8 @@
       "failure_contract": "Unknown/missing wrapper fields and schema version mismatch fail schema validation; original native schema and engine independently reject missing/unknown financial terms. Schema acceptance alone is not financial admission.",
       "tests": [
         "tests/scripts/curve_replay_schema.py",
-        "crates/convex-engine/tests/curve_recipe_runtime.rs"
+        "crates/convex-engine/tests/curve_recipe_runtime.rs",
+        "crates/convex-ports/tests/configuration_contracts.rs"
       ],
       "exceptions": []
     },

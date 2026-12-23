@@ -228,6 +228,89 @@ async fn configuration_validation_reports_a_callable_no_requested_measure_applie
     );
 }
 
+/// A new volatility activated hot revalues the callable in the running runtime. Its price is
+/// observed and stays; the calls are worth more, so the OAS at that price falls, and a
+/// request gives the same values.
+#[tokio::test]
+async fn a_hot_option_model_change_revalues_a_callable_in_the_running_runtime() {
+    let setup = callable_setup(CallStyle::Bermudan, true).await;
+    for recipe in &setup.plan.assembly.curve_recipes {
+        setup.storage.curves.save_recipe(recipe).await.unwrap();
+    }
+    let (cases, fixtures) = (
+        configuration::cases(&setup),
+        configuration::fixtures(&setup),
+    );
+    let configs = &setup.storage.configs;
+    let stored = configs.get_version("CONFIG-RESTORE", 2).await.unwrap();
+    let pricing = stored.unwrap();
+    let staged = |version: u64, volatility: f64| {
+        let mut staged = configuration::fixture::staged(version);
+        let document = &mut staged.document;
+        document.pricing = pricing.clone();
+        document.pricing.version = version;
+        document.pricing.option_model.as_mut().unwrap().volatility = volatility;
+        document.assembly = setup.plan.assembly.clone();
+        document.assembly.configuration.version = fixture::version(version);
+        document.runtime.measures = setup.plan.measures.clone();
+        staged
+    };
+    let first = staged(2, 0.01);
+    let configurations = &setup.storage.configuration;
+    configurations.stage(&first).await.unwrap();
+    let initial = configuration::fixture::activate(2, 0, "volatility-1");
+    configurations.activate(&initial).await.unwrap();
+    let engine = configuration::engine(&setup, cases.clone());
+    engine.start().await.unwrap();
+    let valued = || {
+        let result = engine.runtime_results()[0].result.clone();
+        assert_eq!(
+            result.status(),
+            ResultStatus::Complete,
+            "{:?}",
+            result.errors()
+        );
+        result
+    };
+    let before = valued();
+
+    // At 0.02 the risk grid does not refine within its tolerance, which validation refuses.
+    let second = staged(3, 0.012);
+    let report = cases.stage(&second, &fixtures).await.unwrap();
+    let changes: Vec<_> = report.changes.iter().map(|c| c.field.as_str()).collect();
+    assert_eq!(changes, ["pricing.option_model"]);
+    let mut updates = engine.subscribe_results();
+    let outcome = engine
+        .activate_configuration(
+            &configuration::fixture::activate(3, 1, "volatility-2"),
+            &fixtures,
+        )
+        .await
+        .unwrap();
+    assert!(!outcome.restart_required);
+    tokio::time::timeout(std::time::Duration::from_secs(5), updates.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    let after = valued();
+    assert_eq!(
+        after.provenance().configuration_version,
+        fixture::version(3)
+    );
+    assert_eq!(
+        measure(&after, "clean_price_mid"),
+        measure(&before, "clean_price_mid")
+    );
+    assert!(measure(&after, "oas_mid") < measure(&before, "oas_mid") - 1.0);
+
+    let requested =
+        configuration::value_at(&engine, &after, setup.plan.settlement_date, Some("99.25"))
+            .await
+            .unwrap();
+    assert_eq!(requested.result.envelope().results(), after.results());
+    engine.shutdown().await.unwrap();
+}
+
 #[tokio::test]
 async fn plans_accept_oas_and_still_refuse_measures_no_model_publishes() {
     let setup = callable_setup(CallStyle::Bermudan, true).await;
