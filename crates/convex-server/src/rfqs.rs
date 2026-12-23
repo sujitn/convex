@@ -36,7 +36,6 @@ use convex_core::types::WidthFactor;
 use convex_engine::level_pricing::{
     live_price, live_quote_input, BidAsk, QuotedInput, QuotedOver, TradeSize,
 };
-use convex_engine::ports::level_pricing::PricingMethod;
 use convex_engine::ports::level_pricing::{is_quoted_two_way, SINKER_MID_ONLY};
 use convex_engine::ports::quote_event::{QuoteField, QuoteValue};
 use convex_engine::ports::reference_master::{
@@ -571,13 +570,7 @@ impl Intake<'_> {
             .map_err(str::to_owned)?;
         let settlement_date = request.settlement_date.date();
         let dated_swap = match (method, &pricing_curves) {
-            (
-                Some(
-                    PricingMethod::AssetSwapYieldYield {}
-                    | PricingMethod::CrossCurrencyAssetSwapYieldYield {},
-                ),
-                Some(curves),
-            ) => {
+            (Some(method), Some(curves)) if method.is_over_dated_swap() => {
                 engine
                     .dated_swap(&mut self.context, curves, bond, settlement_date)
                     .await
@@ -585,7 +578,7 @@ impl Intake<'_> {
             _ => None,
         };
         let cross_currency_basis = match method {
-            Some(PricingMethod::CrossCurrencyAssetSwapYieldYield {}) => {
+            Some(method) if method.is_over_cross_currency_basis() => {
                 engine
                     .cross_currency_basis(&mut self.context, bond, settlement_date)
                     .await

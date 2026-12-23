@@ -284,10 +284,45 @@ pub fn swap_terms(
     swap_terms_between(pack, calendars, case, start, end)
 }
 
+/// The curve a leg's index projects on, from its `projection_curve`: a USD index projecting on
+/// `usd_ois` reads its own copy.
+pub fn projection_curve(leg: &Value) -> &str {
+    match text(leg, "projection_curve") {
+        "usd_ois" => "usd_ois.sofr",
+        other => other,
+    }
+}
+
+/// The curve a single-currency swap's cash is discounted on, from its `discount_curve`: a EUR
+/// or JPY overnight curve's copy in [`recipes_with_own_discounts`].
+pub fn own_discount_curve(swap: &Value) -> String {
+    match text(swap, "discount_curve") {
+        "usd_ois" => "usd_ois".to_owned(),
+        other => format!("{other}.discount"),
+    }
+}
+
+/// [`market_recipes`], with the EUR and JPY overnight curves as discount curves of their own
+/// currency too.
+pub fn recipes_with_own_discounts(pack: &Value, valuation: &str) -> Vec<Value> {
+    let mut recipes = market_recipes(pack, valuation);
+    for (curve, currency) in [("eur_ois", "EUR"), ("jpy_ois", "JPY")] {
+        let mut own = recipes
+            .iter()
+            .find(|recipe| recipe["key"]["id"] == curve)
+            .unwrap()
+            .clone();
+        own["key"]["id"] = json!(format!("{curve}.discount"));
+        own["role"] = discount(currency);
+        recipes.push(own);
+    }
+    recipes
+}
+
 /// A swap between two unadjusted dates, from a case's `pair`, `frequency_months`,
 /// `payment_lag`, `quoted_leg` (a currency), `usd_notional` and, per currency, the leg's
 /// `index`, `discount_curve` and `projection_curve`. The quoted leg is paid, as a basis is
-/// paid over the other leg's index; a USD index projecting on `usd_ois` reads its own copy.
+/// paid over the other leg's index.
 pub fn swap_terms_between(
     pack: &Value,
     calendars: &Calendars,
@@ -301,14 +336,10 @@ pub fn swap_terms_between(
     let other = if quoted == a { b } else { a };
     let leg = |currency: &str| {
         let spec = &case["legs"][currency];
-        let projection = match text(spec, "projection_curve") {
-            "usd_ois" => "usd_ois.sofr",
-            other => other,
-        };
         json!({
             "currency": currency,
             "floating": overnight_leg(
-                pack, calendars, &joint_pin(pair), text(spec, "index"), projection, start, end,
+                pack, calendars, &joint_pin(pair), text(spec, "index"), projection_curve(spec), start, end,
                 case["frequency_months"].as_u64().unwrap(), case["payment_lag"].as_u64().unwrap(),
             ),
             "discount_curve": { "id": text(spec, "discount_curve"), "version": "v1" },

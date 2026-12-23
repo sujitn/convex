@@ -178,33 +178,47 @@ pub(crate) fn observation_context(
     Ok(cashflow_context(terms, valuation_date, midnight))
 }
 
-/// The configured swap built last, kept with the source it was built from.
-pub(crate) struct LastBuilt<K, S>(Mutex<Option<(K, Arc<S>)>>);
+/// The configured swap built last, kept with the configuration and the records it was built
+/// from.
+pub(crate) struct LastBuilt<C, R, S>(Mutex<Option<BuiltFrom<C, R, S>>>);
 
-impl<K, S> Default for LastBuilt<K, S> {
+struct BuiltFrom<C, R, S> {
+    config: C,
+    resolved: Arc<R>,
+    swap: Arc<S>,
+}
+
+impl<C, R, S> Default for LastBuilt<C, R, S> {
     fn default() -> Self {
         Self(Mutex::default())
     }
 }
 
-impl<K, S> LastBuilt<K, S> {
-    /// The swap held when `is_source` accepts what it was built from, else `build`'s, with
-    /// its source, kept in its place.
+impl<C: Clone + PartialEq, R: Eq, S> LastBuilt<C, R, S> {
+    /// The swap held when it was built from `config` and `resolved` and `is_on_curves`
+    /// accepts it, else `build`'s, kept in its place.
     pub(crate) fn get_or(
         &self,
-        is_source: impl FnOnce(&K) -> bool,
-        build: impl FnOnce() -> Result<(K, S), Failure>,
+        config: &C,
+        resolved: &Arc<R>,
+        is_on_curves: impl FnOnce(&S) -> bool,
+        build: impl FnOnce() -> Result<S, Failure>,
     ) -> Result<Arc<S>, Failure> {
         let mut held = self
             .0
             .lock()
             .map_err(|_| invalid("a configured swap cache failed"))?;
-        if let Some((_, swap)) = held.as_ref().filter(|(source, _)| is_source(source)) {
-            return Ok(swap.clone());
+        if let Some(built) = held.as_ref().filter(|built| {
+            &built.config == config && &built.resolved == resolved && is_on_curves(&built.swap)
+        }) {
+            return Ok(built.swap.clone());
         }
-        let (source, swap) = build()?;
-        let swap = Arc::new(swap);
-        *held = Some((source, swap.clone()));
+        let swap = Arc::new(build()?);
+        *held = Some(BuiltFrom {
+            config: config.clone(),
+            resolved: resolved.clone(),
+            swap: swap.clone(),
+        });
         Ok(swap)
     }
 }
@@ -294,22 +308,22 @@ impl ConfiguredSwaps {
         calendars: &ResolvedCalendars,
     ) -> BuiltSwaps {
         let configuration = resolved.configuration;
+        let dated_swap = || {
+            let resolved = resolved.dated_swap;
+            self.dated_swaps.of(configuration, resolved, calendars).ok()
+        };
+        let cross_currency_basis = || {
+            let resolved = resolved.cross_currency_basis;
+            self.cross_currency_bases
+                .of(configuration, resolved, calendars)
+                .ok()
+        };
         BuiltSwaps {
-            dated_swap: (reads.dated_swap && configuration.dated_swap.is_some())
-                .then(|| {
-                    self.dated_swaps
-                        .of(configuration, resolved.dated_swap, calendars)
-                        .ok()
-                })
+            dated_swap: reads.dated_swap.then(dated_swap).flatten(),
+            cross_currency_basis: reads
+                .cross_currency_basis
+                .then(cross_currency_basis)
                 .flatten(),
-            cross_currency_basis: (reads.cross_currency_basis
-                && configuration.cross_currency_basis.is_some())
-            .then(|| {
-                self.cross_currency_bases
-                    .of(configuration, resolved.cross_currency_basis, calendars)
-                    .ok()
-            })
-            .flatten(),
         }
     }
 }
@@ -324,20 +338,11 @@ pub(crate) struct BuiltSwaps {
 impl BuiltSwaps {
     /// Whether `other` holds the same built swaps.
     pub(crate) fn is_same(&self, other: &Self) -> bool {
-        fn is_one<T>(one: &Option<Arc<T>>, other: &Option<Arc<T>>) -> bool {
-            match (one, other) {
-                (Some(one), Some(other)) => Arc::ptr_eq(one, other),
-                (None, None) => true,
-                _ => false,
-            }
+        fn address<T>(swap: &Option<Arc<T>>) -> Option<*const T> {
+            swap.as_ref().map(Arc::as_ptr)
         }
-        is_one(&self.dated_swap, &other.dated_swap)
-            && is_one(&self.cross_currency_basis, &other.cross_currency_basis)
-    }
-
-    /// Whether it holds none.
-    pub(crate) fn is_empty(&self) -> bool {
-        self.dated_swap.is_none() && self.cross_currency_basis.is_none()
+        address(&self.dated_swap) == address(&other.dated_swap)
+            && address(&self.cross_currency_basis) == address(&other.cross_currency_basis)
     }
 
     /// Each index's observations by `valuation_date` in each swap from `settlement` to
@@ -369,8 +374,9 @@ pub(crate) struct SwapFixings {
     /// The curve that projects the index.
     projection_curve: Arc<str>,
     valuation_date: Date,
-    observed: Arc<[ProjectionRequest]>,
     requirements: Arc<[FixingRequirement]>,
+    /// The start of the rate each requirement fixes, in turn.
+    rate_starts: Arc<[Date]>,
 }
 
 impl SwapFixings {
@@ -382,15 +388,16 @@ impl SwapFixings {
         valuation_date: Date,
         observed: Vec<ProjectionRequest>,
     ) -> Self {
+        let (requirements, rate_starts): (Vec<_>, Vec<_>) = observed
+            .into_iter()
+            .map(|request| (request.requirement, request.rate_start))
+            .unzip();
         Self {
             index,
             projection_curve,
             valuation_date,
-            requirements: observed
-                .iter()
-                .map(|request| request.requirement.clone())
-                .collect(),
-            observed: observed.into(),
+            requirements: requirements.into(),
+            rate_starts: rate_starts.into(),
         }
     }
 
@@ -405,11 +412,7 @@ impl SwapFixings {
     pub(crate) fn is_observed_alike(&self, other: &Self) -> bool {
         self.projection_curve == other.projection_curve
             && self.requirements == other.requirements
-            && self
-                .observed
-                .iter()
-                .map(|request| request.rate_start)
-                .eq(other.observed.iter().map(|request| request.rate_start))
+            && self.rate_starts == other.rate_starts
     }
 
     /// The fixings due by `known_at`: each one published by then, which a valuation at
@@ -430,13 +433,14 @@ impl SwapFixings {
             return Ok(None);
         };
         let awaiting = self
-            .observed
+            .requirements
             .iter()
-            .filter(|request| {
-                is_awaiting_publication(&request.requirement, self.valuation_date, known_at)
-                    && request.rate_start < projection_start
+            .zip(self.rate_starts.iter())
+            .filter(|(requirement, rate_start)| {
+                is_awaiting_publication(requirement, self.valuation_date, known_at)
+                    && **rate_start < projection_start
             })
-            .map(|request| request.requirement.clone())
+            .map(|(requirement, _)| requirement.clone())
             .collect();
         self.index.carry(awaiting, known_at)
     }

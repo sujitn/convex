@@ -25,7 +25,7 @@ use convex_core::{Currency, Date};
 use convex_curves::contracts::{CurveKey, CurveRole, CurveSet};
 use convex_ports::level_pricing::ResolvedCrossCurrencyBasis;
 use convex_ports::reference_master::{LegConvention, LegNotional, RateIndexDefinition};
-use convex_ports::snapshot::{MarketSnapshot, SnapshotContent, SnapshotFixing};
+use convex_ports::snapshot::{SnapshotContent, SnapshotFixing};
 use convex_ports::storage::{BondPricingConfig, CrossCurrencyBasisConfig};
 use rust_decimal::Decimal;
 
@@ -93,21 +93,29 @@ impl<'a> BasisCurves<&'a str> {
     }
 }
 
-/// What the four curves of one snapshot's basis swap are built from, or why that cannot be
-/// told, found once for every valuation on the snapshot: hashing the curves' records again
-/// for each bond is work a quote tick need not repeat.
+/// What the four curves of one basis swap are built from, or why that cannot be told, found
+/// once for every valuation on one snapshot or in one request: hashing the curves' records
+/// again for each bond is work a quote tick need not repeat.
 #[derive(Debug, Default)]
 pub(crate) struct BasisCurveInputs(OnceLock<Result<BasisCurves<String>, Failure>>);
 
 impl BasisCurveInputs {
-    /// Those of `snapshot`, always the same one.
-    pub(crate) fn of(&self, snapshot: &MarketSnapshot) -> Result<&BasisCurves<String>, Failure> {
+    /// Those of a snapshot's `content`, always the same one.
+    pub(crate) fn of(&self, content: &SnapshotContent) -> Result<&BasisCurves<String>, Failure> {
+        self.get_or_init(&content.configuration, |id| inputs_hash(content, id))
+    }
+
+    /// `inputs_hash` of each curve `configuration` names, both always the same.
+    pub(crate) fn get_or_init(
+        &self,
+        configuration: &BondPricingConfig,
+        mut inputs_hash: impl FnMut(&str) -> Result<String, Failure>,
+    ) -> Result<&BasisCurves<String>, Failure> {
         self.0
             .get_or_init(|| {
-                let content = snapshot.content();
-                BasisCurves::of(&content.configuration)
+                BasisCurves::of(configuration)
                     .ok_or_else(not_named)?
-                    .try_map(|id| inputs_hash(content, id))
+                    .try_map(|id| inputs_hash(id))
             })
             .as_ref()
             .map_err(Clone::clone)
@@ -225,14 +233,9 @@ pub(crate) struct CrossCurrencyBasis {
 /// A configuration's basis swap, built once for the records its snapshots resolve and kept
 /// with what it caches: a Live activation's ticks share one.
 #[derive(Default)]
-pub(crate) struct CrossCurrencyBases(LastBuilt<BasisSource, CrossCurrencyBasis>);
-
-/// What a basis swap is built from.
-struct BasisSource {
-    config: CrossCurrencyBasisConfig,
-    resolved: Arc<ResolvedCrossCurrencyBasis>,
-    bond_projection: Arc<str>,
-}
+pub(crate) struct CrossCurrencyBases(
+    LastBuilt<CrossCurrencyBasisConfig, ResolvedCrossCurrencyBasis, CrossCurrencyBasis>,
+);
 
 impl CrossCurrencyBases {
     /// `configuration`'s basis swap on `resolved`, on the calendars `calendars` resolves,
@@ -257,20 +260,10 @@ impl CrossCurrencyBases {
             )
         })?;
         self.0.get_or(
-            |built| {
-                &built.config == config
-                    && &*built.bond_projection == curve_ids.bond_projection
-                    && &built.resolved == resolved
-            },
-            || {
-                let basis = CrossCurrencyBasis::of(config, &curve_ids, resolved, calendars)?;
-                let source = BasisSource {
-                    config: config.clone(),
-                    resolved: resolved.clone(),
-                    bond_projection: basis.curve_ids.bond_projection.clone(),
-                };
-                Ok((source, basis))
-            },
+            config,
+            resolved,
+            |basis| &*basis.curve_ids.bond_projection == curve_ids.bond_projection,
+            || CrossCurrencyBasis::of(config, &curve_ids, resolved, calendars),
         )
     }
 }

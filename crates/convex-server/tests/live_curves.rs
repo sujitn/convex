@@ -518,7 +518,6 @@ async fn a_eur_curve_under_usd_collateral_is_fitted_live_and_again_on_a_spot_tic
     server.stop().await;
 }
 
-/// A client sending `subject`'s token, which is its name.
 /// A bond funded into EUR reads the calibrated group's EUR curve in its basis swap alone. A
 /// tick of the EURUSD spot moves the basis and the cross-currency spread together, and
 /// leaves its yield-yield spread, on the USD curves, where it was.
@@ -590,6 +589,7 @@ async fn a_spot_tick_moves_a_bonds_cross_currency_spread_and_not_its_yield_yield
     server.stop().await;
 }
 
+/// A client sending `subject`'s token, which is its name.
 fn client_of(subject: &str) -> reqwest::Client {
     let mut headers = reqwest::header::HeaderMap::new();
     let token = format!("Bearer {subject}").parse().unwrap();

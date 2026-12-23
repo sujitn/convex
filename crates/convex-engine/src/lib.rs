@@ -179,6 +179,8 @@ pub struct RequestContext {
     dated_swap: Option<Arc<ports::level_pricing::ResolvedDatedSwap>>,
     /// Its cross-currency basis swap, as read at `known_at`, once one is.
     cross_currency_basis: Option<Arc<ports::level_pricing::ResolvedCrossCurrencyBasis>>,
+    /// What that swap's four curves, each held at one revision, are built from.
+    basis_inputs: cross_currency_basis::BasisCurveInputs,
 }
 
 impl RequestContext {
@@ -235,13 +237,12 @@ impl RequestContext {
         &self,
         method: &ports::level_pricing::PricingMethod,
     ) -> Vec<(&str, convex_core::contracts::Version)> {
-        use ports::level_pricing::PricingMethod;
         if !method.reads_curves() {
             return Vec::new();
         }
         let bond_curves = self.bond_curve_ids();
         let basis_curves = cross_currency_basis::BasisCurves::of(&self.config)
-            .filter(|_| *method == PricingMethod::CrossCurrencyAssetSwapYieldYield {})
+            .filter(|_| method.is_over_cross_currency_basis())
             .map(cross_currency_basis::BasisCurves::into_array);
         self.pins_of(|roots| {
             roots == bond_curves.as_slice()
@@ -682,6 +683,7 @@ impl PricingEngine {
             benchmark_sets: level_pricing::BenchmarkSetReads::default(),
             dated_swap: None,
             cross_currency_basis: None,
+            basis_inputs: Default::default(),
         })
     }
 
@@ -1015,11 +1017,11 @@ impl PricingEngine {
             .ok_or_else(cross_currency_basis::not_named)?
             .try_map(|id| Ok::<_, optional_valuation::Failure>(CurveId::new(*id)))?;
         let curves = context
-            .read(&curve_ids.clone().into_array())
+            .read(&curve_ids.into_array())
             .await
             .map_err(curve_failure)?;
-        let inputs = curve_ids.try_map(|id| {
-            let record = curves.record(id).map_err(curve_failure)?;
+        let inputs = context.basis_inputs.get_or_init(&context.config, |id| {
+            let record = curves.record(&CurveId::new(id)).map_err(curve_failure)?;
             curve_builder::recipe_inputs_hash(record)
                 .map_err(|e| curve_failure(curve_resolution::CurveResolutionError::Port(e)))
         })?;
@@ -1034,7 +1036,7 @@ impl PricingEngine {
             maturity,
             cross_currency_basis::CrossCurrencyBasisMarket {
                 curves: curves.curve_set(),
-                inputs: &inputs,
+                inputs,
                 fixings: &fixings,
                 valuation_date,
                 known_at,

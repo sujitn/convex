@@ -9,7 +9,7 @@ mod configuration;
 mod products;
 #[path = "support/curve_replay.rs"]
 mod recipes;
-use configuration::{measure, runtime::*};
+use configuration::{failures, measure, quality_of, runtime::*};
 use convex_core::{contracts::*, Date};
 use convex_engine::{
     snapshot::{CROSS_CURRENCY_BASIS_MEASURES, RUNTIME_MEASURES, YIELD_YIELD_MEASURES},
@@ -107,10 +107,6 @@ async fn run(setup: &Setup) -> ResultEnvelope {
     published[0].result.clone()
 }
 
-fn quality_of(result: &ResultEnvelope, name: &str) -> DataQuality {
-    result.results()[&MeasureId::new(name).unwrap()].quality
-}
-
 /// The swap reads Wednesday's and Thursday's fixings, due by the cutoff, and forecasts
 /// Friday's on the projection curve. The spread and the swap's rate are published beside
 /// the bond's other measures, and the result names the swap's convention and index.
@@ -162,11 +158,7 @@ async fn a_missing_swap_fixing_fails_only_the_swaps_measures() {
         "{:?}",
         result.errors()
     );
-    let failed: Vec<_> = result
-        .errors()
-        .iter()
-        .map(|error| (error.field().unwrap(), error.code()))
-        .collect();
+    let failed = failures(&result);
     assert_eq!(
         failed,
         [
@@ -193,11 +185,7 @@ async fn an_unentitled_swap_fixing_fails_only_the_swaps_measures() {
         }
     }
     let result = run(&bullet_setup(fixings).await).await;
-    let failed: Vec<_> = result
-        .errors()
-        .iter()
-        .map(|error| (error.field().unwrap(), error.code()))
-        .collect();
+    let failed = failures(&result);
     assert_eq!(
         failed,
         [
@@ -390,11 +378,7 @@ async fn a_runtime_publishes_the_cross_currency_spread_beside_the_yield_yield_on
                 + measure(&result, "xccy_funding_leg_basis_mid");
             assert!((measure(&result, "xccy_asw_yield_yield_mid") - sum).abs() < 2e-4);
         } else {
-            let failed: Vec<_> = result
-                .errors()
-                .iter()
-                .map(|error| (error.field().unwrap(), error.code()))
-                .collect();
+            let failed = failures(&result);
             let code = ErrorCode::MissingMarketData;
             assert_eq!(failed, CROSS_CURRENCY_BASIS_MEASURES.map(|m| (m, code)));
         }

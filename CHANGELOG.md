@@ -1888,6 +1888,8 @@ the changes that matter when you upgrade.
   absent, so other configurations and snapshots keep their bytes and ids.
 - **`PricingMethod::CrossCurrencyAssetSwapYieldYield`** (`cross_currency_asset_swap_yield_yield`)
   quotes a plain bullet by its cross-currency yield-yield asset swap spread.
+  `is_over_dated_swap` and `is_over_cross_currency_basis` say which of the configuration's
+  swaps a method's level is taken against.
 - **Breaking:** `BondQuoteOutput` gains `xccy_asw_yield_yield_mid` and
   `xccy_funding_leg_basis_mid`.
 - **`ReferenceRepository::cross_currency_basis_reading`** resolves it beside the dated swap,

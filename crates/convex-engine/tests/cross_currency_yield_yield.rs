@@ -13,17 +13,14 @@ mod support;
 
 use std::sync::Arc;
 
-use configuration::measure;
 use configuration::runtime::fixture;
+use configuration::{failures, measure, quality_of};
 use convex_core::contracts::*;
 use convex_core::{ids::CurveId as LibraryCurveId, Currency, Date};
-use convex_engine::context::{ValuationContext, ValuationContextSpec, ValuationScenario};
 use convex_engine::snapshot::{
-    SnapshotValuator, BOND_NUMERICAL_POLICY, CROSS_CURRENCY_BASIS_MEASURES,
-    CROSS_CURRENCY_YIELD_YIELD_MEASURE, FUNDING_LEG_BASIS_MEASURE, RUNTIME_MEASURES,
-    YIELD_YIELD_MEASURES,
+    CROSS_CURRENCY_BASIS_MEASURES, CROSS_CURRENCY_YIELD_YIELD_MEASURE, FUNDING_LEG_BASIS_MEASURE,
+    RUNTIME_MEASURES, YIELD_YIELD_MEASURES,
 };
-use convex_ports::configuration::{ConfigurationPin, NumericalSettings};
 use convex_ports::level_pricing::{
     PricingMethod, ResolvedCrossCurrencyBasis, ResolvedDatedSwap, ResolvedPricingRule,
 };
@@ -32,11 +29,12 @@ use convex_ports::reference_master::{MasterDefinition, MasterRecord};
 use convex_ports::snapshot::{
     MarketSnapshot, SnapshotContent, SnapshotCurveRecipe, SnapshotFixing,
 };
-use cross_currency_support::{currencies, discount, joint_pin, market_recipes, number, row, text};
+use cross_currency_support::{
+    currencies, joint_pin, number, own_discount_curve, projection_curve,
+    recipes_with_own_discounts, row, text,
+};
 use rust_decimal::Decimal;
 use serde_json::{json, Value};
-
-const BOND: &str = "BOND-001";
 
 fn reference() -> Value {
     serde_json::from_str(include_str!(
@@ -57,14 +55,16 @@ fn pin(id: &str) -> Value {
 fn record(kind: &str, mut definition: Value) -> MasterRecord {
     definition["effective"] = json!({"from": "2000-01-01T00:00:00Z", "until": null});
     definition["provenance"] = json!({"source": "reference", "evidence_reference": "yield-yield"});
+    recorded(serde_json::from_value(json!({"kind": kind, "definition": definition})).unwrap())
+}
+
+/// Version 1 of the master `definition`.
+fn recorded(definition: MasterDefinition) -> MasterRecord {
     MasterRecord {
         schema_version: SchemaVersion::V2,
         version: Version::FIRST,
         recorded_at: fixture::time("2025-01-01T00:00:00Z"),
-        definition: serde_json::from_value::<MasterDefinition>(
-            json!({"kind": kind, "definition": definition}),
-        )
-        .unwrap(),
+        definition,
     }
 }
 
@@ -205,12 +205,6 @@ fn content(pack: &Value, case: &Value) -> SnapshotContent {
     bond.contractual_terms = Some(contract);
     let mut content = fixture::content();
     (content.as_of, content.known_at) = (at, at);
-    let recorded = |definition| MasterRecord {
-        schema_version: SchemaVersion::V2,
-        version: Version::FIRST,
-        recorded_at: fixture::time("2025-01-01T00:00:00Z"),
-        definition,
-    };
     let [issuer, calendar, bond_convention] = fixture::reference_terms::resources(&bond)
         .try_into()
         .map(|changes: [_; 3]| {
@@ -223,20 +217,8 @@ fn content(pack: &Value, case: &Value) -> SnapshotContent {
     (held.issuer, held.calendar, held.convention) = (issuer, calendar, bond_convention);
     held.record.bond = Some(bond);
 
-    let mut curves = market_recipes(pack, text(case, "valuation_date"));
-    // Each currency's overnight curve, as the curve its bonds are discounted on too.
-    for (curve, currency) in [("eur_ois", "EUR"), ("jpy_ois", "JPY")] {
-        let mut own = curves
-            .iter()
-            .find(|recipe| recipe["key"]["id"] == curve)
-            .unwrap()
-            .clone();
-        own["key"]["id"] = json!(format!("{curve}.discount"));
-        own["role"] = discount(currency);
-        curves.push(own);
-    }
     content.curves.clear();
-    content.curve_recipes = curves
+    content.curve_recipes = recipes_with_own_discounts(pack, text(case, "valuation_date"))
         .into_iter()
         .map(|recipe| {
             let mut record = recipes::record(recipe);
@@ -250,24 +232,17 @@ fn content(pack: &Value, case: &Value) -> SnapshotContent {
         .map(|record| record.curve_id.clone())
         .collect();
 
-    let projection = |spec: &Value| match text(spec, "projection_curve") {
-        "usd_ois" => "usd_ois.sofr".to_owned(),
-        other => other.to_owned(),
-    };
     let (bond_leg, funding_leg) = (
         &case["basis_swap"]["legs"][text(case, "bond_currency")],
         &case["basis_swap"]["legs"][text(case, "funding_currency")],
     );
-    let own_discount = match text(&case["swap"], "discount_curve") {
-        "usd_ois" => "usd_ois".to_owned(),
-        other => format!("{other}.discount"),
-    };
     let collateral = json!(pin("CSA"));
     let configuration = &mut content.configuration;
     configuration.applies_to.currency = Some(bond_currency);
-    configuration.analytics_curves.discount_curve = LibraryCurveId::new(own_discount);
+    configuration.analytics_curves.discount_curve =
+        LibraryCurveId::new(own_discount_curve(&case["swap"]));
     configuration.analytics_curves.swap_curve =
-        Some(LibraryCurveId::new(projection(&case["swap"])));
+        Some(LibraryCurveId::new(projection_curve(&case["swap"])));
     configuration.dated_swap = serde_json::from_value(json!({
         "convention_id": "dated-swap", "collateral_agreement": collateral,
     }))
@@ -276,7 +251,7 @@ fn content(pack: &Value, case: &Value) -> SnapshotContent {
         "convention_id": "basis-swap", "collateral_agreement": collateral,
         "bond_discount_curve": bond_leg["discount_curve"],
         "funding_discount_curve": funding_leg["discount_curve"],
-        "funding_projection_curve": projection(funding_leg),
+        "funding_projection_curve": projection_curve(funding_leg),
     }))
     .unwrap();
     let (dated_swap, basis_swap) = swaps(pack, case);
@@ -310,51 +285,14 @@ fn quote(content: &mut SnapshotContent, field: QuoteField, value: Decimal) {
 /// The bond settling on `settlement`, valued for every router measure and each against the
 /// configured swaps.
 fn valued(content: SnapshotContent, settlement: Date) -> ResultEnvelope {
-    let snapshot = MarketSnapshot::new(content).unwrap();
-    let content = snapshot.content();
-    let build_id = ModelId::new("cross-currency-yield-yield").unwrap();
-    let context = ValuationContext::new(ValuationContextSpec {
-        snapshot_id: snapshot.id().clone(),
-        generation: content.generation,
-        subject: ValuationSubject::InstrumentVersion {
-            instrument_id: InstrumentId::new(BOND).unwrap(),
-            version: Version::FIRST,
-        },
-        valuation_time: content.as_of,
-        known_at: content.known_at,
-        settlement_date: BusinessDate::try_from(settlement).unwrap(),
-        configuration: ConfigurationPin {
-            id: SourceId::new(&content.configuration.config_id).unwrap(),
-            version: Version::new(content.configuration.version).unwrap(),
-        },
-        model_id: ModelId::new(convex_engine::snapshot::BOND_SNAPSHOT_MODEL).unwrap(),
-        build_id: build_id.clone(),
-        reporting_currency: content.configuration.applies_to.currency.unwrap(),
-        fixing_known_at: content.known_at,
-        scenario: ValuationScenario::Base,
-        numerical_settings: NumericalSettings {
-            policy_id: ModelId::new(BOND_NUMERICAL_POLICY).unwrap(),
-            bump_bps: FiniteF64::new(10.0).unwrap(),
-        },
-        measures: RUNTIME_MEASURES
-            .iter()
-            .chain(&YIELD_YIELD_MEASURES)
-            .chain(&CROSS_CURRENCY_BASIS_MEASURES)
-            .map(|measure| MeasureId::new(*measure).unwrap())
-            .collect(),
-    })
-    .unwrap();
-    SnapshotValuator::new(build_id, 1)
-        .unwrap()
-        .value(
-            &snapshot,
-            &context,
-            RequestId::new("yield-yield").unwrap(),
-            content.known_at,
-        )
-        .unwrap()
-        .envelope()
-        .clone()
+    configuration::valued(
+        &MarketSnapshot::new(content).unwrap(),
+        BusinessDate::try_from(settlement).unwrap(),
+        RUNTIME_MEASURES
+            .into_iter()
+            .chain(YIELD_YIELD_MEASURES)
+            .chain(CROSS_CURRENCY_BASIS_MEASURES),
+    )
 }
 
 fn settlement(case: &Value) -> Date {
@@ -452,19 +390,6 @@ fn curve_mut<'a>(content: &'a mut SnapshotContent, curve_id: &str) -> &'a mut Sn
         .iter_mut()
         .find(|record| record.curve_id.as_str() == curve_id)
         .unwrap()
-}
-
-fn quality_of(result: &ResultEnvelope, name: &str) -> DataQuality {
-    result.results()[&MeasureId::new(name).unwrap()].quality
-}
-
-/// Each failed measure and why, in the result's order.
-fn failures(result: &ResultEnvelope) -> Vec<(&str, ErrorCode)> {
-    result
-        .errors()
-        .iter()
-        .map(|error| (error.field().unwrap(), error.code()))
-        .collect()
 }
 
 /// A funding curve too old for its limit, or invalid, fails the two measures read from it,

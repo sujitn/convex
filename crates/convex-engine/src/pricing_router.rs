@@ -237,13 +237,12 @@ impl SwapMeasures {
         let clean = Price::new(clean, input.bond.currency);
         let settlement = input.settlement_date;
         let mut measured = Self::default();
-        let rate = match &input.dated_swap {
-            None => None,
+        match &input.dated_swap {
+            None => {}
             Some(DatedSwapInput::Refused { code, message }) => {
                 for measure in YIELD_YIELD_MEASURES {
                     measured.fail(measure, *code, message);
                 }
-                None
             }
             Some(DatedSwapInput::Priced { rate, .. }) => {
                 match YieldYieldAssetSwap::new(rate).calculate(bullet, clean, settlement) {
@@ -257,9 +256,8 @@ impl SwapMeasures {
                         }
                     }
                 }
-                Some(rate)
             }
-        };
+        }
         let basis = match &input.cross_currency_basis {
             None => return measured,
             Some(CrossCurrencyBasisInput::Refused { code, message }) => {
@@ -273,8 +271,8 @@ impl SwapMeasures {
             }) => *funding_leg_basis,
         };
         measured.funding_leg_basis = Some(basis);
-        match (rate, &input.dated_swap) {
-            (Some(rate), _) => {
+        match &input.dated_swap {
+            Some(DatedSwapInput::Priced { rate, .. }) => {
                 let spread = CrossCurrencyYieldYieldAssetSwap::new(rate, basis)
                     .and_then(|against| against.calculate(bullet, clean, settlement));
                 match spread {
@@ -286,10 +284,10 @@ impl SwapMeasures {
                     }
                 }
             }
-            (None, Some(DatedSwapInput::Refused { code, message })) => {
+            Some(DatedSwapInput::Refused { code, message }) => {
                 measured.fail(CROSS_CURRENCY_YIELD_YIELD_MEASURE, *code, message);
             }
-            (None, _) => measured.fail(
+            None => measured.fail(
                 CROSS_CURRENCY_YIELD_YIELD_MEASURE,
                 convex_core::contracts::ErrorCode::InvalidInput,
                 "a cross-currency yield-yield spread needs the configuration's dated swap",

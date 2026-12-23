@@ -227,14 +227,14 @@ pub async fn assemble_from_repository(
             ));
         }
         let method = rule.as_ref().map(|rule| &rule.method);
-        if method == Some(&PricingMethod::CrossCurrencyAssetSwapYieldYield {})
+        if method.is_some_and(PricingMethod::is_over_cross_currency_basis)
             && pricing.cross_currency_basis.is_none()
         {
             return Err(ConfigurationError::Invalid(
                 "a bond quoted by a cross-currency yield-yield asset swap spread needs the configuration's cross-currency basis swap",
             ));
         }
-        if method == Some(&PricingMethod::AssetSwapYieldYield {}) && pricing.dated_swap.is_none() {
+        if method.is_some_and(PricingMethod::is_over_dated_swap) && pricing.dated_swap.is_none() {
             return Err(ConfigurationError::Invalid(
                 "a bond quoted by a yield-yield asset swap spread needs the configuration's dated swap",
             ));

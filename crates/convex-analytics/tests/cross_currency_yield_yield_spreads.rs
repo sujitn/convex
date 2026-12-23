@@ -78,18 +78,7 @@ fn reference_swap(case: &Value) -> DatedSwapRate {
 
 /// The reference's curves, with each currency's own OIS curve as a discount curve too.
 fn curves(pack: &Value, case: &Value) -> CurveSet {
-    let valuation = text(case, "valuation_date");
-    let mut recipes = market_recipes(pack, valuation);
-    for (curve, currency) in [("eur_ois", "EUR"), ("jpy_ois", "JPY")] {
-        let mut own = recipes
-            .iter()
-            .find(|recipe| recipe["key"]["id"] == curve)
-            .unwrap()
-            .clone();
-        own["key"]["id"] = json!(format!("{curve}.discount"));
-        own["role"] = discount(currency);
-        recipes.push(own);
-    }
+    let recipes = recipes_with_own_discounts(pack, text(case, "valuation_date"));
     build_curves(recipes, &CurveSet::new())
 }
 
@@ -108,12 +97,6 @@ fn next_day_publication(
 /// The case's dated swap as `price_swap` values it.
 fn priced_dated_swap(pack: &Value, calendars: &Calendars, case: &Value) -> DatedSwapRate {
     let swap = &case["swap"];
-    let (discount_curve, projection_curve) = match text(swap, "discount_curve") {
-        "usd_ois" if text(swap, "projection_curve") == "usd_ois" => ("usd_ois", "usd_ois.sofr"),
-        "usd_ois" => ("usd_ois", text(swap, "projection_curve")),
-        "eur_ois" => ("eur_ois.discount", "eur_ois"),
-        _ => ("jpy_ois.discount", "jpy_ois"),
-    };
     let terms = overnight_swap_terms(
         pack,
         calendars,
@@ -121,8 +104,8 @@ fn priced_dated_swap(pack: &Value, calendars: &Calendars, case: &Value) -> Dated
         &OvernightSwap {
             currency: text(case, "bond_currency"),
             index: text(swap, "index"),
-            discount_curve,
-            projection_curve,
+            discount_curve: &own_discount_curve(swap),
+            projection_curve: projection_curve(swap),
             payment_lag: swap["payment_lag"].as_u64().unwrap(),
         },
         settlement(case),

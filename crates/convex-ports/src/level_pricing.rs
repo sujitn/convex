@@ -230,6 +230,39 @@ impl PricingMethod {
         }
     }
 
+    /// Whether a level quoted this way is taken against the configuration's dated swap: a
+    /// yield-yield spread, in the bond's currency or across currencies.
+    pub fn is_over_dated_swap(&self) -> bool {
+        match self {
+            Self::AssetSwapYieldYield {} | Self::CrossCurrencyAssetSwapYieldYield {} => true,
+            Self::Price {}
+            | Self::Yield {}
+            | Self::BenchmarkSpread { .. }
+            | Self::ZSpread {}
+            | Self::AssetSwapPar {}
+            | Self::AssetSwapProceeds {}
+            | Self::DiscountMargin {}
+            | Self::Oas {} => false,
+        }
+    }
+
+    /// Whether a level quoted this way adds the par spread on the funding leg of the
+    /// configuration's cross-currency basis swap.
+    pub fn is_over_cross_currency_basis(&self) -> bool {
+        match self {
+            Self::CrossCurrencyAssetSwapYieldYield {} => true,
+            Self::Price {}
+            | Self::Yield {}
+            | Self::BenchmarkSpread { .. }
+            | Self::ZSpread {}
+            | Self::AssetSwapPar {}
+            | Self::AssetSwapProceeds {}
+            | Self::AssetSwapYieldYield {}
+            | Self::DiscountMargin {}
+            | Self::Oas {} => false,
+        }
+    }
+
     /// Validate the method with the set it is quoted against: a benchmark spread names
     /// its set and a well-formed tenor.
     fn validate(&self, benchmark_set_id: Option<&ReferenceDataId>) -> Result<(), ReferenceError> {

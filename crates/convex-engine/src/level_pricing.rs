@@ -537,10 +537,7 @@ impl<'a> QuotedOver<'a> {
     fn dated_swap_rate(&self) -> Result<&'a DatedSwapRate, LevelError> {
         match self.dated_swap {
             Some(DatedSwapInput::Priced { rate, .. }) => Ok(rate),
-            Some(DatedSwapInput::Refused { code, message }) => Err(LevelError::SwapRefused {
-                code: *code,
-                message: message.clone(),
-            }),
+            Some(DatedSwapInput::Refused { code, message }) => Err(swap_refused(*code, message)),
             None => Err(refused(
                 "a yield-yield asset swap spread needs the configuration's dated swap",
             )),
@@ -555,15 +552,20 @@ impl<'a> QuotedOver<'a> {
                 funding_leg_basis, ..
             }) => Ok(*funding_leg_basis),
             Some(CrossCurrencyBasisInput::Refused { code, message }) => {
-                Err(LevelError::SwapRefused {
-                    code: *code,
-                    message: message.clone(),
-                })
+                Err(swap_refused(*code, message))
             }
             None => Err(refused(
                 "a cross-currency yield-yield asset swap spread needs the configuration's cross-currency basis swap",
             )),
         }
+    }
+}
+
+/// A level quoted over a configured swap that was not priced, refused with the swap's reason.
+fn swap_refused(code: ErrorCode, message: &str) -> LevelError {
+    LevelError::SwapRefused {
+        code,
+        message: message.to_owned(),
     }
 }
 
@@ -975,8 +977,7 @@ fn level_to_clean_price(
                 ));
             };
             let swap = quoted_over.dated_swap_rate()?;
-            let is_cross_currency = method == &PricingMethod::CrossCurrencyAssetSwapYieldYield {};
-            let (kind, basis) = if is_cross_currency {
+            let (kind, basis) = if method.is_over_cross_currency_basis() {
                 (
                     SpreadType::CrossCurrencyAssetSwapYieldYield,
                     Some(quoted_over.funding_leg_basis()?),

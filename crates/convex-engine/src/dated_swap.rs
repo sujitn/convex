@@ -89,15 +89,7 @@ pub(crate) struct DatedSwap {
 /// A configuration's dated swap, built once for the records its snapshots resolve and kept
 /// with what it caches: a Live activation's ticks share one.
 #[derive(Default)]
-pub(crate) struct DatedSwaps(LastBuilt<DatedSwapSource, DatedSwap>);
-
-/// What a dated swap is built from: its configuration, its records and its two curves.
-struct DatedSwapSource {
-    config: DatedSwapConfig,
-    resolved: Arc<ResolvedDatedSwap>,
-    discount_curve: String,
-    projection_curve: Arc<str>,
-}
+pub(crate) struct DatedSwaps(LastBuilt<DatedSwapConfig, ResolvedDatedSwap, DatedSwap>);
 
 impl DatedSwaps {
     /// `configuration`'s dated swap on `resolved`, on the calendars `calendars` resolves,
@@ -121,25 +113,14 @@ impl DatedSwaps {
         })?;
         let curves = &configuration.analytics_curves;
         self.0.get_or(
-            |built| {
-                &built.config == config
-                    && built.discount_curve == curves.discount_curve.as_str()
-                    && curves
-                        .swap_curve
-                        .as_ref()
-                        .is_some_and(|id| &*built.projection_curve == id.as_str())
-                    && &built.resolved == resolved
+            config,
+            resolved,
+            |swap| {
+                let projection = curves.swap_curve.as_ref();
+                swap.discount_curve == curves.discount_curve.as_str()
+                    && projection.is_some_and(|id| &*swap.projection_curve == id.as_str())
             },
-            || {
-                let swap = DatedSwap::of(configuration, config, resolved, calendars)?;
-                let source = DatedSwapSource {
-                    config: config.clone(),
-                    resolved: resolved.clone(),
-                    discount_curve: swap.discount_curve.clone(),
-                    projection_curve: swap.projection_curve.clone(),
-                };
-                Ok((source, swap))
-            },
+            || DatedSwap::of(configuration, config, resolved, calendars),
         )
     }
 }

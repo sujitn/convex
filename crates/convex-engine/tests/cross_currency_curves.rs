@@ -706,10 +706,7 @@ fn fund_into_eur(configuration: &mut convex_ports::storage::BondPricingConfig) {
 /// capture and the curves in it.
 #[tokio::test]
 async fn a_usd_bonds_funding_leg_basis_is_the_quote_its_curve_is_fitted_to() {
-    use convex_engine::context::{ValuationContext, ValuationContextSpec};
-    use convex_engine::snapshot::{
-        SnapshotValuator, CROSS_CURRENCY_BASIS_MEASURES, YIELD_YIELD_MEASURES,
-    };
+    use convex_engine::snapshot::{CROSS_CURRENCY_BASIS_MEASURES, YIELD_YIELD_MEASURES};
     use convex_ports::level_pricing::{ResolvedCrossCurrencyBasis, ResolvedDatedSwap};
     use convex_ports::snapshot::MarketSnapshot;
     let mut rates = Rates::new();
@@ -760,50 +757,12 @@ async fn a_usd_bonds_funding_leg_basis_is_the_quote_its_curve_is_fitted_to() {
             .collect();
         content.calibration = Some(capture.clone());
         let snapshot = MarketSnapshot::new(content).unwrap();
-        let content = snapshot.content();
-        let build_id = ModelId::new("cross-currency-basis").unwrap();
-        let context = ValuationContext::new(ValuationContextSpec {
-            snapshot_id: snapshot.id().clone(),
-            generation: content.generation,
-            subject: serde_json::from_value(json!({
-                "kind": "instrument_version", "instrument_id": "BOND-001", "version": 1,
-            }))
-            .unwrap(),
-            valuation_time: content.as_of,
-            known_at: content.known_at,
-            // Two days open in New York and on TARGET after Friday 2 October.
-            settlement_date: BusinessDate::parse("2026-10-06").unwrap(),
-            configuration: convex_ports::configuration::ConfigurationPin {
-                id: SourceId::new(&content.configuration.config_id).unwrap(),
-                version: Version::new(content.configuration.version).unwrap(),
-            },
-            model_id: ModelId::new(convex_engine::snapshot::BOND_SNAPSHOT_MODEL).unwrap(),
-            build_id: build_id.clone(),
-            reporting_currency: Currency::USD,
-            fixing_known_at: content.known_at,
-            scenario: convex_engine::context::ValuationScenario::Base,
-            numerical_settings: convex_ports::configuration::NumericalSettings {
-                policy_id: ModelId::new(convex_engine::snapshot::BOND_NUMERICAL_POLICY).unwrap(),
-                bump_bps: FiniteF64::new(10.0).unwrap(),
-            },
-            measures: CROSS_CURRENCY_BASIS_MEASURES
-                .iter()
-                .chain(&YIELD_YIELD_MEASURES)
-                .map(|measure| MeasureId::new(*measure).unwrap())
-                .collect(),
-        })
-        .unwrap();
-        SnapshotValuator::new(build_id, 1)
-            .unwrap()
-            .value(
-                &snapshot,
-                &context,
-                RequestId::new("calibrated-basis").unwrap(),
-                content.known_at,
-            )
-            .unwrap()
-            .envelope()
-            .clone()
+        // Two days open in New York and on TARGET after Friday 2 October.
+        let settlement = BusinessDate::parse("2026-10-06").unwrap();
+        let measures = CROSS_CURRENCY_BASIS_MEASURES
+            .into_iter()
+            .chain(YIELD_YIELD_MEASURES);
+        configuration::valued(&snapshot, settlement, measures)
     };
     for (maturity, quoted) in [("2028-10-06", -10.0), ("2031-10-06", -12.0)] {
         let result = valued_to(maturity);

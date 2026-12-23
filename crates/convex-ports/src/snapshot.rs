@@ -1394,10 +1394,8 @@ impl MarketSnapshot {
             && now.configuration_capture == then.configuration_capture
             && (same_sets(&now.benchmark_sets, &then.benchmark_sets)
                 || now.benchmark_sets == then.benchmark_sets)
-            && (same_section(&now.dated_swap, &then.dated_swap)
-                || now.dated_swap == then.dated_swap)
-            && (same_section(&now.cross_currency_basis, &then.cross_currency_basis)
-                || now.cross_currency_basis == then.cross_currency_basis)
+            && now.dated_swap == then.dated_swap
+            && now.cross_currency_basis == then.cross_currency_basis
     }
     /// Whether one instrument's valuation reads the same inputs here as in `previous`:
     /// its reference, its quotes, the fixings in `fixings`, and each curve in
