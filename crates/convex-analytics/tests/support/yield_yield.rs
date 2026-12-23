@@ -6,7 +6,7 @@ use convex_bonds::traits::Bond;
 use convex_bonds::types::CalendarId;
 use convex_core::calendars::BusinessDayConvention;
 use convex_core::daycounts::DayCountConvention;
-use convex_core::types::{Date, Frequency, Price, Spread, SpreadType};
+use convex_core::types::{Currency, Date, Frequency, Price, Spread, SpreadType};
 use rust_decimal::{prelude::ToPrimitive, Decimal};
 use rust_decimal_macros::dec;
 use serde_json::Value;
@@ -41,14 +41,16 @@ fn frequency(periods: u64) -> Frequency {
     }
 }
 
-/// A bond of the reference's terms, paying on its unadjusted coupon dates as theirs do.
-pub fn bond(terms: &Value, coupon_rate: &str) -> FixedRateBond {
+/// A bond of the reference's terms in `currency`, paying on its unadjusted coupon dates as
+/// theirs do.
+pub fn bond(terms: &Value, coupon_rate: &str, currency: Currency) -> FixedRateBond {
     FixedRateBond::builder()
         .cusip_unchecked("YIELDYIELD")
         .coupon_rate(coupon_rate.parse().unwrap())
         .issue_date(date(text(terms, "issue_date")))
         .maturity(date(text(terms, "maturity_date")))
         .us_corporate()
+        .currency(currency)
         .frequency(frequency(terms["frequency"].as_u64().unwrap()))
         .day_count(day_count(text(terms, "day_count")))
         .calendar(CalendarId::weekend_only())

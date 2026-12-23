@@ -52,7 +52,11 @@ fn settlement(case: &Value) -> Date {
 }
 
 fn bond(case: &Value) -> FixedRateBond {
-    yield_yield_support::bond(&case["bond"], text(&case["bond"], "coupon_rate"))
+    yield_yield_support::bond(
+        &case["bond"],
+        text(&case["bond"], "coupon_rate"),
+        currency(case, "bond_currency"),
+    )
 }
 
 fn clean_price(case: &Value) -> Price {
@@ -252,6 +256,7 @@ fn a_price_taken_from_a_spread_gives_that_spread_back() {
         let paid = clean_price(case);
         let spread = calculator.calculate(&bond, paid, settlement).unwrap();
         let price = calculator.implied_price(&bond, spread, settlement).unwrap();
+        assert_eq!(price.currency(), currency(case, "bond_currency"), "{id}");
         assert!(
             // A spread rounded to 0.0001 bp moves the price by at most about 0.000005.
             (price.as_percentage() - paid.as_percentage()).abs() < dec!(0.00001),

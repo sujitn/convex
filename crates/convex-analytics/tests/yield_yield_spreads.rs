@@ -12,7 +12,7 @@ use convex_core::contracts::{IndexId, UtcTimestamp};
 use convex_core::fixings::{
     FixingContext, FixingObservation, FixingSeries, UnpublishedFixingPolicy,
 };
-use convex_core::types::{Date, Frequency, Price, Spread, SpreadType};
+use convex_core::types::{Currency, Date, Frequency, Price, Spread, SpreadType};
 use convex_curves::contracts::{build_curve_set, CurveRecipe, CurveSet};
 use convex_rates::pricing::{price_swap, SwapValuation, SwapValuationInputs};
 use convex_rates::{
@@ -41,7 +41,7 @@ fn number(row: &Value, key: &str) -> f64 {
 }
 
 fn bond(case: &Value) -> FixedRateBond {
-    yield_yield_support::bond(&case["bond"], text(case, "coupon_rate_paid"))
+    yield_yield_support::bond(&case["bond"], text(case, "coupon_rate_paid"), Currency::USD)
 }
 
 fn clean_price(case: &Value) -> Price {
