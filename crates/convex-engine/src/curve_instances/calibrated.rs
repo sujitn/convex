@@ -23,8 +23,7 @@ use convex::rate_calibration::{
 };
 use convex::rates::basis::{BasisQuotedLeg, BasisSwapTerms};
 use convex::rates::cross_currency::{
-    CrossCurrencyBasisSwapTerms, CrossCurrencyCollateral, CrossCurrencyLegTerms, FxForwardTerms,
-    FxSpot, LegNotional as LibraryLegNotional,
+    CrossCurrencyBasisSwapTerms, CrossCurrencyCollateral, FxForwardTerms, FxSpot,
 };
 use convex::rates::{
     CashflowContext, CollateralTerms, FixedLegTerms, FloatingLegTerms, LegTerms, SwapTerms,
@@ -42,7 +41,7 @@ use convex_ports::calibration::{CalibrationCurvePin, SnapshotCalibration};
 use convex_ports::curve_definition::{CurveForm, NodeDateRule, NodeDefinition};
 use convex_ports::market_data_keys::{ObservableDefinition, ObservableKind, ObservableSchedule};
 use convex_ports::reference_master::{
-    LegConvention, LegNotional, LegRate, RateIndexDefinition, RatesConvention, SwapLegs,
+    LegConvention, LegRate, RateIndexDefinition, RatesConvention, SwapLegs,
 };
 use convex_ports::reference_repository::ReferenceError;
 use rust_decimal::Decimal;
@@ -822,38 +821,26 @@ fn rate_recipe(
                         ));
                     };
                     let currency = dates::rate_index(rate_index, request)?.currency;
-                    let notional = match convention.notional {
-                        LegNotional::Constant => LibraryLegNotional::Constant,
-                        LegNotional::ResetsToFxForward
-                            if currency == curves.collateral_currency =>
-                        {
-                            LibraryLegNotional::ResetsToFxForward
-                        }
-                        LegNotional::ResetsToFxForward => {
-                            return Err(CurveInstanceError::Unsupported {
-                                kind: "resetting leg outside the collateral currency",
-                                reason: "its value moves with the basis against the collateral currency's rates, which no model here holds",
-                            })
-                        }
-                    };
-                    Ok(CrossCurrencyLegTerms {
+                    let floating = floating_terms(
+                        convention,
+                        instrument,
+                        swaps,
+                        if side == quoted_leg {
+                            spread
+                        } else {
+                            Decimal::ZERO
+                        },
+                        calendars,
+                        request,
+                        &project_in_currency,
+                    )?;
+                    Ok::<_, CurveInstanceError>(convention_swap::cross_currency_leg(
+                        convention.notional,
+                        floating,
                         currency,
-                        floating: floating_terms(
-                            convention,
-                            instrument,
-                            swaps,
-                            if side == quoted_leg {
-                                spread
-                            } else {
-                                Decimal::ZERO
-                            },
-                            calendars,
-                            request,
-                            &project_in_currency,
-                        )?,
-                        discount_curve: curves.discount(currency)?,
-                        notional,
-                    })
+                        curves.discount(currency)?,
+                        curves.collateral_currency,
+                    )?)
                 };
                 let pay_leg = leg(pay, BasisQuotedLeg::Pay)?;
                 let receive_leg = leg(receive, BasisQuotedLeg::Receive)?;

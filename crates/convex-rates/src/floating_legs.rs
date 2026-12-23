@@ -50,37 +50,44 @@ pub(crate) fn leg_calendars(calendars: BasisLegCalendars<'_>) -> SwapCalendars<'
 
 /// Both legs' fixing requirements, one per index and date, with one publication time each.
 pub(crate) fn two_leg_requirements<P>(
-    legs: [&SwapContract; 2],
+    [pay, receive]: [&SwapContract; 2],
     context: CashflowContext,
     mut publication: P,
 ) -> Result<Vec<FixingRequirement>, SwapError>
 where
     P: FnMut(&IndexId, Date) -> Result<UtcTimestamp, CashflowError>,
 {
+    merged([
+        pay.fixing_requirements(context, &mut publication)?,
+        receive.fixing_requirements(context, &mut publication)?,
+    ])
+}
+
+/// Two legs' requirements as one list in index and date order, a shared fixing once.
+fn merged(legs: [Vec<FixingRequirement>; 2]) -> Result<Vec<FixingRequirement>, SwapError> {
     let mut requirements = BTreeMap::new();
-    for leg in legs {
-        for r in leg.fixing_requirements(context, &mut publication)? {
-            let key = (r.index_id.clone(), r.observation_date);
-            if requirements.len() >= crate::MAX_SWAP_TERMS && !requirements.contains_key(&key) {
-                return Err(CashflowError::BoundExceeded("two-leg fixing requirements").into());
-            }
-            if let Some(old) = requirements.insert(key, r.clone()) {
-                if old != r {
-                    return Err(invalid(
-                        "publication",
-                        "the legs' publication times for one fixing differ",
-                    ));
-                }
+    for r in legs.into_iter().flatten() {
+        let key = (r.index_id.clone(), r.observation_date);
+        if requirements.len() >= crate::MAX_SWAP_TERMS && !requirements.contains_key(&key) {
+            return Err(CashflowError::BoundExceeded("two-leg fixing requirements").into());
+        }
+        if let Some(old) = requirements.insert(key, r.clone()) {
+            if old != r {
+                return Err(invalid(
+                    "publication",
+                    "the legs' publication times for one fixing differ",
+                ));
             }
         }
     }
     Ok(requirements.into_values().collect())
 }
 
-/// Freeze each index and date's publication once across both legs, and resolve their
-/// history together before either leg is forecast. Returns the frozen times' lookup.
+/// Freeze the publication of each fixing `price_swap` asks for, once across both legs, and
+/// resolve their history together before either leg is forecast. An overnight period priced
+/// from two curve points asks for one, not one a day. Returns the frozen times' lookup.
 pub(crate) fn frozen_publications<P>(
-    legs: [&SwapContract; 2],
+    [pay, receive]: [&SwapContract; 2],
     inputs: &SwapValuationInputs<'_>,
     context: CashflowContext,
     mut publication: P,
@@ -89,14 +96,18 @@ where
     P: FnMut(&IndexId, Date) -> Result<UtcTimestamp, CashflowError>,
 {
     let mut publications = BTreeMap::new();
-    let requirements = two_leg_requirements(legs, context, |index, at| {
+    let mut freeze = |index: &IndexId, at: Date| {
         if let Some(t) = publications.get(&(index.clone(), at)) {
             return Ok(*t);
         }
         let t = publication(index, at)?;
         publications.insert((index.clone(), at), t);
         Ok(t)
-    })?;
+    };
+    let requirements = merged([
+        pay.priced_requirements(context, &mut freeze)?,
+        receive.priced_requirements(context, &mut freeze)?,
+    ])?;
     let mut missing = Vec::new();
     for chunk in requirements.chunks(MAX_FIXING_REQUIREMENTS) {
         missing.extend(

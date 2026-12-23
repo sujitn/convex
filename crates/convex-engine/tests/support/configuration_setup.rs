@@ -102,6 +102,72 @@ pub fn measure(result: &ResultEnvelope, name: &str) -> f64 {
         other => panic!("{name}: {other:?}"),
     }
 }
+/// A published measure's quality.
+pub fn quality_of(result: &ResultEnvelope, name: &str) -> DataQuality {
+    result.results()[&MeasureId::new(name).unwrap()].quality
+}
+/// Each failed measure and why, in the result's order.
+pub fn failures(result: &ResultEnvelope) -> Vec<(&str, ErrorCode)> {
+    result
+        .errors()
+        .iter()
+        .map(|error| (error.field().unwrap(), error.code()))
+        .collect()
+}
+/// BOND-001 of the frozen `snapshot`, settling on `settlement` and valued for `measures`.
+pub fn valued(
+    snapshot: &convex_ports::snapshot::MarketSnapshot,
+    settlement: BusinessDate,
+    measures: impl IntoIterator<Item = &'static str>,
+) -> ResultEnvelope {
+    use convex_engine::context::{ValuationContext, ValuationContextSpec, ValuationScenario};
+    use convex_engine::snapshot::{SnapshotValuator, BOND_NUMERICAL_POLICY, BOND_SNAPSHOT_MODEL};
+    use convex_ports::configuration::{ConfigurationPin, NumericalSettings};
+    let content = snapshot.content();
+    let build_id = ModelId::new("frozen-valuation").unwrap();
+    let instrument_id = InstrumentId::new("BOND-001").unwrap();
+    let bond = snapshot.reference(instrument_id.as_str()).unwrap();
+    let context = ValuationContext::new(ValuationContextSpec {
+        snapshot_id: snapshot.id().clone(),
+        generation: content.generation,
+        reporting_currency: bond.record.bond.as_ref().unwrap().currency,
+        subject: ValuationSubject::InstrumentVersion {
+            instrument_id,
+            version: Version::FIRST,
+        },
+        valuation_time: content.as_of,
+        known_at: content.known_at,
+        settlement_date: settlement,
+        configuration: ConfigurationPin {
+            id: SourceId::new(&content.configuration.config_id).unwrap(),
+            version: Version::new(content.configuration.version).unwrap(),
+        },
+        model_id: ModelId::new(BOND_SNAPSHOT_MODEL).unwrap(),
+        build_id: build_id.clone(),
+        fixing_known_at: content.known_at,
+        scenario: ValuationScenario::Base,
+        numerical_settings: NumericalSettings {
+            policy_id: ModelId::new(BOND_NUMERICAL_POLICY).unwrap(),
+            bump_bps: FiniteF64::new(10.0).unwrap(),
+        },
+        measures: measures
+            .into_iter()
+            .map(|measure| MeasureId::new(measure).unwrap())
+            .collect(),
+    })
+    .unwrap();
+    SnapshotValuator::new(build_id, 1)
+        .unwrap()
+        .value(
+            snapshot,
+            &context,
+            RequestId::new("frozen-valuation").unwrap(),
+            content.known_at,
+        )
+        .unwrap()
+        .envelope()
+        .clone()
+}
 /// A yield-priced bond's DV01 is its modified duration times its dirty price over 10,000,
 /// so a book's DV01 over its net value is its value-weighted modified duration.
 pub fn assert_dv01_is_duration_times_dirty(result: &ResultEnvelope) {

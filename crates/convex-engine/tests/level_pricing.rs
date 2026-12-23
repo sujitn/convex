@@ -434,6 +434,7 @@ fn a_yield_yield_level_over_a_refused_swap_is_refused_as_the_swap_is() {
         QuotedOver {
             curve: None,
             dated_swap: Some(&swap),
+            cross_currency_basis: None,
         },
         &BenchmarkYieldCache::default(),
     )
@@ -444,4 +445,69 @@ fn a_yield_yield_level_over_a_refused_swap_is_refused_as_the_swap_is() {
         refused.to_string(),
         "the index's final fixing of 2025-01-14 is unavailable"
     );
+}
+
+/// A cross-currency yield-yield level needs both swaps: refused, either swap refuses it with
+/// its own reason and code, and with neither configured it is a bad request.
+#[test]
+fn a_cross_currency_yield_yield_level_needs_both_swaps() {
+    use convex_engine::pricing_router::CrossCurrencyBasisInput;
+    let settlement = Date::parse(SETTLEMENT).unwrap();
+    let in_force = rule_in_force(
+        json!({"kind": "cross_currency_asset_swap_yield_yield"}),
+        &[],
+    );
+    let refused = |dated_swap: Option<&DatedSwapInput>,
+                   cross_currency_basis: Option<&CrossCurrencyBasisInput>| {
+        let error = price_under_rule(
+            &corporate("CORP", "2030-01-15", "0.05375"),
+            &fixture_sifma(),
+            Some(&in_force),
+            QuotedInput::Level(dec!(50)),
+            settlement,
+            QuotedOver {
+                curve: None,
+                dated_swap,
+                cross_currency_basis,
+            },
+            &BenchmarkYieldCache::default(),
+        )
+        .err()
+        .unwrap();
+        (error.error_code(), error.to_string())
+    };
+    let periods = vec![convex_analytics::spreads::FixedLegPeriod {
+        accrual_end: Date::parse("2030-01-15").unwrap(),
+        year_fraction: 5.0,
+    }];
+    let swap = DatedSwapInput::Priced {
+        rate: convex_analytics::spreads::DatedSwapRate::new(settlement, 0.04, periods).unwrap(),
+        is_fixing_carried: false,
+    };
+    let basis = CrossCurrencyBasisInput::Refused {
+        code: ErrorCode::StaleInput,
+        message: "the funding curve is stale".into(),
+    };
+    assert_eq!(
+        refused(Some(&swap), Some(&basis)),
+        (ErrorCode::StaleInput, "the funding curve is stale".into())
+    );
+    let refused_swap = DatedSwapInput::Refused {
+        code: ErrorCode::MissingMarketData,
+        message: "the index's fixing is missing".into(),
+    };
+    let priced = CrossCurrencyBasisInput::Priced {
+        funding_leg_basis: -0.0012,
+        is_fixing_carried: false,
+    };
+    assert_eq!(
+        refused(Some(&refused_swap), Some(&priced)),
+        (
+            ErrorCode::MissingMarketData,
+            "the index's fixing is missing".into()
+        )
+    );
+    for (dated_swap, basis) in [(None, None), (Some(&swap), None)] {
+        assert_eq!(refused(dated_swap, basis).0, ErrorCode::InvalidInput);
+    }
 }

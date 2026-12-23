@@ -85,6 +85,14 @@ pub struct BondQuoteOutput {
     /// The par rate (mid) of the configuration's dated swap from settlement to the bond's
     /// maturity, a decimal as the yield is. Set only where the yield-yield spread is.
     pub dated_swap_rate_mid: Option<Decimal>,
+    /// Cross-currency yield-yield asset swap spread (mid), in basis points: the yield-yield
+    /// spread and the funding leg's basis. Set only for a plain bullet whose configuration
+    /// names a cross-currency basis swap.
+    pub xccy_asw_yield_yield_mid: Option<Decimal>,
+    /// The par spread (mid) on the funding currency's leg of the configuration's
+    /// cross-currency basis swap from settlement to the bond's maturity, in basis points,
+    /// to 0.0001.
+    pub xccy_funding_leg_basis_mid: Option<Decimal>,
     /// OAS for callable (bid)
     pub oas_bid: Option<Decimal>,
     /// OAS for callable (mid)
@@ -194,6 +202,8 @@ impl BondQuoteOutput {
             asw_ask: None,
             asw_yield_yield_mid: None,
             dated_swap_rate_mid: None,
+            xccy_asw_yield_yield_mid: None,
+            xccy_funding_leg_basis_mid: None,
             oas_bid: None,
             oas_mid: None,
             oas_ask: None,

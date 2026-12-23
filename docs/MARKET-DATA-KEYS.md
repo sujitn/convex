@@ -90,10 +90,8 @@ Each kind takes only its own schedules, units and sides:
 
 A curve value and a fixing are a mid. A `bond` level's spread names a library spread
 type (`ZSpread`, `GSpread`, `ISpread`, `AssetSwapPar`, `AssetSwapProceeds`,
-`AssetSwapYieldYield`, `OAS`, `Credit`, `DiscountMargin`), or one the library does not
-compute yet: `CrossCurrencyAssetSwapYieldYield`. A pending type is written as
-the library variant will be, so stored definitions do not change when the library adds
-it, and it is refused only when something is built from it.
+`AssetSwapYieldYield`, `CrossCurrencyAssetSwapYieldYield`, `OAS`, `Credit`,
+`DiscountMargin`).
 
 At commit, the definition's resources must exist: its rate indices, its listed contract,
 its CDS reference entity and its bond. An FX spot or forward's convention must be an FX
@@ -152,7 +150,10 @@ resets each period to the FX forward, beside a constant €STR leg, is written
     "stub": "short_first", "notional": "resets_to_fx_forward"}]}}}
 ```
 
-The spread is quoted on the leg that pays the key's index, whichever leg that is.
+The spread is quoted on the leg that pays the key's index, whichever leg that is. A
+pricing configuration's
+[`cross_currency_basis`](../crates/convex-server/README.md#the-cross-currency-basis-swap)
+names such a convention, and reads its own par spread on the funding currency's leg.
 
 ### FX conventions
 

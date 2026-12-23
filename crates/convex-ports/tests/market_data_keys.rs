@@ -161,9 +161,16 @@ fn every_schedule_form_renders_one_canonical_key() {
             "bond:UST-10Y/asw_yield_yield",
             ObservableKind::BondLevel {
                 instrument_id: InstrumentId::new("UST-10Y").unwrap(),
-                measure: LevelMeasure::Spread(LevelSpread::Library(
-                    SpreadType::AssetSwapYieldYield,
-                )),
+                measure: LevelMeasure::Spread(SpreadType::AssetSwapYieldYield),
+            },
+            None,
+            QuoteUnit::SpreadBasisPoints,
+        ),
+        (
+            "bond:UST-10Y/xccy_asw_yield_yield",
+            ObservableKind::BondLevel {
+                instrument_id: InstrumentId::new("UST-10Y").unwrap(),
+                measure: LevelMeasure::Spread(SpreadType::CrossCurrencyAssetSwapYieldYield),
             },
             None,
             QuoteUnit::SpreadBasisPoints,
@@ -290,27 +297,24 @@ fn a_definition_refuses_what_its_kind_does_not_take() {
 }
 
 #[test]
-fn a_pending_spread_type_is_written_as_the_library_will_write_it() {
-    let library = LevelSpread::Library(SpreadType::AssetSwapPar);
-    let pending = LevelSpread::Pending(PendingSpreadType::CrossCurrencyAssetSwapYieldYield);
-    assert_eq!(
-        serde_json::to_value(library).unwrap(),
-        json!("AssetSwapPar")
-    );
-    assert_eq!(
-        serde_json::to_value(pending).unwrap(),
-        json!("CrossCurrencyAssetSwapYieldYield")
-    );
-    // Written while it was pending, a yield-yield spread now decodes as the library's.
-    assert_eq!(
-        serde_json::from_value::<LevelSpread>(json!("AssetSwapYieldYield")).unwrap(),
-        LevelSpread::Library(SpreadType::AssetSwapYieldYield)
-    );
-    assert_eq!(
-        serde_json::from_value::<LevelSpread>(json!("CrossCurrencyAssetSwapYieldYield")).unwrap(),
-        LevelSpread::Pending(PendingSpreadType::CrossCurrencyAssetSwapYieldYield)
-    );
-    assert!(serde_json::from_value::<LevelSpread>(json!("NoSuchSpread")).is_err());
+fn a_bond_level_names_a_library_spread_type() {
+    for (spread, wire) in [
+        (SpreadType::AssetSwapPar, "AssetSwapPar"),
+        (SpreadType::AssetSwapYieldYield, "AssetSwapYieldYield"),
+        (
+            SpreadType::CrossCurrencyAssetSwapYieldYield,
+            "CrossCurrencyAssetSwapYieldYield",
+        ),
+    ] {
+        let measure = LevelMeasure::Spread(spread);
+        let written = json!({ "spread": wire });
+        assert_eq!(serde_json::to_value(measure).unwrap(), written);
+        assert_eq!(
+            serde_json::from_value::<LevelMeasure>(written).unwrap(),
+            measure
+        );
+    }
+    assert!(serde_json::from_value::<LevelMeasure>(json!({ "spread": "NoSuchSpread" })).is_err());
 }
 
 #[test]

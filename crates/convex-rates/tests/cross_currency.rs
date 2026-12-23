@@ -3,9 +3,10 @@
 #[path = "support/cross_currency.rs"]
 mod cross_currency_support;
 mod support;
-use convex_core::cashflows::{CashRounding, NegativeCouponPolicy};
-use convex_core::fixings::FixingSeries;
-use convex_core::Date;
+use convex_core::cashflows::{CashRounding, CashflowError, NegativeCouponPolicy};
+use convex_core::contracts::{IndexId, UtcTimestamp};
+use convex_core::fixings::{FixingRequirement, FixingSeries};
+use convex_core::{Currency, Date};
 use convex_rates::cross_currency::{
     price_cross_currency_basis_swap, price_fx_forward, CrossCurrencyBasisSwapTerms,
     CrossCurrencyBasisSwapValuation, CrossCurrencyLegTerms, CrossCurrencyParQuotes, FxSpot,
@@ -15,7 +16,7 @@ use convex_rates::pricing::SwapValuationInputs;
 use convex_rates::{FloatingLegTerms, LegTerms, SwapError};
 use cross_currency_support::*;
 use serde_json::{json, Value};
-use support::{context, d as date, publication};
+use support::{context, d as date, publication, ts};
 
 /// The reference's Decimal values, to f64 rounding over a 30-year leg.
 const BASIS_BOUND: f64 = 1e-12;
@@ -43,6 +44,18 @@ fn priced_on(
     case: &Value,
     terms: CrossCurrencyBasisSwapTerms,
     valuation: Date,
+) -> Result<CrossCurrencyBasisSwapValuation, SwapError> {
+    priced_publishing(pack, calendars, case, terms, valuation, publication)
+}
+
+/// Valued on a later date, with each fixing published when `publication` says and none held.
+fn priced_publishing(
+    pack: &Value,
+    calendars: &Calendars,
+    case: &Value,
+    terms: CrossCurrencyBasisSwapTerms,
+    valuation: Date,
+    publication: impl FnMut(&IndexId, Date) -> Result<UtcTimestamp, CashflowError>,
 ) -> Result<CrossCurrencyBasisSwapValuation, SwapError> {
     let contract = terms.clone().build(&calendars.cross_currency(&terms))?;
     let curves = curves(pack, text(case, "valuation_date"));
@@ -186,6 +199,118 @@ fn a_leg_rejecting_negative_coupons_has_no_par_basis() {
     leg_terms(&mut terms.receive).negative_coupons = NegativeCouponPolicy::Reject;
     let v = priced(&pack, &calendars, case, terms).unwrap();
     assert!(matches!(v.par, CrossCurrencyParQuotes::Unavailable { .. }));
+    assert!(v.par_spread(v.pay.currency).is_err());
+}
+
+#[test]
+fn a_legs_par_spread_is_found_by_its_currency() {
+    let pack = reference();
+    let calendars = Calendars::new(&pack);
+    let case = row(&pack, "cross_currency_swaps", "eurusd.2y.constant");
+    let v = priced(&pack, &calendars, case, swap_terms(&pack, &calendars, case)).unwrap();
+    let CrossCurrencyParQuotes::Available {
+        pay_spread,
+        receive_spread,
+        ..
+    } = v.par
+    else {
+        panic!("no par basis");
+    };
+    assert_eq!(v.par_spread(Currency::EUR).unwrap(), pay_spread);
+    assert_eq!(v.par_spread(Currency::USD).unwrap(), receive_spread);
+    assert!(v.par_spread(Currency::JPY).is_err());
+}
+
+/// Eight quarters on each of two legs, none started: one fixing a quarter, not one a day.
+#[test]
+fn a_swap_not_yet_started_asks_for_one_publication_a_period() {
+    let pack = reference();
+    let calendars = Calendars::new(&pack);
+    let case = row(&pack, "cross_currency_swaps", "eurusd.2y.constant");
+    let terms = swap_terms(&pack, &calendars, case);
+    let valuation = date(text(case, "valuation_date"));
+    let mut asked = Vec::new();
+    priced_publishing(&pack, &calendars, case, terms, valuation, |index, at| {
+        asked.push((index.clone(), at));
+        publication(index, at)
+    })
+    .unwrap();
+    assert_eq!(asked.len(), 16);
+}
+
+/// Asked for its observations by a date, a swap names those of its fixing requirements by
+/// then, and lists no later one: before it starts none, on its start each leg's first, and
+/// halfway through its second period every one so far.
+#[test]
+fn a_swaps_observations_by_a_date_are_its_requirements_up_to_it() {
+    let pack = reference();
+    let calendars = Calendars::new(&pack);
+    for case in pack["cross_currency_swaps"].as_array().unwrap() {
+        let id = text(case, "id");
+        let terms = swap_terms(&pack, &calendars, case);
+        let start = date(text(case, "spot_date"));
+        let contract = terms
+            .clone()
+            .build(&calendars.cross_currency(&terms))
+            .unwrap();
+        for (valuation, is_observed) in [
+            (date(text(case, "valuation_date")), false),
+            (start, true),
+            (start.add_days(1), true),
+            (start.add_months(4).unwrap(), true),
+        ] {
+            let mut required = contract
+                .fixing_requirements(context(valuation), publication)
+                .unwrap();
+            required.retain(|requirement| requirement.observation_date <= valuation);
+            // Listed a leg at a time, where the requirements are in index order.
+            let by_index = |requirement: &FixingRequirement| {
+                (requirement.index_id.clone(), requirement.observation_date)
+            };
+            let mut asked = 0;
+            let mut observed: Vec<_> = contract
+                .observed_requests(context(valuation), |index, at| {
+                    asked += 1;
+                    publication(index, at)
+                })
+                .unwrap()
+                .into_iter()
+                .map(|request| request.requirement)
+                .collect();
+            observed.sort_by_key(by_index);
+            required.sort_by_key(by_index);
+            assert_eq!(observed, required, "{id} at {valuation}");
+            assert_eq!(!observed.is_empty(), is_observed, "{id} at {valuation}");
+            // Each day of a period begun, at most a year on two legs, and one for each later one.
+            assert!(asked < 600, "{id} at {valuation}: {asked}");
+        }
+    }
+}
+
+/// On its start date a swap's notionals are being exchanged, so it needs no FX rate. The day's
+/// own rate is forecast until it is due, and then it is required.
+#[test]
+fn a_swap_starting_on_the_valuation_date_is_valued() {
+    let pack = reference();
+    let calendars = Calendars::new(&pack);
+    let case = row(&pack, "cross_currency_swaps", "eurusd.2y.resetting");
+    let terms = swap_terms(&pack, &calendars, case);
+    let start = date(text(case, "spot_date"));
+    let next_day = |_: &IndexId, at: Date| Ok(ts(&format!("{}T08:00:00Z", at.add_days(1))));
+    let v = priced_publishing(&pack, &calendars, case, terms.clone(), start, next_day).unwrap();
+    assert_eq!(v.start_date, start);
+    // The same curves price the same cash from the valuation date before.
+    let CrossCurrencyParQuotes::Available { pay_spread, .. } = v.par else {
+        panic!("no par basis");
+    };
+    let expected = number(case, "par_basis");
+    assert!((pay_spread.value().get() - expected).abs() <= BASIS_BOUND);
+
+    let due = priced_on(&pack, &calendars, case, terms, start).unwrap_err();
+    assert!(matches!(
+        due,
+        SwapError::Cashflow(CashflowError::MissingFixings(missing)) if missing.len() == 2
+    ));
 }
 
 fn terms_with_spread(leg: &CrossCurrencyLegTerms, spread: f64) -> CrossCurrencyLegTerms {
@@ -234,13 +359,13 @@ fn a_reset_off_the_collateral_currency_rounded_cash_a_started_swap_and_one_curre
         .to_string()
         .contains("two currencies"));
 
-    // Valued on its start date, the day its notionals are exchanged.
+    // Valued the day after its notionals were exchanged.
     let error = priced_on(
         &pack,
         &calendars,
         case,
         swap_terms(&pack, &calendars, case),
-        date("2026-12-21"),
+        date("2026-12-22"),
     )
     .unwrap_err();
     assert!(matches!(

@@ -123,7 +123,7 @@ export function measureUnit(name: string): 'price_per_100' | 'decimal_rate' | 'b
   if (/duration|convexity|dv01|pv01|cs01/.test(name)) return null
   if (/price|accrued/.test(name)) return 'price_per_100'
   if (/^(ytm|ytw|ytc|yield|current_yield|dated_swap_rate)/.test(name)) return 'decimal_rate'
-  if (/spread|margin|^oas|asw/.test(name)) return 'bp'
+  if (/spread|margin|^oas|asw|basis/.test(name)) return 'bp'
   return null
 }
 

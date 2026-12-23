@@ -174,6 +174,7 @@ pub fn content() -> SnapshotContent {
         max_source_skew_ms: 1000,
         benchmark_sets: Default::default(),
         dated_swap: None,
+        cross_currency_basis: None,
     }
 }
 pub fn snapshot() -> MarketSnapshot {
@@ -255,4 +256,21 @@ pub fn add_bond(content: &mut SnapshotContent, id: &str, age_ms: i64) {
     }
     content.references.make_mut().push(reference);
     content.quotes.push(quote.into());
+}
+/// `view` built on a new curve `base_id` that takes its nodes: the view, then that curve.
+pub fn built_on(mut view: SnapshotCurveRecipe, base_id: &str) -> [SnapshotCurveRecipe; 2] {
+    let mut base = view.clone();
+    base.curve_id = CurveId::new(base_id).unwrap();
+    base.recipe["key"]["id"] = base_id.into();
+    let key = &base.recipe["key"];
+    view.recipe["dependencies"] = serde_json::json!([key]);
+    view.recipe["source"] = serde_json::json!({"DiscountEquivalent": {"base": key}});
+    [view, base]
+}
+/// Set every node of the flat-forward `recipe` to `rate`.
+pub fn set_flat_rate(recipe: &mut serde_json::Value, rate: f64) {
+    let nodes = &mut recipe["source"]["FlatForward"]["nodes"];
+    for node in nodes.as_array_mut().unwrap() {
+        node["quote"] = serde_json::json!({"unit": "DecimalRate", "value": rate});
+    }
 }

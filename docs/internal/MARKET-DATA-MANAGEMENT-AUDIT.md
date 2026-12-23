@@ -31,7 +31,8 @@ These findings change the plan in the brief:
    instances go.
 2. **Every stored curve fixture is a direct `Nodes` recipe** of zero rates, discount
    factors or survival probabilities. That covers the showcase seed (`D.OIS`, `P.3M`,
-   `P.SOFR`, `H.ACME`, `B.ACME`, `P.OPTIONAL` in `deploy/showcase/seed.json`), which
+   `P.SOFR`, `H.ACME`, `B.ACME`, `P.OPTIONAL`, and since Phase 7 `P.ESTR` and `D.EURUSD`,
+   in `deploy/showcase/seed.json`), which
    the desk demo reuses. None of the brief's observable kinds can carry those values,
    so the Phase 2 golden test cannot pass without one more kind (§5.1).
 3. **The convention master holds bond conventions only.** `ConventionDefinition.settings`
@@ -488,7 +489,7 @@ wire form the library variant will later take (decision 2):
 - **Spread types (ports, Phase 1).** A `BondLevel` spread measure is an untagged
   `LevelSpread`: either `Library(SpreadType)` or one of the pending names
   `AssetSwapYieldYield` and `CrossCurrencyAssetSwapYieldYield`. The library now names
-  `AssetSwapYieldYield`, so only `CrossCurrencyAssetSwapYieldYield` is still pending.
+  both, so `LevelSpread` is gone and the measure holds a `SpreadType`, written as before.
 - **Curve roles (engine admission, Phase 2).** A definition's role decodes as
   `Library(CurveRole)` or a pending `Inflation { index_id }`.
 - **When Phase 7 adds the library variant,** its pending twin is deleted and stored bytes
@@ -641,11 +642,14 @@ two outputs:
     and an FX spot;
   - the engine builds it from definitions, frozen and Live. FX conventions, each of one
     pair, date the spot and forwards on both calendars, and a basis swap's convention marks
-    the leg that resets its notional.
+    the leg that resets its notional;
+  - a pricing configuration names a basis swap and its curves, and a plain bullet's
+    cross-currency yield-yield asset swap spread is priced on them, frozen, Live and at
+    request time.
 
-  Every reader that discounts cash still refuses the curve: a request for its role, a
+  Every other reader that discounts cash still refuses the curve: a request for its role, a
   snapshot as a role or currency mismatch. A configuration naming it as a bond's discount
-  curve is accepted, since compile checks a role only for a dated swap, and refused when
+  curve is accepted, since compile checks a role only for a configured swap, and refused when
   priced. A forward-starting basis swap, a reset outside the collateral currency and FX
   points not from spot are refused at build.
 - **Inflation** has no role and no construction.

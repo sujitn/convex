@@ -954,6 +954,8 @@ fn create_test_quote(id: &str, clean_price: Decimal) -> BondQuoteOutput {
         asw_ask: None,
         asw_yield_yield_mid: None,
         dated_swap_rate_mid: None,
+        xccy_asw_yield_yield_mid: None,
+        xccy_funding_leg_basis_mid: None,
         oas_bid: None,
         oas_mid: None,
         oas_ask: None,
@@ -1634,8 +1636,8 @@ async fn request_time_pricing_uses_only_the_activated_configuration() {
     assert_eq!(status, StatusCode::OK, "{first}");
     assert_eq!(pinned(&headers), ["SHOWCASE-USD@1", "1"]);
     assert!(first["i_spread_mid"].is_number(), "{first}");
-    // No convention of its dated swap's id is stored: only the two measures read from the
-    // swap fail, each saying why.
+    // No convention of either of its swaps' ids is stored: only the measures read from the
+    // swaps fail, each saying why.
     assert!(first["asw_yield_yield_mid"].is_null(), "{first}");
     let failed: Vec<_> = first["measure_errors"]
         .as_array()
@@ -1644,15 +1646,24 @@ async fn request_time_pricing_uses_only_the_activated_configuration() {
         .filter(|error| error["code"] == "MISSING_REFERENCE")
         .map(|error| error["field"].as_str().unwrap())
         .collect();
-    assert_eq!(failed, ["asw_yield_yield_mid", "dated_swap_rate_mid"]);
+    assert_eq!(
+        failed,
+        [
+            "asw_yield_yield_mid",
+            "dated_swap_rate_mid",
+            "xccy_asw_yield_yield_mid",
+            "xccy_funding_leg_basis_mid"
+        ]
+    );
 
-    // v2 drops the swap benchmark, and the dated swap projected on it. Staged, it changes
+    // v2 drops the swap benchmark, and the two swaps projected on it. Staged, it changes
     // nothing.
     let mut second = showcase_config();
     second.version = 2;
     second.updated_at += 1;
     second.analytics_curves.swap_curve = None;
     second.dated_swap = None;
+    second.cross_currency_basis = None;
     stage(&configurations, &second).await;
     let (status, headers, body) = reference_request(app.clone(), "GET", &named, None, &[]).await;
     assert_eq!(status, StatusCode::OK);

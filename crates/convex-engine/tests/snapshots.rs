@@ -818,6 +818,7 @@ fn risk_measures_publish_the_router_quote_in_explicit_units() {
                 volatility: None,
                 bid_ask_config: content.configuration.bid_ask_spread.clone(),
                 dated_swap: None,
+                cross_currency_basis: None,
             },
             fixture::time("2026-10-04T10:00:00Z")
                 .datetime()

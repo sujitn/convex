@@ -121,6 +121,7 @@ describe('nudges', () => {
     expect(methodLabel({ kind: 'asset_swap_par' })).toBe('ASW')
     expect(methodLabel({ kind: 'asset_swap_proceeds' })).toBe('ASW proc')
     expect(methodLabel({ kind: 'asset_swap_yield_yield' })).toBe('ASW yy')
+    expect(methodLabel({ kind: 'cross_currency_asset_swap_yield_yield' })).toBe('xccy ASW yy')
   })
 })
 
@@ -162,6 +163,8 @@ describe('formats', () => {
     expect(measureUnit('oas_mid')).toBe('bp')
     expect(measureUnit('asw_yield_yield_mid')).toBe('bp')
     expect(measureUnit('dated_swap_rate_mid')).toBe('decimal_rate')
+    expect(measureUnit('xccy_asw_yield_yield_mid')).toBe('bp')
+    expect(measureUnit('xccy_funding_leg_basis_mid')).toBe('bp')
     expect(measureUnit('ytc')).toBe('decimal_rate')
     expect(measureUnit('modified_duration_mid')).toBeNull()
     expect(measureUnit('spread_duration_mid')).toBeNull()

@@ -15,7 +15,9 @@ use convex_analytics::bond_quote::{
     quote_fixed, quote_zero, BenchmarkTenor, BondCurves, BondQuote, GSpreadBenchmark,
 };
 use convex_analytics::risk::STANDARD_KEY_RATE_TENORS;
-use convex_analytics::spreads::{DatedSwapRate, GovernmentCurve, YieldYieldAssetSwap};
+use convex_analytics::spreads::{
+    CrossCurrencyYieldYieldAssetSwap, DatedSwapRate, GovernmentCurve, YieldYieldAssetSwap,
+};
 use convex_bonds::contracts::{AverageLife, BondCalendars};
 use convex_bonds::instruments::{SinkingFundBond, SinkingFundPayment, SinkingFundSchedule};
 use convex_bonds::prelude::{Bond, FixedRateBond, FixedRateBondBuilder};
@@ -92,6 +94,9 @@ pub struct PricingInput {
     /// The configuration's dated swap to a plain bullet's maturity, which its yield-yield
     /// asset swap spread is taken against; none where no dated swap applies.
     pub dated_swap: Option<DatedSwapInput>,
+    /// The configuration's cross-currency basis swap to a plain bullet's maturity, which its
+    /// cross-currency yield-yield spread adds to that one; none where no basis applies.
+    pub cross_currency_basis: Option<CrossCurrencyBasisInput>,
 }
 
 /// The configuration's dated swap from settlement to a plain bullet's maturity, as its
@@ -145,6 +150,178 @@ impl DatedSwapInput {
     }
 }
 
+/// The configuration's cross-currency basis swap from settlement to a plain bullet's
+/// maturity, as its cross-currency yield-yield spread reads it.
+#[derive(Debug, Clone)]
+pub enum CrossCurrencyBasisInput {
+    /// Priced at the valuation's cutoff.
+    Priced {
+        /// The par spread on its funding leg, a decimal.
+        funding_leg_basis: f64,
+        /// Whether an observation awaiting publication, on either leg, was valued on its
+        /// index's latest fixing due, which stands in for it.
+        is_fixing_carried: bool,
+    },
+    /// Not priced: the spread and the basis fail with this, and a level quoted over the swap
+    /// is refused with it.
+    Refused {
+        /// The canonical reason.
+        code: convex_core::contracts::ErrorCode,
+        /// What could not be read or priced.
+        message: String,
+    },
+}
+
+impl CrossCurrencyBasisInput {
+    /// Whether it was priced on a carried fixing.
+    pub fn is_fixing_carried(&self) -> bool {
+        matches!(
+            self,
+            Self::Priced {
+                is_fixing_carried: true,
+                ..
+            }
+        )
+    }
+
+    /// The swap `priced`, or the reason it is not.
+    pub(crate) fn of(
+        priced: Result<
+            crate::cross_currency_basis::PricedCrossCurrencyBasis,
+            crate::optional_valuation::Failure,
+        >,
+    ) -> Self {
+        match priced {
+            Ok(priced) => Self::Priced {
+                funding_leg_basis: priced.funding_leg_basis,
+                is_fixing_carried: priced.is_fixing_carried,
+            },
+            Err(failure) => Self::Refused {
+                code: failure.code,
+                message: failure.message,
+            },
+        }
+    }
+}
+
+/// A plain bullet's measures against the configuration's swaps at its clean price mid, and
+/// why each one that is not measured is not.
+#[derive(Debug, Default)]
+struct SwapMeasures {
+    /// Its yield-yield spread, in basis points.
+    yield_yield_bps: Option<Decimal>,
+    /// The dated swap's par rate, a decimal.
+    dated_swap_rate: Option<f64>,
+    /// Its cross-currency yield-yield spread, in basis points.
+    cross_currency_yield_yield_bps: Option<Decimal>,
+    /// The par spread on the basis swap's funding leg, a decimal.
+    funding_leg_basis: Option<f64>,
+    failures: Vec<SwapMeasureFailure>,
+}
+
+/// Why one swap measure is not measured.
+#[derive(Debug)]
+struct SwapMeasureFailure {
+    measure: &'static str,
+    code: convex_core::contracts::ErrorCode,
+    message: String,
+}
+
+impl SwapMeasures {
+    /// `bullet`'s at `clean`, against the swaps `input` holds. A swap that is not priced
+    /// fails the measures read from it: the basis alone does not need the dated swap.
+    fn of(input: &PricingInput, bullet: &FixedRateBond, clean: Decimal) -> Self {
+        use crate::snapshot::{
+            CROSS_CURRENCY_BASIS_MEASURES, CROSS_CURRENCY_YIELD_YIELD_MEASURE, YIELD_YIELD_MEASURES,
+        };
+        let clean = Price::new(clean, input.bond.currency);
+        let settlement = input.settlement_date;
+        let mut measured = Self::default();
+        match &input.dated_swap {
+            None => {}
+            Some(DatedSwapInput::Refused { code, message }) => {
+                for measure in YIELD_YIELD_MEASURES {
+                    measured.fail(measure, *code, message);
+                }
+            }
+            Some(DatedSwapInput::Priced { rate, .. }) => {
+                match YieldYieldAssetSwap::new(rate).calculate(bullet, clean, settlement) {
+                    Ok(spread) => {
+                        measured.yield_yield_bps = Some(spread.as_bps());
+                        measured.dated_swap_rate = Some(rate.par_rate());
+                    }
+                    Err(error) => {
+                        for measure in YIELD_YIELD_MEASURES {
+                            measured.fail_analytics(measure, &error);
+                        }
+                    }
+                }
+            }
+        }
+        let basis = match &input.cross_currency_basis {
+            None => return measured,
+            Some(CrossCurrencyBasisInput::Refused { code, message }) => {
+                for measure in CROSS_CURRENCY_BASIS_MEASURES {
+                    measured.fail(measure, *code, message);
+                }
+                return measured;
+            }
+            Some(CrossCurrencyBasisInput::Priced {
+                funding_leg_basis, ..
+            }) => *funding_leg_basis,
+        };
+        measured.funding_leg_basis = Some(basis);
+        match &input.dated_swap {
+            Some(DatedSwapInput::Priced { rate, .. }) => {
+                let spread = CrossCurrencyYieldYieldAssetSwap::new(rate, basis)
+                    .and_then(|against| against.calculate(bullet, clean, settlement));
+                match spread {
+                    Ok(spread) => {
+                        measured.cross_currency_yield_yield_bps = Some(spread.as_bps());
+                    }
+                    Err(error) => {
+                        measured.fail_analytics(CROSS_CURRENCY_YIELD_YIELD_MEASURE, &error);
+                    }
+                }
+            }
+            Some(DatedSwapInput::Refused { code, message }) => {
+                measured.fail(CROSS_CURRENCY_YIELD_YIELD_MEASURE, *code, message);
+            }
+            None => measured.fail(
+                CROSS_CURRENCY_YIELD_YIELD_MEASURE,
+                convex_core::contracts::ErrorCode::InvalidInput,
+                "a cross-currency yield-yield spread needs the configuration's dated swap",
+            ),
+        }
+        measured
+    }
+
+    fn fail(
+        &mut self,
+        measure: &'static str,
+        code: convex_core::contracts::ErrorCode,
+        message: &str,
+    ) {
+        self.failures.push(SwapMeasureFailure {
+            measure,
+            code,
+            message: message.to_owned(),
+        });
+    }
+
+    fn fail_analytics(
+        &mut self,
+        measure: &'static str,
+        error: &convex_analytics::error::AnalyticsError,
+    ) {
+        self.fail(
+            measure,
+            convex_core::contracts::ErrorCode::InvalidInput,
+            &error.to_string(),
+        );
+    }
+}
+
 impl PricingInput {
     /// Get market price for a specific side.
     pub fn market_price(&self, side: crate::ports::storage::QuoteSide) -> Option<Decimal> {
@@ -181,6 +358,7 @@ impl PricingInput {
             volatility,
             bid_ask_config: None,
             dated_swap: None,
+            cross_currency_basis: None,
         }
     }
 
@@ -748,45 +926,22 @@ impl PricingRouter {
         }
         // A mid measure that fails scores the quote 75, as the mid analytics' own do.
         let mut is_mid_complete = qm.as_ref().is_some_and(|q| q.errors.is_empty());
-        let (asw_yield_yield_mid, dated_swap_rate_mid) = match (&input.dated_swap, &fixed, mid) {
-            (Some(swap), Some(FixedCashBond::Bullet(bullet)), Some(clean)) => {
-                let measured = match swap {
-                    DatedSwapInput::Refused { code, message } => Err((*code, message.clone())),
-                    DatedSwapInput::Priced { rate, .. } => YieldYieldAssetSwap::new(rate)
-                        .calculate(
-                            bullet,
-                            Price::new(clean, input.bond.currency),
-                            input.settlement_date,
-                        )
-                        .map(|spread| (spread.as_bps(), rate.par_rate()))
-                        .map_err(|e| {
-                            (
-                                convex_core::contracts::ErrorCode::InvalidInput,
-                                e.to_string(),
-                            )
-                        }),
-                };
-                match measured {
-                    Ok((spread, rate)) => (Some(spread), Some(d(rate)?)),
-                    Err((code, message)) => {
-                        is_mid_complete = false;
-                        for field in crate::snapshot::YIELD_YIELD_MEASURES {
-                            errors.push(
-                                convex_core::contracts::StructuredError::new(
-                                    code,
-                                    Some(field.into()),
-                                    &message,
-                                    false,
-                                )
-                                .map_err(pricing_error)?,
-                            );
-                        }
-                        (None, None)
-                    }
-                }
+        let mut swap_measures = SwapMeasures::default();
+        if let (Some(FixedCashBond::Bullet(bullet)), Some(clean)) = (&fixed, mid) {
+            swap_measures = SwapMeasures::of(input, bullet, clean);
+            is_mid_complete &= swap_measures.failures.is_empty();
+            for failed in &swap_measures.failures {
+                errors.push(
+                    convex_core::contracts::StructuredError::new(
+                        failed.code,
+                        Some(failed.measure.into()),
+                        &failed.message,
+                        false,
+                    )
+                    .map_err(pricing_error)?,
+                );
             }
-            _ => (None, None),
-        };
+        }
         Ok(BondQuoteOutput {
             instrument_id: input.bond.instrument_id.clone(),
             isin: input.bond.isin.clone(),
@@ -814,8 +969,14 @@ impl PricingRouter {
             asw_bid: side(&qb, |q| q.asw_bps)?,
             asw_mid: side(&qm, |q| q.asw_bps)?,
             asw_ask: side(&qa, |q| q.asw_bps)?,
-            asw_yield_yield_mid,
-            dated_swap_rate_mid,
+            asw_yield_yield_mid: swap_measures.yield_yield_bps,
+            dated_swap_rate_mid: swap_measures.dated_swap_rate.map(d).transpose()?,
+            xccy_asw_yield_yield_mid: swap_measures.cross_currency_yield_yield_bps,
+            xccy_funding_leg_basis_mid: swap_measures
+                .funding_leg_basis
+                // To 0.0001 bp, as the spreads are.
+                .map(|basis| d(basis * 10_000.0).map(|bps| bps.round_dp(4)))
+                .transpose()?,
             oas_bid: None,
             oas_mid: None,
             oas_ask: None,
@@ -1173,6 +1334,7 @@ mod tests {
             volatility: None,
             bid_ask_config: None,
             dated_swap: None,
+            cross_currency_basis: None,
         };
 
         let result = router.price(&input);
@@ -1216,6 +1378,7 @@ mod tests {
             volatility: None,
             bid_ask_config: None,
             dated_swap: None,
+            cross_currency_basis: None,
         };
 
         let result = router.price(&input);
@@ -1252,6 +1415,7 @@ mod tests {
             volatility: None,
             bid_ask_config: None,
             dated_swap: None,
+            cross_currency_basis: None,
         };
 
         let result = router.price(&input);
@@ -1332,6 +1496,7 @@ mod tests {
             volatility: None,
             bid_ask_config: None,
             dated_swap: None,
+            cross_currency_basis: None,
         };
 
         let result = router.price(&input);
@@ -1388,6 +1553,88 @@ mod tests {
         assert_eq!(failed, crate::snapshot::YIELD_YIELD_MEASURES);
     }
 
+    /// So does a cross-currency basis swap that is refused, which fails only the two
+    /// measures read from it. The basis alone stands without the dated swap.
+    #[test]
+    fn a_refused_basis_swap_fails_only_its_own_measures() {
+        use crate::snapshot::{CROSS_CURRENCY_BASIS_MEASURES, CROSS_CURRENCY_YIELD_YIELD_MEASURE};
+        use convex_core::contracts::ErrorCode;
+        let settlement = Date::from_ymd(2025, 1, 15).unwrap();
+        let periods = vec![convex_analytics::spreads::FixedLegPeriod {
+            accrual_end: Date::from_ymd(2030, 1, 15).unwrap(),
+            year_fraction: 5.0,
+        }];
+        let rate =
+            convex_analytics::spreads::DatedSwapRate::new(settlement, 0.04, periods).unwrap();
+        let swap = DatedSwapInput::Priced {
+            rate,
+            is_fixing_carried: false,
+        };
+        let refused_swap = DatedSwapInput::Refused {
+            code: ErrorCode::MissingMarketData,
+            message: "the index's fixing is missing".into(),
+        };
+        let basis = CrossCurrencyBasisInput::Priced {
+            funding_leg_basis: -0.001_200_034,
+            is_fixing_carried: false,
+        };
+        let refused_basis = CrossCurrencyBasisInput::Refused {
+            code: ErrorCode::StaleInput,
+            message: "the funding curve is stale".into(),
+        };
+        let router = PricingRouter::new();
+        let priced = |dated_swap: &DatedSwapInput, basis: &CrossCurrencyBasisInput| {
+            let mut input = PricingInput::with_mid_price(
+                create_test_bond(),
+                fixture_sifma(),
+                settlement,
+                Some(dec!(99.5)),
+                Some(create_test_curve(settlement)),
+                Some(create_test_curve(settlement)),
+                Some(GSpreadSet {
+                    curve: create_test_government_curve(settlement),
+                    tenor: BenchmarkTenor::Maturity,
+                }),
+                None,
+            );
+            input.dated_swap = Some(dated_swap.clone());
+            input.cross_currency_basis = Some(basis.clone());
+            let quote = router.price(&input).unwrap();
+            let failed: Vec<_> = quote
+                .measure_errors
+                .iter()
+                .map(|error| (error.field().unwrap().to_owned(), error.code()))
+                .collect();
+            (quote, failed)
+        };
+        let (both, failed) = priced(&swap, &basis);
+        assert_eq!((both.quality, failed.as_slice()), (100, &[][..]));
+        let sum = both.asw_yield_yield_mid.unwrap() + both.xccy_funding_leg_basis_mid.unwrap();
+        // Each of the three is rounded to 0.0001 bp.
+        assert_eq!(both.xccy_funding_leg_basis_mid, Some(dec!(-12.0003)));
+        assert!((both.xccy_asw_yield_yield_mid.unwrap() - sum).abs() <= dec!(0.0002));
+
+        let (quote, failed) = priced(&swap, &refused_basis);
+        assert_eq!(quote.quality, 75);
+        assert_eq!(quote.asw_yield_yield_mid, both.asw_yield_yield_mid);
+        let code = ErrorCode::StaleInput;
+        assert_eq!(
+            failed,
+            CROSS_CURRENCY_BASIS_MEASURES.map(|measure| (measure.to_owned(), code))
+        );
+
+        let (quote, failed) = priced(&refused_swap, &basis);
+        assert_eq!(
+            quote.xccy_funding_leg_basis_mid,
+            both.xccy_funding_leg_basis_mid
+        );
+        assert!(failed.contains(&(
+            CROSS_CURRENCY_YIELD_YIELD_MEASURE.to_owned(),
+            ErrorCode::MissingMarketData
+        )));
+        assert_eq!(failed.len(), 3, "{failed:?}");
+    }
+
     #[test]
     fn test_price_with_asw() {
         let router = PricingRouter::new();
@@ -1408,6 +1655,7 @@ mod tests {
             volatility: None,
             bid_ask_config: None,
             dated_swap: None,
+            cross_currency_basis: None,
         };
 
         let result = router.price(&input);
@@ -1450,6 +1698,7 @@ mod tests {
             volatility: None,
             bid_ask_config: None,
             dated_swap: None,
+            cross_currency_basis: None,
         };
 
         let result = router.price(&input);
@@ -1668,6 +1917,7 @@ mod tests {
             volatility: None,
             bid_ask_config: None,
             dated_swap: None,
+            cross_currency_basis: None,
         };
 
         let result = router.price(&input);
@@ -1698,6 +1948,7 @@ mod tests {
             volatility: None,
             bid_ask_config: None,
             dated_swap: None,
+            cross_currency_basis: None,
         };
 
         let result = router.price(&input);
@@ -1768,6 +2019,7 @@ mod tests {
             volatility: None,
             bid_ask_config: None,
             dated_swap: None,
+            cross_currency_basis: None,
         };
 
         let result = router.price(&input);
@@ -1842,6 +2094,7 @@ mod tests {
             volatility: None,
             bid_ask_config: None,
             dated_swap: None,
+            cross_currency_basis: None,
         };
 
         let result = router.price(&input);
@@ -1929,6 +2182,7 @@ mod tests {
             volatility: None,
             bid_ask_config: None,
             dated_swap: None,
+            cross_currency_basis: None,
         };
 
         let result = router.price(&input);
@@ -2011,6 +2265,7 @@ mod tests {
             volatility: None,
             bid_ask_config: None,
             dated_swap: None,
+            cross_currency_basis: None,
         };
 
         let result = router.price(&input);
@@ -2090,6 +2345,7 @@ mod tests {
             volatility: None,
             bid_ask_config: None,
             dated_swap: None,
+            cross_currency_basis: None,
         };
 
         let result = router.price(&input);
@@ -2242,6 +2498,7 @@ mod tests {
                     volatility: None,
                     bid_ask_config: None,
                     dated_swap: None,
+                    cross_currency_basis: None,
                 }
             })
             .collect();
@@ -2310,6 +2567,7 @@ mod tests {
                     volatility: None,
                     bid_ask_config: None,
                     dated_swap: None,
+                    cross_currency_basis: None,
                 }
             })
             .collect();
@@ -2387,6 +2645,7 @@ mod tests {
                 volatility: None,
                 bid_ask_config: None,
                 dated_swap: None,
+                cross_currency_basis: None,
             })
             .collect();
 
@@ -2439,6 +2698,7 @@ mod tests {
                 volatility: None,
                 bid_ask_config: None,
                 dated_swap: None,
+                cross_currency_basis: None,
             })
             .collect();
 
@@ -2524,6 +2784,7 @@ mod tests {
             volatility: None,
             bid_ask_config: Some(spread_config),
             dated_swap: None,
+            cross_currency_basis: None,
         };
 
         // Test effective prices
@@ -2663,6 +2924,7 @@ mod tests {
             volatility: None,
             bid_ask_config: Some(spread_config),
             dated_swap: None,
+            cross_currency_basis: None,
         };
 
         let (eff_bid, eff_mid, eff_ask) = input.effective_prices();
@@ -2718,6 +2980,7 @@ mod tests {
             volatility: None,
             bid_ask_config: Some(spread_config),
             dated_swap: None,
+            cross_currency_basis: None,
         };
 
         let (eff_bid, eff_mid, eff_ask) = input.effective_prices();

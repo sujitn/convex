@@ -95,6 +95,7 @@ impl WorkoutQuote {
             | PricingMethod::AssetSwapPar {}
             | PricingMethod::AssetSwapProceeds {}
             | PricingMethod::AssetSwapYieldYield {}
+            | PricingMethod::CrossCurrencyAssetSwapYieldYield {}
             | PricingMethod::BenchmarkSpread { .. }
             | PricingMethod::DiscountMargin {}
             | PricingMethod::Oas {} => Err(LevelError::Refused(format!(

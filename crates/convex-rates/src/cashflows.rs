@@ -235,6 +235,24 @@ impl SwapContract {
             .collect())
     }
 
+    /// The requirements [`price_swap`](crate::pricing::price_swap) resolves: one for each
+    /// overnight period priced from two curve points, and one for each observation of any
+    /// other period.
+    pub(crate) fn priced_requirements<P>(
+        &self,
+        context: CashflowContext,
+        publication: P,
+    ) -> Result<Vec<FixingRequirement>, SwapError>
+    where
+        P: FnMut(&IndexId, Date) -> Result<UtcTimestamp, CashflowError>,
+    {
+        Ok(self
+            .requests(context, publication, OvernightForecast::Telescoped)?
+            .into_values()
+            .map(|r| r.requirement)
+            .collect())
+    }
+
     /// Every unique outstanding floating observation in date order, each with the rate
     /// interval it fixes, before valuation: a term rate's starts at its reset, which its
     /// fixing date may precede; an overnight rate's on its observation date.
@@ -249,6 +267,25 @@ impl SwapContract {
         Ok(self
             .requests(context, publication, OvernightForecast::Daily)?
             .into_values()
+            .collect())
+    }
+
+    /// The observations by the valuation date, in date order: those a valuation then reads
+    /// fixings for, each later one being forecast. They are [`Self::projection_requests`]'
+    /// up to that date, found without listing every day of a period that lies after it.
+    pub fn observed_requests<P>(
+        &self,
+        context: CashflowContext,
+        publication: P,
+    ) -> Result<Vec<ProjectionRequest>, SwapError>
+    where
+        P: FnMut(&IndexId, Date) -> Result<UtcTimestamp, CashflowError>,
+    {
+        // A period forecast at once is one whose observations all fall after the date.
+        Ok(self
+            .requests(context, publication, OvernightForecast::Telescoped)?
+            .into_values()
+            .filter(|r| r.requirement.observation_date <= context.fixings.valuation_date)
             .collect())
     }
 

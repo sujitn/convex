@@ -35,8 +35,8 @@ use crate::{
         consumed_curves, finite, model_rate, number, price_swap, spread_profiles, unrounded,
         SwapParQuotes, SwapValuation, SwapValuationInputs,
     },
-    CashflowContext, CollateralTerms, FloatingLegTerms, ReferencePin, SwapContract, SwapError,
-    SwapSide, SwapTerms,
+    CashflowContext, CollateralTerms, FloatingLegTerms, ProjectionRequest, ReferencePin,
+    SwapContract, SwapError, SwapSide, SwapTerms,
 };
 
 /// How a cross-currency leg's notional moves over its life.
@@ -230,6 +230,21 @@ impl CrossCurrencyBasisSwapContract {
     {
         two_leg_requirements([&self.pay, &self.receive], context, publication)
     }
+
+    /// The paid leg's observations by the valuation date, then the received leg's, each in
+    /// date order ([`SwapContract::observed_requests`]).
+    pub fn observed_requests<P>(
+        &self,
+        context: CashflowContext,
+        mut publication: P,
+    ) -> Result<Vec<ProjectionRequest>, SwapError>
+    where
+        P: FnMut(&IndexId, Date) -> Result<UtcTimestamp, CashflowError>,
+    {
+        let mut requests = self.pay.observed_requests(context, &mut publication)?;
+        requests.extend(self.receive.observed_requests(context, &mut publication)?);
+        Ok(requests)
+    }
 }
 
 /// A resetting leg's notional for one period, per unit of its starting notional.
@@ -318,9 +333,38 @@ pub struct CrossCurrencyBasisSwapValuation {
     pub par: CrossCurrencyParQuotes,
 }
 
+impl CrossCurrencyBasisSwapValuation {
+    /// The uniform decimal spread on `currency`'s leg, paid or received, that makes the swap
+    /// worth nothing.
+    ///
+    /// # Errors
+    ///
+    /// When neither leg pays `currency`, or the swap has no par spreads.
+    pub fn par_spread(&self, currency: Currency) -> Result<ModelDecimalRate, SwapError> {
+        let CrossCurrencyParQuotes::Available {
+            pay_spread,
+            receive_spread,
+            ..
+        } = &self.par
+        else {
+            return Err(SwapError::Unsupported {
+                feature: "cross-currency par spread",
+                reason: "a leg rejects negative coupons or has no spread exposure left",
+            });
+        };
+        if currency == self.pay.currency {
+            Ok(*pay_spread)
+        } else if currency == self.receive.currency {
+            Ok(*receive_spread)
+        } else {
+            Err(invalid("currency", "neither leg pays this currency"))
+        }
+    }
+}
+
 /// Value both legs at the start date. Publication times are frozen once per index and date,
-/// and both histories are resolved before either leg is forecast. A swap that has started is
-/// refused: its value needs the FX rate its notionals were exchanged at.
+/// and both histories are resolved before either leg is forecast. A swap that started before
+/// the valuation date is refused: its value needs the FX rate its notionals were exchanged at.
 pub fn price_cross_currency_basis_swap<P>(
     contract: &CrossCurrencyBasisSwapContract,
     inputs: &SwapValuationInputs<'_>,
@@ -330,7 +374,7 @@ pub fn price_cross_currency_basis_swap<P>(
 where
     P: FnMut(&IndexId, Date) -> Result<UtcTimestamp, CashflowError>,
 {
-    if contract.start_date <= context.fixings.valuation_date {
+    if contract.start_date < context.fixings.valuation_date {
         return Err(SwapError::Unsupported {
             feature: "started cross-currency swap",
             reason: "its value needs the FX rate its notionals were exchanged at",

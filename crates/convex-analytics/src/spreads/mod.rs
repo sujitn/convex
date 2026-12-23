@@ -9,6 +9,7 @@
 //! - **Discount Margin**: Spread for floating rate notes
 //! - **ASW**: Asset swap spreads (par and proceeds)
 //! - **Yield-yield ASW**: A bond's yield against a dated swap's par rate
+//! - **Cross-currency yield-yield ASW**: The same, plus a cross-currency basis swap's par spread
 //!
 //! # Overview
 //!
@@ -23,6 +24,7 @@
 //! | DM | What spread for floating rate notes? | FRN valuation |
 //! | ASW | What spread in an asset swap package? | Swap-based hedging |
 //! | Yield-yield ASW | How far is the bond's yield over a swap to its maturity? | Swap-relative value |
+//! | Cross-currency yield-yield ASW | How far, once swapped into another currency? | Cross-currency relative value |
 
 mod benchmark;
 mod discount_margin;
@@ -51,7 +53,9 @@ pub use gspread::{g_spread, g_spread_over, g_spread_with_benchmark, GSpreadCalcu
 pub use ispread::{i_spread, ISpreadCalculator};
 pub use oas::{EffectiveRisk, OASCalculator, OasAnalytics};
 pub use sovereign::{Sovereign, SupranationalIssuer};
-pub use yield_yield::{DatedSwapRate, FixedLegPeriod, YieldYieldAssetSwap};
+pub use yield_yield::{
+    CrossCurrencyYieldYieldAssetSwap, DatedSwapRate, FixedLegPeriod, YieldYieldAssetSwap,
+};
 pub use zspread::{z_spread, z_spread_from_curve, ZSpreadCalculator};
 
 // Re-export ASW types

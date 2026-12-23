@@ -88,10 +88,16 @@ where
                 None,
             )
         }
-        Mark::Spread { value, .. } if value.spread_type() == SpreadType::AssetSwapYieldYield => {
+        Mark::Spread { value, .. }
+            if matches!(
+                value.spread_type(),
+                SpreadType::AssetSwapYieldYield | SpreadType::CrossCurrencyAssetSwapYieldYield
+            ) =>
+        {
             return Err(AnalyticsError::InvalidInput(
                 "a yield-yield asset swap mark is taken against a dated swap, which this route \
-                 does not hold: price it with `spreads::YieldYieldAssetSwap`"
+                 does not hold: price it with `spreads::YieldYieldAssetSwap`, or across \
+                 currencies with `spreads::CrossCurrencyYieldYieldAssetSwap`"
                     .into(),
             ));
         }

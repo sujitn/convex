@@ -16,6 +16,7 @@ export type MethodKind =
   | 'asset_swap_par'
   | 'asset_swap_proceeds'
   | 'asset_swap_yield_yield'
+  | 'cross_currency_asset_swap_yield_yield'
   | 'discount_margin'
   | 'oas'
 
@@ -93,6 +94,8 @@ export function methodLabel(method: PricingMethod): string {
       return 'ASW proc'
     case 'asset_swap_yield_yield':
       return 'ASW yy'
+    case 'cross_currency_asset_swap_yield_yield':
+      return 'xccy ASW yy'
     case 'discount_margin':
       return 'DM'
     case 'oas':

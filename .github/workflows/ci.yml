@@ -1399,6 +1399,9 @@ jobs:
       - name: Check independent cross-currency basis swap and FX forward reference
         run: python3 tests/scripts/cross_currency_reference.py check
 
+      - name: Check independent cross-currency yield-yield asset swap spread reference
+        run: python3 tests/scripts/cross_currency_yield_yield_reference.py check
+
       - name: Check independent current and simple yield reference
         run: python3 tests/scripts/yas_yield_reference.py check
 

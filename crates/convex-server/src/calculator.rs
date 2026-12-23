@@ -212,6 +212,9 @@ async fn calculate_by_router(
     let dated_swap = engine
         .dated_swap(context, &curves, &bond, request.settlement_date)
         .await;
+    let cross_currency_basis = engine
+        .cross_currency_basis(context, &bond, request.settlement_date)
+        .await;
     let mut pricing = engine.price_by_method(
         &bond,
         &calendar,
@@ -222,6 +225,7 @@ async fn calculate_by_router(
         QuotedOver {
             curve: curves.spread_curve(Some(&request.method)),
             dated_swap: dated_swap.as_ref(),
+            cross_currency_basis: cross_currency_basis.as_ref(),
         },
     )?;
     let maturity_date = bond
@@ -238,6 +242,7 @@ async fn calculate_by_router(
         None,
     );
     input.dated_swap = dated_swap;
+    input.cross_currency_basis = cross_currency_basis;
     pricing
         .bid_ask
         .apply(&mut input, context.config().bid_ask_spread.as_ref());

@@ -201,6 +201,56 @@ python3 tests/scripts/yield_yield_reference.py check
 cargo test --locked -p convex-analytics --test yield_yield_spreads
 ```
 
+## Cross-currency yield-yield asset swap spreads
+
+`CrossCurrencyYieldYieldAssetSwap` quotes a fixed bullet swapped into another currency, its
+funding currency:
+
+```text
+spread = y_s - s + b
+```
+
+`y_s - s` is the yield-yield spread above, in the bond's currency. `b` is the par spread on
+the funding currency's leg of a cross-currency basis swap from the bond's settlement to its
+maturity, priced by `price_cross_currency_basis_swap`: the leg is found by its currency
+(`par_spread`), so the sign is right whichever leg the market quotes. The basis swap's leg
+in the bond's currency pays the dated swap's floating index. The sum is rounded once, to
+0.0001 bp, and `implied_price` takes it back to a clean price.
+
+The server's basis swap is the pricing configuration's `cross_currency_basis`:
+- it runs from settlement to the bond's unadjusted maturity. Both legs roll back from
+  maturity and keep a short first period;
+- its notional form, frequencies, day counts, business-day adjustment, calendar and payment
+  lag are the convention's, and not its spot lag. The notionals are equal at the FX forward
+  for the start, so no FX rate is read;
+- each leg's fixings are read as the dated swap's are, by its own index's rule.
+
+`xccy_funding_leg_basis_mid` is `b`, published to 0.0001 bp beside the spread. For a bond
+in the currency whose leg the market quotes, its sign is the opposite of the `xccy_basis`
+quote's.
+
+No factor converts the bond currency's basis points into the funding currency's, so the
+spread is the sum of two spreads that can be checked on their own. It is not the spread of
+a full package, which pays the bond's excess coupons away in its own currency. For each
+100 bp of `y_s - s`, on the reference curves, the spread less the package's is:
+
+| | 5 years | 10 years | 30 years |
+|---|---|---|---|
+| EUR bond into USD, constant notional | -3.5 bp | -6.4 bp | -17.7 bp |
+| EUR bond into USD, the USD leg resetting | under 0.6 bp | under 0.6 bp | under 0.6 bp |
+| USD bond into EUR, either notional | +5.2 bp | about +8 bp | about +17 bp |
+
+`tests/scripts/cross_currency_yield_yield_reference.py` evaluates 13 cases, of EUR
+and JPY bonds into USD and USD bonds into EUR, in 60-digit `Decimal`, without the library.
+Two settle on the valuation date, and one on a US holiday. QuantLib 1.40 agrees on all
+13, to 1e-10 bp. The library matches each to half a published unit, on the reference's swaps
+and on its own.
+
+```sh
+python3 tests/scripts/cross_currency_yield_yield_reference.py check
+cargo test --locked -p convex-analytics --test cross_currency_yield_yield_spreads
+```
+
 ## Input roles and failure behavior
 
 | Input | Used for | If absent or invalid |

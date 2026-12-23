@@ -566,6 +566,18 @@ pub fn configuration_diff(
             || previous.pricing.bid_ask_spread != next.pricing.bid_ask_spread,
         RestartRequired,
     );
+    // Neither swap needs a restart of its own; a basis naming a curve not yet required
+    // changes `assembly.curves`, which does.
+    check(
+        "pricing.dated_swap",
+        previous.pricing.dated_swap != next.pricing.dated_swap,
+        Hot,
+    );
+    check(
+        "pricing.cross_currency_basis",
+        previous.pricing.cross_currency_basis != next.pricing.cross_currency_basis,
+        Hot,
+    );
     check(
         "pricing.description_and_priority",
         previous.pricing.description != next.pricing.description

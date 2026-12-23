@@ -157,8 +157,12 @@ A bond whose rule quotes it by an asset swap spread needs the pricing configurat
 swap curve; compile refuses one without it. One quoted by a yield-yield spread also
 needs the configuration's `dated_swap`, which compile checks against its records, its
 index's currency and the configuration's curves (see the server's README, "The dated
-swap"). A selection may ask for `asw_yield_yield_mid` and `dated_swap_rate_mid`; they
-are published for plain bullets when the configuration names a dated swap.
+swap"). One quoted by a cross-currency yield-yield spread needs its
+`cross_currency_basis` too, which compile checks against the dated swap and the four
+curves the basis swap is priced on. A selection may ask for `asw_yield_yield_mid` and
+`dated_swap_rate_mid`, and for `xccy_asw_yield_yield_mid` and
+`xccy_funding_leg_basis_mid`; they are published for plain bullets when the configuration
+names the swap they are read from.
 
 At the cutoff, compile:
 - takes the universe from the live positions of 1 to 64 books (at most 4,096

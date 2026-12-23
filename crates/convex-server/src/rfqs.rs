@@ -36,7 +36,6 @@ use convex_core::types::WidthFactor;
 use convex_engine::level_pricing::{
     live_price, live_quote_input, BidAsk, QuotedInput, QuotedOver, TradeSize,
 };
-use convex_engine::ports::level_pricing::PricingMethod;
 use convex_engine::ports::level_pricing::{is_quoted_two_way, SINKER_MID_ONLY};
 use convex_engine::ports::quote_event::{QuoteField, QuoteValue};
 use convex_engine::ports::reference_master::{
@@ -553,25 +552,14 @@ impl Intake<'_> {
             None if quote_input.field == QuoteField::MidPrice => QuotedInput::Price(level),
             _ => return Err("the bond's Live quote is not in its rule's field".into()),
         };
-        let (pricing_curves, curves) = match method {
-            Some(method) if method.reads_curves() => {
-                let curves = self
-                    .context
+        let pricing_curves = match method {
+            Some(method) if method.reads_curves() => Some(
+                self.context
                     .curves_for(bond)
                     .await
-                    .map_err(|error| error.to_string())?;
-                let read = self
-                    .context
-                    .pins()
-                    .into_iter()
-                    .map(|(curve_id, version)| CurveRead {
-                        curve_id: curve_id.to_owned(),
-                        version,
-                    })
-                    .collect();
-                (Some(curves), read)
-            }
-            _ => (None, Vec::new()),
+                    .map_err(|error| error.to_string())?,
+            ),
+            _ => None,
         };
         let size = TradeSize {
             face: request.face.decimal(),
@@ -580,15 +568,19 @@ impl Intake<'_> {
         let calendar = engine
             .resolved_calendar(&reference.calendar)
             .map_err(str::to_owned)?;
+        let settlement_date = request.settlement_date.date();
         let dated_swap = match (method, &pricing_curves) {
-            (Some(PricingMethod::AssetSwapYieldYield {}), Some(curves)) => {
+            (Some(method), Some(curves)) if method.is_over_dated_swap() => {
                 engine
-                    .dated_swap(
-                        &mut self.context,
-                        curves,
-                        bond,
-                        request.settlement_date.date(),
-                    )
+                    .dated_swap(&mut self.context, curves, bond, settlement_date)
+                    .await
+            }
+            _ => None,
+        };
+        let cross_currency_basis = match method {
+            Some(method) if method.is_over_cross_currency_basis() => {
+                engine
+                    .cross_currency_basis(&mut self.context, bond, settlement_date)
                     .await
             }
             _ => None,
@@ -600,12 +592,13 @@ impl Intake<'_> {
                 in_force.as_ref(),
                 quoted,
                 size,
-                request.settlement_date.date(),
+                settlement_date,
                 QuotedOver {
                     curve: pricing_curves
                         .as_ref()
                         .and_then(|curves| curves.spread_curve(method)),
                     dated_swap: dated_swap.as_ref(),
+                    cross_currency_basis: cross_currency_basis.as_ref(),
                 },
             )
             .map_err(|error| error.to_string())?;
@@ -634,7 +627,15 @@ impl Intake<'_> {
             pricing_rule: in_force
                 .as_ref()
                 .map(|in_force| pricing_rule_json(in_force, quoted, &pricing)),
-            curves,
+            curves: method
+                .map(|method| self.context.level_pins(method))
+                .unwrap_or_default()
+                .into_iter()
+                .map(|(curve_id, version)| CurveRead {
+                    curve_id: curve_id.to_owned(),
+                    version,
+                })
+                .collect(),
         };
         if let BidAsk::RuleWidth(two_way) = &pricing.bid_ask {
             let (price, side_level) = match desk_side {

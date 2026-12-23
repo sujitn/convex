@@ -37,9 +37,12 @@ rules to what is forwarded.
 Storage (`/app/data/convex.redb`) is ephemeral and reseeded on every boot.
 `seed.json` holds one fictional bond (with its issuer, calendar, convention and
 identifier mappings, from `crates/convex-ext-file/tests/fixtures/instrument-master.json`),
-six synthetic `Demo` curve recipes (from `tools/core_snapshot_workflow.py`) and
+eight synthetic `Demo` curve recipes (six from `tools/core_snapshot_workflow.py`, and the
+flat EUR curves `P.ESTR` and `D.EURUSD` that `make_seed.py` sets) and
 one pricing configuration, `SHOWCASE-USD`, that gives USD bonds the `D.OIS`
-discount and `P.SOFR` swap-benchmark curves. Regenerate it with
+discount and `P.SOFR` swap-benchmark curves. It also names a SOFR OIS as their dated swap
+and a €STR/SOFR basis swap that brings their yield-yield spread into EUR, so the calculator
+prices a level of either spread. Regenerate it with
 `python3 deploy/showcase/make_seed.py`; the script first materializes the packed
 test fixtures it reads.
 
@@ -66,8 +69,8 @@ preview URLs (`https://<hash>.convex-demo.pages.dev`) will not pass; add them to
 At each boot, before the server opens the database, `live.sh activate`:
 
 1. imports `boot.template.json` with `@NOW@` set to the boot time. That records
-   `SHOWCASE-BOOK`, holding the seeded bond, and version 2 of `D.OIS` and
-   `P.SOFR`: the same synthetic recipes, still quality `Demo`, fresh for one day;
+   `SHOWCASE-BOOK`, holding the seeded bond, and version 2 of `D.OIS`, `P.SOFR`, `P.ESTR`
+   and `D.EURUSD`: the same synthetic recipes, still quality `Demo`, fresh for one day;
 2. compiles `SHOWCASE-USD` from the book at the boot time, with settlement today,
    or on Monday at a weekend;
 3. validates, stages and activates it with `convex-config --demo`. The fixture is

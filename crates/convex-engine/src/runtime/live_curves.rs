@@ -813,22 +813,10 @@ fn add_with_dependencies<'a>(
     root: &CurveId,
     find: impl Fn(&CurveId) -> Option<&'a SnapshotCurveRecipe>,
 ) {
-    let mut found: Vec<&SnapshotCurveRecipe> = Vec::new();
-    let mut pending = vec![root.clone()];
-    while let Some(next) = pending.pop() {
-        if found.iter().any(|record| record.curve_id == next) {
-            continue;
-        }
-        let Some(record) = find(&next) else {
-            return;
-        };
-        pending.extend(
-            crate::curve_resolution::dependencies(record)
-                .into_iter()
-                .filter_map(|(dependency, _)| CurveId::new(dependency.as_str()).ok()),
-        );
-        found.push(record);
-    }
+    let by_id = |id: &str| find(&CurveId::new(id).ok()?);
+    let Some(found) = find(root).and_then(|record| record.self_and_dependencies(by_id)) else {
+        return;
+    };
     for record in found {
         if !records.iter().any(|held| held.curve_id == record.curve_id) {
             records.push(record.clone());

@@ -25,8 +25,8 @@ use convex_analytics::{
     },
     dto::GovernmentCurveSpec,
     spreads::{
-        GovernmentBenchmark, GovernmentCurve, ParParAssetSwap, ProceedsAssetSwap, SecurityId,
-        Sovereign, YieldYieldAssetSwap,
+        CrossCurrencyYieldYieldAssetSwap, DatedSwapRate, GovernmentBenchmark, GovernmentCurve,
+        ParParAssetSwap, ProceedsAssetSwap, SecurityId, Sovereign, YieldYieldAssetSwap,
     },
 };
 use convex_bonds::prelude::{Bond, FixedRateBond};
@@ -64,7 +64,8 @@ use crate::ports::{
     storage::BidAskSpreadConfig,
 };
 use crate::pricing_router::{
-    with_fixed_cash, DatedSwapInput, FixedCashBond, GSpreadSet, PricingInput, PricingRouter,
+    with_fixed_cash, CrossCurrencyBasisInput, DatedSwapInput, FixedCashBond, GSpreadSet,
+    PricingInput, PricingRouter,
 };
 use crate::runtime::accepted;
 use convex_analytics::workflow::PerpetualWorkout;
@@ -117,9 +118,10 @@ pub enum LevelError {
     /// A rule, set or security could not be read.
     #[error(transparent)]
     Reference(#[from] crate::ports::reference_repository::ReferenceError),
-    /// The dated swap a yield-yield level is quoted over is not priced.
+    /// A swap a yield-yield level is quoted over, the dated swap or the cross-currency basis
+    /// swap, is not priced.
     #[error("{message}")]
-    DatedSwapRefused {
+    SwapRefused {
         /// Why, as the swap's own measures fail.
         code: ErrorCode,
         /// What could not be read or priced.
@@ -135,7 +137,7 @@ impl LevelError {
             Self::BenchmarkUnavailable { .. } => ErrorCode::MissingMarketData,
             Self::Unsupported(_) => ErrorCode::UnsupportedConvention,
             Self::Analytics(_) => ErrorCode::SolverLimit,
-            Self::DatedSwapRefused { code, .. } => *code,
+            Self::SwapRefused { code, .. } => *code,
         }
     }
 }
@@ -507,8 +509,9 @@ impl BenchmarkYieldCache {
 }
 
 /// What a level is quoted over: the configured curve a constant spread is over, or the
-/// dated swap a yield-yield asset swap spread is taken against, priced to the bond's
-/// maturity at its settlement. A method reading neither takes none.
+/// dated swap a yield-yield asset swap spread is taken against, with the basis swap a
+/// cross-currency one adds, each priced to the bond's maturity at its settlement. A method
+/// reading none of them takes none.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct QuotedOver<'a> {
     /// The curve of the method's [`PricingMethod::spread_curve`].
@@ -516,6 +519,9 @@ pub struct QuotedOver<'a> {
     /// The configuration's dated swap from the bond's settlement to its maturity, or why it
     /// could not be priced.
     pub dated_swap: Option<&'a DatedSwapInput>,
+    /// The configuration's cross-currency basis swap over the same dates, or why it could
+    /// not be priced.
+    pub cross_currency_basis: Option<&'a CrossCurrencyBasisInput>,
 }
 
 impl<'a> QuotedOver<'a> {
@@ -523,16 +529,51 @@ impl<'a> QuotedOver<'a> {
     pub fn curve(curve: Option<&'a BuiltCurve>) -> Self {
         Self {
             curve,
-            dated_swap: None,
+            ..Self::default()
         }
+    }
+
+    /// The dated swap a yield-yield level is taken against, or why it is refused.
+    fn dated_swap_rate(&self) -> Result<&'a DatedSwapRate, LevelError> {
+        match self.dated_swap {
+            Some(DatedSwapInput::Priced { rate, .. }) => Ok(rate),
+            Some(DatedSwapInput::Refused { code, message }) => Err(swap_refused(*code, message)),
+            None => Err(refused(
+                "a yield-yield asset swap spread needs the configuration's dated swap",
+            )),
+        }
+    }
+
+    /// The par spread, a decimal, on the basis swap's funding leg that a cross-currency
+    /// yield-yield level adds, or why it is refused.
+    fn funding_leg_basis(&self) -> Result<f64, LevelError> {
+        match self.cross_currency_basis {
+            Some(CrossCurrencyBasisInput::Priced {
+                funding_leg_basis, ..
+            }) => Ok(*funding_leg_basis),
+            Some(CrossCurrencyBasisInput::Refused { code, message }) => {
+                Err(swap_refused(*code, message))
+            }
+            None => Err(refused(
+                "a cross-currency yield-yield asset swap spread needs the configuration's cross-currency basis swap",
+            )),
+        }
+    }
+}
+
+/// A level quoted over a configured swap that was not priced, refused with the swap's reason.
+fn swap_refused(code: ErrorCode, message: &str) -> LevelError {
+    LevelError::SwapRefused {
+        code,
+        message: message.to_owned(),
     }
 }
 
 /// Price `input` for `bond` under its rule, if it has one. With no rule the bond is quoted
 /// by price, and a price is taken as given; under a rule a level is priced through
 /// `price_from_level`. `quoted_over` is what the rule's method reads a level over: a
-/// configured curve ([`PricingMethod::spread_curve`]), or the configuration's dated swap to
-/// the bond's maturity. A level or a set on anything but a fixed bullet is refused.
+/// configured curve ([`PricingMethod::spread_curve`]), or the configuration's swaps to the
+/// bond's maturity. A level or a set on anything but a fixed bullet is refused.
 pub fn price_under_rule(
     bond: &BondReferenceData,
     calendar: &ResolvedCalendar,
@@ -923,7 +964,8 @@ fn level_to_clean_price(
             ))
         }
         PricingMethod::Oas {} => return Err(refused("an OAS quotes only a callable")),
-        PricingMethod::AssetSwapYieldYield {} => {
+        PricingMethod::AssetSwapYieldYield {}
+        | PricingMethod::CrossCurrencyAssetSwapYieldYield {} => {
             if !is_plain_bullet(bond) {
                 return Err(refused(
                     "an asset swap spread quotes only a fixed-coupon bond with no sinks",
@@ -934,29 +976,30 @@ fn level_to_clean_price(
                     "an asset swap spread quotes only a fixed-coupon bond with no sinks",
                 ));
             };
-            let swap = match quoted_over.dated_swap {
-                None => {
-                    return Err(refused(
-                        "a yield-yield asset swap spread needs the configuration's dated swap",
-                    ))
-                }
-                Some(DatedSwapInput::Priced { rate, .. }) => rate,
-                Some(DatedSwapInput::Refused { code, message }) => {
-                    return Err(LevelError::DatedSwapRefused {
-                        code: *code,
-                        message: message.clone(),
-                    })
-                }
+            let swap = quoted_over.dated_swap_rate()?;
+            let (kind, basis) = if method.is_over_cross_currency_basis() {
+                (
+                    SpreadType::CrossCurrencyAssetSwapYieldYield,
+                    Some(quoted_over.funding_leg_basis()?),
+                )
+            } else {
+                (SpreadType::AssetSwapYieldYield, None)
             };
-            let against = YieldYieldAssetSwap::new(swap);
-            let priced = |mark: &Mark| match mark {
-                Mark::Spread { value, .. } => Ok(against
-                    .implied_price(bullet, *value, settlement)
-                    .map_err(analytics_error)?
-                    .as_percentage()),
-                _ => Err(refused("a yield-yield level is a spread")),
+            let priced = |mark: &Mark| {
+                let Mark::Spread { value, .. } = mark else {
+                    return Err(refused("a yield-yield level is a spread"));
+                };
+                match basis {
+                    None => {
+                        YieldYieldAssetSwap::new(swap).implied_price(bullet, *value, settlement)
+                    }
+                    Some(basis) => CrossCurrencyYieldYieldAssetSwap::new(swap, basis)
+                        .and_then(|against| against.implied_price(bullet, *value, settlement)),
+                }
+                .map(|price| price.as_percentage())
+                .map_err(analytics_error)
             };
-            let mark = spread(SpreadType::AssetSwapYieldYield);
+            let mark = spread(kind);
             let clean = priced(&mark)?;
             let two_way = width
                 .map(|width| two_way_at(width, &mark, priced))
@@ -1090,6 +1133,7 @@ pub fn check_level(method: &PricingMethod, level: Decimal) -> Result<(), LevelEr
         | PricingMethod::AssetSwapPar {}
         | PricingMethod::AssetSwapProceeds {}
         | PricingMethod::AssetSwapYieldYield {}
+        | PricingMethod::CrossCurrencyAssetSwapYieldYield {}
         | PricingMethod::BenchmarkSpread { .. } => {
             (SPREAD_LEVEL_RANGE_BPS, "basis points of spread")
         }

@@ -1,7 +1,8 @@
 //! A rate index's fixings as a product reads them from a snapshot: when each observation
 //! falls due for publication, the fixing it is read by, and the fixing a product carries
 //! for an observation awaiting publication before its projection curve starts. A floating
-//! rate note and a dated swap read their index's fixings this way.
+//! rate note, a dated swap and each leg of a cross-currency basis swap read their index's
+//! fixings this way.
 #![forbid(unsafe_code)]
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 

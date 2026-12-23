@@ -16,7 +16,8 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::level_pricing::{
-    RequestPricingRule, ResolvedBenchmarkSet, ResolvedDatedSwap, ResolvedPricingRule,
+    RequestPricingRule, ResolvedBenchmarkSet, ResolvedCrossCurrencyBasis, ResolvedDatedSwap,
+    ResolvedPricingRule,
 };
 use crate::reference_data::BondReferenceData;
 use crate::reference_master::*;
@@ -512,10 +513,33 @@ pub trait ReferenceRepository: Send + Sync {
             .get_master_at(&MasterKey::Calendar(calendar_id.clone()), calendars.lookup)
             .await?
             .ok_or(ReferenceError::InvalidInput(
-                "no version of a calendar a bond names is in force",
+                "no version of a calendar a bond or a swap names is in force",
             ))?;
         calendars.read.insert(calendar_id.clone(), record.clone());
         Ok(record)
+    }
+
+    /// The version in force at `calendars`' lookup of each of `calendar_ids`, read once, in
+    /// order.
+    async fn calendar_readings(
+        &self,
+        calendar_ids: BTreeSet<ReferenceDataId>,
+        calendars: &mut CalendarReads,
+    ) -> Result<Vec<MasterRecord>, ReferenceError> {
+        let mut read = Vec::with_capacity(calendar_ids.len());
+        for calendar_id in &calendar_ids {
+            read.push(self.calendar_reading(calendar_id, calendars).await?);
+        }
+        Ok(read)
+    }
+
+    /// The rate index version `pin` names, as a swap's floating leg pins it.
+    async fn swap_rate_index(&self, pin: &ReferencePin) -> Result<MasterRecord, ReferenceError> {
+        self.get_master_version(&MasterKey::RateIndex(pin.id.clone()), pin.version)
+            .await?
+            .ok_or(ReferenceError::InvalidInput(
+                "missing the rate index a swap's floating leg pins",
+            ))
     }
 
     /// A configuration's dated swap as a valuation reads it: the rates convention
@@ -536,32 +560,51 @@ pub trait ReferenceRepository: Send + Sync {
                 "no version of the dated swap's convention is in force",
             ))?;
         let legs = crate::level_pricing::swap_legs_of(&convention)?;
-        let pin = legs.rate_index();
-        let rate_index = self
-            .get_master_version(&MasterKey::RateIndex(pin.id.clone()), pin.version)
-            .await?
-            .ok_or(ReferenceError::InvalidInput(
-                "missing the dated swap's pinned rate index",
-            ))?;
-        let MasterDefinition::RateIndex(index) = &rate_index.definition else {
-            return Err(ReferenceError::InvalidInput("wrong rate index resource"));
-        };
-        let named: BTreeSet<ReferenceDataId> = [
-            legs.fixed.calendar_id.clone(),
-            legs.floating.calendar_id.clone(),
-            index.calendar_id.clone(),
-        ]
-        .into_iter()
-        .collect();
-        let mut read = Vec::with_capacity(named.len());
-        for calendar_id in &named {
-            read.push(self.calendar_reading(calendar_id, calendars).await?);
-        }
-        Ok(ResolvedDatedSwap {
+        let rate_index = self.swap_rate_index(legs.rate_index()).await?;
+        let mut swap = ResolvedDatedSwap {
             convention,
             rate_index,
-            calendars: read,
-        })
+            calendars: vec![],
+        };
+        let calendar_ids = swap.terms()?.calendar_ids().into_iter().cloned().collect();
+        swap.calendars = self.calendar_readings(calendar_ids, calendars).await?;
+        Ok(swap)
+    }
+
+    /// A configuration's cross-currency basis swap as a valuation reads it beside
+    /// `dated_swap`, whose index one leg pays: the rates convention `convention_id` in force
+    /// at `calendars`' lookup, the rate index version its other leg pins, and each calendar
+    /// its legs and the indices name in force there, read once. Terms no valuation prices
+    /// ([`ResolvedCrossCurrencyBasis::terms`]) are refused.
+    async fn cross_currency_basis_reading(
+        &self,
+        convention_id: &ReferenceDataId,
+        dated_swap: &ResolvedDatedSwap,
+        calendars: &mut CalendarReads,
+    ) -> Result<ResolvedCrossCurrencyBasis, ReferenceError> {
+        let convention = self
+            .get_master_at(
+                &MasterKey::Convention(convention_id.clone()),
+                calendars.lookup,
+            )
+            .await?
+            .ok_or(ReferenceError::InvalidInput(
+                "no version of the cross-currency basis's convention is in force",
+            ))?;
+        let funding_pin = crate::level_pricing::rates_convention_of(&convention)?
+            .cross_currency_basis_legs(dated_swap.terms()?.legs.rate_index())
+            .map_err(ReferenceError::InvalidInput)?
+            .funding_rate_index;
+        let funding_rate_index = self.swap_rate_index(funding_pin).await?;
+        let mut basis = ResolvedCrossCurrencyBasis {
+            convention,
+            bond_rate_index: dated_swap.rate_index.clone(),
+            funding_rate_index,
+            calendars: vec![],
+        };
+        let calendar_ids = basis.terms()?.calendar_ids().into_iter().cloned().collect();
+        basis.calendars = self.calendar_readings(calendar_ids, calendars).await?;
+        Ok(basis)
     }
 
     /// A bond's pricing rule in force at `lookup`; none for a bond with no rule, which is
