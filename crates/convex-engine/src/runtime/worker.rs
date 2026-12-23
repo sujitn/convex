@@ -1844,6 +1844,27 @@ mod tests {
         );
     }
 
+    /// A followed curve's window ends at the start of the millisecond it ages in. A tick inside
+    /// that millisecond and before the curve ages keeps the bond's record, whose expiry it has
+    /// passed; a tick after the curve ages values the bond again.
+    #[test]
+    fn a_followed_curve_ages_within_the_millisecond_its_window_ends_in() {
+        use fixture::time;
+        let (over_flat_curves, pins, plan, reads) = bullet_over_a_basis_swap();
+        let mut content = over_flat_curves.content().clone();
+        let followed = curve_mut(&mut content, "P.ESTR");
+        followed.source_time = time("2026-10-02T14:59:54.000900Z");
+        let first = Arc::new(MarketSnapshot::new(content).unwrap());
+        let valued = context(&plan, &first, &pins[0], &Default::default()).unwrap();
+        let expiry = live_expiry(&first, &valued, reads.by_pin[0].observed.as_ref()).unwrap();
+        assert_eq!(expiry, Some(time("2026-10-02T15:00:04Z")));
+
+        let mut baseline = Baseline::first(&first, &pins, reads).unwrap();
+        let mut tick = |at, generation| tick_by_time(&mut baseline, &pins, time(at), generation);
+        assert_eq!(tick("2026-10-02T15:00:04.000500Z", 2), Vec::<usize>::new());
+        assert_eq!(tick("2026-10-02T15:00:04.000901Z", 3), vec![0]);
+    }
+
     /// A curve beneath one a bond's basis swap follows is followed too: when it is not good
     /// the swap is refused, and the bond's own quality stands. The result expires with it.
     #[test]

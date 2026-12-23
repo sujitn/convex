@@ -11,6 +11,10 @@ pub use runtime::{time, Setup};
 use std::sync::Arc;
 
 pub fn cases(setup: &Setup) -> Arc<ConfigurationUseCases> {
+    cases_in(setup, false)
+}
+/// [`cases`], in a demonstration composition when `demo` says so.
+pub fn cases_in(setup: &Setup, demo: bool) -> Arc<ConfigurationUseCases> {
     let document = fixture::document(1);
     Arc::new(ConfigurationUseCases::new(
         setup.storage.configuration.clone(),
@@ -27,7 +31,7 @@ pub fn cases(setup: &Setup) -> Arc<ConfigurationUseCases> {
             shared_writers: false,
             result_transport: document.process.result_transport,
             providers: document.providers,
-            demo: false,
+            demo,
         },
     ))
 }

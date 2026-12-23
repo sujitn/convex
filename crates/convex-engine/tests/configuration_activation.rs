@@ -1538,3 +1538,58 @@ fn a_changed_swap_is_reported_by_name() {
     );
     assert_eq!(reported(&funded, &funded), []);
 }
+
+/// A demonstration still accepts a bond whose curve has aged. The tick after that curve's
+/// deadline values it again, and no tick follows until something else changes.
+#[tokio::test]
+async fn an_aged_demonstration_curve_does_not_repeat_the_tick() {
+    use convex_engine::{PricingEngineBuilder, RuntimeInput, RuntimeMode, RuntimeServices};
+    use std::sync::Arc;
+    let setup = runtime::setup().await;
+    let now = UtcTimestamp::from_datetime(chrono::Utc::now()).unwrap();
+    let mut plan = setup.plan.clone();
+    plan.mode = RuntimeMode::Live;
+    plan.seed_events.clear();
+    plan.measures = vec![MeasureId::new("z_spread_mid").unwrap()];
+    (plan.assembly.as_of, plan.assembly.known_at) = (now, now);
+    plan.assembly.quotes[0].max_age_ms = 600_000;
+    let curve = &mut plan.assembly.curves[0];
+    (curve.source_time, curve.recorded_at) = (now, now);
+    (curve.max_age_ms, curve.quality) = (3_000, DataQuality::Demo);
+    let source = Arc::new(subscription_source::SubscriptionSource::new());
+    let engine = PricingEngineBuilder::new()
+        .with_storage(setup.storage.clone())
+        .with_configuration_use_cases(cases_in(&setup, true))
+        .with_runtime(RuntimeServices {
+            plan,
+            snapshots: setup.snapshots.clone(),
+            fixings: Arc::new(convex_ext_file::JsonFixingRepository::empty()),
+            store: setup.store.clone(),
+            publisher: runtime::archive(&setup),
+            input: RuntimeInput::Live(source.clone()),
+        })
+        .build()
+        .unwrap();
+    engine.start().await.unwrap();
+    let mut updates = engine.subscribe_results();
+    let stamp = subscription_source::monotone_stamp();
+    source.send(fixture::snapshot::event(1, stamp, stamp, "99.25"));
+    let mut next = async || {
+        let update = tokio::time::timeout(Duration::from_secs(10), updates.recv());
+        update.await.unwrap().unwrap()
+    };
+    let (fresh, aged) = (next().await, next().await);
+    for record in [&fresh, &aged] {
+        assert_eq!(record.result.status(), ResultStatus::Complete);
+        assert_eq!(record.result.quality(), DataQuality::Demo);
+    }
+    assert_eq!(aged.live_valid_until, fresh.live_valid_until);
+    // A tick may follow in the millisecond the curve aged in, and none after it.
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let ticks = engine.runtime_health().generation;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let health = engine.runtime_health();
+    assert_eq!(health.generation, ticks);
+    assert_eq!((health.ready, health.quality), (true, DataQuality::Demo));
+    engine.shutdown().await.unwrap();
+}

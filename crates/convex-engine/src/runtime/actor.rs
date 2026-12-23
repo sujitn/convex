@@ -886,8 +886,8 @@ impl Actor {
     }
     /// Live arms the earliest expiry among the results it accepts, and the first applied
     /// override's expiry. A refused result's past expiry is never armed, so a stale
-    /// instrument cannot re-run the tick; an accepted one the clock has already passed
-    /// re-runs it once.
+    /// instrument cannot re-run the tick. An accepted one's that the clock has passed since
+    /// this tick re-runs it once; one this tick had already passed is not armed.
     fn set_deadline(&mut self, snapshot: &MarketSnapshot) {
         self.data_deadline = None;
         if self.services.plan.mode != RuntimeMode::Live {
@@ -1101,17 +1101,17 @@ impl Actor {
     /// summary describes them, else every record walked.
     fn result_view(&self) -> super::summary::ResultView {
         let demo = self.demo();
+        let quality_time = self.checkpoint.as_of.max(self.checkpoint.known_at);
+        let walk =
+            || super::summary::ResultView::walk(&self.checkpoint.results, demo, quality_time);
         match &self.summary {
             Some(summary) if summary.describes(&self.checkpoint.results, demo) => {
-                let view = summary.view();
+                let view = summary.view(quality_time);
                 // Every test build checks the summary against the walk at each read.
-                debug_assert_eq!(
-                    view,
-                    super::summary::ResultView::walk(&self.checkpoint.results, demo)
-                );
+                debug_assert_eq!(view, walk());
                 view
             }
-            _ => super::summary::ResultView::walk(&self.checkpoint.results, demo),
+            _ => walk(),
         }
     }
     fn refresh_health(&self) {

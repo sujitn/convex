@@ -3,6 +3,7 @@
 //! the deadline nor health walks every record. [`ResultView::walk`] walks them, and the
 //! summary returns what it returns, which a test holds.
 use super::worker::accepted;
+use chrono::SubsecRound;
 use convex_core::contracts::{DataQuality, ResultStatus, UtcTimestamp};
 use convex_ports::runtime::PublishedValuation;
 use std::collections::{BTreeMap, BTreeSet};
@@ -44,17 +45,33 @@ pub(super) struct ResultView {
     pub(super) quality: DataQuality,
     /// The records that are complete and accepted.
     pub(super) accepted: usize,
-    /// The earliest expiry among the accepted records.
+    /// The earliest expiry among the accepted records that the last tick had not passed
+    /// ([`first_unpassed`]). A demonstration's record is accepted on an input that has aged;
+    /// the tick after its expiry valued it so, and another would change nothing.
     pub(super) expiry: Option<UtcTimestamp>,
 }
 
+/// The earliest expiry a tick at `quality_time` has not passed: the start of that time's
+/// millisecond. A followed curve's expiry is cut to the millisecond, so a tick later in the
+/// same one can come before the curve ages, and must be followed by another.
+fn first_unpassed(quality_time: UtcTimestamp) -> UtcTimestamp {
+    let millisecond = quality_time.datetime().trunc_subsecs(3);
+    UtcTimestamp::from_datetime(millisecond).unwrap_or(quality_time)
+}
+
 impl ResultView {
-    /// Every record walked: what health and the deadline read when no summary applies.
-    pub(super) fn walk(results: &[Arc<PublishedValuation>], demo: bool) -> Self {
-        Self::of(results.iter().map(|record| Facts::of(record, demo)))
+    /// Every record walked, as of the last tick's `quality_time`: what health and the deadline
+    /// read when no summary applies.
+    pub(super) fn walk(
+        results: &[Arc<PublishedValuation>],
+        demo: bool,
+        quality_time: UtcTimestamp,
+    ) -> Self {
+        let facts = results.iter().map(|record| Facts::of(record, demo));
+        Self::of(facts, quality_time)
     }
 
-    fn of(facts: impl Iterator<Item = Facts> + Clone) -> Self {
+    fn of(facts: impl Iterator<Item = Facts> + Clone, quality_time: UtcTimestamp) -> Self {
         Self {
             quality: facts
                 .clone()
@@ -62,7 +79,10 @@ impl ResultView {
                 .or_else(|| facts.clone().find(|f| f.quality == DataQuality::Demo))
                 .map_or(DataQuality::Valid, |f| f.quality),
             accepted: facts.clone().filter(|f| f.complete).count(),
-            expiry: facts.filter_map(|f| f.expiry).min(),
+            expiry: facts
+                .filter_map(|f| f.expiry)
+                .filter(|&expiry| expiry >= first_unpassed(quality_time))
+                .min(),
         }
     }
 }
@@ -130,8 +150,9 @@ impl ResultSummary {
         self
     }
 
-    /// The view of the records, as [`ResultView::walk`] gives it.
-    pub(super) fn view(&self) -> ResultView {
+    /// The view of the records as of the last tick's `quality_time`, as [`ResultView::walk`]
+    /// gives it.
+    pub(super) fn view(&self, quality_time: UtcTimestamp) -> ResultView {
         ResultView {
             quality: self.refused.first_key_value().map_or(
                 if self.demo_records > 0 {
@@ -142,7 +163,11 @@ impl ResultSummary {
                 |(_, &quality)| quality,
             ),
             accepted: self.accepted,
-            expiry: self.expiries.first().map(|&(expiry, _)| expiry),
+            expiry: self
+                .expiries
+                .range((first_unpassed(quality_time), 0)..)
+                .next()
+                .map(|&(expiry, _)| expiry),
         }
     }
 
@@ -214,12 +239,14 @@ mod tests {
         DataQuality::Demo,
     ];
 
+    fn minute(minute: u64) -> UtcTimestamp {
+        UtcTimestamp::parse(&format!("2026-11-15T10:{minute:02}:00Z")).unwrap()
+    }
+
     fn facts(rng: &mut Lcg, demo: bool) -> Facts {
         let quality = QUALITIES[rng.next(QUALITIES.len() as u64) as usize];
         let accepted = accepted(quality, demo);
-        let expiry = (rng.next(3) > 0).then(|| {
-            UtcTimestamp::parse(&format!("2026-11-15T10:{:02}:00Z", rng.next(8))).unwrap()
-        });
+        let expiry = (rng.next(3) > 0).then(|| minute(rng.next(8)));
         Facts {
             quality,
             accepted,
@@ -256,14 +283,35 @@ mod tests {
                         summary.add(index, replacement);
                         current[index] = replacement;
                     }
+                    let quality_time = minute(rng.next(9));
                     assert_eq!(
-                        summary.view(),
-                        ResultView::of(current.iter().copied()),
+                        summary.view(quality_time),
+                        ResultView::of(current.iter().copied(), quality_time),
                         "width {width}, demo {demo}"
                     );
                 }
             }
         }
+    }
+
+    /// The next expiry is the first the last tick had not passed: one in the tick's own
+    /// millisecond, whose inputs may still be fresh, counts, and one before it does not.
+    #[test]
+    fn an_expiry_the_last_tick_had_passed_is_not_the_next() {
+        let expiring = |at| Facts {
+            quality: DataQuality::Demo,
+            accepted: true,
+            complete: true,
+            expiry: Some(minute(at)),
+        };
+        let expiry = |quality_time: &str| {
+            let quality_time = UtcTimestamp::parse(quality_time).unwrap();
+            ResultView::of([expiring(1), expiring(4)].into_iter(), quality_time).expiry
+        };
+        assert_eq!(expiry("2026-11-15T10:01:00Z"), Some(minute(1)));
+        assert_eq!(expiry("2026-11-15T10:01:00.000999Z"), Some(minute(1)));
+        assert_eq!(expiry("2026-11-15T10:01:00.001Z"), Some(minute(4)));
+        assert_eq!(expiry("2026-11-15T10:05:00Z"), None);
     }
 
     /// Removing facts the summary does not hold is refused, so `advance` summarizes again
