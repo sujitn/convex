@@ -342,7 +342,7 @@ fn the_showcase_curves_build_from_their_definitions() {
     let seed: Value =
         serde_json::from_str(include_str!("../../../deploy/showcase/seed.json")).unwrap();
     let curves = seed["curves"].as_array().unwrap();
-    assert_eq!(curves.len(), 6);
+    assert_eq!(curves.len(), 8);
     for curve in curves {
         assert_golden(&[curve["recipe"].clone()]);
     }

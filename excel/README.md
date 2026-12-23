@@ -91,6 +91,9 @@ Spread types: `Z`, `G`, `I`, `OAS`, `DM`, `ASW`, `ASW_PROC`, `CREDIT`.
 the bond's dirty price. See [Asset swap spreads](../docs/BOND-QUOTES.md#asset-swap-spreads).
 A [yield-yield asset swap spread](../docs/BOND-QUOTES.md#yield-yield-asset-swap-spreads) has
 no token: it is taken against a dated swap on a rates convention, which a cell does not hold.
+Nor has a
+[cross-currency one](../docs/BOND-QUOTES.md#cross-currency-yield-yield-asset-swap-spreads),
+which adds a basis swap's spread.
 
 ## Cell UDFs
 

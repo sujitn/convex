@@ -750,6 +750,171 @@
         }
        }
       }
+     },
+     {
+      "expected_version": null,
+      "definition": {
+       "kind": "observable",
+       "definition": {
+        "market_data_key": "curve_value:P.ESTR/zero_rate:t0",
+        "kind": {
+         "kind": "curve_value",
+         "curve_id": "P.ESTR",
+         "measure": "zero_rate"
+        },
+        "schedule": {
+         "kind": "model_time",
+         "years": "0"
+        },
+        "unit": "decimal_rate",
+        "sides": "mid",
+        "effective": {
+         "from": "2026-10-07T12:00:00Z",
+         "until": null
+        },
+        "provenance": {
+         "source": "showcase.synthetic.curves",
+         "evidence_reference": "showcase:curve_value:P.ESTR/zero_rate:t0"
+        }
+       }
+      }
+     },
+     {
+      "expected_version": null,
+      "definition": {
+       "kind": "source_binding",
+       "definition": {
+        "market_data_key": "curve_value:P.ESTR/zero_rate:t0",
+        "source": "showcase.synthetic.curves",
+        "external": {
+         "kind": "provider",
+         "namespace": "showcase.synthetic.curves",
+         "value": "curve_value:P.ESTR/zero_rate:t0"
+        },
+        "fields": {
+         "mid": "value"
+        },
+        "scale": "1",
+        "effective": {
+         "from": "2026-10-07T12:00:00Z",
+         "until": null
+        },
+        "provenance": {
+         "source": "showcase.synthetic.curves",
+         "evidence_reference": "showcase:curve_value:P.ESTR/zero_rate:t0"
+        }
+       }
+      }
+     },
+     {
+      "expected_version": null,
+      "definition": {
+       "kind": "observable",
+       "definition": {
+        "market_data_key": "curve_value:P.ESTR/zero_rate:t50",
+        "kind": {
+         "kind": "curve_value",
+         "curve_id": "P.ESTR",
+         "measure": "zero_rate"
+        },
+        "schedule": {
+         "kind": "model_time",
+         "years": "50"
+        },
+        "unit": "decimal_rate",
+        "sides": "mid",
+        "effective": {
+         "from": "2026-10-07T12:00:00Z",
+         "until": null
+        },
+        "provenance": {
+         "source": "showcase.synthetic.curves",
+         "evidence_reference": "showcase:curve_value:P.ESTR/zero_rate:t50"
+        }
+       }
+      }
+     },
+     {
+      "expected_version": null,
+      "definition": {
+       "kind": "source_binding",
+       "definition": {
+        "market_data_key": "curve_value:P.ESTR/zero_rate:t50",
+        "source": "showcase.synthetic.curves",
+        "external": {
+         "kind": "provider",
+         "namespace": "showcase.synthetic.curves",
+         "value": "curve_value:P.ESTR/zero_rate:t50"
+        },
+        "fields": {
+         "mid": "value"
+        },
+        "scale": "1",
+        "effective": {
+         "from": "2026-10-07T12:00:00Z",
+         "until": null
+        },
+        "provenance": {
+         "source": "showcase.synthetic.curves",
+         "evidence_reference": "showcase:curve_value:P.ESTR/zero_rate:t50"
+        }
+       }
+      }
+     },
+     {
+      "expected_version": null,
+      "definition": {
+       "kind": "observable",
+       "definition": {
+        "market_data_key": "curve_value:D.EURUSD/discount_factor:t50",
+        "kind": {
+         "kind": "curve_value",
+         "curve_id": "D.EURUSD",
+         "measure": "discount_factor"
+        },
+        "schedule": {
+         "kind": "model_time",
+         "years": "50"
+        },
+        "unit": "discount_factor",
+        "sides": "mid",
+        "effective": {
+         "from": "2026-10-07T12:00:00Z",
+         "until": null
+        },
+        "provenance": {
+         "source": "showcase.synthetic.curves",
+         "evidence_reference": "showcase:curve_value:D.EURUSD/discount_factor:t50"
+        }
+       }
+      }
+     },
+     {
+      "expected_version": null,
+      "definition": {
+       "kind": "source_binding",
+       "definition": {
+        "market_data_key": "curve_value:D.EURUSD/discount_factor:t50",
+        "source": "showcase.synthetic.curves",
+        "external": {
+         "kind": "provider",
+         "namespace": "showcase.synthetic.curves",
+         "value": "curve_value:D.EURUSD/discount_factor:t50"
+        },
+        "fields": {
+         "mid": "value"
+        },
+        "scale": "1",
+        "effective": {
+         "from": "2026-10-07T12:00:00Z",
+         "until": null
+        },
+        "provenance": {
+         "source": "showcase.synthetic.curves",
+         "evidence_reference": "showcase:curve_value:D.EURUSD/discount_factor:t50"
+        }
+       }
+      }
      }
     ]
    }
@@ -757,7 +922,7 @@
   {
    "recorded_at": "2026-10-07T12:00:00Z",
    "command": {
-    "idempotency_key": "showcase-dated-swap",
+    "idempotency_key": "showcase-configured-swaps",
     "changes": [],
     "master_changes": [
      {
@@ -784,7 +949,36 @@
         },
         "provenance": {
          "source": "fictional-fixture",
-         "evidence_reference": "showcase:dated-swap"
+         "evidence_reference": "showcase:configured-swaps"
+        }
+       }
+      }
+     },
+     {
+      "expected_version": null,
+      "definition": {
+       "kind": "rate_index",
+       "definition": {
+        "rate_index_id": "eur-estr",
+        "index_id": "EUR.ESTR",
+        "currency": "EUR",
+        "kind": "overnight",
+        "fixing_source": "fictional-estr-administrator",
+        "calendar": "calendar-example",
+        "publication_lag_business_days": 1,
+        "publication_utc_seconds": 25200,
+        "conventions": {
+         "lookback_business_days": 0,
+         "observation_shift": false,
+         "lockout_business_days": 0
+        },
+        "effective": {
+         "from": "2000-01-01T00:00:00Z",
+         "until": null
+        },
+        "provenance": {
+         "source": "fictional-fixture",
+         "evidence_reference": "showcase:configured-swaps"
         }
        }
       }
@@ -836,7 +1030,64 @@
         },
         "provenance": {
          "source": "fictional-fixture",
-         "evidence_reference": "showcase:dated-swap"
+         "evidence_reference": "showcase:configured-swaps"
+        }
+       }
+      }
+     },
+     {
+      "expected_version": null,
+      "definition": {
+       "kind": "convention",
+       "definition": {
+        "convention_id": "eurusd-estr-sofr",
+        "settings": {
+         "rates": {
+          "spot_lag_business_days": 2,
+          "legs": [
+           {
+            "rate": {
+             "kind": "floating",
+             "rate_index": {
+              "id": "eur-estr",
+              "version": 1
+             }
+            },
+            "frequency": "Quarterly",
+            "day_count": "Act360",
+            "business_day_convention": "ModifiedFollowing",
+            "calendar": "calendar-example",
+            "payment_lag_business_days": 2,
+            "end_of_month": false,
+            "stub": "none"
+           },
+           {
+            "rate": {
+             "kind": "floating",
+             "rate_index": {
+              "id": "usd-sofr",
+              "version": 1
+             }
+            },
+            "frequency": "Quarterly",
+            "day_count": "Act360",
+            "business_day_convention": "ModifiedFollowing",
+            "calendar": "calendar-example",
+            "payment_lag_business_days": 2,
+            "end_of_month": false,
+            "stub": "none",
+            "notional": "resets_to_fx_forward"
+           }
+          ]
+         }
+        },
+        "effective": {
+         "from": "2000-01-01T00:00:00Z",
+         "until": null
+        },
+        "provenance": {
+         "source": "fictional-fixture",
+         "evidence_reference": "showcase:configured-swaps"
         }
        }
       }
@@ -1172,6 +1423,114 @@
      ]
     }
    }
+  },
+  {
+   "schema_version": 1,
+   "curve_id": "P.ESTR",
+   "version": 1,
+   "source_time": "2026-10-07T12:00:00Z",
+   "recorded_at": "2026-10-07T12:00:00Z",
+   "source": "showcase.synthetic.curves",
+   "model_id": "native.supplied.recipes",
+   "input_versions": [],
+   "quality": "Demo",
+   "max_age_ms": 86400000,
+   "recipe": {
+    "key": {
+     "id": "P.ESTR",
+     "version": "1"
+    },
+    "role": {
+     "kind": "Projection",
+     "index_id": "EUR.ESTR"
+    },
+    "currency": "EUR",
+    "reference_date": "2026-10-07",
+    "time_basis": "Act365Fixed",
+    "representation": {
+     "ZeroRates": {
+      "compounding": "Continuous"
+     }
+    },
+    "interpolation": "Linear",
+    "extrapolation": "None",
+    "dependencies": [],
+    "calibration": "Direct",
+    "source": {
+     "Nodes": [
+      {
+       "pillar": {
+        "Tenor": 0
+       },
+       "quote": {
+        "value": 0.02,
+        "unit": "DecimalRate"
+       }
+      },
+      {
+       "pillar": {
+        "Tenor": 50
+       },
+       "quote": {
+        "value": 0.02,
+        "unit": "DecimalRate"
+       }
+      }
+     ]
+    }
+   }
+  },
+  {
+   "schema_version": 1,
+   "curve_id": "D.EURUSD",
+   "version": 1,
+   "source_time": "2026-10-07T12:00:00Z",
+   "recorded_at": "2026-10-07T12:00:00Z",
+   "source": "showcase.synthetic.curves",
+   "model_id": "native.supplied.recipes",
+   "input_versions": [],
+   "quality": "Demo",
+   "max_age_ms": 86400000,
+   "recipe": {
+    "key": {
+     "id": "D.EURUSD",
+     "version": "1"
+    },
+    "role": {
+     "kind": "Discount",
+     "collateral_currency": "USD"
+    },
+    "currency": "EUR",
+    "reference_date": "2026-10-07",
+    "time_basis": "Act365Fixed",
+    "representation": "DiscountFactors",
+    "interpolation": "LogLinear",
+    "extrapolation": "None",
+    "dependencies": [],
+    "calibration": "Direct",
+    "source": {
+     "Nodes": [
+      {
+       "pillar": {
+        "Tenor": 0
+       },
+       "quote": {
+        "value": 1.0,
+        "unit": "DiscountFactor"
+       }
+      },
+      {
+       "pillar": {
+        "Tenor": 50
+       },
+       "quote": {
+        "value": 0.5091564206075492,
+        "unit": "DiscountFactor"
+       }
+      }
+     ]
+    }
+   }
   }
  ],
  "fixings": [],
@@ -1206,6 +1565,16 @@
      "version": 1
     },
     "term_resets": null
+   },
+   "cross_currency_basis": {
+    "convention_id": "eurusd-estr-sofr",
+    "collateral_agreement": {
+     "id": "usd-csa",
+     "version": 1
+    },
+    "bond_discount_curve": "D.OIS",
+    "funding_discount_curve": "D.EURUSD",
+    "funding_projection_curve": "P.ESTR"
    }
   }
  ]

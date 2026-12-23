@@ -348,49 +348,21 @@ async fn compiled_live_configuration_prices_posted_quotes_and_restarts_fresh() {
     import_seed(&path);
 
     let server = Running::start(&path).await;
-    let book = server
-        .client
-        .put(server.url("/api/v1/books/SHOWCASE-BOOK"))
-        .header("idempotency-key", "showcase-book-live")
-        .json(&json!({"positions": [{"instrument_id": instrument, "quantity": "1000000"}]}))
-        .send()
-        .await
-        .unwrap();
-    assert!(book.status().is_success(), "{}", book.status());
-    let book: Value = book.json().await.unwrap();
-    not_before(book["recorded_at"].as_str().unwrap());
+    put_book(&server, "showcase-book-live", &instrument).await;
     // The seed's dated Demo curves cannot pass validation; record fresh revisions.
-    for id in ["D.OIS", "P.SOFR"] {
-        save_curve(&server, &curve_revision(&seed, id, 2)).await;
-    }
+    save_configured_curves(&server, &seed).await;
     server.stop().await;
 
-    let file = |name: &str, value: &Value| {
-        let path = directory.path().join(name);
-        std::fs::write(&path, serde_json::to_vec(value).unwrap()).unwrap();
-        path
-    };
-    let selection = file(
-        "selection.json",
-        &json!({
-            "schema_version": 1,
-            "pricing_config": "SHOWCASE-USD",
-            "books": ["SHOWCASE-BOOK"],
-            "source": "showcase-feed",
-            "fields": ["mid_price"],
-            "quote_max_age_ms": 600_000,
-            "max_source_skew_ms": 600_000,
-            "as_of": timestamp(),
-            "known_at": timestamp(),
-            "mode": "live",
-            "settlement_date": chrono::Utc::now().date_naive().to_string(),
-            "measures": ["clean_price_mid", "ytm_mid", "asw_yield_yield_mid", "dated_swap_rate_mid"],
-            "numerical_settings": {"policy_id": "convex-bond-router-v1", "bump_bps": 1.0},
-            "max_concurrent_calcs": 4,
-            "client_tiers": [{"client_tier": "1", "width_factor": "0.75"}]
-        }),
+    // A fixture under the mid market-quote model: the clean mid is the quoted mid.
+    let now = chrono::Utc::now().timestamp_millis();
+    let document = activate_showcase(
+        directory.path(),
+        &path,
+        "mid_price",
+        &["clean_price_mid", "ytm_mid"],
+        &image(&instrument, 1, now, now, "99.5"),
+        json!({"measure": "clean_price_mid", "value": 99.5, "tolerance": 0.0}),
     );
-    let document = config_cli(&path, &["compile".as_ref(), selection.as_os_str()]);
     assert_eq!(document["runtime"]["runtime_id"], "SHOWCASE-USD-v1");
     assert_eq!(
         document["assembly"]["instruments"][0]["instrument_id"],
@@ -399,77 +371,12 @@ async fn compiled_live_configuration_prices_posted_quotes_and_restarts_fresh() {
     // Live names its curves and reads their revisions at each snapshot.
     assert_eq!(
         document["assembly"]["required_curves"],
-        json!(["D.OIS", "P.SOFR"])
+        json!(CONFIGURED_CURVES)
     );
     assert!(
         document["assembly"].get("curve_recipes").is_none(),
         "{document}"
     );
-
-    // A fixture under the mid market-quote model: the clean mid is the quoted mid.
-    let now = chrono::Utc::now().timestamp_millis();
-    let event = image(&instrument, 1, now, now, "99.5");
-    let fixtures = file(
-        "fixtures.json",
-        &json!([{
-            "id": "showcase-live-mid",
-            "as_of": timestamp(),
-            "known_at": timestamp(),
-            "events": [event],
-            "expected": [{
-                "instrument_id": instrument,
-                "measure": "clean_price_mid",
-                "value": 99.5,
-                "tolerance": 0.0
-            }]
-        }]),
-    );
-    let replay = directory.path().join("fixture-events.jsonl");
-    std::fs::write(&replay, format!("{event}\n")).unwrap();
-    let staged = file(
-        "staged.json",
-        &json!({
-            "document": document,
-            "idempotency_key": "showcase-stage-1",
-            "actor": "operator",
-            "reason": "compiled from SHOWCASE-BOOK",
-            "staged_at": timestamp()
-        }),
-    );
-    let validation = config_cli(
-        &path,
-        &[
-            "stage".as_ref(),
-            staged.as_os_str(),
-            fixtures.as_os_str(),
-            replay.as_os_str(),
-        ],
-    );
-    assert_eq!(validation["valid"], true, "{validation}");
-    let activation = file(
-        "activation.json",
-        &json!({
-            "id": "SHOWCASE-USD",
-            "configuration_version": 1,
-            "expected_revision": 0,
-            "idempotency_key": "showcase-activate-1",
-            "actor": "operator",
-            "reason": "start the live showcase",
-            "activated_at": timestamp(),
-            "mode": "restart_required",
-            "action": {"kind": "activate"}
-        }),
-    );
-    let activated = config_cli(
-        &path,
-        &[
-            "activate".as_ref(),
-            activation.as_os_str(),
-            fixtures.as_os_str(),
-            replay.as_os_str(),
-        ],
-    );
-    assert_eq!(activated["application"], "restart_required");
 
     let live = ServerConfig {
         profile: ServerProfile::Live,
@@ -492,16 +399,19 @@ async fn compiled_live_configuration_prices_posted_quotes_and_restarts_fresh() {
     assert_eq!(results.len(), 1);
     assert_eq!(results[0]["runtime_id"], "SHOWCASE-USD-v1");
     assert!(results[0]["live_valid_until"].is_string(), "{}", results[0]);
-    // The selection asked for the yield-yield measures, which Live publishes for the bullet.
+    // The selection asked for the measures read from the configuration's two swaps, which
+    // Live publishes for the bullet.
     let published = &results[0]["result"]["results"];
-    for name in ["asw_yield_yield_mid", "dated_swap_rate_mid"] {
+    for name in SWAP_MEASURES {
         assert!(
             published[name]["value"].is_object(),
             "{name}: {}",
             results[0]
         );
     }
-    assert_eq!(streamed_curves(&server).await, ["D.OIS@2", "P.SOFR@2"]);
+    let mut streamed = CONFIGURED_CURVES.map(|id| format!("{id}@2"));
+    streamed.sort();
+    assert_eq!(streamed_curves(&server).await, streamed);
     // Request-time pricing names no configuration and prices under the runtime's
     // activated one, on the curves current now.
     let quote = get(
@@ -510,29 +420,40 @@ async fn compiled_live_configuration_prices_posted_quotes_and_restarts_fresh() {
     )
     .await;
     assert_eq!(quote.status(), StatusCode::OK);
+    let at_versions = |discount: u64, others: u64| {
+        let version = |id: &str| if id == "D.OIS" { discount } else { others };
+        CONFIGURED_CURVES
+            .map(|id| format!("{id}@{}", version(id)))
+            .join(",")
+    };
     let pins = quote_pins(&quote);
-    assert_eq!(pins[1..4], ["SHOWCASE-USD@1", "1", "D.OIS@2,P.SOFR@2"]);
+    assert_eq!(
+        pins[1..4],
+        ["SHOWCASE-USD@1", "1", at_versions(2, 2).as_str()]
+    );
     let body: Value = quote.json().await.unwrap();
     assert!(body["z_spread_mid"].is_number(), "{body}");
     // The showcase's dated swap, a SOFR OIS, gives the bullet's yield-yield spread, and
-    // the calculator prices that spread back to the quoted price.
+    // the calculator prices each spread back to the quoted price.
     let swap_rate = number(&body["dated_swap_rate_mid"]);
     assert!(swap_rate > 0.0 && swap_rate < 0.1, "{body}");
-    let spread = number(&body["asw_yield_yield_mid"]);
-    let calculated = server
-        .client
-        .post(server.url(&format!("/api/v1/bonds/{instrument}/calculate")))
-        .json(&json!({"method": {"kind": "asset_swap_yield_yield"},
-            "level": format!("{spread:.4}"), "settlement_date": body["settlement_date"]}))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(calculated.status(), StatusCode::OK);
-    let calculated: Value = calculated.json().await.unwrap();
+    // Its basis swap brings that spread into EUR, near -15 basis points on the €STR leg.
+    let yield_yield = number(&body["asw_yield_yield_mid"]);
+    let basis = number(&body["xccy_funding_leg_basis_mid"]);
+    let cross_currency = number(&body["xccy_asw_yield_yield_mid"]);
+    assert!((-20.0..-10.0).contains(&basis), "{body}");
     assert!(
-        (number(&calculated["clean_price_mid"]) - 99.5).abs() < 1e-5,
-        "{calculated}"
+        (yield_yield + basis - cross_currency).abs() < 2e-4,
+        "{body}"
     );
+    for (kind, spread) in [
+        ("asset_swap_yield_yield", yield_yield),
+        ("cross_currency_asset_swap_yield_yield", cross_currency),
+    ] {
+        let settlement_date = body["settlement_date"].as_str().unwrap();
+        let price = calculated_price(&server, &instrument, kind, spread, settlement_date).await;
+        assert!((price - 99.5).abs() < 1e-5, "{kind}: {price}");
+    }
     // An earlier cutoff reads the curves current then, under the configuration active
     // now, and says so.
     let known_at = capture_time(&seed);
@@ -542,7 +463,12 @@ async fn compiled_live_configuration_prices_posted_quotes_and_restarts_fresh() {
     let pins = quote_pins(&quote);
     assert_eq!(
         pins[1..],
-        ["SHOWCASE-USD@1", "1", "D.OIS@1,P.SOFR@1", known_at.as_str()]
+        [
+            "SHOWCASE-USD@1",
+            "1",
+            at_versions(1, 1).as_str(),
+            known_at.as_str()
+        ]
     );
     // Two days after the capture, before the fresh revisions, the seed curves are
     // outside their one-day budget: refused, never priced without curves.
@@ -590,7 +516,7 @@ async fn compiled_live_configuration_prices_posted_quotes_and_restarts_fresh() {
     let streamed = tokio::time::timeout(std::time::Duration::from_secs(10), async {
         loop {
             let streamed = streamed_curves(&server).await;
-            if streamed[0] == "D.OIS@3" {
+            if streamed.contains(&"D.OIS@3".to_owned()) {
                 return streamed;
             }
             tokio::time::sleep(std::time::Duration::from_millis(50)).await;
@@ -598,7 +524,7 @@ async fn compiled_live_configuration_prices_posted_quotes_and_restarts_fresh() {
     })
     .await
     .unwrap();
-    assert_eq!(streamed, ["D.OIS@3", "P.SOFR@2"]);
+    assert_eq!(streamed, ["D.EURUSD@2", "D.OIS@3", "P.ESTR@2", "P.SOFR@2"]);
     let quote = get(
         &server,
         &format!("/api/v1/quotes/{instrument}?market_price=99.5"),
@@ -606,7 +532,7 @@ async fn compiled_live_configuration_prices_posted_quotes_and_restarts_fresh() {
     .await;
     assert_eq!(
         quote_pins(&quote)[1..4],
-        ["SHOWCASE-USD@1", "1", "D.OIS@3,P.SOFR@2"]
+        ["SHOWCASE-USD@1", "1", at_versions(3, 2).as_str()]
     );
     server.stop().await;
 
@@ -628,6 +554,112 @@ async fn compiled_live_configuration_prices_posted_quotes_and_restarts_fresh() {
     assert_eq!(stored.snapshots.market_snapshot_count().unwrap(), 0);
     assert!(stored.results.is_empty().unwrap());
     drop(directory);
+}
+
+/// A bond whose rule quotes it by its cross-currency yield-yield spread, on the showcase's
+/// two swaps: the compile takes its quote as a spread, Live prices it from the level, and
+/// the calculator and a request for quote price the same level to the same price. The
+/// request records the four curves it read.
+#[tokio::test]
+async fn a_bond_quoted_by_its_cross_currency_spread_is_priced_alike_live_and_on_request() {
+    const LEVEL: f64 = 150.0;
+    const KIND: &str = "cross_currency_asset_swap_yield_yield";
+    let seed = seed();
+    let (directory, path) = storage();
+    let (instrument, _, _) = seeded_bullet(&seed);
+    import_seed(&path);
+    let server = Running::start(&path).await;
+    let rule = json!({"idempotency_key": "cross-currency-rule", "changes": [], "master_changes": [{
+    "expected_version": null, "definition": {"kind": "pricing_rule", "definition": {
+        "instrument_id": instrument, "method": {"kind": KIND},
+        "effective": {"from": "2026-01-01T00:00:00Z", "until": null},
+        "provenance": {"source": "desk", "evidence_reference": "cross-currency-rule"},
+    }}}]});
+    let committed = server
+        .client
+        .post(server.url("/api/v1/reference/transactions"))
+        .header("idempotency-key", "cross-currency-rule")
+        .json(&rule)
+        .send()
+        .await
+        .unwrap();
+    assert!(committed.status().is_success(), "{}", committed.status());
+    put_book(&server, "cross-currency-book", &instrument).await;
+    save_configured_curves(&server, &seed).await;
+    server.stop().await;
+
+    let quoted = |sequence: u64, source_ms: i64, receive_ms: i64| {
+        let mut event = image(&instrument, sequence, source_ms, receive_ms, "150");
+        event["event"]["fields"][0] = json!({"field": "mid_spread", "update": {"action": "set",
+            "value": {"value": "150", "unit": "spread_basis_points"}}});
+        event
+    };
+    let now = chrono::Utc::now().timestamp_millis();
+    activate_showcase(
+        directory.path(),
+        &path,
+        "mid_spread",
+        &["clean_price_mid"],
+        &quoted(1, now, now),
+        json!({"measure": "xccy_asw_yield_yield_mid", "value": LEVEL, "tolerance": 1e-8}),
+    );
+    let live = ServerConfig {
+        profile: ServerProfile::Live,
+        configuration_id: Some("SHOWCASE-USD".into()),
+        ..config(&path)
+    };
+    let server = Running::start_config(live).await;
+    let now = chrono::Utc::now().timestamp_millis();
+    post_image(&server, quoted(1, now, 0)).await;
+    wait_ready(&server).await;
+    let page: Value = get(&server, "/api/v1/runtime/results")
+        .await
+        .json()
+        .await
+        .unwrap();
+    let result = &page["results"][0]["result"];
+    let live_price = number(&result["results"]["clean_price_mid"]["value"]["value"]);
+
+    let settlement_date = chrono::Utc::now().date_naive().to_string();
+    let price = calculated_price(&server, &instrument, KIND, LEVEL, &settlement_date).await;
+    assert!((price - live_price).abs() < 1e-6, "{price} {result}");
+
+    let deadline = chrono::Utc::now() + chrono::Duration::minutes(1);
+    let answered = server
+        .client
+        .post(server.url("/api/v1/rfqs"))
+        .json(&json!({"rfqs": [{
+            "source_id": "venue-sim", "rfq_id": "RFQ-1", "client_id": "CLIENT-17",
+            "client_tier": "1", "instrument_id": instrument, "side": "sell",
+            "face": "1000000", "settlement_date": settlement_date,
+            "book_id": "SHOWCASE-BOOK",
+            "deadline": deadline.to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+        }]}))
+        .send()
+        .await
+        .unwrap();
+    let answered: Value = answered.json().await.unwrap();
+    let rfq_key = answered["rfqs"][0]["rfq_key"]
+        .as_str()
+        .unwrap_or_else(|| panic!("{answered}"));
+    let recorded: Value = get(&server, &format!("/api/v1/rfqs/{rfq_key}"))
+        .await
+        .json()
+        .await
+        .unwrap();
+    let auto_price = &recorded["records"][1]["auto_price"];
+    assert_eq!(auto_price["kind"], "priced", "{recorded}");
+    assert_eq!(number(&auto_price["level"]["value"]), LEVEL, "{recorded}");
+    let price = number(&auto_price["clean_price_mid"]);
+    assert!((price - live_price).abs() < 1e-6, "{price} {result}");
+    let read: Vec<_> = auto_price["curves"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|curve| curve["curve_id"].as_str().unwrap())
+        .collect();
+    assert_eq!(read, CONFIGURED_CURVES);
+    server.stop().await;
 }
 
 /// Snapshots and replay results live in the redb database. File state an
@@ -882,6 +914,160 @@ fn not_before(recorded: &str) {
         .datetime();
     let mut floor = FLOOR.lock().unwrap();
     *floor = Some(floor.map_or(recorded, |f| f.max(recorded)));
+}
+
+/// The curves the showcase's configuration names, in the order it reads them.
+const CONFIGURED_CURVES: [&str; 4] = ["D.OIS", "P.SOFR", "D.EURUSD", "P.ESTR"];
+/// The measures read from the showcase configuration's dated swap and basis swap.
+const SWAP_MEASURES: [&str; 4] = [
+    "asw_yield_yield_mid",
+    "dated_swap_rate_mid",
+    "xccy_asw_yield_yield_mid",
+    "xccy_funding_leg_basis_mid",
+];
+
+/// Record a fresh Valid second version of each configured curve.
+async fn save_configured_curves(server: &Running, seed: &Value) {
+    for id in CONFIGURED_CURVES {
+        save_curve(server, &curve_revision(seed, id, 2)).await;
+    }
+}
+
+/// Store the showcase's book holding 1,000,000 face of `instrument`.
+async fn put_book(server: &Running, idempotency_key: &str, instrument: &str) {
+    let book = server
+        .client
+        .put(server.url("/api/v1/books/SHOWCASE-BOOK"))
+        .header("idempotency-key", idempotency_key)
+        .json(&json!({"positions": [{"instrument_id": instrument, "quantity": "1000000"}]}))
+        .send()
+        .await
+        .unwrap();
+    assert!(book.status().is_success(), "{}", book.status());
+    let book: Value = book.json().await.unwrap();
+    not_before(book["recorded_at"].as_str().unwrap());
+}
+
+/// The clean price the calculator gives `instrument` at `spread` basis points of `kind`.
+async fn calculated_price(
+    server: &Running,
+    instrument: &str,
+    kind: &str,
+    spread: f64,
+    settlement_date: &str,
+) -> f64 {
+    let calculated = server
+        .client
+        .post(server.url(&format!("/api/v1/bonds/{instrument}/calculate")))
+        .json(
+            &json!({"method": {"kind": kind}, "level": format!("{spread:.4}"),
+            "settlement_date": settlement_date}),
+        )
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(calculated.status(), StatusCode::OK);
+    let calculated: Value = calculated.json().await.unwrap();
+    number(&calculated["clean_price_mid"])
+}
+
+/// On the stopped store at `path`, compile the showcase's configuration for Live from its
+/// book, quoted in `field` and settling today, to compute `measures` and
+/// [`SWAP_MEASURES`]; then stage and activate it on a fixture of `event`, whose
+/// `expected` measure validation checks. The compiled document.
+fn activate_showcase(
+    directory: &Path,
+    path: &Path,
+    field: &str,
+    measures: &[&str],
+    event: &Value,
+    mut expected: Value,
+) -> Value {
+    let file = |name: &str, value: &Value| {
+        let path = directory.join(name);
+        std::fs::write(&path, serde_json::to_vec(value).unwrap()).unwrap();
+        path
+    };
+    let measures: Vec<&str> = measures.iter().chain(&SWAP_MEASURES).copied().collect();
+    let selection = file(
+        "selection.json",
+        &json!({
+            "schema_version": 1,
+            "pricing_config": "SHOWCASE-USD",
+            "books": ["SHOWCASE-BOOK"],
+            "source": "showcase-feed",
+            "fields": [field],
+            "quote_max_age_ms": 600_000,
+            "max_source_skew_ms": 600_000,
+            "as_of": timestamp(),
+            "known_at": timestamp(),
+            "mode": "live",
+            "settlement_date": chrono::Utc::now().date_naive().to_string(),
+            "measures": measures,
+            "numerical_settings": {"policy_id": "convex-bond-router-v1", "bump_bps": 1.0},
+            "max_concurrent_calcs": 4,
+            "client_tiers": [{"client_tier": "1", "width_factor": "0.75"}]
+        }),
+    );
+    let document = config_cli(path, &["compile".as_ref(), selection.as_os_str()]);
+    expected["instrument_id"] = event["key"]["instrument_id"].clone();
+    let fixtures = file(
+        "fixtures.json",
+        &json!([{
+            "id": "showcase-live-mid",
+            "as_of": timestamp(),
+            "known_at": timestamp(),
+            "events": [event],
+            "expected": [expected]
+        }]),
+    );
+    let replay = directory.join("fixture-events.jsonl");
+    std::fs::write(&replay, format!("{event}\n")).unwrap();
+    let staged = file(
+        "staged.json",
+        &json!({
+            "document": document,
+            "idempotency_key": "showcase-stage-1",
+            "actor": "operator",
+            "reason": "compiled from SHOWCASE-BOOK",
+            "staged_at": timestamp()
+        }),
+    );
+    let validation = config_cli(
+        path,
+        &[
+            "stage".as_ref(),
+            staged.as_os_str(),
+            fixtures.as_os_str(),
+            replay.as_os_str(),
+        ],
+    );
+    assert_eq!(validation["valid"], true, "{validation}");
+    let activation = file(
+        "activation.json",
+        &json!({
+            "id": "SHOWCASE-USD",
+            "configuration_version": 1,
+            "expected_revision": 0,
+            "idempotency_key": "showcase-activate-1",
+            "actor": "operator",
+            "reason": "start the live showcase",
+            "activated_at": timestamp(),
+            "mode": "restart_required",
+            "action": {"kind": "activate"}
+        }),
+    );
+    let activated = config_cli(
+        path,
+        &[
+            "activate".as_ref(),
+            activation.as_os_str(),
+            fixtures.as_os_str(),
+            replay.as_os_str(),
+        ],
+    );
+    assert_eq!(activated["application"], "restart_required");
+    document
 }
 
 /// Run the offline configuration operator on the stopped store and parse its report.

@@ -225,10 +225,40 @@ impl RequestContext {
     /// Every (curve, version) pin the request read, roots and dependencies, each once,
     /// in first-use order. A set that failed to resolve priced nothing and lists nothing.
     pub fn pins(&self) -> Vec<(&str, convex_core::contracts::Version)> {
+        self.pins_of(|_| true)
+    }
+
+    /// The pins, among [`Self::pins`], of the curves a level quoted by `method` is priced
+    /// on: the bond's discount and swap curves, and the cross-currency basis swap's when it
+    /// is quoted over one. A context shared by several levels reads other sets too.
+    pub fn level_pins(
+        &self,
+        method: &ports::level_pricing::PricingMethod,
+    ) -> Vec<(&str, convex_core::contracts::Version)> {
+        use ports::level_pricing::PricingMethod;
+        if !method.reads_curves() {
+            return Vec::new();
+        }
+        let bond_curves = self.bond_curve_ids();
+        let basis_curves = cross_currency_basis::BasisCurves::of(&self.config)
+            .filter(|_| *method == PricingMethod::CrossCurrencyAssetSwapYieldYield {})
+            .map(cross_currency_basis::BasisCurves::into_array);
+        self.pins_of(|roots| {
+            roots == bond_curves.as_slice()
+                || basis_curves.is_some_and(|ids| roots.iter().map(|id| id.as_str()).eq(ids))
+        })
+    }
+
+    /// The pins of the resolved sets whose roots `is_listed`, each once, in first-use order.
+    fn pins_of(
+        &self,
+        is_listed: impl Fn(&[convex_core::ids::CurveId]) -> bool,
+    ) -> Vec<(&str, convex_core::contracts::Version)> {
         let mut pins = Vec::new();
         for pin in self
             .reads
             .iter()
+            .filter(|(roots, _)| is_listed(roots))
             .filter_map(|(_, read)| read.as_ref().ok())
             .flat_map(|resolved| resolved.pins())
         {
@@ -237,6 +267,15 @@ impl RequestContext {
             }
         }
         pins
+    }
+
+    /// The configuration's discount curve and swap benchmark, a dated bond's roots.
+    fn bond_curve_ids(&self) -> Vec<convex_core::ids::CurveId> {
+        let roles = &self.config.analytics_curves;
+        std::iter::once(&roles.discount_curve)
+            .chain(&roles.swap_curve)
+            .cloned()
+            .collect()
     }
 
     /// The curves `roots` name, with their dependencies, at the cutoff. A set is
@@ -271,10 +310,7 @@ impl RequestContext {
         if !self.config.applies_to.matches(bond) {
             return Err(CurveResolutionError::NotCovered(self.id.clone()));
         }
-        let roles = &self.config.analytics_curves;
-        let mut roots = vec![roles.discount_curve.clone()];
-        roots.extend(roles.swap_curve.clone());
-        let resolved = self.read(&roots).await?;
+        let resolved = self.read(&self.bond_curve_ids()).await?;
         let checked = |id: &convex_core::ids::CurveId, discount: bool| {
             let native = resolved.native(id)?;
             if !curve_resolution::pricing_role_matches(native.recipe(), discount, bond.currency) {

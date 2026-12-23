@@ -105,6 +105,8 @@ the changes that matter when you upgrade.
 
 - **The desk calculator and pricing sheet take the yield-yield asset swap method.** The
   sheet labels it `ASW yy`, and the calculator shows `dated_swap_rate_mid` as a yield.
+- **They take the cross-currency yield-yield method too.** The sheet labels it
+  `xccy ASW yy`, and the calculator shows `xccy_funding_leg_basis_mid` in basis points.
 - **Five admin screens: Calendars, Overrides, Sets, Approvals and History.**
   - **Calendars:** each calendar's rules, coverage and holidays for a chosen year, its open
     proposals, and "Revise calendar".
@@ -930,6 +932,17 @@ the changes that matter when you upgrade.
   swap's reason: a missing fixing is `MISSING_INPUT`. The showcase seed holds a SOFR index,
   an OIS convention and the dated swap.
 - **Breaking:** `BondQuoteOutput` gains `asw_yield_yield_mid` and `dated_swap_rate_mid`.
+- **A bond can be quoted by a cross-currency yield-yield asset swap spread**
+  (`cross_currency_asset_swap_yield_yield`), over the dated swap and the configuration's
+  [cross-currency basis swap](crates/convex-server/README.md#the-cross-currency-basis-swap).
+  The calculator, `GET /api/v1/quotes/:id`, `POST /api/v1/quote` and an RFQ price it, and
+  the first three report `xccy_asw_yield_yield_mid` and `xccy_funding_leg_basis_mid` for a
+  plain bullet whenever the configuration names the basis swap. When one fails, the quote
+  scores 75. `x-convex-curve-versions` lists the basis swap's curves too.
+- **An RFQ's price lists the curves its own level read,** not every curve its batch did.
+- **The showcase seed swaps its USD bonds into EUR:** a €STR index, a €STR/SOFR basis
+  convention, a €STR projection and a EUR curve under USD collateral, all synthetic. Its
+  live configuration needs the two new curves fresh. **Upgrade:** re-seed the store.
 - **The `asw_*` measures, and prices taken from an `asset_swap_par` level, are corrected.**
   **Upgrade:** between coupon dates a bullet's move by tens of basis points, and a
   sinking-fund bond's by up to hundreds (see convex-analytics).
@@ -1542,7 +1555,8 @@ the changes that matter when you upgrade.
     what is read from it. A curve the snapshot cannot build still fails the whole snapshot,
     as every configured curve does.
   - A result that read the basis swap names its convention, both indices and their calendars.
-    `PricingEngine::cross_currency_basis` prices it at request time.
+    `PricingEngine::cross_currency_basis` prices it at request time, and
+    `RequestContext::level_pins` lists the curves one level is priced on.
   - The compile refuses a bond quoted by the spread when the configuration names no basis.
 - **A fixing awaited before a calibrated projection curve starts is carried.** A dated swap or
   a floating rate note on a curve its configuration calibrates refused the observation as

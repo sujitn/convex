@@ -217,6 +217,18 @@ maturity, priced by `price_cross_currency_basis_swap`: the leg is found by its c
 in the bond's currency pays the dated swap's floating index. The sum is rounded once, to
 0.0001 bp, and `implied_price` takes it back to a clean price.
 
+The server's basis swap is the pricing configuration's `cross_currency_basis`:
+- it runs from settlement to the bond's unadjusted maturity. Both legs roll back from
+  maturity and keep a short first period;
+- its notional form, frequencies, day counts, business-day adjustment, calendar and payment
+  lag are the convention's, and not its spot lag. The notionals are equal at the FX forward
+  for the start, so no FX rate is read;
+- each leg's fixings are read as the dated swap's are, by its own index's rule.
+
+`xccy_funding_leg_basis_mid` is `b`, published to 0.0001 bp beside the spread. For a bond
+in the currency whose leg the market quotes, its sign is the opposite of the `xccy_basis`
+quote's.
+
 No factor converts the bond currency's basis points into the funding currency's, so the
 spread is the sum of two spreads that can be checked on their own. It is not the spread of
 a full package, which pays the bond's excess coupons away in its own currency. For each

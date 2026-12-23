@@ -976,7 +976,8 @@ impl PricingRouter {
             xccy_asw_yield_yield_mid: swap_measures.cross_currency_yield_yield_bps,
             xccy_funding_leg_basis_mid: swap_measures
                 .funding_leg_basis
-                .map(|basis| d(basis * 10_000.0))
+                // To 0.0001 bp, as the spreads are.
+                .map(|basis| d(basis * 10_000.0).map(|bps| bps.round_dp(4)))
                 .transpose()?,
             oas_bid: None,
             oas_mid: None,
@@ -1576,7 +1577,7 @@ mod tests {
             message: "the index's fixing is missing".into(),
         };
         let basis = CrossCurrencyBasisInput::Priced {
-            funding_leg_basis: -0.0012,
+            funding_leg_basis: -0.001_200_034,
             is_fixing_carried: false,
         };
         let refused_basis = CrossCurrencyBasisInput::Refused {
@@ -1612,6 +1613,7 @@ mod tests {
         assert_eq!((both.quality, failed.as_slice()), (100, &[][..]));
         let sum = both.asw_yield_yield_mid.unwrap() + both.xccy_funding_leg_basis_mid.unwrap();
         // Each of the three is rounded to 0.0001 bp.
+        assert_eq!(both.xccy_funding_leg_basis_mid, Some(dec!(-12.0003)));
         assert!((both.xccy_asw_yield_yield_mid.unwrap() - sum).abs() <= dec!(0.0002));
 
         let (quote, failed) = priced(&swap, &refused_basis);

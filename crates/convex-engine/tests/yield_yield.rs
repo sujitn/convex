@@ -407,6 +407,7 @@ async fn a_runtime_publishes_the_cross_currency_spread_beside_the_yield_yield_on
 #[tokio::test]
 async fn a_request_without_a_funding_curve_refuses_only_the_basis_swap() {
     use convex_engine::pricing_router::{CrossCurrencyBasisInput, DatedSwapInput};
+    use convex_ports::level_pricing::PricingMethod;
     let mut setup = bullet_setup(published()).await;
     let config = configure_basis(&mut setup, 1).await;
     for recipe in &setup.plan.assembly.curve_recipes {
@@ -457,6 +458,32 @@ async fn a_request_without_a_funding_curve_refuses_only_the_basis_swap() {
 
     discount.version = fixture::version(8);
     setup.storage.curves.save_recipe(&discount).await.unwrap();
+    // A context shared by several levels lists each level's own curves.
+    let mut context = engine.request_context(None, known_at).await.unwrap();
+    context.curves_for(&bond).await.unwrap();
+    let basis = engine
+        .cross_currency_basis(&mut context, &bond, settlement)
+        .await;
+    assert!(matches!(
+        basis,
+        Some(CrossCurrencyBasisInput::Priced { .. })
+    ));
+    let listed = |method: PricingMethod| -> Vec<String> {
+        let pins = context.level_pins(&method);
+        pins.iter()
+            .map(|(curve_id, _)| (*curve_id).into())
+            .collect()
+    };
+    let bond_curves = listed(PricingMethod::ZSpread {});
+    assert_eq!(bond_curves.len(), 2, "{bond_curves:?}");
+    assert_eq!(listed(PricingMethod::AssetSwapYieldYield {}), bond_curves);
+    let mut basis_curves = bond_curves;
+    basis_curves.extend(["D.EURUSD", "P.ESTR"].map(String::from));
+    assert_eq!(
+        listed(PricingMethod::CrossCurrencyAssetSwapYieldYield {}),
+        basis_curves
+    );
+    assert!(listed(PricingMethod::Yield {}).is_empty());
     match priced().await {
         CrossCurrencyBasisInput::Priced {
             funding_leg_basis,

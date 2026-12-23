@@ -150,7 +150,10 @@ resets each period to the FX forward, beside a constant €STR leg, is written
     "stub": "short_first", "notional": "resets_to_fx_forward"}]}}}
 ```
 
-The spread is quoted on the leg that pays the key's index, whichever leg that is.
+The spread is quoted on the leg that pays the key's index, whichever leg that is. A
+pricing configuration's
+[`cross_currency_basis`](../crates/convex-server/README.md#the-cross-currency-basis-swap)
+names such a convention, and reads its own par spread on the funding currency's leg.
 
 ### FX conventions
 

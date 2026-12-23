@@ -201,7 +201,7 @@ async fn compiles_the_book_universe_with_exact_pins() {
         .iter()
         .map(|id| id.as_str())
         .collect();
-    assert_eq!(required, ["D.OIS", "P.SOFR"]);
+    assert_eq!(required, ["D.OIS", "P.SOFR", "D.EURUSD", "P.ESTR"]);
     // Live names its curves and reads their revisions at each snapshot.
     assert!(document.assembly.curve_recipes.is_empty());
     // Replay pins the revisions current at the cutoff.
@@ -226,7 +226,8 @@ async fn compiles_the_book_universe_with_exact_pins() {
         .iter()
         .map(|r| (r.curve_id.as_str(), r.version.get()))
         .collect();
-    assert_eq!(pins, [("D.OIS", 1), ("P.SOFR", 1)]);
+    let first_versions: Vec<_> = required.iter().map(|curve_id| (*curve_id, 1)).collect();
+    assert_eq!(pins, first_versions);
     // The same cutoff compiles the same document.
     let again = compile(&storage, &selection(), "showcase-feed")
         .await
@@ -651,6 +652,7 @@ async fn an_asset_swap_spread_needs_the_configured_swap_curve() {
             serde_json::from_value(seed()["pricing_configs"][0].clone()).unwrap();
         pricing.analytics_curves.swap_curve = None;
         pricing.dated_swap = None;
+        pricing.cross_currency_basis = None;
         pricing.version += 1;
         storage.configs.save(&pricing).await.unwrap();
         assert_eq!(
@@ -693,6 +695,7 @@ async fn a_yield_yield_spread_needs_a_dated_swap_on_its_index() {
         serde_json::from_value(seed()["pricing_configs"][0].clone()).unwrap();
     let mut pricing = seeded.clone();
     pricing.dated_swap = None;
+    pricing.cross_currency_basis = None;
     assert_eq!(
         refused_under(&storage, &pricing).await,
         "a bond quoted by a yield-yield asset swap spread needs the configuration's dated swap"
@@ -752,27 +755,33 @@ async fn a_yield_yield_spread_needs_a_dated_swap_on_its_index() {
     );
 }
 
-/// The records and curves a USD bond's basis into EUR reads beside the showcase's dated
-/// swap: a €STR index, a second version of the SOFR index, basis conventions on the
-/// showcase's calendar, and curves copied from the showcase's with another key, currency
-/// and role.
+/// Records and curves beside the showcase's own for a USD bond's basis into EUR: a second
+/// version of the SOFR index, basis conventions on the showcase's calendar and indices, and
+/// discount curves copied from the showcase's with another key, currency and collateral.
 async fn seed_basis_records(storage: &StorageAdapter) {
     let seed = seed();
     let commands = seed["references"].as_array().unwrap();
-    let dated_swap_records = &commands
+    let swap_records = commands
         .iter()
-        .find(|command| command["command"]["idempotency_key"] == "showcase-dated-swap")
-        .unwrap()["command"]["master_changes"];
-    let sofr = &dated_swap_records[0]["definition"]["definition"];
-    let ois = &dated_swap_records[1]["definition"]["definition"];
+        .find(|command| command["command"]["idempotency_key"] == "showcase-configured-swaps")
+        .unwrap()["command"]["master_changes"]
+        .as_array()
+        .unwrap();
+    let record = |id_field: &str, id: &str| {
+        let definitions = swap_records
+            .iter()
+            .map(|change| &change["definition"]["definition"]);
+        definitions
+            .clone()
+            .find(|held| held[id_field] == id)
+            .unwrap()
+    };
+    let sofr = record("rate_index_id", "usd-sofr");
+    let ois = record("convention_id", "usd-sofr-ois");
     let created = |kind: &str, definition: &Value| {
         json!({"expected_version": null,
             "definition": {"kind": kind, "definition": definition}})
     };
-    let mut estr = sofr.clone();
-    estr["rate_index_id"] = "eur-estr".into();
-    estr["index_id"] = "EUR.ESTR".into();
-    estr["currency"] = "EUR".into();
     let mut revised_sofr = sofr.clone();
     revised_sofr["publication_lag_business_days"] = 2.into();
     // A convention's two legs, each paying an index version, and the leg that resets.
@@ -795,7 +804,6 @@ async fn seed_basis_records(storage: &StorageAdapter) {
     let command: ReferenceCommand = serde_json::from_value(json!({
         "idempotency_key": "basis-records", "changes": [],
         "master_changes": [
-            created("rate_index", &estr),
             revised,
             basis("eurusd-xccy", [estr_leg, sofr_leg], None),
             basis("eurusd-xccy-usd-resets", [estr_leg, sofr_leg], Some(1)),
@@ -809,30 +817,21 @@ async fn seed_basis_records(storage: &StorageAdapter) {
         .await
         .unwrap();
 
-    let copy = |from: &str, id: &str, currency: &str, role: Value| {
+    let discount = |id: &str, currency: &str, collateral: &str| {
         let curves = seed["curves"].as_array().unwrap();
-        let source = curves.iter().find(|curve| curve["curve_id"] == from);
+        let source = curves.iter().find(|curve| curve["curve_id"] == "D.OIS");
         let mut curve = source.unwrap().clone();
         curve["curve_id"] = id.into();
         curve["recipe"]["key"]["id"] = id.into();
         curve["recipe"]["currency"] = currency.into();
-        curve["recipe"]["role"] = role;
+        curve["recipe"]["role"] = json!({"kind": "Discount", "collateral_currency": collateral});
         serde_json::from_value::<SnapshotCurveRecipe>(curve).unwrap()
     };
-    let discount =
-        |collateral: &str| json!({"kind": "Discount", "collateral_currency": collateral});
     for recipe in [
-        copy("D.OIS", "D.ESTR", "EUR", discount("EUR")),
-        copy("D.OIS", "D.EURUSD", "EUR", discount("USD")),
-        copy("D.OIS", "D.USDEUR", "USD", discount("EUR")),
-        copy("D.OIS", "D.EURGBP", "EUR", discount("GBP")),
-        copy("D.OIS", "D.USDGBP", "USD", discount("GBP")),
-        copy(
-            "P.SOFR",
-            "P.ESTR",
-            "EUR",
-            json!({"kind": "Projection", "index_id": "EUR.ESTR"}),
-        ),
+        discount("D.ESTR", "EUR", "EUR"),
+        discount("D.USDEUR", "USD", "EUR"),
+        discount("D.EURGBP", "EUR", "GBP"),
+        discount("D.USDGBP", "USD", "GBP"),
     ] {
         storage.curves.save_recipe(&recipe).await.unwrap();
     }
@@ -1266,24 +1265,25 @@ async fn a_snapshot_requires_the_curves_its_configured_curves_are_built_from() {
     replay_capabilities.providers[0]
         .capabilities
         .push(ProviderCapability::Replay);
+    let configured = ["D.EURUSD", "D.OIS", "P.ESTR", "P.SOFR"];
+    let read_versions = [
+        ("D.OIS".to_owned(), 1),
+        ("P.SOFR".to_owned(), 2),
+        ("D.EURUSD".to_owned(), 1),
+        ("P.ESTR".to_owned(), 1),
+        ("D.CSA".to_owned(), 1),
+    ];
     let pinned = compile_with(&storage, &replay, &replay_capabilities)
         .await
         .unwrap();
-    assert_eq!(ids(&pinned.assembly.required_curves), ["D.OIS", "P.SOFR"]);
-    assert_eq!(
-        held(&pinned.assembly),
-        [
-            ("D.OIS".into(), 1),
-            ("P.SOFR".into(), 2),
-            ("D.CSA".into(), 1)
-        ]
-    );
+    assert_eq!(ids(&pinned.assembly.required_curves), configured);
+    assert_eq!(held(&pinned.assembly), read_versions);
     // Live reads at each snapshot from its configured curves, and finds the collateral
     // curve at the revision the SOFR curve names, not its latest.
     let live = compile(&storage, &selection(), "showcase-feed")
         .await
         .unwrap();
-    assert_eq!(ids(&live.assembly.required_curves), ["D.OIS", "P.SOFR"]);
+    assert_eq!(ids(&live.assembly.required_curves), configured);
     let mut read = live.assembly.clone();
     read.curve_recipes = convex_engine::curve_resolution::live_curve_records(
         storage.curves.as_ref(),
@@ -1292,12 +1292,5 @@ async fn a_snapshot_requires_the_curves_its_configured_curves_are_built_from() {
     )
     .await
     .unwrap();
-    assert_eq!(
-        held(&read),
-        [
-            ("D.OIS".into(), 1),
-            ("P.SOFR".into(), 2),
-            ("D.CSA".into(), 1)
-        ]
-    );
+    assert_eq!(held(&read), read_versions);
 }

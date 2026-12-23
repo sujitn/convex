@@ -411,7 +411,10 @@ or stale curve, or one with the wrong role or currency, is refused with
 `422 MISSING_INPUT`; the route never prices without curves.
 
 Each product reads only its own curves, when it first needs them: a bullet its
-discount curve and swap benchmark, a callable or FRN the curves listed below. A
+discount curve and swap benchmark, a callable or FRN the curves listed below. A bullet
+also reads the curves of the configuration's
+[cross-currency basis swap](#the-cross-currency-basis-swap), and one it cannot read refuses
+only what that swap prices. A
 curve the product does not read refuses nothing, so a stale swap benchmark refuses
 bullets and still prices callables and FRNs. A bond the configuration does not cover
 is `422 NOT_COVERED` before any curve is read.
@@ -539,6 +542,11 @@ names the bond and its method:
   the par rate of the configuration's [dated swap](#the-dated-swap), as a
   [yield-yield asset swap](../../docs/BOND-QUOTES.md#yield-yield-asset-swap-spreads) is
   quoted;
+- `cross_currency_asset_swap_yield_yield`, for a fixed bullet only: that spread plus the
+  par spread, in basis points, on the funding leg of the configuration's
+  [cross-currency basis swap](#the-cross-currency-basis-swap), as a
+  [cross-currency yield-yield asset swap](../../docs/BOND-QUOTES.md#cross-currency-yield-yield-asset-swap-spreads)
+  is quoted;
 - `discount_margin`, for a floating rate note only: basis points over the frozen
   projection of its index (the configuration's `frn_reference_curve`), discounted on the
   configuration's discount curve;
@@ -579,7 +587,8 @@ refused with 400 if:
   `benchmark_spread`, or against a set (a perpetual may name a set, quoted by `price` or
   `yield`);
 - a rule quotes a bond other than a fixed bullet by `asset_swap_par`,
-  `asset_swap_proceeds` or `asset_swap_yield_yield`;
+  `asset_swap_proceeds`, `asset_swap_yield_yield` or
+  `cross_currency_asset_swap_yield_yield`;
 - a rule quotes a bond other than a floating rate note by `discount_margin`, or by `oas`
   a bond other than a callable with European or Bermudan fixed-price calls, none
   make-whole, and no other embedded terms;
@@ -957,6 +966,53 @@ is taken against:
 - **Lineage.** A result that read the swap names its convention, rate index and
   calendars among its input versions.
 
+### The cross-currency basis swap
+
+A pricing configuration that names a [dated swap](#the-dated-swap) may also name a
+`cross_currency_basis`, the basis swap that brings a yield-yield spread into another
+currency, the bond's funding currency:
+
+```json
+"cross_currency_basis": {"convention_id": "eurusd-estr-sofr",
+                         "collateral_agreement": {"id": "usd-csa", "version": 1},
+                         "bond_discount_curve": "D.OIS",
+                         "funding_discount_curve": "D.EURUSD",
+                         "funding_projection_curve": "P.ESTR"}
+```
+
+- **Its terms are a rates convention's**, read as the dated swap's are: two legs on one
+  calendar, each floating on an overnight index, in two currencies. For each bond it runs
+  from settlement to the bond's maturity. The bond currency's leg projects on the
+  configuration's swap curve.
+- **A configuration that names a basis and no dated swap is refused when it is saved.**
+- **The compile refuses** a basis:
+  - whose convention, an index or a calendar is not in force at the cutoff, or whose
+    convention is not two such legs;
+  - whose bond leg pays another index, or another version of it, than the dated swap's
+    floating leg;
+  - whose two discount curves do not each discount their own leg's currency, both under one
+    collateral currency, that of one of the legs;
+  - whose resetting leg is not the collateral currency's;
+  - whose funding projection curve does not project the funding leg's index.
+
+  Its three curves join the configuration's required curves. A rule quoting by
+  `cross_currency_asset_swap_yield_yield` needs a basis.
+- **Two measures**, each in basis points to 0.0001, are published for each plain bullet when
+  the plan asks for them: `xccy_asw_yield_yield_mid`, and `xccy_funding_leg_basis_mid`, the
+  par spread on the funding currency's leg. The first is `asw_yield_yield_mid` plus the
+  second. For a bond in the currency the market quotes the basis on, that sign is the
+  opposite of the quote's. The calculator, `GET /api/v1/quotes/:id` and an RFQ treat them as
+  the dated swap's.
+- **What a failure costs.** A change to one of its curves or fixings values the bond again.
+  The funding curves do not judge the bond: a stale or invalid one, or a fixing of either
+  leg that is missing or not entitled, fails only the measures read from the basis swap, or
+  the whole result of a bond quoted by the spread. At request time a missing funding curve
+  does the same. In a runtime, a configured curve that is not stored or does not build
+  still fails the snapshot, as any does. A curve of lower quality, and a carried fixing,
+  lower only what is read from the swap.
+- **Lineage.** A result that read it names its convention, both indices, their calendars and
+  its curves.
+
 ### Desk levels
 
 With `desk_level_source` set, the desk marks the levels of the bonds the Live plan reads
@@ -1026,7 +1082,8 @@ others" for a stored bond. It is read-only and stores nothing.
 - **Any method, whatever the rule quotes.** `method` is a rule's method, and `level` is
   in its unit: a clean price per 100 for `price`, a decimal yield for `yield`, basis
   points for `z_spread`, `asset_swap_par`, `asset_swap_proceeds`,
-  `asset_swap_yield_yield`, `benchmark_spread`, `discount_margin` and `oas`. A spread-quoted bond can be calculated from a yield, and a
+  `asset_swap_yield_yield`, `cross_currency_asset_swap_yield_yield`, `benchmark_spread`,
+  `discount_margin` and `oas`. A spread-quoted bond can be calculated from a yield, and a
   bond with no rule from a yield or a Z-spread.
 - **The same stage and context as a quote.** The level is priced as
   `GET /api/v1/quotes/:id` prices it, under the configuration (`configuration`, or the
@@ -1801,8 +1858,8 @@ new position through `PUT /api/v1/books/:book_id`.
   it applies, through the writer the limit monitor shares, so entry ids commit in order.
   It carries what it was made from: the request and the bond it resolved to; the
   configuration, its version and activation, the tier's factor; the Live level read, the
-  rule as read with each benchmark's price and snapshot, the curves a Z-spread read; the
-  desk side's level and price and the mid; the check, with how many limits it put in each
+  rule as read with each benchmark's price and snapshot, the curves a level quoted over
+  them read; the desk side's level and price and the mid; the check, with how many limits it put in each
   status; the quote sent; who sent each event (`server`, `trader`, `source`, with the
   caller's recorded subject) and when. Retention prunes them as it prunes limit records.
 - **Reading.** `GET /api/v1/rfqs` lists the open requests by deadline, `?state=` one open

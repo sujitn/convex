@@ -151,6 +151,114 @@
      ]
     }
    }
+  },
+  {
+   "schema_version": 1,
+   "curve_id": "P.ESTR",
+   "version": 2,
+   "source_time": "@NOW@",
+   "recorded_at": "@NOW@",
+   "source": "showcase.synthetic.curves",
+   "model_id": "native.supplied.recipes",
+   "input_versions": [],
+   "quality": "Demo",
+   "max_age_ms": 86400000,
+   "recipe": {
+    "key": {
+     "id": "P.ESTR",
+     "version": "2"
+    },
+    "role": {
+     "kind": "Projection",
+     "index_id": "EUR.ESTR"
+    },
+    "currency": "EUR",
+    "reference_date": "2026-10-07",
+    "time_basis": "Act365Fixed",
+    "representation": {
+     "ZeroRates": {
+      "compounding": "Continuous"
+     }
+    },
+    "interpolation": "Linear",
+    "extrapolation": "None",
+    "dependencies": [],
+    "calibration": "Direct",
+    "source": {
+     "Nodes": [
+      {
+       "pillar": {
+        "Tenor": 0
+       },
+       "quote": {
+        "value": 0.02,
+        "unit": "DecimalRate"
+       }
+      },
+      {
+       "pillar": {
+        "Tenor": 50
+       },
+       "quote": {
+        "value": 0.02,
+        "unit": "DecimalRate"
+       }
+      }
+     ]
+    }
+   }
+  },
+  {
+   "schema_version": 1,
+   "curve_id": "D.EURUSD",
+   "version": 2,
+   "source_time": "@NOW@",
+   "recorded_at": "@NOW@",
+   "source": "showcase.synthetic.curves",
+   "model_id": "native.supplied.recipes",
+   "input_versions": [],
+   "quality": "Demo",
+   "max_age_ms": 86400000,
+   "recipe": {
+    "key": {
+     "id": "D.EURUSD",
+     "version": "2"
+    },
+    "role": {
+     "kind": "Discount",
+     "collateral_currency": "USD"
+    },
+    "currency": "EUR",
+    "reference_date": "2026-10-07",
+    "time_basis": "Act365Fixed",
+    "representation": "DiscountFactors",
+    "interpolation": "LogLinear",
+    "extrapolation": "None",
+    "dependencies": [],
+    "calibration": "Direct",
+    "source": {
+     "Nodes": [
+      {
+       "pillar": {
+        "Tenor": 0
+       },
+       "quote": {
+        "value": 1.0,
+        "unit": "DiscountFactor"
+       }
+      },
+      {
+       "pillar": {
+        "Tenor": 50
+       },
+       "quote": {
+        "value": 0.5091564206075492,
+        "unit": "DiscountFactor"
+       }
+      }
+     ]
+    }
+   }
   }
  ],
  "fixings": []

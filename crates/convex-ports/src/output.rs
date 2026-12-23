@@ -90,7 +90,8 @@ pub struct BondQuoteOutput {
     /// names a cross-currency basis swap.
     pub xccy_asw_yield_yield_mid: Option<Decimal>,
     /// The par spread (mid) on the funding currency's leg of the configuration's
-    /// cross-currency basis swap from settlement to the bond's maturity, in basis points.
+    /// cross-currency basis swap from settlement to the bond's maturity, in basis points,
+    /// to 0.0001.
     pub xccy_funding_leg_basis_mid: Option<Decimal>,
     /// OAS for callable (bid)
     pub oas_bid: Option<Decimal>,
