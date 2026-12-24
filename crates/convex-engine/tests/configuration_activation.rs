@@ -1578,12 +1578,20 @@ async fn an_aged_demonstration_curve_does_not_repeat_the_tick() {
         let update = tokio::time::timeout(Duration::from_secs(10), updates.recv());
         update.await.unwrap().unwrap()
     };
-    let (fresh, aged) = (next().await, next().await);
-    for record in [&fresh, &aged] {
+    // The second record is the aged curve's, or the first where the engine started that late.
+    let aged = loop {
+        let record = next().await;
         assert_eq!(record.result.status(), ResultStatus::Complete);
         assert_eq!(record.result.quality(), DataQuality::Demo);
-    }
-    assert_eq!(aged.live_valid_until, fresh.live_valid_until);
+        let expiry = record.live_valid_until.unwrap();
+        assert_eq!(
+            expiry.datetime(),
+            now.datetime() + chrono::TimeDelta::seconds(3)
+        );
+        if record.result.provenance().known_at > expiry {
+            break record;
+        }
+    };
     tokio::time::sleep(Duration::from_millis(500)).await;
     let health = engine.runtime_health();
     assert_eq!(health.generation, aged.generation.get());

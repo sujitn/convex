@@ -1385,22 +1385,21 @@ impl MarketSnapshot {
         let mut recipes = self.0.content.curve_recipes.iter();
         recipes.find(|recipe| recipe.curve_id.as_str() == id)
     }
-    /// [`InputSet::curves`] of a valuation that names `curves`. A recipe that lacks a curve it
-    /// is built on is read alone; no curve of its snapshot can be built.
+    /// [`InputSet::curves`] of a valuation that names `curves`. A curve this snapshot requires
+    /// and does not hold is among them, so it is missing.
     fn required_with_dependencies(&self, curves: &[&str]) -> Vec<&CurveId> {
-        let with_dependencies: Vec<_> = curves
-            .iter()
-            .filter_map(|id| {
-                self.curve_recipe(id)?
-                    .self_and_dependencies(|id| self.curve_recipe(id))
-            })
-            .flatten()
-            .map(|recipe| &recipe.curve_id)
-            .collect();
+        let mut read = curves.to_vec();
+        let mut next = 0;
+        while let Some(recipe) = read.get(next).map(|id| self.curve_recipe(id)) {
+            for (id, _) in recipe.iter().flat_map(|recipe| recipe.dependencies()) {
+                if !read.contains(&id) {
+                    read.push(id);
+                }
+            }
+            next += 1;
+        }
         let required = self.0.content.required_curves.iter();
-        required
-            .filter(|id| curves.contains(&id.as_str()) || with_dependencies.contains(id))
-            .collect()
+        required.filter(|id| read.contains(&id.as_str())).collect()
     }
     /// The fixings among `keys` this snapshot holds, and the keys it does not, each in key
     /// order and once. Every snapshot holds its fixings sorted by key without duplicates.

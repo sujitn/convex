@@ -115,7 +115,33 @@ fn judging_a_curve_ends_whatever_its_recipe_names() {
     assert_eq!(cyclic.inputs("BOND-001", &["VIEW"], &[]).curves().len(), 3);
     let without_base = MarketSnapshot::new(content(chain()[..2].to_vec())).unwrap();
     let inputs = without_base.inputs("BOND-001", &["VIEW"], &[]);
-    assert_eq!(inputs.curves().len(), 1);
+    assert_eq!(inputs.curves().len(), 2);
+}
+
+/// A curve the snapshot requires and does not hold is missing for a valuation above it, and
+/// hides nothing about the curves between.
+#[test]
+fn a_missing_lower_curve_is_reported_with_the_curves_above_it() {
+    let mut without_base = content(chain());
+    without_base.curve_recipes.remove(2);
+    without_base.curve_recipes[1].quality = DataQuality::Stale;
+    let snapshot = MarketSnapshot::new(without_base).unwrap();
+    let quality = snapshot.quality_of(&snapshot.inputs("BOND-001", &["VIEW"], &[]));
+    assert_eq!(
+        (quality.complete, quality.quality),
+        (false, DataQuality::Invalid)
+    );
+    let issue = |dependency: &str, reason| SnapshotIssue {
+        dependency: dependency.into(),
+        reason,
+    };
+    assert_eq!(
+        quality.issues,
+        [
+            issue("curve:BASE", SnapshotIssueKind::MissingCurve),
+            issue("curve:MIDDLE", SnapshotIssueKind::Stale),
+        ]
+    );
 }
 
 #[test]
