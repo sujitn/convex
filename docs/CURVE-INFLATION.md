@@ -45,8 +45,8 @@ such day. It is not moved off a weekend.
 ## How the curve is built
 
 The curve holds the published levels. After the last of them, a month's level is a trend times
-its calendar month's seasonal factor. The trend starts from the last published level over that
-month's own factor, and its logarithm is linear in whole months, each the same length, from one
+its calendar month's seasonal factor over the last published month's. The trend starts from the
+last published level, and its logarithm is linear in whole months, each the same length, from one
 node to the next.
 
 Each swap fixes one node: the last month it reads at maturity. Swaps are solved in order of
@@ -95,13 +95,13 @@ A curve is refused, naming the swap or the month, where:
 - two swaps fix the same month;
 - a month read at maturity, published or another swap's node, leaves the other no positive
   level;
-- two levels are given for one month, two swaps have one identity, or a level or seasonal
-  factor is not positive.
+- two levels are given for one month, or two swaps have one identity;
+- a published level is not positive or is above 1e12, or a seasonal factor is not positive.
 
 A month is refused where it is before the first published level, after the last node, or
 between two published levels without one of its own. Nothing is extrapolated.
 
-A curve takes at most 1,024 published levels and 1,024 swaps. Its levels do not hold when a
+A curve takes 1 to 1,024 published levels and 1 to 1,024 swaps. Its levels do not hold when a
 month was published, so whoever supplies them chooses those known at the reference date.
 
 ## Not built yet

@@ -166,6 +166,27 @@ fn every_level_matches_the_independent_calculation() {
 }
 
 #[test]
+fn only_the_ratios_of_the_seasonal_factors_matter() {
+    for id in ["monthly_seasonal", "interpolated_seasonal"] {
+        let case = case(id);
+        for scale in [1e-307, 100.0, 1e300] {
+            let mut recipe = recipe_json(&case);
+            let factors = recipe
+                .pointer_mut("/source/ZeroCouponInflationSwaps/seasonal_factors")
+                .unwrap();
+            for factor in factors.as_array_mut().unwrap() {
+                *factor = json!(factor.as_f64().unwrap() * scale);
+            }
+            let curve = build_json(&recipe).unwrap();
+            for (text, expected) in case["levels"].as_object().unwrap() {
+                let what = format!("{id} {text}, factors times {scale:e}");
+                assert_level(level(&curve, month(text)), expected, &what);
+            }
+        }
+    }
+}
+
+#[test]
 fn each_refused_curve_and_month_says_why() {
     let reference = reference();
     let curves = reference["refusals"]["curves"].as_array().unwrap();

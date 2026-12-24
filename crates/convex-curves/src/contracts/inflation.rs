@@ -2,8 +2,8 @@
 //! swaps.
 //!
 //! The curve holds the published levels and, after the last of them, a trend times each
-//! calendar month's seasonal factor. The trend starts from the last published level over its
-//! own factor. Its logarithm is linear in whole months, each the same length, from one node to
+//! calendar month's seasonal factor, taken over the last published month's. The trend starts
+//! from the last published level. Its logarithm is linear in whole months, each the same length, from one node to
 //! the next. Each swap fixes one node: the last month it reads at maturity.
 
 use std::collections::BTreeSet;
@@ -186,7 +186,7 @@ impl MonthsRead {
     }
 }
 
-/// The index's level at a month without its seasonal factor.
+/// The trend at a month: the index's level there without its seasonal factor.
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct TrendPoint {
     month: YearMonth,
@@ -198,7 +198,7 @@ struct TrendPoint {
 pub(super) struct IndexLevels {
     /// In month order, never empty.
     published: Vec<PublishedIndexLevel>,
-    /// January to December.
+    /// January to December, over the last published month's.
     seasonal_factors: [f64; 12],
     /// The last published month, then the month each swap fixes, in order.
     trend: Vec<TrendPoint>,
@@ -320,13 +320,16 @@ impl IndexLevels {
                 "must be positive and finite",
             ));
         }
+        // Only the factors' ratios matter, so whatever scale they come in, the trend starts from
+        // the last published level.
+        let last_published_factor = seasonal_factor(&seasonal_factors, last.month);
         Ok(Self {
             trend: vec![TrendPoint {
                 month: last.month,
-                level: last.level / seasonal_factor(&seasonal_factors, last.month),
+                level: last.level,
             }],
             published,
-            seasonal_factors,
+            seasonal_factors: seasonal_factors.map(|factor| factor / last_published_factor),
         })
     }
 
