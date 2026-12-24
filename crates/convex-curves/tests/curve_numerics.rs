@@ -385,7 +385,7 @@ fn sticky_forward_roll_agrees_with_actual_date_discounts_across_leap_boundaries(
             );
         }
         assert_eq!(after.recipe().time_basis, dc);
-        assert!(after.domain().maximum_tenor < before.domain().maximum_tenor);
+        assert!(after.domain().unwrap().maximum_tenor < before.domain().unwrap().maximum_tenor);
     }
 }
 

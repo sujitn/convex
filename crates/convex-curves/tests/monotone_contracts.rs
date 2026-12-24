@@ -43,7 +43,7 @@ fn complete_dated_sources_match_frozen_model_and_preserve_native_units() {
             curve.monotone_diagnostics().unwrap().model,
             reference["model"]
         );
-        assert_eq!(curve.domain().minimum_tenor, 0.0);
+        assert_eq!(curve.domain().unwrap().minimum_tenor, 0.0);
         assert_eq!(
             curve.interpolation_grid().unwrap().0.len(),
             model["knots"].as_array().unwrap().len()
@@ -92,8 +92,8 @@ fn complete_dated_sources_match_frozen_model_and_preserve_native_units() {
                 assert_eq!(result.time_basis, curve.recipe().time_basis);
                 assert_eq!(
                     result.extrapolated,
-                    t > curve.domain().maximum_tenor
-                        || (field == "forward" && t == curve.domain().maximum_tenor)
+                    t > curve.domain().unwrap().maximum_tenor
+                        || (field == "forward" && t == curve.domain().unwrap().maximum_tenor)
                 );
                 if field == "forward" {
                     assert_eq!(result.compounding, Some(Compounding::Continuous));
@@ -115,7 +115,7 @@ fn terminal_sides_consume_the_declared_economics_without_grid_aliases() {
             .clone();
         c["request"]["inputs"]["curves"][0]["extrapolation"] = serde_json::json!(tail);
         let curve = build(&c);
-        let end = curve.domain().maximum_tenor;
+        let end = curve.domain().unwrap().maximum_tenor;
         let point = CurvePoint::Tenor(end);
         let left = curve
             .query(&CurveQuery::MonotoneConvexForward {

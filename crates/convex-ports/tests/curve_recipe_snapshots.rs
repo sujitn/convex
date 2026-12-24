@@ -150,6 +150,10 @@ fn record_and_aggregate_bounds_are_shared_with_original_zero_records() {
     r.recipe["source"]["Nodes"] = serde_json::json!(vec![serde_json::json!({}); 4096]);
     assert_eq!(r.input_count(), 4096);
     assert!(MarketSnapshot::new(content(vec![r.clone()])).is_ok());
+    let mut inflation = record();
+    inflation.recipe["source"] = serde_json::json!({"ZeroCouponInflationSwaps":
+        {"published_levels": [{}, {}, {}], "swaps": [{}, {}], "seasonal_factors": [1.0, 1.0]}});
+    assert_eq!(inflation.input_count(), 5);
     let mut extra = record();
     extra.curve_id = CurveId::new("other").unwrap();
     extra.recipe["key"]["id"] = "other".into();

@@ -48,7 +48,9 @@ fn measure(representation: CurveRepresentation) -> (CurveValueMeasure, &'static 
             "survival_probability",
         ),
         CurveRepresentation::IssuerSpreads => (CurveValueMeasure::ZeroSpread, "zero_spread"),
-        CurveRepresentation::HazardRates => panic!("no curve value is a hazard rate"),
+        CurveRepresentation::HazardRates | CurveRepresentation::IndexLevels => {
+            panic!("no curve value is a hazard rate or an index level")
+        }
     }
 }
 
@@ -380,7 +382,9 @@ fn expressible(recipe: &Value) -> Result<(), &'static str> {
         CurveSource::Delegated { .. } => return Err("a delegated range"),
         CurveSource::Segmented { .. } => return Err("segments"),
         CurveSource::Rolled { .. } => return Err("a rolled curve"),
-        CurveSource::MoneyMarket(_) | CurveSource::Helpers(_) => return Err("instruments"),
+        CurveSource::MoneyMarket(_)
+        | CurveSource::ZeroCouponInflationSwaps { .. }
+        | CurveSource::Helpers(_) => return Err("instruments"),
     };
     if matches!(parsed.representation, CurveRepresentation::HazardRates) {
         return Err("hazard rates");
@@ -707,7 +711,7 @@ fn unsupported(result: Result<CurveInstances, CurveInstanceError>) -> &'static s
 #[test]
 fn what_the_library_cannot_build_is_refused_with_its_reason() {
     let rates = Rates::new();
-    // A curve value curve whose role the library cannot name yet.
+    // An inflation curve, whose published levels no form holds yet.
     let mut inflation = take(&support::recipe());
     inflation.definition.construction["role"] = json!({"kind": "Inflation", "index_id": "US.CPI"});
     admit_curve_definition(&inflation.definition, |key| Ok(&inflation.observables[key])).unwrap();

@@ -135,7 +135,7 @@ impl BuiltCurve {
     /// Actual native horizon; an unavailable representation has no valid horizon.
     pub fn max_tenor(&self) -> f64 {
         match self.inner.as_deref() {
-            Some(BuiltCurveModel::Recipe(curve)) => curve.native().domain().maximum_tenor,
+            Some(BuiltCurveModel::Recipe(curve)) => curve.maximum_tenor(),
             Some(BuiltCurveModel::Discrete(_)) => self
                 .points
                 .iter()

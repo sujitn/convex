@@ -30,6 +30,9 @@ convex-mcp-server --http --port 8080
 convex-mcp-server --http --port 8080 --allow-origin https://pricing.example
 ```
 
+Over HTTP each session has its own bonds and curves, so the server speaks the MCP versions
+that have sessions, up to 2025-11-25.
+
 ## Claude Desktop / Claude Code
 
 ```json

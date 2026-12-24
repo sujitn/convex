@@ -606,6 +606,10 @@ queries, actual date/time/unit/extension diagnostics and strict missing/domain
 failures flow through the same generic clients. No derivative default, sampled
 grid, regulatory Smith–Wilson or product-fit substitute is accepted.
 
+An [inflation curve](CURVE-INFLATION.md) holds an index's level by month, from its published
+levels and zero-coupon inflation swaps. `curve_query` reads it by month (`IndexLevel`) or as a
+contract does on a date (`ReferenceIndexLevel`), and refuses every other query on it.
+
 The complete [nonnegative MonotoneConvex contract](CURVE-MONOTONE-CONVEX.md) exposes original positive dated/model-time nodes, exact native units, checked nonnegative means and all local regimes with a common analytic primitive. `MonotoneConvexForward` requires a side; native origin and declared terminal tails retain actual provenance. Strict schema rejects lost fields and undisclosed model policies. Full product calibration and quote-risk graphs have
 [calibration capture and replay](CALIBRATION-SNAPSHOT-REPLAY.md). Complete recipes survive [engine recipe snapshot replay](CURVE-SNAPSHOT-REPLAY.md).
 

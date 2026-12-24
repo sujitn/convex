@@ -36,6 +36,10 @@ impl BuiltCurve {
                 (CurveValues::Basis(a), CurveValues::Basis(b)) => {
                     a.tenors == b.tenors && a.values == b.values
                 }
+                (
+                    CurveValues::IndexLevels { levels: a, .. },
+                    CurveValues::IndexLevels { levels: b, .. },
+                ) => a == b,
                 (CurveValues::Ufr(a), CurveValues::Ufr(b)) => {
                     pending.push((a.original_base(), b.original_base()));
                     a.diagnostics == b.diagnostics

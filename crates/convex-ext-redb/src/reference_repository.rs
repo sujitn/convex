@@ -85,14 +85,15 @@ impl RedbReferenceRepository {
         if table.len().map_err(|_| ReferenceError::Unavailable)? > MAX_REFERENCE_RECORDS as u64 {
             return Err(ReferenceError::CapacityExceeded);
         }
-        table
+        let records = table
             .iter()
             .map_err(|_| ReferenceError::Unavailable)?
             .map(|entry| {
                 let (_, value) = entry.map_err(|_| ReferenceError::Unavailable)?;
                 decode(value.value())
             })
-            .collect()
+            .collect();
+        records
     }
 
     /// Remove one batch of override versions in one transaction.
@@ -154,10 +155,8 @@ impl ReferenceRepository for RedbReferenceRepository {
             .db
             .begin_read()
             .map_err(|_| ReferenceError::Unavailable)?;
-        let table = read
-            .open_table(CURRENT)
-            .map_err(|_| ReferenceError::Unavailable)?;
-        table
+        read.open_table(CURRENT)
+            .map_err(|_| ReferenceError::Unavailable)?
             .get(id.as_str())
             .map_err(|_| ReferenceError::Unavailable)?
             .map(|value| decode(value.value()))
@@ -174,10 +173,8 @@ impl ReferenceRepository for RedbReferenceRepository {
             .db
             .begin_read()
             .map_err(|_| ReferenceError::Unavailable)?;
-        let table = read
-            .open_table(HISTORY)
-            .map_err(|_| ReferenceError::Unavailable)?;
-        table
+        read.open_table(HISTORY)
+            .map_err(|_| ReferenceError::Unavailable)?
             .get((id.as_str(), version.get()))
             .map_err(|_| ReferenceError::Unavailable)?
             .map(|value| decode(value.value()))
@@ -211,10 +208,8 @@ impl ReferenceRepository for RedbReferenceRepository {
                 .db
                 .begin_read()
                 .map_err(|_| ReferenceError::Unavailable)?;
-            let table = read
-                .open_table(COMMITS)
-                .map_err(|_| ReferenceError::Unavailable)?;
-            table
+            read.open_table(COMMITS)
+                .map_err(|_| ReferenceError::Unavailable)?
                 .get(command.idempotency_key.as_str())
                 .map_err(|_| ReferenceError::Unavailable)?
                 .map(|value| decode(value.value()))
@@ -442,17 +437,15 @@ impl ReferenceRepository for RedbReferenceRepository {
             .db
             .begin_read()
             .map_err(|_| ReferenceError::Unavailable)?;
-        let table = read
-            .open_table(MASTER_CURRENT)
-            .map_err(|_| ReferenceError::Unavailable)?;
         // "book0" is the first key after every "book/..." key.
         let cursor = after.map(|id| MasterKey::Book(id.clone()).storage_key());
         let start = cursor.as_deref().map_or(
             std::ops::Bound::Included("book/"),
             std::ops::Bound::Excluded,
         );
-        table
-            .range::<&str>((start, std::ops::Bound::Excluded("book0")))
+        read.open_table(MASTER_CURRENT)
+            .map_err(|_| ReferenceError::Unavailable)?
+            .range((start, std::ops::Bound::Excluded("book0")))
             .map_err(|_| ReferenceError::Unavailable)?
             .take(limit)
             .map(|entry| {
@@ -504,9 +497,6 @@ impl ReferenceRepository for RedbReferenceRepository {
             .db
             .begin_read()
             .map_err(|_| ReferenceError::Unavailable)?;
-        let table = read
-            .open_table(MASTER_CURRENT)
-            .map_err(|_| ReferenceError::Unavailable)?;
         // '0' follows '/', so "{prefix}0" is the first key after every "{prefix}/..." key.
         let first = format!("{}/", kind.prefix());
         let end = format!("{}0", kind.prefix());
@@ -515,8 +505,9 @@ impl ReferenceRepository for RedbReferenceRepository {
             std::ops::Bound::Included(first.as_str()),
             std::ops::Bound::Excluded,
         );
-        table
-            .range::<&str>((start, std::ops::Bound::Excluded(end.as_str())))
+        read.open_table(MASTER_CURRENT)
+            .map_err(|_| ReferenceError::Unavailable)?
+            .range((start, std::ops::Bound::Excluded(end.as_str())))
             .map_err(|_| ReferenceError::Unavailable)?
             .take(limit)
             .map(|entry| {

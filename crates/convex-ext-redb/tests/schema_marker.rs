@@ -1,7 +1,7 @@
 use convex_ext_redb::{migrate_database, RedbConfigStore};
 use convex_ports::error::TraitError;
 use convex_ports::storage::{BondPricingConfig, ConfigStore};
-use redb::{Database, ReadableDatabase, TableDefinition};
+use redb::{Database, ReadableDatabase, ReadableTable, TableDefinition};
 use std::sync::Arc;
 
 const CURRENT: TableDefinition<&str, &[u8]> = TableDefinition::new("pricing_configs");

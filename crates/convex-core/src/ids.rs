@@ -204,8 +204,9 @@ impl fmt::Display for Tenor {
     }
 }
 
-/// Year and month for inflation fixings.
-#[derive(Debug, Clone, Copy, Hash, Eq, PartialEq, Serialize, Deserialize)]
+/// A calendar month, such as a listed contract's or the one an inflation index's level is for.
+#[derive(Debug, Clone, Copy, Hash, Eq, PartialEq, Ord, PartialOrd, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 pub struct YearMonth {
     /// Year
     pub year: i32,
@@ -217,6 +218,26 @@ impl YearMonth {
     /// Create a new year-month.
     pub fn new(year: i32, month: u32) -> Self {
         Self { year, month }
+    }
+
+    /// The month `date` is in.
+    pub fn of(date: crate::Date) -> Self {
+        Self::new(date.year(), date.month())
+    }
+
+    /// Whole months from `earlier` to this month, negative where `earlier` is the later.
+    pub fn months_since(self, earlier: Self) -> i64 {
+        self.months_since_year_0() - earlier.months_since_year_0()
+    }
+
+    /// The month `months` after this one, or before it where negative.
+    pub fn plus_months(self, months: i64) -> Self {
+        let count = self.months_since_year_0() + months;
+        Self::new(count.div_euclid(12) as i32, count.rem_euclid(12) as u32 + 1)
+    }
+
+    fn months_since_year_0(self) -> i64 {
+        i64::from(self.year) * 12 + i64::from(self.month) - 1
     }
 }
 
@@ -317,5 +338,25 @@ impl fmt::Display for InflationIndex {
             InflationIndex::FrCpi => write!(f, "FR-CPI"),
             InflationIndex::Other(s) => write!(f, "{}", s),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::YearMonth;
+    use crate::Date;
+
+    #[test]
+    fn months_are_ordered_and_counted_over_a_year_end() {
+        let november = YearMonth::of(Date::from_ymd(2026, 11, 30).unwrap());
+        let january = YearMonth::new(2027, 1);
+        assert_eq!(november, YearMonth::new(2026, 11));
+        assert!(november < january);
+        assert_eq!(january.months_since(november), 2);
+        assert_eq!(november.months_since(january), -2);
+        assert_eq!(november.plus_months(2), january);
+        assert_eq!(january.plus_months(-2), november);
+        assert_eq!(january.plus_months(-1), YearMonth::new(2026, 12));
+        assert_eq!(january.plus_months(0), january);
     }
 }

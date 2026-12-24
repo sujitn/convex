@@ -69,6 +69,7 @@ Supported construction:
 | Survival probabilities you supply | Direct positive nonincreasing nodes, explicit Q(0)=1 | Credit role; Linear/LogLinear; None/Flat extension; no CDS calibration |
 | Dated deposits/FRAs | Exact simple-accrual discount-factor chain; final repricing of every input quote | Piecewise DF with local Linear/LogLinear; each start is the origin or an exact previously solved pillar; FRA fixing must be strictly after reference date |
 | Continuous zero spread | P_spread(t)=P_base(t)*exp(-spread*t) over the exact base | Same currency, reference/time basis, inherited interpolation/extension; explicit annualized spread unit |
+| [Zero-coupon inflation swaps](CURVE-INFLATION.md) | An index's level by month: published, then a log-linear trend times seasonal factors | Inflation role; no model time, no extension; one node a swap |
 
 For the chain, P(end)=P(start)/(1+r*tau), using the helper's own start, end and
 accrual basis. It is an analytic construction, reports zero solver iterations,

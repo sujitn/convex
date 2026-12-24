@@ -255,11 +255,16 @@ pub(super) fn describe_curves(curves: &CurveSet) -> LibraryResult<Value> {
     Ok(serde_json::json!({"curves":result}))
 }
 pub(super) fn describe_curve(curve: &BuiltCurve) -> Value {
-    let grid = match curve.interpolation_grid() {
-        Ok((tenors, values)) => serde_json::json!({"tenors":tenors,"values":values}),
-        Err(e) => serde_json::json!({"status":"unsupported","reason":e.to_string()}),
-    };
-    let mut result = serde_json::json!({"recipe":curve.recipe(),"diagnostics":curve.diagnostics(),"domain":curve.domain(),"interpolation_grid":grid});
+    let unsupported =
+        |e: CurveContractError| serde_json::json!({"status":"unsupported","reason":e.to_string()});
+    let grid = curve.interpolation_grid().map_or_else(
+        unsupported,
+        |(tenors, values)| serde_json::json!({"tenors":tenors,"values":values}),
+    );
+    let domain = curve
+        .domain()
+        .map_or_else(unsupported, |domain| serde_json::json!(domain));
+    let mut result = serde_json::json!({"recipe":curve.recipe(),"diagnostics":curve.diagnostics(),"domain":domain,"interpolation_grid":grid});
     if let Some(structure) = curve.structured_diagnostics() {
         result["structure"] = serde_json::json!(structure);
     }
@@ -268,6 +273,9 @@ pub(super) fn describe_curve(curve: &BuiltCurve) -> Value {
     }
     if let Some(model) = curve.monotone_diagnostics() {
         result["monotone"] = serde_json::json!(model);
+    }
+    if let Some(projection) = curve.inflation_diagnostics() {
+        result["inflation"] = serde_json::json!(projection);
     }
     result
 }

@@ -114,17 +114,37 @@ async fn run_stdio_server(server: ConvexMcpServer) -> anyhow::Result<()> {
 /// Run the server with HTTP transport (for remote hosting)
 #[cfg(feature = "http")]
 async fn run_http_server(host: &str, port: u16, allowed_origins: &[String]) -> anyhow::Result<()> {
+    tracing::info!("Using HTTP transport on {}:{}", host, port);
+
+    let listener = tokio::net::TcpListener::bind((host, port)).await?;
+    let addr = listener.local_addr()?;
+    let origins = checked_http_origins(&listener_origin(addr), allowed_origins)?;
+    let router = http_router(origins)?;
+
+    tracing::info!("Convex MCP Server listening on http://{}/mcp", addr);
+    tracing::info!("Health check: http://{}/health", addr);
+
+    axum::serve(listener, router)
+        .with_graceful_shutdown(async {
+            if let Err(error) = tokio::signal::ctrl_c().await {
+                tracing::error!(%error, "CTRL+C listener failed; shutting down");
+            }
+            tracing::info!("Shutting down...");
+        })
+        .await?;
+
+    Ok(())
+}
+
+/// The MCP endpoint, with a server of its own for each session, and the health check.
+#[cfg(feature = "http")]
+fn http_router(origins: Vec<String>) -> anyhow::Result<axum::Router> {
     use axum::{http::HeaderValue, Router};
     use rmcp::transport::streamable_http_server::{
         session::local::LocalSessionManager, StreamableHttpServerConfig, StreamableHttpService,
     };
     use tower_http::cors::{Any, CorsLayer};
 
-    tracing::info!("Using HTTP transport on {}:{}", host, port);
-
-    let listener = tokio::net::TcpListener::bind((host, port)).await?;
-    let addr = listener.local_addr()?;
-    let origins = checked_http_origins(&listener_origin(addr), allowed_origins)?;
     let cors_origins = origins
         .iter()
         .map(|origin| origin.parse::<HeaderValue>())
@@ -143,24 +163,10 @@ async fn run_http_server(host: &str, port: u16, allowed_origins: &[String]) -> a
         .allow_methods(Any)
         .allow_headers(Any);
 
-    let router = Router::new()
+    Ok(Router::new()
         .nest_service("/mcp", mcp_service)
         .route("/health", axum::routing::get(health_check))
-        .layer(cors);
-
-    tracing::info!("Convex MCP Server listening on http://{}/mcp", addr);
-    tracing::info!("Health check: http://{}/health", addr);
-
-    axum::serve(listener, router)
-        .with_graceful_shutdown(async {
-            if let Err(error) = tokio::signal::ctrl_c().await {
-                tracing::error!(%error, "CTRL+C listener failed; shutting down");
-            }
-            tracing::info!("Shutting down...");
-        })
-        .await?;
-
-    Ok(())
+        .layer(cors))
 }
 
 /// Health check endpoint for HTTP transport
@@ -249,8 +255,90 @@ fn checked_http_origins(
 }
 
 #[cfg(all(test, feature = "http"))]
-mod http_origin_tests {
-    use super::{checked_http_origins, listener_origin};
+mod http_tests {
+    use super::{checked_http_origins, http_router, listener_origin};
+    use axum::{body::Body, http::Request, response::Response, Router};
+    use rmcp::transport::common::http_header::{
+        HEADER_MCP_METHOD, HEADER_MCP_PROTOCOL_VERSION, HEADER_SESSION_ID,
+    };
+    use serde_json::{json, Value};
+    use tower::ServiceExt;
+
+    /// Posts one MCP message with the headers its protocol version asks for.
+    async fn post(router: &Router, headers: &[(&str, &str)], message: Value) -> Response {
+        let mut request = Request::post("/mcp")
+            .header("host", "127.0.0.1")
+            .header("content-type", "application/json")
+            .header("accept", "application/json, text/event-stream");
+        for (name, value) in headers {
+            request = request.header(*name, *value);
+        }
+        let request = request.body(Body::from(message.to_string())).unwrap();
+        router.clone().oneshot(request).await.unwrap()
+    }
+
+    async fn body_text(response: Response) -> String {
+        let body = axum::body::to_bytes(response.into_body(), 1 << 20)
+            .await
+            .unwrap();
+        String::from_utf8(body.to_vec()).unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_bond_created_over_http_is_there_for_the_next_request() {
+        let router = http_router(vec!["http://127.0.0.1".to_owned()]).unwrap();
+        // A client that asks for a version without sessions is offered one that has them.
+        let opened = post(
+            &router,
+            &[],
+            json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
+                "protocolVersion": "2026-07-28", "capabilities": {},
+                "clientInfo": {"name": "test", "version": "0"}}}),
+        )
+        .await;
+        let session_id = opened.headers()[HEADER_SESSION_ID]
+            .to_str()
+            .unwrap()
+            .to_owned();
+        assert!(body_text(opened)
+            .await
+            .contains(r#""protocolVersion":"2025-11-25""#));
+        let session_headers = [
+            (HEADER_SESSION_ID, session_id.as_str()),
+            (HEADER_MCP_PROTOCOL_VERSION, "2025-11-25"),
+        ];
+        let initialized = json!({"jsonrpc": "2.0", "method": "notifications/initialized"});
+        post(&router, &session_headers, initialized).await;
+        let bond = json!({"id": "UST.10Y", "coupon_rate_pct": 4.5,
+            "issue_date": {"year": 2025, "month": 1, "day": 15},
+            "maturity": {"year": 2035, "month": 1, "day": 15},
+            "frequency": "SemiAnnual", "day_count": "ActActIcma", "currency": "USD"});
+        for (id, tool, arguments) in [(2, "create_bond", bond), (3, "list_all_bonds", json!({}))] {
+            let call = json!({"jsonrpc": "2.0", "id": id, "method": "tools/call",
+                "params": {"name": tool, "arguments": arguments}});
+            let reply = body_text(post(&router, &session_headers, call).await).await;
+            assert!(reply.contains("UST.10Y"), "{tool}: {reply}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_protocol_version_without_sessions_is_refused_over_http() {
+        let router = http_router(vec!["http://127.0.0.1".to_owned()]).unwrap();
+        let discover = json!({"jsonrpc": "2.0", "id": 1, "method": "server/discover", "params": {
+            "_meta": {"io.modelcontextprotocol/protocolVersion": "2026-07-28",
+                "io.modelcontextprotocol/clientCapabilities": {}}}});
+        let headers = [
+            (HEADER_MCP_PROTOCOL_VERSION, "2026-07-28"),
+            (HEADER_MCP_METHOD, "server/discover"),
+        ];
+        let refused = body_text(post(&router, &headers, discover).await).await;
+        assert!(
+            refused.contains("Unsupported protocol version"),
+            "{refused}"
+        );
+        assert!(refused.contains("2025-11-25"), "{refused}");
+    }
+
     #[test]
     fn default_and_explicit_origin_lists_remain_exact_and_bounded() {
         assert_eq!(

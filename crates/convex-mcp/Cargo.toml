@@ -15,7 +15,7 @@ categories = ["finance", "mathematics", "api-bindings"]
 [features]
 default = ["stdio"]
 stdio = ["rmcp/transport-io"]
-http = ["rmcp/transport-streamable-http-server", "axum", "tower", "tower-http"]
+http = ["rmcp/transport-streamable-http-server", "axum", "tower-http"]
 # Tools that read market data and propose overrides through a Convex server's /api/v1 routes.
 server-tools = ["dep:reqwest", "dep:uuid", "serde_json/raw_value"]
 
@@ -28,7 +28,7 @@ path = "src/main.rs"
 convex = { workspace = true, features = ["schemars"] }
 
 # MCP SDK
-rmcp = { version = "1.7", features = ["server", "macros"] }
+rmcp = { workspace = true, features = ["server", "macros"] }
 
 # Async runtime
 tokio = { version = "1", features = ["full"] }
@@ -52,8 +52,7 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 
 # HTTP transport (optional)
 axum = { version = "0.8", optional = true }
-tower = { version = "0.5", optional = true }
-tower-http = { version = "0.6", features = ["cors"], optional = true }
+tower-http = { workspace = true, features = ["cors"], optional = true }
 
 # CLI
 clap = { version = "4", features = ["derive"] }
@@ -63,5 +62,6 @@ reqwest = { version = "0.13", default-features = false, features = ["rustls"], o
 uuid = { workspace = true, optional = true }
 
 [dev-dependencies]
+tower = { version = "0.5", features = ["util"] }
 criterion = { workspace = true }
 proptest = { workspace = true }

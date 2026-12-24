@@ -8,6 +8,7 @@ use super::{
 use crate::{ExtrapolationMethod, InterpolationMethod};
 use convex_core::{
     daycounts::DayCountConvention,
+    ids::YearMonth,
     types::{Compounding, Date},
 };
 use convex_math::portable;
@@ -126,6 +127,19 @@ pub enum CurveQuery {
         /// Derivative interval at a pillar.
         side: HazardSide,
     },
+    /// An inflation index's level for a month: published, or projected after the last month
+    /// that is. Only on an inflation curve, from its first level held to its last node.
+    IndexLevel {
+        /// The month the level is for.
+        month: YearMonth,
+    },
+    /// The level a contract reads on a date. Only on an inflation curve.
+    ReferenceIndexLevel {
+        /// The date read, such as a payment's.
+        date: Date,
+        /// The contract's lag, and whether it interpolates between two months.
+        observation: IndexObservation,
+    },
 }
 
 /// Numeric result units; hazard is per year of the curve's declared axis.
@@ -140,6 +154,8 @@ pub enum CurveQueryUnit {
     Probability,
     /// Intensity per curve-time year.
     HazardPerYear,
+    /// An inflation index's level, on the base period of the curve's published levels.
+    IndexLevel,
 }
 
 /// Result with actual conventions and extrapolation disclosure.
@@ -180,29 +196,37 @@ pub struct CurveDomain {
 }
 
 impl BuiltCurve {
-    /// Explicit supported query domain/policy, not a certification of market fit.
-    pub fn domain(&self) -> CurveDomain {
+    /// Explicit supported query domain/policy, not a certification of market fit. An
+    /// inflation curve has no model time, and so no domain.
+    pub fn domain(&self) -> CurveContractResult<CurveDomain> {
+        self.require_model_time()?;
         let (minimum_tenor, maximum_tenor) = self.bounds();
-        CurveDomain {
+        Ok(CurveDomain {
             minimum_tenor,
             maximum_tenor,
             query_ceiling: MAX_CURVE_TENOR,
             time_basis: self.recipe().time_basis,
             extrapolation: self.extrapolation_policy(),
-        }
+        })
     }
     /// Convert an actual date using the recipe's day count, including leap years.
     pub fn date_to_tenor(&self, date: Date) -> CurveContractResult<f64> {
+        self.model_time(CurvePoint::Date(date))
+    }
+    /// A point's model time in the recipe's time basis.
+    fn model_time(&self, point: CurvePoint) -> CurveContractResult<f64> {
+        self.require_model_time()?;
         point_tenor(
             self.recipe().reference_date,
             self.recipe().time_basis,
-            CurvePoint::Date(date),
+            point,
         )
     }
     /// Convert model time to a canonical date using an explicit rounding rule.
     /// This is a bounded inverse search (at most 16 bisections over 54,900 days),
     /// including ACT/ACT ISDA; no nominal 365-day approximation is used.
     pub fn tenor_to_date(&self, tenor: f64, rounding: TenorRounding) -> CurveContractResult<Date> {
+        self.require_model_time()?;
         validate_tenor(tenor)?;
         let reference = self.recipe().reference_date;
         let final_date = Date::from_ymd(9999, 12, 31)
@@ -282,7 +306,7 @@ impl BuiltCurve {
         let mut compounding = None;
         let mut times = Vec::with_capacity(2);
         let mut time = |point: CurvePoint| -> CurveContractResult<f64> {
-            let t = point_tenor(recipe.reference_date, recipe.time_basis, point)?;
+            let t = self.model_time(point)?;
             times.push(t);
             Ok(t)
         };
@@ -303,10 +327,7 @@ impl BuiltCurve {
                 compounding = Some(Compounding::Continuous);
                 (self.instantaneous_forward(t)?, CurveQueryUnit::DecimalRate)
             }
-            CurveQuery::Raw { point } => {
-                let t = time(point)?;
-                (self.raw(t)?, self.raw_unit())
-            }
+            CurveQuery::Raw { point } => (self.raw(time(point)?)?, self.raw_unit()),
             CurveQuery::DiscountFactor { point } => {
                 (self.discount(time(point)?)?, CurveQueryUnit::DiscountFactor)
             }
@@ -364,7 +385,6 @@ impl BuiltCurve {
                 conditional,
             } => {
                 let (t1, t2) = (time(start)?, time(end)?);
-                ordered(t1, t2)?;
                 (
                     self.default_probability(t1, t2, conditional)?,
                     CurveQueryUnit::Probability,
@@ -374,6 +394,10 @@ impl BuiltCurve {
                 self.hazard(time(point)?, side)?,
                 CurveQueryUnit::HazardPerYear,
             ),
+            CurveQuery::IndexLevel { month } => return self.query_index_level(month),
+            CurveQuery::ReferenceIndexLevel { date, observation } => {
+                return self.query_reference_index_level(date, observation);
+            }
         };
         // Discount/survival queries use the exact origin identity without a
         // source evaluation. Raw queries do evaluate a delegated origin.
@@ -386,7 +410,7 @@ impl BuiltCurve {
         side: ForwardSide,
     ) -> CurveContractResult<CurveQueryValue> {
         let recipe = self.recipe();
-        let t = point_tenor(recipe.reference_date, recipe.time_basis, point)?;
+        let t = self.model_time(point)?;
         let (value, extended) = self.monotone_forward(t, side)?;
         let mut result = self.query_value(
             value,
@@ -404,7 +428,7 @@ impl BuiltCurve {
         side: ForwardSide,
     ) -> CurveContractResult<CurveQueryValue> {
         let recipe = self.recipe();
-        let t = point_tenor(recipe.reference_date, recipe.time_basis, point)?;
+        let t = self.model_time(point)?;
         let (value, extended) = self.ufr_joined_forward(t, side)?;
         let mut result = self.query_value(
             value,
@@ -418,7 +442,7 @@ impl BuiltCurve {
     }
     fn query_ufr_forward(&self, point: CurvePoint) -> CurveContractResult<CurveQueryValue> {
         let recipe = self.recipe();
-        let t = point_tenor(recipe.reference_date, recipe.time_basis, point)?;
+        let t = self.model_time(point)?;
         let mut result = self.query_value(
             self.ufr_forward(t)?,
             CurveQueryUnit::DecimalRate,
@@ -437,7 +461,7 @@ impl BuiltCurve {
         side: ForwardSide,
     ) -> CurveContractResult<CurveQueryValue> {
         let recipe = self.recipe();
-        let t = point_tenor(recipe.reference_date, recipe.time_basis, point)?;
+        let t = self.model_time(point)?;
         let (value, extended) = self.flat_forward(t, side)?;
         let mut result = self.query_value(
             value,
@@ -448,6 +472,18 @@ impl BuiltCurve {
         )?;
         result.extrapolated |= extended;
         Ok(result)
+    }
+    fn query_index_level(&self, month: YearMonth) -> CurveContractResult<CurveQueryValue> {
+        let level = self.index_levels()?.level(month)?;
+        self.query_value(level, CurveQueryUnit::IndexLevel, None, None, &[])
+    }
+    fn query_reference_index_level(
+        &self,
+        date: Date,
+        observation: IndexObservation,
+    ) -> CurveContractResult<CurveQueryValue> {
+        let level = self.index_levels()?.reference_level(date, observation)?;
+        self.query_value(level, CurveQueryUnit::IndexLevel, None, None, &[])
     }
     fn query_value(
         &self,
@@ -482,6 +518,7 @@ impl BuiltCurve {
         }
     }
     fn default_probability(&self, t1: f64, t2: f64, conditional: bool) -> CurveContractResult<f64> {
+        ordered(t1, t2)?;
         let (q1, q2) = (self.survival(t1)?, self.survival(t2)?);
         let value = if conditional { 1.0 - q2 / q1 } else { q1 - q2 };
         if !(0.0..=1.0).contains(&value) {
@@ -627,6 +664,7 @@ pub fn curve_capabilities() -> Vec<CurveCapability> {
         CurveCapability { name: "direct_credit_survival", status: Supported, conditions: "Credit role; positive nonincreasing Q with explicit origin; Linear/LogLinear; None/Flat extrapolation" },
         CurveCapability { name: "direct_issuer_basis", status: Supported, conditions: "IssuerSpread/IssuerSpreads; signed annualized raw Linear grid; explicit None/Flat/Linear extension; no discount/survival query; analytics owns the declared cash/recovery model" },
         CurveCapability { name: "dated_deposit_fra_piecewise", status: Supported, conditions: "Unfixed simple rates; exact solved start pillars; DF Linear/LogLinear; native quote repricing; <=1023 helpers" },
+        CurveCapability { name: "zero_coupon_inflation_swaps", status: Supported, conditions: "Inflation/IndexLevels from ZeroCouponInflationSwaps; LogLinear, None extrapolation, Piecewise; published levels, one node a swap at the last month it reads, monthly or interpolated under one lag <=12 months; twelve seasonal factors or none; native quote repricing; IndexLevel/ReferenceIndexLevel by month and date, no model time or discount factor; <=1024 levels and swaps; no year-on-year swap" },
         CurveCapability { name: "continuous_zero_spread", status: Supported, conditions: "Exact base version; same currency/reference/time basis and inherited methods; annualized rate spread" },
         CurveCapability { name: "discount_zero_forward_queries", status: Supported, conditions: "Explicit period/compounding/basis; different output basis requires dates; origin rates undefined" },
         CurveCapability { name: "survival_default_hazard_queries", status: Supported, conditions: "Credit survival only; conditional flag and hazard knot side explicit; intensity per curve-time year" },

@@ -16,9 +16,7 @@ mod construction;
 mod dates;
 
 pub use calibrated::FitSettings;
-pub use construction::{
-    admit_curve_definition, library_unit, Construction, DefinitionRole, PendingCurveRole,
-};
+pub use construction::{admit_curve_definition, library_unit, Construction};
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -28,7 +26,8 @@ use convex_core::contracts::{
 };
 use convex_core::Date;
 use convex_curves::contracts::{
-    CurveContractError, CurveKey, CurveNode, CurvePoint, CurveRecipe, CurveSource, MarketQuote,
+    CurveContractError, CurveKey, CurveNode, CurvePoint, CurveRecipe, CurveRole, CurveSource,
+    MarketQuote,
 };
 use convex_ports::curve_definition::{
     ClashDrop, CurveDefinition, CurveForm, CurveGroupDefinition, NodeDateRule, NodeDefinition,
@@ -285,7 +284,7 @@ pub fn build_curve_instances(
                     "a calibrated curve exists only in its capture, which no stored recipe reads",
             });
         }
-        let role = member.construction.library_role()?.clone();
+        let role = member.construction.role.clone();
         let nodes = resolve_nodes(definition, request)?;
         let (source, nodes) = native_source(member, &role, nodes, request)?;
         let (source_time, quality) = latest_and_worst(
@@ -509,6 +508,12 @@ fn build_order(request: InstanceRequest<'_>) -> Result<Vec<Member<'_>>, CurveIns
                     ))
             })
             .map_err(refused)?;
+            if matches!(construction.role, CurveRole::Inflation { .. }) {
+                return Err(CurveInstanceError::Unsupported {
+                    kind: "inflation curve",
+                    reason: "no curve form holds its index's published levels yet",
+                });
+            }
             Ok(Member {
                 construction,
                 version,

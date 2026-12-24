@@ -5,8 +5,8 @@
 
 use convex_curves::{
     contracts::{
-        build_curve_set, BuiltCurve, CurveBuildOutput, CurvePoint, CurveQuery, CurveRecipe,
-        CurveRepresentation, CurveRole, CurveSet, ForwardSide, TenorRounding,
+        build_curve_set, BuiltCurve, CurveBuildOutput, CurveContractError, CurvePoint, CurveQuery,
+        CurveRecipe, CurveRepresentation, CurveRole, CurveSet, ForwardSide, TenorRounding,
     },
     Compounding, CurveError, CurveResult, RateCurveDyn,
 };
@@ -142,6 +142,7 @@ impl BuiltSnapshot {
 #[derive(Debug, Clone)]
 pub struct RecipeRateCurve {
     curve: Arc<BuiltCurve>,
+    maximum_tenor: f64,
     maximum_date: convex_core::Date,
 }
 
@@ -165,17 +166,24 @@ impl RecipeRateCurve {
                 "rate pricing requires a native rate role and DF/zero representation",
             ));
         }
+        let refused = |e: CurveContractError| CurveError::invalid_value(e.to_string());
+        let maximum_tenor = curve.domain().map_err(refused)?.maximum_tenor;
         let maximum_date = curve
-            .tenor_to_date(curve.domain().maximum_tenor, TenorRounding::AtOrBefore)
-            .map_err(|e| CurveError::invalid_value(e.to_string()))?;
+            .tenor_to_date(maximum_tenor, TenorRounding::AtOrBefore)
+            .map_err(refused)?;
         Ok(Self {
             curve,
+            maximum_tenor,
             maximum_date,
         })
     }
     /// Original checked curve, with the complete recipe and method-specific queries.
     pub fn native(&self) -> &Arc<BuiltCurve> {
         &self.curve
+    }
+    /// The end of its domain, in model time.
+    pub(crate) fn maximum_tenor(&self) -> f64 {
+        self.maximum_tenor
     }
     fn value(&self, query: CurveQuery) -> CurveResult<f64> {
         self.curve

@@ -52,6 +52,7 @@ repository root after `python3 tools/fixtures.py materialize` (see
 - [Parametric, segmented and delegated curves](CURVE-FAMILIES.md)
 - [Monotone convex curves](CURVE-MONOTONE-CONVEX.md)
 - [Explicit UFR convergence](CURVE-UFR.md)
+- [Inflation curves](CURVE-INFLATION.md): an index's level by month, from zero-coupon inflation swaps
 - [Curve fitting, conversions and rolling](CURVE-NUMERICS.md)
 - [Mixed rate calibration](RATE-CALIBRATION.md): deposits, FRAs, futures, swaps, OIS and basis
 - [Cash curves and dated repo carry](CASH-CURVES.md)

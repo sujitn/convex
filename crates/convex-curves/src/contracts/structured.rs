@@ -271,7 +271,7 @@ pub(super) struct CheckedView {
 impl CheckedView {
     fn new(base: Arc<BuiltCurve>) -> Result<Self> {
         let max_date =
-            base.tenor_to_date(base.domain().maximum_tenor, TenorRounding::AtOrBefore)?;
+            base.tenor_to_date(base.domain()?.maximum_tenor, TenorRounding::AtOrBefore)?;
         Ok(Self { base, max_date })
     }
 }
@@ -673,7 +673,7 @@ pub(super) fn build(
             diagnostics.family = "exact_native_delegation".into();
             diagnostics.source_domains.push(CurveSourceDomain {
                 curve: base.recipe().key.clone(),
-                domain: base.domain(),
+                domain: base.domain()?,
             });
             let curve =
                 DelegatedCurve::new(Arc::new(CheckedView::new(Arc::clone(&base))?), *fallback)
@@ -754,7 +754,7 @@ fn build_segmented(
         if domains.insert(base.recipe().key.clone()) {
             diagnostics.source_domains.push(CurveSourceDomain {
                 curve: base.recipe().key.clone(),
-                domain: base.domain(),
+                domain: base.domain()?,
             });
         }
         depth = depth.max(base.depth() + 1);

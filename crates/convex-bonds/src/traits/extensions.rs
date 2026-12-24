@@ -8,7 +8,7 @@ use rust_decimal::Decimal;
 
 use super::Bond;
 use crate::error::BondResult;
-use crate::types::{CallSchedule, InflationIndexType, PutSchedule, RateIndex};
+use crate::types::{CallSchedule, PutSchedule, RateIndex};
 
 /// Extension trait for fixed coupon bonds.
 ///
@@ -175,80 +175,6 @@ pub trait EmbeddedOptionBond: Bond {
     /// Calculates yield-to-worst (minimum of YTM, YTC, YTP).
     fn yield_to_worst(&self, _price: Decimal, _settlement: Date) -> Option<Decimal> {
         None // To be implemented by concrete types
-    }
-}
-
-/// Extension trait for inflation-linked bonds.
-///
-/// Provides access to inflation adjustment and index ratio calculations.
-pub trait InflationLinkedBond: Bond {
-    /// Returns the inflation index type.
-    fn inflation_index(&self) -> InflationIndexType;
-
-    /// Returns the base index value at issue.
-    fn base_index_value(&self) -> Decimal;
-
-    /// Returns the index ratio for the given settlement date.
-    ///
-    /// The index ratio = settlement index / base index.
-    fn index_ratio(&self, _settlement: Date, settlement_index: Decimal) -> Decimal {
-        if self.base_index_value().is_zero() {
-            Decimal::ONE
-        } else {
-            settlement_index / self.base_index_value()
-        }
-    }
-
-    /// Returns the inflation-adjusted principal for settlement.
-    fn inflation_adjusted_principal(&self, settlement: Date, settlement_index: Decimal) -> Decimal {
-        let ratio = self.index_ratio(settlement, settlement_index);
-        self.face_value() * ratio
-    }
-
-    /// Returns the inflation-adjusted coupon for a period.
-    ///
-    /// For TIPS-style bonds, coupons are calculated on the adjusted principal.
-    fn inflation_adjusted_coupon(
-        &self,
-        coupon_date: Date,
-        coupon_index: Decimal,
-        real_coupon: Decimal,
-    ) -> Decimal {
-        let ratio = self.index_ratio(coupon_date, coupon_index);
-        real_coupon * ratio
-    }
-
-    /// Returns true if principal is protected from deflation (floor at par).
-    fn has_deflation_floor(&self) -> bool {
-        true // Default: most inflation bonds have deflation floor
-    }
-
-    /// Applies deflation floor to index ratio if applicable.
-    fn apply_deflation_floor(&self, ratio: Decimal) -> Decimal {
-        if self.has_deflation_floor() && ratio < Decimal::ONE {
-            Decimal::ONE
-        } else {
-            ratio
-        }
-    }
-
-    /// Returns the reference index for a specific settlement date.
-    ///
-    /// This interpolates between monthly index values per the bond's convention.
-    fn reference_index(
-        &self,
-        settlement: Date,
-        monthly_indices: &[(Date, Decimal)],
-    ) -> Option<Decimal>;
-
-    /// Returns the real yield given price and settlement info.
-    fn real_yield(&self, _price: Decimal, _settlement: Date) -> Option<Decimal> {
-        None // To be implemented by concrete types
-    }
-
-    /// Returns the breakeven inflation rate.
-    fn breakeven_inflation(&self, _nominal_yield: Decimal, _real_yield: Decimal) -> Decimal {
-        Decimal::ZERO // To be implemented
     }
 }
 

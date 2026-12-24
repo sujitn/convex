@@ -10,6 +10,7 @@ mod basis;
 mod build;
 mod credit_fit;
 mod grid;
+mod inflation;
 mod inputs;
 mod monotone;
 mod numerics;
@@ -25,6 +26,10 @@ pub use build::{
 };
 pub use credit_fit::{build_fitted_credit_curve, credit_survival_nodes};
 pub use grid::ForwardSide;
+pub use inflation::{
+    IndexObservation, IndexReading, InflationCurveDiagnostics, InflationCurveNode,
+    PublishedIndexLevel, ZeroCouponInflationSwapHelper, MAX_OBSERVATION_LAG_MONTHS,
+};
 pub use inputs::*;
 pub use monotone::MonotoneCurveDiagnostics;
 pub use numerics::*;

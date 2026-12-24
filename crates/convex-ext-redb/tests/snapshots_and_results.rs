@@ -14,7 +14,7 @@ use convex_ports::{
     snapshot::{SnapshotRepository, MAX_SNAPSHOT_BYTES},
     TraitError,
 };
-use redb::{ReadableDatabase, TableDefinition};
+use redb::{ReadableDatabase, ReadableTable, TableDefinition};
 use std::{collections::BTreeMap, path::Path};
 
 const MARKET: TableDefinition<&str, &[u8]> = TableDefinition::new("market_snapshots_v1");
