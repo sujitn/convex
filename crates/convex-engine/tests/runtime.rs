@@ -885,8 +885,8 @@ async fn two_bond_tick(
 
 /// Each bond is judged only on its own inputs. Two bonds ticked further apart than
 /// the skew policy both value. When one bond's quote ages out, only that bond is valued
-/// and fails, and the runtime stays ready; its past expiry is never armed,
-/// so the tick does not re-run.
+/// and fails, and the runtime stays ready; a quote that has aged changes no further, so
+/// the tick does not re-run.
 #[tokio::test]
 async fn live_judges_each_bond_only_on_its_own_inputs() {
     let s = setup().await;
@@ -949,7 +949,7 @@ async fn live_judges_each_bond_only_on_its_own_inputs() {
     );
     assert_eq!(health.quality, DataQuality::Stale);
 
-    // Only the valid bond's expiry is armed, ten minutes away: no further tick.
+    // The next change is minutes away: no further tick.
     assert!(
         tokio::time::timeout(Duration::from_millis(500), updates.recv())
             .await

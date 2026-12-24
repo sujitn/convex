@@ -2558,23 +2558,14 @@ fn derive_quality(
                             let expiry_ms = applied.expires_at.datetime().timestamp_millis();
                             !before(now_ms, expiry_ms, &mut until)
                         }
-                        None => {
-                            aged(
-                                now_ms,
-                                now_sub_ms,
-                                value.source_time_ms,
-                                0,
-                                max_age_ms,
-                                &mut until,
-                            ) | aged(
-                                now_ms,
-                                now_sub_ms,
-                                value.receive_time_ms,
-                                0,
-                                max_age_ms,
-                                &mut until,
-                            )
-                        }
+                        None => aged(
+                            now_ms,
+                            now_sub_ms,
+                            value.source_time_ms.min(value.receive_time_ms),
+                            0,
+                            max_age_ms,
+                            &mut until,
+                        ),
                     };
                     if ahead || aged {
                         add(format!("{id}:{field:?}"), K::Stale);
@@ -2639,18 +2630,12 @@ fn derive_quality(
                 add(dependency, K::MissingCurve);
             }
             Some((source_time, recorded_at, max_age_ms, curve_quality)) => {
+                let earlier = source_time.min(recorded_at);
                 if aged(
                     now_ms,
                     now_sub_ms,
-                    source_time.datetime().timestamp_millis(),
-                    source_time.datetime().timestamp_subsec_nanos() % 1_000_000,
-                    max_age_ms,
-                    &mut until,
-                ) | aged(
-                    now_ms,
-                    now_sub_ms,
-                    recorded_at.datetime().timestamp_millis(),
-                    recorded_at.datetime().timestamp_subsec_nanos() % 1_000_000,
+                    earlier.datetime().timestamp_millis(),
+                    earlier.datetime().timestamp_subsec_nanos() % 1_000_000,
                     max_age_ms,
                     &mut until,
                 ) {

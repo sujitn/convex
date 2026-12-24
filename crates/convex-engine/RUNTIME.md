@@ -75,9 +75,10 @@ permit it, and unsubscribe. Restart restores dependencies, and each bond fails u
 its source supplies a new image. A restart is a fresh start, also after a delivery
 loss: the stored Live image never holds the loss, so one accepted result makes the
 runtime ready, as at any start (D71). A deadline wakeup revalues expired inputs without
-a periodic calculation poll. It is armed at the earliest expiry still to come among the
-results whose quality is accepted, so neither a bond that is already stale nor a
-demonstration's bond on a curve that has aged re-runs the tick.
+a periodic calculation poll. It is armed at the time an input next changes by itself: a
+quote or a curve ages, a carried fixing moves or an override expires. An input that has
+aged changes no further, so it does not re-run the tick, whether its bond is refused as
+stale or accepted in a demonstration.
 Live records include `live_valid_until`, derived from that bond's own dependency
 times, those of every curve its curves are built on included. Consumers must respect
 that deadline, snapshot quality and their own product freshness rules. Analytics

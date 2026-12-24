@@ -1052,10 +1052,6 @@ impl IngestedQuotes {
             .map(|level| level.applied.expires_at)
             .min();
     }
-    /// When the first override expires.
-    pub(crate) fn next_override_expiry(&self) -> Option<UtcTimestamp> {
-        self.next_override_expiry
-    }
     /// Let the quotes of overrides expired by `capture_ms` apply again.
     fn expire_overrides(&mut self, capture_ms: i64) {
         let expired = |at: UtcTimestamp| at.datetime().timestamp_millis() <= capture_ms;

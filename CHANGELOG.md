@@ -1897,6 +1897,11 @@ the changes that matter when you upgrade.
   bond once more and waits for the next change. Its health then reads `Demo`, where it read
   `Stale` while the tick repeated. The bond keeps its past `live_valid_until`, so a level or an
   RFQ is still refused its price as stale.
+- A Live runtime wakes when any input next ages, a carried fixing moves or an override expires.
+  It used to wait only for the first expiry of each bond it accepts. A bond already refused as
+  stale is therefore judged again, and its failed result published again, when another of its
+  inputs ages in a quiet market. A quote ages once, with the earlier of its source and receive
+  times, and a curve with the earlier of its source and record times.
 
 ### convex-ports
 

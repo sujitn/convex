@@ -429,6 +429,26 @@ impl Baseline {
             })
             .collect()
     }
+    /// When the inputs next change by themselves: a quote, a level override or a curve ages, a
+    /// carry ends, or a configuration override expires. What has aged changes no further, so
+    /// it is not waited for again. `None` when time alone changes nothing.
+    pub(super) fn next_change(&self) -> Option<UtcTimestamp> {
+        // A window ends in the millisecond its quality may turn, and has turned by the next.
+        let turned_by = self
+            .ends
+            .first()
+            .and_then(|&(until, _)| timestamp(until.saturating_add(1)));
+        let carry_ends_at = self.carry_ends.first().map(|&(end, _)| end);
+        let capture = self.snapshot.content().configuration_capture.iter();
+        let overrides_expire_at = capture
+            .flat_map(|capture| &capture.applied_overrides)
+            .map(|applied| applied.expires_at);
+        turned_by
+            .into_iter()
+            .chain(carry_ends_at)
+            .chain(overrides_expire_at)
+            .min()
+    }
     /// The pins whose carry ended by `snapshot`'s cutoff, by plan index.
     fn carry_ended(&self, snapshot: &MarketSnapshot) -> BTreeSet<usize> {
         self.carry_ends
@@ -969,6 +989,12 @@ pub(super) fn restore_results(
     Ok(())
 }
 
+/// The instant `ms` milliseconds after the Unix epoch, or `None` past the last one a
+/// timestamp holds.
+fn timestamp(ms: i64) -> Option<UtcTimestamp> {
+    chrono::DateTime::from_timestamp_millis(ms).and_then(|at| UtcTimestamp::from_datetime(at).ok())
+}
+
 /// When a Live record of `context` valued on `snapshot` expires: when its own instrument's
 /// inputs stop being fresh ([`expiry`]), when the quality of the curves it follows may turn,
 /// or when a fixing its note or a configured swap carries moves. A curve it follows that is
@@ -982,14 +1008,7 @@ fn live_expiry(
     let inputs = crate::snapshot::valuation_inputs(snapshot, context.spec(), fixings.judged())?;
     let followed = crate::snapshot::curve_reads(snapshot, context.spec()).followed;
     let (_, follows) = snapshot.judge(&snapshot.curve_inputs(&followed));
-    let turns_at = follows
-        .until_ms()
-        .map(|until| {
-            chrono::DateTime::from_timestamp_millis(until)
-                .and_then(|at| UtcTimestamp::from_datetime(at).ok())
-                .ok_or(RuntimeError::Configuration("curve deadline overflow"))
-        })
-        .transpose()?;
+    let turns_at = follows.until_ms().and_then(timestamp);
     Ok(expiry(snapshot, &inputs)?
         .into_iter()
         .chain(fixings.carry_ends_at)
@@ -1041,17 +1060,13 @@ pub(super) fn expiry(
         } else if let Some(image) = &quote.image {
             for field in &quote.requirement.fields {
                 if let Some(value) = image.fields.get(field) {
-                    let epoch = value
+                    let ages_at = value
                         .source_time_ms
                         .min(value.receive_time_ms)
                         .checked_add(quote.requirement.max_age_ms)
+                        .and_then(timestamp)
                         .ok_or(RuntimeError::Configuration("quote deadline overflow"))?;
-                    let date = chrono::DateTime::from_timestamp_millis(epoch)
-                        .ok_or(RuntimeError::Configuration("quote deadline overflow"))?;
-                    deadlines.push(
-                        UtcTimestamp::from_datetime(date)
-                            .map_err(|_| RuntimeError::Configuration("quote deadline overflow"))?,
-                    );
+                    deadlines.push(ages_at);
                 }
             }
         }
@@ -1520,8 +1535,8 @@ mod tests {
     }
 
     /// `plan`'s one bond, carrying for Friday's fixing Wednesday's until Thursday's falls
-    /// due at 16:00, has its result expire then; the tick at that time values it again, as
-    /// judging every pin does, and no tick before or after does.
+    /// due at 16:00, has its result expire then, and that is the next change; the tick at
+    /// that time values it again, as judging every pin does, and no tick before or after does.
     fn assert_valued_again_when_thursday_falls_due(
         plan: &RuntimePlan,
         first: &Arc<MarketSnapshot>,
@@ -1537,11 +1552,18 @@ mod tests {
             Some(thursday_due)
         );
         let mut baseline = Baseline::first(first, pins, reads).unwrap();
-        let mut tick = |at, generation| tick_by_time(&mut baseline, pins, at, generation);
+        assert_eq!(baseline.next_change(), Some(thursday_due));
+        let mut tick = |at, generation| {
+            let valued = tick_by_time(&mut baseline, pins, at, generation);
+            (valued, baseline.next_change())
+        };
         let just_before = time("2026-10-02T15:59:59.999999999Z");
-        assert_eq!(tick(just_before, 2), Vec::<usize>::new());
-        assert_eq!(tick(thursday_due, 3), vec![0]);
-        assert_eq!(tick(time("2026-10-02T16:45:00Z"), 4), Vec::<usize>::new());
+        assert_eq!(tick(just_before, 2), (vec![], Some(thursday_due)));
+        let (valued, next_change) = tick(thursday_due, 3);
+        assert_eq!(valued, vec![0]);
+        assert!(next_change > Some(thursday_due), "{next_change:?}");
+        let later = time("2026-10-02T16:45:00Z");
+        assert_eq!(tick(later, 4), (vec![], next_change));
     }
 
     /// A floating note is valued again when the fixings it reads move with only the time,
@@ -1844,9 +1866,9 @@ mod tests {
         );
     }
 
-    /// A followed curve's window ends at the start of the millisecond it ages in. A tick inside
-    /// that millisecond and before the curve ages keeps the bond's record, whose expiry it has
-    /// passed; a tick after the curve ages values the bond again.
+    /// A followed curve's window ends at the start of the millisecond it ages in, and the next
+    /// change is the end of it. A tick inside that millisecond and before the curve ages keeps
+    /// the bond's record and still waits for that change; a tick then values the bond again.
     #[test]
     fn a_followed_curve_ages_within_the_millisecond_its_window_ends_in() {
         use fixture::time;
@@ -1857,12 +1879,35 @@ mod tests {
         let first = Arc::new(MarketSnapshot::new(content).unwrap());
         let valued = context(&plan, &first, &pins[0], &Default::default()).unwrap();
         let expiry = live_expiry(&first, &valued, reads.by_pin[0].observed.as_ref()).unwrap();
-        assert_eq!(expiry, Some(time("2026-10-02T15:00:04Z")));
+        assert_eq!(expiry, Some(after_as_of(4_000, 0)));
 
         let mut baseline = Baseline::first(&first, &pins, reads).unwrap();
-        let mut tick = |at, generation| tick_by_time(&mut baseline, &pins, time(at), generation);
-        assert_eq!(tick("2026-10-02T15:00:04.000500Z", 2), Vec::<usize>::new());
-        assert_eq!(tick("2026-10-02T15:00:04.000901Z", 3), vec![0]);
+        let aged = after_as_of(4_001, 0);
+        assert_eq!(baseline.next_change(), Some(aged));
+        let within = after_as_of(4_000, 500_000);
+        let kept = tick_by_time(&mut baseline, &pins, within, 2);
+        assert_eq!((kept, baseline.next_change()), (vec![], Some(aged)));
+        assert_eq!(tick_by_time(&mut baseline, &pins, aged, 3), vec![0]);
+        assert_eq!(baseline.next_change(), Some(after_as_of(5_001, 0)));
+    }
+
+    /// A demonstration accepts a bond on a demonstration curve that has aged. A curve its
+    /// basis swap follows ages later, and that is the next change.
+    #[test]
+    fn a_curve_that_ages_after_another_is_the_next_change() {
+        let (over_flat_curves, pins, _, reads) = bullet_over_a_basis_swap();
+        let mut content = over_flat_curves.content().clone();
+        let as_of = content.as_of;
+        let judged = &mut content.curves[0];
+        (judged.quality, judged.max_age_ms) = (DataQuality::Demo, 3_000);
+        (judged.source_time, judged.recorded_at) = (as_of, as_of);
+        let first = Arc::new(MarketSnapshot::new(content).unwrap());
+        let mut baseline = Baseline::first(&first, &pins, reads).unwrap();
+        let aged = after_as_of(3_001, 0);
+        assert_eq!(baseline.next_change(), Some(aged));
+        assert_eq!(tick_by_time(&mut baseline, &pins, aged, 2), vec![0]);
+        assert_eq!(baseline.qualities[0].judged.quality, DataQuality::Demo);
+        assert_eq!(baseline.next_change(), Some(after_as_of(5_001, 0)));
     }
 
     /// A curve beneath one a bond's basis swap follows is followed too: when it is not good

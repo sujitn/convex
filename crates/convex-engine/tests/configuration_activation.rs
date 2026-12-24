@@ -1584,12 +1584,9 @@ async fn an_aged_demonstration_curve_does_not_repeat_the_tick() {
         assert_eq!(record.result.quality(), DataQuality::Demo);
     }
     assert_eq!(aged.live_valid_until, fresh.live_valid_until);
-    // A tick may follow in the millisecond the curve aged in, and none after it.
-    tokio::time::sleep(Duration::from_millis(50)).await;
-    let ticks = engine.runtime_health().generation;
     tokio::time::sleep(Duration::from_millis(500)).await;
     let health = engine.runtime_health();
-    assert_eq!(health.generation, ticks);
+    assert_eq!(health.generation, aged.generation.get());
     assert_eq!((health.ready, health.quality), (true, DataQuality::Demo));
     engine.shutdown().await.unwrap();
 }

@@ -58,6 +58,7 @@ pub(super) struct Actor {
     results: Arc<parking_lot::RwLock<Arc<[Arc<PublishedValuation>]>>>,
     updates: broadcast::Sender<Arc<PublishedValuation>>,
     live_source: Option<Arc<dyn convex_ports::market_data::QuoteSource>>,
+    /// When a Live runtime ticks if nothing else makes it: at its baseline's next change.
     data_deadline: Option<tokio::time::Instant>,
     needs_images: std::collections::HashSet<convex_ports::quote_event::QuoteKey>,
     /// The plan's selected quote keys, so `accept` checks a quote without a plan scan.
@@ -69,8 +70,8 @@ pub(super) struct Actor {
     /// The last Live tick's snapshot and qualities; the next tick values only the pins
     /// whose inputs changed. None at start, after a delivery loss and on refresh.
     baseline: Option<worker::Baseline>,
-    /// What the deadline and health read from the results, kept up by the ticks that
-    /// change them. It applies only while it describes the checkpoint's results.
+    /// What health reads from the results, kept up by the ticks that change them. It applies
+    /// only while it describes the checkpoint's results.
     summary: Option<super::summary::ResultSummary>,
     /// A Live plan that pins no curve data reads its curves here at each snapshot's
     /// cutoff: the store request-time pricing reads.
@@ -671,7 +672,6 @@ impl Actor {
                 self.valuator.calendars(),
             )?;
         }
-        self.set_deadline(&snapshot);
         *self.results.write() = self.checkpoint.results.clone();
         Ok(())
     }
@@ -804,6 +804,7 @@ impl Actor {
             worker::activate(&self.graph, plan, snapshot)?
         };
         self.calculate(built, &selected).await?;
+        self.data_deadline = baseline.next_change().map(|at| self.instant_at(at));
         self.baseline = Some(baseline);
         Ok(())
     }
@@ -857,7 +858,6 @@ impl Actor {
             }
             _ => super::summary::ResultSummary::new(results, self.demo()),
         });
-        self.set_deadline(&snapshot);
         *self.results.write() = self.checkpoint.results.clone();
         Ok(())
     }
@@ -883,32 +883,6 @@ impl Actor {
             }
         }
         Ok(())
-    }
-    /// Live arms the earliest expiry among the results it accepts, and the first applied
-    /// override's expiry. A refused result's past expiry is never armed, so a stale
-    /// instrument cannot re-run the tick. An accepted one's that the clock has passed since
-    /// this tick re-runs it once; one this tick had already passed is not armed.
-    fn set_deadline(&mut self, snapshot: &MarketSnapshot) {
-        self.data_deadline = None;
-        if self.services.plan.mode != RuntimeMode::Live {
-            return;
-        }
-        let data = self
-            .result_view()
-            .expiry
-            .map(|expiry| self.instant_at(expiry) + Duration::from_nanos(1));
-        let overrides = snapshot
-            .content()
-            .configuration_capture
-            .as_ref()
-            .and_then(|capture| capture.applied_overrides.iter().map(|o| o.expires_at).min())
-            .map(|expiry| self.instant_at(expiry));
-        let levels = self
-            .live_state
-            .as_ref()
-            .and_then(|live| live.quotes.next_override_expiry())
-            .map(|expiry| self.instant_at(expiry));
-        self.data_deadline = data.into_iter().chain(overrides).chain(levels).min();
     }
     /// Put the overrides in force for `bonds` in place of their quotes, and value them.
     async fn apply_overrides(
@@ -1097,16 +1071,14 @@ impl Actor {
             .as_ref()
             .is_some_and(|cases| cases.accepts(DataQuality::Demo))
     }
-    /// What the deadline and health read from the results: kept up by the ticks while the
-    /// summary describes them, else every record walked.
+    /// What health reads from the results: kept up by the ticks while the summary describes
+    /// them, else every record walked.
     fn result_view(&self) -> super::summary::ResultView {
         let demo = self.demo();
-        let quality_time = self.checkpoint.as_of.max(self.checkpoint.known_at);
-        let walk =
-            || super::summary::ResultView::walk(&self.checkpoint.results, demo, quality_time);
+        let walk = || super::summary::ResultView::walk(&self.checkpoint.results, demo);
         match &self.summary {
             Some(summary) if summary.describes(&self.checkpoint.results, demo) => {
-                let view = summary.view(quality_time);
+                let view = summary.view();
                 // Every test build checks the summary against the walk at each read.
                 debug_assert_eq!(view, walk());
                 view

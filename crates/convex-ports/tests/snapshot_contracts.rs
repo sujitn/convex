@@ -659,6 +659,14 @@ fn a_quality_window_holds_until_one_of_its_time_comparisons_can_turn() {
         );
     }
 
+    // A quote ages once, with the earlier of its two times: the later one ends no window.
+    let aged = snapshot_at(&content, after_as_of(7_001, 0));
+    for instrument in ["BOND-002", "BOND-003"] {
+        let (quality, window) = aged.judge(&aged.inputs(instrument, &[], &[]));
+        assert_eq!(quality.quality, DataQuality::Stale, "{instrument}");
+        assert_eq!(window.until_ms(), None, "{instrument}");
+    }
+
     // Inputs with nothing time-bound hold at every later time, but not before.
     let later = snapshot_at(&content, after_as_of(1_000, 0));
     let (quality, window) = later.judge(&later.inputs("BOND-404", &[], &[]));
