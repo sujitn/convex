@@ -31,7 +31,7 @@ convex-ext-file = { path = "../convex-ext-file" }
 axum = { version = "0.7", features = ["ws"] }
 tower = "0.5"
 dashmap = "6"
-tower-http = { version = "0.6", features = ["cors", "trace", "fs", "set-header"] }
+tower-http = { workspace = true, features = ["cors", "trace", "fs", "set-header"] }
 tokio = { version = "1", features = ["full"] }
 tokio-tungstenite = "0.29"
 futures = "0.3"
@@ -44,8 +44,8 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 
 # Metrics: rendered on GET /metrics; the exporter runs no listener of its own
-metrics = "0.24"
-metrics-exporter-prometheus = { version = "0.18", default-features = false }
+metrics = { workspace = true }
+metrics-exporter-prometheus = { version = "0.19", default-features = false }
 
 # Core dependencies
 rust_decimal = { workspace = true }
@@ -67,7 +67,7 @@ path = "src/main.rs"
 convex-ports = { workspace = true }
 # The MCP server tools, driven against this server over a loopback socket.
 convex-mcp = { workspace = true, features = ["server-tools"] }
-rmcp = { version = "1.7", features = ["server", "client"] }
+rmcp = { workspace = true, features = ["server", "client"] }
 # Paused time for the close schedule's tests.
 tokio = { version = "1", features = ["full", "test-util"] }
 async-trait = "0.1"

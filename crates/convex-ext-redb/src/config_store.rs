@@ -139,14 +139,15 @@ impl ConfigStore for RedbConfigStore {
         if table.len().map_err(database_error)? > MAX_RECORDS {
             return Err(TraitError::CapacityExceeded);
         }
-        table
+        let configs = table
             .iter()
             .map_err(database_error)?
             .map(|r| {
                 let (_, v) = r.map_err(database_error)?;
                 decode_config(v.value())
             })
-            .collect()
+            .collect();
+        configs
     }
 
     async fn delete(&self, _id: &str) -> Result<bool, TraitError> {
@@ -180,7 +181,7 @@ impl ConfigStore for RedbConfigStore {
         if table.len().map_err(database_error)? > MAX_HISTORY {
             return Err(TraitError::CapacityExceeded);
         }
-        table
+        let versions = table
             .range((id, 1)..=(id, u64::MAX))
             .map_err(database_error)?
             .map(|r| {
@@ -193,6 +194,7 @@ impl ConfigStore for RedbConfigStore {
                     change_description: None,
                 })
             })
-            .collect()
+            .collect();
+        versions
     }
 }

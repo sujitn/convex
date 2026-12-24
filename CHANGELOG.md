@@ -908,6 +908,12 @@ the changes that matter when you upgrade.
 
 ### convex-mcp
 
+- rmcp 3.17 (was 1.7). The server speaks the MCP versions up to 2025-11-25. Version 2026-07-28
+  has no sessions, and a client's bonds and curves live in its session, so a client that asks
+  for it is answered with the supported versions.
+  - Arguments a tool cannot read come back as a tool result with `isError`, not as a protocol
+    error, so a model sees what to correct.
+  - Over HTTP, a request body over 4 MiB is refused with 413.
 - **`compute_position_risk`'s key-rate buckets add up to a parallel shift** (see
   convex-analytics). Its default ladder is [2, 5, 10, 30], on which every bond's buckets move, and
   the `KeyRateFutures` hedges sized from them.
@@ -2246,6 +2252,9 @@ the changes that matter when you upgrade.
 
 ### convex-ext-redb
 
+- redb 5.0 (was 4.5). The database file's format is unchanged. On Linux, do not open a
+  database this version has open with a tool built on redb 4.2 or earlier: their file locks
+  do not see each other.
 - **Breaking:** `RedbAuditStore::new` returns `Result`. The audit store keeps
   an index by entity, written with each entry.
 - **Breaking: old stores are refused, not adopted.**

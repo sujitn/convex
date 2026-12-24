@@ -1,12 +1,13 @@
 //! MCP Server implementation for Convex.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
 
 use rmcp::handler::server::router::tool::ToolRouter;
 use rmcp::handler::server::wrapper::Parameters;
 use rmcp::model::{
-    CallToolResult, Content, Implementation, ProtocolVersion, ServerCapabilities, ServerInfo,
+    CallToolResult, ContentBlock, Implementation, ProtocolVersion, ServerCapabilities, ServerConfig,
 };
 use rmcp::schemars::JsonSchema;
 use rmcp::serde::{Deserialize, Serialize};
@@ -127,7 +128,7 @@ impl ConvexMcpServer {
     pub fn json_result<T: serde::Serialize>(value: &T) -> Result<CallToolResult, McpError> {
         let json = serde_json::to_string_pretty(value)
             .map_err(|e| McpError::internal_error(e.to_string(), None))?;
-        Ok(CallToolResult::success(vec![Content::text(json)]))
+        Ok(CallToolResult::success(vec![ContentBlock::text(json)]))
     }
 }
 
@@ -837,7 +838,7 @@ impl ConvexMcpServer {
         &self,
         Parameters(params): Parameters<LibraryToolParams>,
     ) -> Result<CallToolResult, McpError> {
-        Ok(CallToolResult::success(vec![rmcp::model::Content::text(
+        Ok(CallToolResult::success(vec![ContentBlock::text(
             convex::library::execute_json(&params.request_json),
         )]))
     }
@@ -1577,7 +1578,16 @@ impl ConvexMcpServer {
 // The router is the server's own, so the tools a server client adds are listed and called.
 #[tool_handler(router = self.tool_router)]
 impl ServerHandler for ConvexMcpServer {
-    fn get_info(&self) -> ServerInfo {
+    /// Only the protocol versions that keep a session. The bonds and curves a client creates
+    /// live in its session, and later versions have none: over HTTP each request would reach
+    /// a new, empty server.
+    fn supported_protocol_versions(&self) -> Cow<'static, [ProtocolVersion]> {
+        Cow::Borrowed(ProtocolVersion::known_up_to(
+            &ProtocolVersion::LATEST_WITH_INITIALIZE,
+        ))
+    }
+
+    fn get_info(&self) -> ServerConfig {
         const ANALYTICS: &str = "Convex MCP Server — fixed income analytics. Create bonds and \
              curves, then call price_bond or compute_spread.";
         #[cfg(feature = "server-tools")]
@@ -1592,8 +1602,7 @@ impl ServerHandler for ConvexMcpServer {
         };
         #[cfg(not(feature = "server-tools"))]
         let instructions = ANALYTICS;
-        ServerInfo::new(ServerCapabilities::builder().enable_tools().build())
-            .with_protocol_version(ProtocolVersion::LATEST)
+        ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
             .with_server_info(
                 Implementation::new(SERVER_NAME, SERVER_VERSION)
                     .with_title("Convex Fixed Income Analytics")
@@ -1888,10 +1897,7 @@ mod tests {
             .compute_position_risk(Parameters(risk_params))
             .await
             .unwrap();
-        let risk_text = match &risk_result.content[0].raw {
-            rmcp::model::RawContent::Text(t) => t.text.clone(),
-            _ => panic!("expected text content"),
-        };
+        let risk_text = response_text(risk_result);
         let profile: RiskProfile = serde_json::from_str(&risk_text).unwrap();
         assert_eq!(profile.currency, Currency::USD);
         assert!(profile.dv01 > 0.0);
@@ -1985,8 +1991,8 @@ mod tests {
     }
 
     fn response_text(result: CallToolResult) -> String {
-        match &result.content[0].raw {
-            rmcp::model::RawContent::Text(t) => t.text.clone(),
+        match &result.content[0] {
+            ContentBlock::Text(t) => t.text.clone(),
             _ => panic!("expected text content"),
         }
     }
@@ -2301,10 +2307,7 @@ mod tests {
             }))
             .await
             .unwrap();
-        let text = match &out.content[0].raw {
-            rmcp::model::RawContent::Text(t) => t.text.clone(),
-            _ => panic!("expected text content"),
-        };
+        let text = response_text(out);
         let parsed: serde_json::Value = serde_json::from_str(&text).unwrap();
         assert_eq!(parsed["oas_bps"].as_f64(), Some(50.0));
         assert!(parsed["z_spread_bps"].is_null());
@@ -2365,10 +2368,7 @@ mod tests {
             }))
             .await
             .unwrap();
-        let text = match &out.content[0].raw {
-            rmcp::model::RawContent::Text(t) => t.text.clone(),
-            _ => panic!("expected text content"),
-        };
+        let text = response_text(out);
         let profile: RiskProfile = serde_json::from_str(&text).unwrap();
         assert!(profile.dv01 > 0.0);
     }

@@ -16,7 +16,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         },
         [operation, source] if operation == "compact" => {
             let mut db = redb::Database::open(Path::new(source))?;
-            let changed = db.compact()?;
+            let changed = db.compact(redb::CompactionMode::Balanced)?;
             println!("{}", serde_json::json!({"compacted":changed, "business_records_reconciled":false}));
         },
         [operation, source] if operation == "repair" => {

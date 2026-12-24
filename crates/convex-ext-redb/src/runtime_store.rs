@@ -84,7 +84,7 @@ impl RuntimeStore for RedbRuntimeStore {
             Err(redb::TableError::TableDoesNotExist(_)) => return Ok(None),
             Err(e) => return Err(database_error(e)),
         };
-        table
+        let core_result = table
             .get(id)
             .map_err(database_error)?
             .map(|v| {
@@ -105,7 +105,8 @@ impl RuntimeStore for RedbRuntimeStore {
                 }
                 Ok(result)
             })
-            .transpose()
+            .transpose();
+        core_result
     }
     async fn load(&self, id: &SourceId) -> Result<Option<RuntimeCheckpoint>, TraitError> {
         let read = self.db.begin_read().map_err(database_error)?;

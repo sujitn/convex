@@ -103,11 +103,12 @@ dashmap = "6"
 parking_lot = "0.13"
 
 # Observability
+metrics = "0.25"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 
 # Storage backends
-redb = "4.4"
+redb = "5.0"
 
 # File formats
 csv = "1"
@@ -115,7 +116,10 @@ toml = "0.8"
 
 # Web server
 axum = "0.8"
-tower-http = { version = "0.6", features = ["cors", "trace"] }
+tower-http = "0.7"
+
+# Model Context Protocol
+rmcp = { version = "3.17", default-features = false }
 
 # Development dependencies
 criterion = "0.8"

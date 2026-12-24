@@ -64,11 +64,12 @@ impl CurveStore for RedbCurveStore {
             Err(redb::TableError::TableDoesNotExist(_)) => return Ok(None),
             Err(e) => return Err(database_error(e)),
         };
-        table
+        let recipe = table
             .get((id.as_str(), version.get()))
             .map_err(database_error)?
             .map(|v| decode_recipe(v.value(), id, version.get()))
-            .transpose()
+            .transpose();
+        recipe
     }
     async fn recipe_at(
         &self,

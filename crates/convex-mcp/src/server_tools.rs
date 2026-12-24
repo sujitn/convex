@@ -16,7 +16,7 @@ use std::time::Duration;
 use reqwest::header::{HeaderValue, AUTHORIZATION, CONTENT_TYPE, RETRY_AFTER};
 use reqwest::{RequestBuilder, StatusCode, Url};
 use rmcp::handler::server::wrapper::Parameters;
-use rmcp::model::{CallToolResult, Content};
+use rmcp::model::{CallToolResult, ContentBlock};
 use rmcp::schemars::JsonSchema;
 use rmcp::{tool, tool_router, ErrorData as McpError};
 use serde::de::IgnoredAny;
@@ -250,7 +250,7 @@ fn unreadable(_: serde_json::Error) -> ServerError {
 fn text_reply(body: Vec<u8>) -> Result<CallToolResult, ServerError> {
     let text = String::from_utf8(body)
         .map_err(|_| ServerError::Unanswered("the server's reply is not UTF-8"))?;
-    Ok(CallToolResult::success(vec![Content::text(text)]))
+    Ok(CallToolResult::success(vec![ContentBlock::text(text)]))
 }
 
 fn invalid_input(message: &str) -> McpError {
