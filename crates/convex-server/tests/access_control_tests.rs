@@ -1537,7 +1537,10 @@ async fn desk_levels_need_the_trader_market_and_each_bond_and_source_scope() {
 #[tokio::test]
 async fn a_frozen_set_is_read_with_whole_grants_on_what_it_holds() {
     let issuer = IssuerFixture::start().await;
-    let path = "/api/v1/market/sets?set_id=DESK&business_date=2025-06-02";
+    let set = "set_id=DESK&business_date=2025-06-02";
+    let index_levels =
+        format!("/api/v1/market/sets/index-levels?{set}&curve_group_id=USD-CPI&curve_id=I.CPI");
+    let paths = [format!("/api/v1/market/sets?{set}"), index_levels];
     let mut document = policy();
     for kind in [ResourceKind::Instrument, ResourceKind::Observable] {
         document.grants[0].resources.insert(kind, vec!["*".into()]);
@@ -1549,9 +1552,11 @@ async fn a_frozen_set_is_read_with_whole_grants_on_what_it_holds() {
     ] {
         let resources = &mut document.grants[0].resources;
         resources.insert(ResourceKind::Source, vec![source.into()]);
-        let router = captured_router(&issuer, document.clone()).await;
-        let (status, _, body) = request(router, "GET", path, Some(HUMAN_TOKEN), None).await;
-        assert_eq!(status, expected, "{source}: {body}");
+        for path in &paths {
+            let router = captured_router(&issuer, document.clone()).await;
+            let (status, _, body) = request(router, "GET", path, Some(HUMAN_TOKEN), None).await;
+            assert_eq!(status, expected, "{source} {path}: {body}");
+        }
     }
     issuer.finish().await;
 }

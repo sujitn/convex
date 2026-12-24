@@ -49,6 +49,14 @@ describe('edit commands', () => {
       },
     }
     expect(masterLabel(binding)).toBe('ois:USD.SOFR:5Y · rates-feed')
+    const level = {
+      ...calendar,
+      definition: {
+        kind: 'inflation_index_level',
+        definition: { index_id: 'US.CPI', month: { year: 2026, month: 9 }, level: '330.000' },
+      },
+    }
+    expect(masterLabel(level)).toBe('US.CPI · 2026-09')
     const rule = (selector: object) => ({
       ...calendar,
       definition: { kind: 'market_data_rule', definition: { selector, max_age_ms: 500 } },

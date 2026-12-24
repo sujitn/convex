@@ -1739,6 +1739,10 @@ fn rates_resources(effective: EffectiveInterval) -> Vec<MasterChange> {
 
 use convex_ports::market_data_keys::*;
 
+#[path = "inflation_resources.rs"]
+mod inflation_resources;
+use inflation_resources::{cpi_level, cpi_resources};
+
 fn ois_5y(effective: EffectiveInterval) -> ObservableDefinition {
     ObservableDefinition {
         market_data_key: MarketDataKey::new("ois:USD.SOFR:5Y").unwrap(),
@@ -3121,6 +3125,153 @@ pub async fn only_a_curve_of_zero_rates_is_shifted(repository: Arc<dyn Reference
                 assert!(!is_accepted, "{key}");
             }
         }
+    }
+}
+
+/// An index's level and an inflation swap's convention name an index held, a swap is on its
+/// convention's index, and a curve of them is in the index's currency. A month's level is
+/// read from its publication, and a corrected one once it is known.
+pub async fn inflation_records_link_to_their_index(repository: Arc<dyn ReferenceRepository>) {
+    let at = time("2026-12-01T00:00:00Z");
+    let mut rates = rates_resources(EffectiveInterval {
+        from: time("2025-01-01T00:00:00Z"),
+        until: None,
+    });
+    rates.truncate(3);
+    let rates = command("calendar-and-ois", vec![], rates);
+    repository.commit(&rates, at).await.unwrap();
+
+    let mut all = cpi_resources("rates-feed", "interpolated");
+    let place = |kind: &str| {
+        let of_kind = |change: &serde_json::Value| change["definition"]["kind"] == kind;
+        all.iter().position(of_kind).unwrap()
+    };
+    let (index, convention) = (place("inflation_index"), place("convention"));
+    let (swap, curve) = (place("observable"), place("curve_definition"));
+    let (october, september) = (all.len(), all.len() + 1);
+    all.push(cpi_level(2026, 10, "330.250", "2026-11-13T13:30:00Z"));
+    all.push(cpi_level(2026, 9, "330.000", "2026-10-14T12:30:00Z"));
+    let all: Vec<MasterChange> = all
+        .into_iter()
+        .map(|change| serde_json::from_value(change).unwrap())
+        .collect();
+    for (key, change) in [("convention-alone", convention), ("level-alone", october)] {
+        let error = refusal(&repository, key, vec![], vec![all[change].clone()], at).await;
+        let reason = "missing pinned reference resource";
+        assert_eq!(error, ReferenceError::InvalidInput(reason), "{key}");
+    }
+    let replaced = |place: usize, change: &dyn Fn(&mut serde_json::Value)| {
+        let mut changes = all.clone();
+        let mut definition = serde_json::to_value(&changes[place].definition).unwrap();
+        change(&mut definition["definition"]);
+        changes[place].definition = serde_json::from_value(definition).unwrap();
+        changes
+    };
+    let rpi = replaced(index, &|index| index["index_id"] = "UK.RPI".into())[index].clone();
+    let swap_on_rpi = replaced(swap, &|swap| {
+        swap["market_data_key"] = "inflation_zc:UK.RPI:5Y".into();
+        swap["kind"]["index_id"] = "UK.RPI".into();
+    });
+    for (key, changes, reason) in [
+        (
+            "swap-on-rates",
+            replaced(swap, &|swap| {
+                swap["convention"]["id"] = "USD-SOFR-OIS".into();
+            }),
+            "an inflation swap's convention is an inflation swap convention",
+        ),
+        (
+            "swap-on-an-undefined-index",
+            swap_on_rpi.clone(),
+            "missing pinned reference resource",
+        ),
+        (
+            "swap-on-another-index",
+            [vec![rpi], swap_on_rpi].concat(),
+            "an inflation swap's index is its convention's",
+        ),
+        (
+            "swap-in-days",
+            replaced(swap, &|swap| {
+                swap["market_data_key"] = "inflation_zc:US.CPI:90D".into();
+                swap["schedule"]["tenor"] = serde_json::json!({"Days": 90});
+            }),
+            "an inflation swap's tenor is in months or years",
+        ),
+        (
+            "curve-in-euros",
+            replaced(curve, &|curve| curve["currency"] = "EUR".into()),
+            "a node's instrument is in its curve's currency",
+        ),
+    ] {
+        let error = refusal(&repository, key, vec![], changes, at).await;
+        assert_eq!(error, ReferenceError::InvalidInput(reason), "{key}");
+    }
+
+    repository
+        .commit(&command("cpi", vec![], all.clone()), at)
+        .await
+        .unwrap();
+    let kind = MasterKind::InflationIndexLevel;
+    let listed = repository.list_masters(kind, None, 10).await.unwrap();
+    let keys: Vec<_> = listed
+        .iter()
+        .map(|record| record.definition.key())
+        .collect();
+    assert_eq!(
+        keys,
+        [
+            all[september].definition.key(),
+            all[october].definition.key()
+        ]
+    );
+
+    let level_key = all[october].definition.key();
+    let read = |as_of: &'static str, known_at: &'static str| {
+        let (repository, key) = (repository.clone(), level_key.clone());
+        async move {
+            let held = repository
+                .get_master_at(&key, lookup(as_of, known_at))
+                .await
+                .unwrap();
+            held.map(|record| record.version.get())
+        }
+    };
+    let (before, after) = ("2026-11-13T13:29:59Z", "2026-11-13T13:30:00Z");
+    assert_eq!(read(before, "2026-12-02T00:00:00Z").await, None);
+    assert_eq!(read(after, "2026-12-02T00:00:00Z").await, Some(1));
+    // A mistyped level is corrected from the same publication.
+    let mut corrected = replaced(october, &|level| level["level"] = "330.260".into());
+    let mut corrected = corrected.swap_remove(october);
+    corrected.expected_version = Some(version(1));
+    let correction = command("cpi-correction", vec![], vec![corrected]);
+    let corrected_at = time("2026-12-03T00:00:00Z");
+    repository.commit(&correction, corrected_at).await.unwrap();
+    assert_eq!(read(after, "2026-12-02T00:00:00Z").await, Some(1));
+    assert_eq!(read(after, "2026-12-04T00:00:00Z").await, Some(2));
+
+    // A rebasing is a new version of the index, read from its start.
+    let mut rebased = replaced(index, &|index| {
+        index["base_period"] = "2025=100".into();
+        index["effective"]["from"] = "2027-02-01T00:00:00Z".into();
+    });
+    let mut rebased = rebased.swap_remove(index);
+    rebased.expected_version = Some(version(1));
+    let rebasing = command("cpi-rebased", vec![], vec![rebased]);
+    repository.commit(&rebasing, corrected_at).await.unwrap();
+    for (as_of, base_period) in [
+        ("2027-01-31T00:00:00Z", "1982-84=100"),
+        ("2027-02-01T00:00:00Z", "2025=100"),
+    ] {
+        let held = repository
+            .get_master_at(&all[index].definition.key(), lookup(as_of, as_of))
+            .await
+            .unwrap()
+            .unwrap();
+        let MasterDefinition::InflationIndex(held) = held.definition else {
+            unreachable!()
+        };
+        assert_eq!(held.base_period, base_period);
     }
 }
 

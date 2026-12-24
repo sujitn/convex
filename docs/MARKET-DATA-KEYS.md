@@ -83,9 +83,9 @@ Each kind takes only its own schedules, units and sides:
 | `fx_points` | spot, explicit | forward points | FX |
 | `cds_spread` | spot, explicit | basis points | none |
 | `cds_upfront` | spot, explicit | upfront fraction | none |
-| `inflation_zc`, `inflation_yoy` | spot, explicit | decimal or percent rate | rates, two legs |
+| `inflation_zc`, `inflation_yoy` | spot in months or years, explicit | decimal or percent rate | inflation swap |
 | `bond` | none | price per 100, yield decimal, or basis points for a spread | none |
-| `fixing` | none | decimal or percent rate, or index level | none |
+| `fixing` | none | decimal or percent rate | none |
 | `curve_value` | model time | the measure's: a rate, a discount factor or a survival probability | none |
 
 A curve value and a fixing are a mid. A `bond` level's spread names a library spread
@@ -93,10 +93,11 @@ type (`ZSpread`, `GSpread`, `ISpread`, `AssetSwapPar`, `AssetSwapProceeds`,
 `AssetSwapYieldYield`, `CrossCurrencyAssetSwapYieldYield`, `OAS`, `Credit`,
 `DiscountMargin`).
 
-At commit, the definition's resources must exist: its rate indices, its listed contract,
-its CDS reference entity and its bond. An FX spot or forward's convention must be an FX
-convention. Any other kind's must be a rates convention with the kind's leg count, whose
-floating legs pay one of the kind's rate indices:
+At commit, the definition's resources must exist: its rate or inflation indices, its listed
+contract, its CDS reference entity and its bond. An FX spot or forward's convention must be
+an FX convention, and an inflation swap's an inflation swap convention on its index. Any
+other kind's must be a rates convention with the kind's leg count, whose floating legs pay
+one of the kind's rate indices:
 
 - **A cross-currency basis swap's** two legs are floating. One pays the key's index, and
   the two legs' indices are in the pair's two currencies.
@@ -109,7 +110,8 @@ Phase 2 reads them where they already live.
 ## Rates conventions
 
 A convention pack's settings are a bond's, written bare as they always were, a rates
-instrument's, under `rates`, or an FX pair's, under `fx` ([below](#fx-conventions)):
+instrument's, under `rates`, an FX pair's, under `fx` ([below](#fx-conventions)), or an
+inflation swap's, under `inflation_swap` ([below](#inflation-swap-conventions)):
 
 ```json
 {"convention_id": "USD-SOFR-OIS",
@@ -175,6 +177,26 @@ An FX convention dates a pair's spot and forwards, and scales its points:
 
 How a curve dates FX forwards from it is in
 [curve definitions](CURVE-DEFINITIONS.md#curves-under-another-currencys-collateral).
+
+### Inflation swap conventions
+
+An inflation swap convention says when a swap starts and how it reads its index:
+
+```json
+{"convention_id": "USD-CPI-ZC",
+ "settings": {"inflation_swap": {"index_id": "US.CPI", "spot_lag_business_days": 2,
+   "calendar": "USNY", "observation_lag_months": 3, "index_reading": "interpolated"}}}
+```
+
+- **`index_id`** names an [inflation index](../crates/convex-ports/REFERENCE_MASTER.md) held by
+  the reference master.
+- **`spot_lag_business_days`** is at most 5, counted on `calendar`, which must be in force when
+  the convention starts.
+- **`observation_lag_months`** is at most 12: with 3, a December date reads September.
+- **`index_reading`** is `monthly`, that month's level whatever the day, or `interpolated`,
+  that level moved towards the next month's by the day of the month.
+
+A swap's growth is counted in whole months, so its tenor is in months or years.
 
 ## Source bindings
 

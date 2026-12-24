@@ -68,6 +68,8 @@ impl OwnRoute {
             | MasterKind::Basket
             | MasterKind::CashUniverse
             | MasterKind::RateIndex
+            | MasterKind::InflationIndex
+            | MasterKind::InflationIndexLevel
             | MasterKind::PricingRule
             | MasterKind::BenchmarkSet
             | MasterKind::Observable

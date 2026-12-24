@@ -1,9 +1,11 @@
 //! Frozen market data sets over a Live server: a book's close freezes and pins the desk's
 //! set, a later freeze replaces it without changing it, a control set copies it, and a curve
-//! group builds from it, a EUR curve under USD collateral among them. Who may freeze and sign
-//! off is covered with the overrides.
+//! group builds from it, a EUR curve under USD collateral and an inflation curve among them.
+//! Who may freeze and sign off is covered with the overrides.
 #[path = "support/cross_currency_resources.rs"]
 mod cross_currency_resources;
+#[path = "../../convex-ports/tests/support/inflation_resources.rs"]
+mod inflation_resources;
 #[path = "support/live_server.rs"]
 mod live_server;
 #[path = "../../convex-engine/tests/support/runtime_setup.rs"]
@@ -12,6 +14,7 @@ mod support;
 use convex_mcp::server::ConvexMcpServer;
 use convex_mcp::server_tools::{CurveDefinitionParams, MarketDataSetParams, ServerClient};
 use cross_currency_resources::{eur_under_usd_resources, quotes_with_spot, EUR_UNDER_USD};
+use inflation_resources::{cpi_level, cpi_resources, usny, CPI_5Y, CPI_CURVE, CPI_GROUP};
 use live_server::{
     images, level_live_setup_from, master_change as change, LevelKeys, Running, OVERRIDE_SET,
 };
@@ -522,6 +525,101 @@ async fn a_eur_curve_under_usd_collateral_builds_from_a_frozen_set() {
         desk.group_curves(&pin(&close), "EURUSD").await,
         (status, built)
     );
+    desk.server.stop().await;
+}
+
+/// An inflation curve read from a frozen set holds its index's levels as published when the
+/// set was frozen, and projects the later months its swap fixes. A level corrected since is
+/// read by the next set frozen, and not by this one.
+#[tokio::test]
+async fn a_frozen_sets_inflation_curve_reads_its_levels_by_month() {
+    use convex_core::{ids::YearMonth, types::Date};
+    let desk = desk().await;
+    // The last six months' levels, each published as the next month starts.
+    let this_month = YearMonth::of(Date::from(chrono::Utc::now().date_naive()));
+    let month = |ago: i64| this_month.plus_months(-ago);
+    let publish = |ago: i64, level: &str| {
+        let published = format!("{}-01T00:00:00Z", month(ago - 1));
+        cpi_level(month(ago).year, month(ago).month, level, &published)
+    };
+    let mut resources = vec![usny()];
+    resources.extend(cpi_resources("rates-feed", "monthly"));
+    resources.extend((1..=6).map(|ago| publish(ago, &format!("{}", 330 - ago))));
+    resources.push(desk_set(
+        2,
+        json!([
+            {"curve_group_id": "USD-GOV", "fallback": chain(&["rates-feed"])},
+            {"curve_group_id": CPI_GROUP, "fallback": chain(&["rates-feed"])},
+        ]),
+    ));
+    desk.server.commit("cpi", resources).await;
+    desk.server
+        .observe("rates-feed", 2, 1_000, &[(CPI_5Y, "0.025")])
+        .await;
+    let close = desk.freeze("close", json!({"set_id": OVERRIDE_SET})).await;
+    let index_levels = |close: &Value, curve_id: &str| {
+        let path = format!(
+            "/api/v1/market/sets/index-levels?{}&curve_group_id={CPI_GROUP}&curve_id={curve_id}",
+            query(&pin(close))
+        );
+        let desk = &desk;
+        async move { desk.server.send(Method::GET, &path, None).await }
+    };
+    let (status, curve) = index_levels(&close, CPI_CURVE).await;
+    assert_eq!(status, StatusCode::OK, "{curve}");
+    assert_eq!(curve["index_id"], "US.CPI");
+    assert_eq!(curve["curve_id"], CPI_CURVE);
+
+    // The swap starts at spot, which near a month's end is in the next month.
+    let (status, built) = desk.group_curves(&pin(&close), CPI_GROUP).await;
+    assert_eq!(status, StatusCode::OK, "{built}");
+    let swap = &built["recipes"][0]["recipe"]["source"]["ZeroCouponInflationSwaps"]["swaps"][0];
+    let start = Date::parse(swap["start_date"].as_str().unwrap()).unwrap();
+    let base_month = YearMonth::of(start).plus_months(-3);
+    // Its levels as of `close`: the base month's as published, and the node's.
+    let base_and_node = |curve: &Value| {
+        let levels = curve["levels"].as_array().unwrap();
+        let level_of = |month: YearMonth| {
+            let found = levels
+                .iter()
+                .find(|level| level["month"] == json!(month))
+                .unwrap_or_else(|| panic!("no level for {month}: {curve}"));
+            let status = found["status"].as_str().unwrap().to_owned();
+            (found["level"].as_f64().unwrap(), status)
+        };
+        assert_eq!(
+            levels.last().unwrap()["month"],
+            json!(base_month.plus_months(60))
+        );
+        (level_of(base_month), level_of(base_month.plus_months(60)))
+    };
+    let check = |curve: &Value, base_level: f64, rate: f64| {
+        let ((base, published), (node, projected)) = base_and_node(curve);
+        assert_eq!((base, published.as_str()), (base_level, "published"));
+        assert_eq!(projected, "projected");
+        let expected = base * (1.0 + rate).powi(5);
+        assert!((node / expected - 1.0).abs() < 1e-10, "{node} {expected}");
+    };
+    let base_ago = this_month.months_since(base_month);
+    let base_level = (330 - base_ago) as f64;
+    check(&curve, base_level, 0.025);
+
+    // The base month's level is corrected, from its own publication.
+    let mut correction = publish(base_ago, "331.5");
+    correction["expected_version"] = json!(1);
+    desk.server.commit("cpi-corrected", vec![correction]).await;
+    assert_eq!(index_levels(&close, CPI_CURVE).await, (status, curve));
+    desk.server
+        .observe("rates-feed", 3, 1_000, &[(CPI_5Y, "0.026")])
+        .await;
+    let later = desk.freeze("later", json!({"set_id": OVERRIDE_SET})).await;
+    let (status, curve) = index_levels(&later, CPI_CURVE).await;
+    assert_eq!(status, StatusCode::OK, "{curve}");
+    check(&curve, 331.5, 0.026);
+
+    let (status, body) = index_levels(&close, "D.GOV").await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    assert_eq!(body["code"], "NOT_AN_INFLATION_CURVE");
     desk.server.stop().await;
 }
 

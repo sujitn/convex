@@ -78,8 +78,9 @@ With no `market_data_set_id`, or one naming a `live` set, a close pins no set.
 | `POST /api/v1/market/sets/sign-off` | Sign off one date's set |
 | `GET /api/v1/market/sets?set_id=&business_date=` | One date's record and values |
 | `GET /api/v1/market/sets/curves?set_id=&business_date=&curve_group_id=` | A curve group built from them |
+| `GET /api/v1/market/sets/index-levels?set_id=&business_date=&curve_group_id=&curve_id=` | An inflation curve's index levels by month |
 
-Both `GET`s read the current version, or the one `version=` names.
+Each `GET` reads the current version, or the one `version=` names.
 
 **Freeze** a desk close with `{"set_id": "DESK-CLOSE"}`. A control set names the version it
 copies:
@@ -101,7 +102,24 @@ a Live runtime builds the set's groups from the observations, on each group's re
 trigger: only an `immediate` or `throttled` group builds when an observation changes. See
 [Live curves](CURVE-DEFINITIONS.md#live-curves).
 
-All four routes need market data access and whole instrument, curve, observable and source
+**Index levels** are an [inflation curve's](CURVE-DEFINITIONS.md#inflation-curves), built with its
+group as above. Each month has its level and a `status`, `published` or `projected`. The months
+run from the first published level read to the last a swap fixes; one between two published
+levels without its own is left out:
+
+```json
+{"curve_id": "I.CPI", "index_id": "US.CPI", "reference_date": "2026-12-04",
+ "source_time": "2026-12-04T17:00:00Z", "quality": "valid",
+ "levels": [
+   {"month": {"year": 2026, "month": 9}, "level": 330.0, "status": "published"},
+   {"month": {"year": 2026, "month": 10}, "level": 330.25, "status": "published"},
+   {"month": {"year": 2026, "month": 11}, "level": 330.94, "status": "projected"}]}
+```
+
+A set holds no index level. One corrected after a freeze is read by the next version frozen,
+and a new version is written only where a value of the set has changed.
+
+All five routes need market data access and whole instrument, curve, observable and source
 grants.
 
 ## Who freezes and who signs off
@@ -128,6 +146,7 @@ signed off by anyone with the role and identity the policy names.
 | `SET_SIGNED_OFF` | 409 | Already signed off |
 | `CURVE_GROUP_NOT_IN_FORCE` | 422 | The group, or something it reads, was not in force at the freeze |
 | `SET_CURVES_NOT_BUILT` | 422 | A required value is missing, or the curves do not fit |
+| `NOT_AN_INFLATION_CURVE` | 422 | The curve group builds no inflation curve of the id named |
 | `UNAVAILABLE` | 503 | A curve group or rule changed each of the three times the chains were read |
 
 ## Bounds

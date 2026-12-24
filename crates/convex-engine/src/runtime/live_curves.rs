@@ -21,10 +21,11 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use chrono::{DateTime, Days, NaiveTime, TimeDelta, Utc};
-use convex_core::contracts::{CurveId, ReferenceDataId, UtcTimestamp, Version};
+use convex_core::contracts::{CurveId, IndexId, ReferenceDataId, UtcTimestamp, Version};
 use convex_core::Date;
 use convex_ports::config::UpdateFrequency;
 use convex_ports::configuration::SnapshotAssembly;
+use convex_ports::inflation_reference::InflationIndexMonth;
 use convex_ports::market_data_keys::MarketDataKey;
 use convex_ports::market_data_rules::{ObservationNotice, ObservationSource};
 use convex_ports::market_data_set::{MarketDataSetId, OverrideVersion};
@@ -43,6 +44,7 @@ use crate::curve_instances::{CurveInstances, ObservationOrigin, ResolvedObservat
 use crate::market_data_sets::{
     defined_curves_stamp, overrides_in_force, ChainSelection, GroupReferences, SetCurves,
 };
+use crate::snapshot::as_of_date;
 use crate::ReferenceCommitNotice;
 
 /// How long a read of what the groups are built from is trusted: a record that comes into or
@@ -62,11 +64,13 @@ struct Selection {
 }
 
 impl Selection {
-    /// What `set_id` selects at `at`; none where the set is not in force.
+    /// What `set_id` selects at `at`, for curves starting on `reference_date`; none where the
+    /// set is not in force.
     async fn read(
         reference: &dyn ReferenceRepository,
         set_id: &MarketDataSetId,
         at: UtcTimestamp,
+        reference_date: Date,
     ) -> Result<Option<Self>, ReferenceError> {
         let lookup = ReferenceLookup {
             as_of: at,
@@ -83,7 +87,8 @@ impl Selection {
         let chains = ChainSelection::read(reference, &set, at).await?;
         let mut references = BTreeMap::new();
         for (group_id, group) in &chains.groups {
-            references.insert(group_id.clone(), group.references(reference, lookup).await?);
+            let read = group.references(reference, lookup, reference_date).await?;
+            references.insert(group_id.clone(), read);
         }
         let overrides = overrides_in_force(reference, set_id, at)
             .await?
@@ -401,10 +406,16 @@ impl LiveCurves {
         self.landed_at = self.landed_at.max(Some(ticket.read_at));
     }
 
+    /// The date curves read at `at` start on: its own, or the settlement date where that is
+    /// earlier.
+    fn reference_date(&self, at: UtcTimestamp) -> Date {
+        as_of_date(at).min(self.settlement_date)
+    }
+
     /// Whether the groups may be built from a record under `key`. A group not in force may
-    /// come into force with any curve or observable; a calendar a group's records name is
-    /// read by id, so its revision is read at once, even of one no version of which was in
-    /// force when the group was read.
+    /// come into force with any curve or observable. A calendar or an inflation index a
+    /// group's records name is read by id, and so are the index's levels, so a commit of one
+    /// is read at once, even where none was in force when the group was read.
     fn builds_from(&self, key: &MasterKey) -> bool {
         if let MasterKey::MarketDataSet(set_id) = key {
             return *set_id == self.set_id;
@@ -429,6 +440,11 @@ impl LiveCurves {
                 .references
                 .values()
                 .any(|references| names_calendar(references, calendar_id)),
+            MasterKey::InflationIndex(index_id)
+            | MasterKey::InflationIndexLevel(InflationIndexMonth { index_id, .. }) => selection
+                .references
+                .values()
+                .any(|references| names_inflation_index(references, index_id)),
             _ => false,
         }
     }
@@ -495,8 +511,8 @@ impl LiveCurves {
         let label = format!("{}/live/{}", self.set_id, version.get());
         let stamp = defined_curves_stamp(&self.set_id, label, version, read_at)
             .ok_or(RuntimeError::Configuration("a set ID is a source token"))?;
-        let read_date = Date::from(read_at.datetime().date_naive());
-        let reference_date = read_date.min(self.settlement_date);
+        let read_date = as_of_date(read_at);
+        let reference_date = self.reference_date(read_at);
         let values = ResolvedObservations {
             origin: ObservationOrigin::LiveSnapshot,
             values: read.observations,
@@ -580,7 +596,8 @@ impl LiveCurves {
     /// Read the selection at `now`. Where it changed, every group is built again. Whether it
     /// changed: a failed read is no change.
     async fn reread(&mut self, now: UtcTimestamp) -> bool {
-        let read = Selection::read(self.reference.as_ref(), &self.set_id, now);
+        let reference_date = self.reference_date(now);
+        let read = Selection::read(self.reference.as_ref(), &self.set_id, now, reference_date);
         let read = match tokio::time::timeout(IO_BUDGET, read).await {
             Ok(read) => read.map_err(|error| error.to_string()),
             Err(_) => Err("the read ran out of time".to_owned()),
@@ -966,6 +983,15 @@ fn names_calendar(references: &GroupReferences, calendar_id: &ReferenceDataId) -
         .any(|named| named == calendar_id)
 }
 
+/// Whether a record among a group's `references` names inflation index `index_id`, whether
+/// or not a version of it, or any of its levels, was in effect when they were read.
+fn names_inflation_index(references: &GroupReferences, index_id: &IndexId) -> bool {
+    references
+        .values()
+        .filter_map(MasterDefinition::inflation_index_id)
+        .any(|named| named == index_id)
+}
+
 // The library's calibration replay fixture, whose two-deposit graph a test fits.
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::panic)]
@@ -974,7 +1000,13 @@ mod calibration_fixture;
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
+#[path = "../../../convex-ports/tests/support/inflation_resources.rs"]
+mod inflation_fixture;
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
 mod tests {
+    use super::inflation_fixture::{cpi_level, cpi_resources, usny, CPI_5Y, CPI_CURVE};
     use super::*;
     use convex_core::contracts::{DataQuality, ModelId, SourceId};
     use convex_ports::market_data_rules::{ChainValues, RulesInForce};
@@ -1107,8 +1139,21 @@ mod tests {
         assert_eq!(interval.due, None);
     }
 
-    /// Observations of nothing, read at the instant it holds; with none, a read fails.
-    struct Observations(Option<UtcTimestamp>);
+    /// What every read of the observations gives; with none, a read fails.
+    struct Observations(Option<ChainValues>);
+
+    /// The observations `observed`, read at `read_at`.
+    fn read_values(
+        read_at: UtcTimestamp,
+        observed: BTreeMap<MarketDataKey, convex_ports::market_data_set::ResolvedObservation>,
+    ) -> Observations {
+        Observations(Some(ChainValues {
+            read_at,
+            observations: observed,
+            missing: BTreeSet::new(),
+            stale_at: BTreeMap::new(),
+        }))
+    }
 
     impl ObservationSource for Observations {
         fn read_chains(
@@ -1116,15 +1161,9 @@ mod tests {
             _: &BTreeMap<MarketDataKey, convex_ports::market_data_rules::FallbackPolicy>,
             _: &RulesInForce,
         ) -> Result<ChainValues, TraitError> {
-            let read_at = self
-                .0
-                .ok_or_else(|| TraitError::SourceNotAvailable("no observations".into()))?;
-            Ok(ChainValues {
-                read_at,
-                observations: BTreeMap::new(),
-                missing: BTreeSet::new(),
-                stale_at: BTreeMap::new(),
-            })
+            self.0
+                .clone()
+                .ok_or_else(|| TraitError::SourceNotAvailable("no observations".into()))
         }
 
         fn subscribe(&self) -> Receiver<ObservationNotice> {
@@ -1586,7 +1625,7 @@ mod tests {
         assert!(live.select(Some(selected), time("2026-12-07T23:00:00Z")));
         let now = time("2026-12-08T00:00:01Z");
         live.reread_at = Some(time("2026-12-08T01:00:00Z"));
-        live.observations = Arc::new(Observations(Some(now)));
+        live.observations = Arc::new(read_values(now, BTreeMap::new()));
         live.fitting.insert(usd());
         let fit_read_at = time("2026-12-07T23:59:59Z");
         live.note(landed(live.selection_epoch, "2026-12-07T23:59:59Z"), now);
@@ -1702,5 +1741,92 @@ mod tests {
             &references,
             &ReferenceDataId::new("TARGET").unwrap()
         ));
+    }
+
+    /// An inflation curve builds again as soon as its index's next level is committed, and
+    /// one of another index's asks for nothing.
+    #[tokio::test]
+    async fn a_committed_index_level_builds_its_curves_again() {
+        let (_dir, mut live) = live_curves(Date::from_ymd(2026, 12, 17).unwrap());
+        let reference = live.reference.clone();
+        let commit = |id: &'static str, changes: Vec<serde_json::Value>, at: &'static str| {
+            let reference = reference.clone();
+            let command = convex_ports::reference_repository::ReferenceCommand {
+                idempotency_key: convex_core::contracts::RequestId::new(id).unwrap(),
+                changes: Vec::new(),
+                master_changes: changes
+                    .into_iter()
+                    .map(|change| serde_json::from_value(change).unwrap())
+                    .collect(),
+            };
+            async move {
+                let committed = reference.commit(&command, time(at)).await.unwrap();
+                let keys = committed.master_records.iter();
+                keys.map(|record| record.definition.key())
+                    .collect::<Vec<_>>()
+            }
+        };
+        let mut resources = vec![usny()];
+        resources.extend(cpi_resources("rates-feed", "monthly"));
+        resources.push(cpi_level(2026, 9, "330", "2026-10-14T12:30:00Z"));
+        resources.push(serde_json::json!({"expected_version": null, "definition": {
+            "kind": "market_data_set", "definition": {
+                "set_id": "DESK", "purpose": "live", "cutoff_utc_seconds": 0,
+                "observations": [{"curve_group_id": "USD-CPI", "fallback":
+                    {"sources": ["rates-feed"], "when_exhausted": "leave_missing"}}],
+                "effective": {"from": "2025-01-01T00:00:00Z"},
+                "provenance": {"source": "fixture", "evidence_reference": "live-curves"}}}}));
+        commit("cpi", resources, "2026-12-01T00:00:00Z").await;
+        let read_at = time("2026-12-17T12:00:00Z");
+        let quote = convex_ports::market_data_set::ResolvedObservation {
+            source: SourceId::new("rates-feed").unwrap(),
+            unit: convex_ports::quote_event::QuoteUnit::DecimalRate,
+            bid: None,
+            ask: None,
+            mid: Some(convex_core::contracts::ExactDecimal::parse("0.025").unwrap()),
+            quality: DataQuality::Valid,
+            source_time: read_at,
+            revision: Version::FIRST,
+        };
+        let observed = BTreeMap::from([(MarketDataKey::new(CPI_5Y).unwrap(), quote)]);
+        live.observations = Arc::new(read_values(read_at, observed));
+        // The curve's quality, and its published levels.
+        let published = |live: &LiveCurves| {
+            let (_, group) = live.groups.first_key_value().unwrap();
+            let curves = group.built.as_ref().unwrap().curves.as_ref().unwrap();
+            let curve = curves
+                .inflation_curve_levels(&CurveId::new(CPI_CURVE).unwrap())
+                .unwrap()
+                .unwrap();
+            let is_published = |level: &&crate::curve_instances::MonthlyIndexLevel| {
+                level.status == crate::curve_instances::IndexLevelStatus::Published
+            };
+            let levels = curve.levels.iter().filter(is_published);
+            (
+                curve.quality,
+                levels.map(|level| level.level).collect::<Vec<_>>(),
+            )
+        };
+        assert_eq!(live.build_due(read_at).await.unwrap(), Some(read_at));
+        assert_eq!(published(&live), (DataQuality::Indicative, vec![330.0]));
+
+        // October's level is committed late, and November's as it is published.
+        let levels = vec![
+            cpi_level(2026, 10, "330.25", "2026-11-13T13:30:00Z"),
+            cpi_level(2026, 11, "329.9", "2026-12-10T13:30:00Z"),
+        ];
+        let committed = commit("levels", levels, "2026-12-17T12:00:05Z").await;
+        let now = time("2026-12-17T12:00:06Z");
+        assert!(live.next_due(now) > now);
+        let retail_prices = MasterKey::InflationIndex(IndexId::new("UK.RPI").unwrap());
+        live.note(CurveSignal::Committed(Arc::from([retail_prices])), now);
+        assert!(live.next_due(now) > now, "another index's");
+        live.note(CurveSignal::Committed(Arc::from(committed)), now);
+        assert_eq!(live.next_due(now), now);
+        live.build_due(now).await.unwrap();
+        assert_eq!(
+            published(&live),
+            (DataQuality::Valid, vec![330.0, 330.25, 329.9])
+        );
     }
 }

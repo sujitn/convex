@@ -39,6 +39,7 @@ pub mod curve_definition;
 pub mod error;
 pub mod fixing;
 pub mod futures_reference;
+pub mod inflation_reference;
 pub mod issuer_reference;
 pub mod level_pricing;
 pub mod limits;

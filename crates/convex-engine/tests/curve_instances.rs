@@ -711,31 +711,6 @@ fn unsupported(result: Result<CurveInstances, CurveInstanceError>) -> &'static s
 #[test]
 fn what_the_library_cannot_build_is_refused_with_its_reason() {
     let rates = Rates::new();
-    // An inflation curve, whose published levels no form holds yet.
-    let mut inflation = take(&support::recipe());
-    inflation.definition.construction["role"] = json!({"kind": "Inflation", "index_id": "US.CPI"});
-    admit_curve_definition(&inflation.definition, |key| Ok(&inflation.observables[key])).unwrap();
-    let observations = ResolvedObservations {
-        origin: ObservationOrigin::Supplied,
-        values: inflation.values.clone(),
-    };
-    let stamp = stamp("1");
-    let built = build_curve_instances(InstanceRequest {
-        group: None,
-        definitions: &[DefinitionVersion {
-            version: Version::new(1).unwrap(),
-            definition: inflation.definition.clone(),
-        }],
-        observables: &inflation.observables,
-        observations: &observations,
-        overrides: &BTreeMap::new(),
-        references: &BTreeMap::new(),
-        reference_date: Date::parse("2026-10-02").unwrap(),
-        as_of: stamp.recorded_at,
-        stamp: &stamp,
-    });
-    assert_eq!(unsupported(built), "inflation curve");
-
     // A native curve over a calibrated one: the calibrated curve exists only in its capture.
     // So does the overnight projection fitted with it.
     let mut group = usd_group();
@@ -881,7 +856,7 @@ fn admission_refuses_a_construction_its_nodes_cannot_build() {
     );
     assert_eq!(
         refused(&|d| d.construction["calibration"] = json!("Piecewise")),
-        "a curve of supplied values is direct, a money market curve piecewise, and a calibrated curve fitted"
+        "a curve of supplied values is direct, a money market or inflation curve piecewise, and a calibrated curve fitted"
     );
     assert_eq!(
         refused(&|d| d.construction["representation"] = json!("DiscountFactors")),
@@ -982,26 +957,6 @@ fn each_unbuilt_instrument_is_admitted_and_refused_at_build_with_its_reason() {
             "rate future node",
         ),
         (
-            discount.clone(),
-            rate_fit(),
-            ObservableKind::InflationZeroCoupon {
-                index_id: IndexId::new("US.CPI").unwrap(),
-            },
-            spot.clone(),
-            PortsUnit::DecimalRate,
-            "inflation swap node",
-        ),
-        (
-            json!({"kind": "Inflation", "index_id": "US.CPI"}),
-            rate_fit(),
-            ObservableKind::InflationZeroCoupon {
-                index_id: IndexId::new("US.CPI").unwrap(),
-            },
-            spot.clone(),
-            PortsUnit::DecimalRate,
-            "inflation curve",
-        ),
-        (
             discount,
             rate_fit(),
             ObservableKind::Ois {
@@ -1016,13 +971,7 @@ fn each_unbuilt_instrument_is_admitted_and_refused_at_build_with_its_reason() {
     ];
     for (role, fit, kind, schedule, unit, refused) in cases {
         let mut rates = Rates::new();
-        let convention = matches!(
-            kind,
-            ObservableKind::Ois { .. }
-                | ObservableKind::CrossCurrencyBasis { .. }
-                | ObservableKind::InflationZeroCoupon { .. }
-        )
-        .then_some("USD-SOFR-OIS");
+        let convention = matches!(kind, ObservableKind::Ois { .. }).then_some("USD-SOFR-OIS");
         let key = rates.quote(kind, schedule, convention, unit, "1");
         let mut curve = rate_curve(
             "C.UNBUILT",
@@ -1888,7 +1837,7 @@ fn a_build_reads_one_revision_of_each_calendar() {
     );
     assert_eq!(
         invalid(build_group(&two, usd_group())),
-        "a build reads one revision of each calendar"
+        "a build reads one version of each record named by id"
     );
 }
 

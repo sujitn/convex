@@ -42,14 +42,12 @@ them: `role`, `time_basis`, `representation`, `interpolation`, `extrapolation` a
 instance, so `construction` holds none of them. The engine decodes it strictly, at
 commit and again at build. An unknown field is refused, never defaulted.
 
-Two fields are only needed for some curves:
+Three fields are only for some curves:
 
 - `fra_settlement` (`AtStart` or `AtEnd`) is required on a curve with an FRA node.
 - `fit` holds a calibrated curve's fit settings (see below).
-
-An inflation curve, `{"kind": "Inflation", "index_id": …}`, is accepted at commit and refused
-at build. The library [builds one](CURVE-INFLATION.md), but no `form` holds its index's
-published levels yet.
+- `seasonal_factors` holds an inflation curve's twelve factors, if it has any (see
+  [Inflation curves](#inflation-curves)).
 
 ## Forms
 
@@ -63,7 +61,8 @@ published levels yet.
 | `discount_equivalent { base }` | none | — | `Direct` | stored recipe, `base`'s discount function |
 | `overnight_projection { discount }` | none | — | `Direct` | stored recipe, a zero-basis projection of `discount`; or fitted with a calibrated `discount` |
 | `money_market` | 1–1,023 | `deposit`, `fra` | `Piecewise` | stored recipe, an exact deposit and FRA chain |
-| `calibrated` | 1–128 | any instrument kind: not `curve_value` or `fixing` | `Piecewise`, `Global`, `Parametric`, `Ufr` or `CreditGlobal` | calibration capture |
+| `zero_coupon_inflation_swaps` | 1–128 | `inflation_zc` | `Piecewise` | stored recipe, the index's published levels and the swaps |
+| `calibrated` | 1–128 | any other instrument kind: not `curve_value`, `fixing` or an inflation swap | `Piecewise`, `Global`, `Parametric`, `Ufr` or `CreditGlobal` | calibration capture |
 
 Each deposit or FRA in a `money_market` chain must start at the reference date or where an
 earlier one ends; the library refuses any other start rather than interpolate it. Its nodes
@@ -98,7 +97,7 @@ definition, never market data.
 | `date_rule` | Where the pillar sits (below) |
 | `clash` | Optional: `{min_gap_days, drop: this_node \| other_node}` |
 | `declared_spread` | Optional: added to the value, in the observable's unit |
-| `tolerance` | The repricing tolerance in the observable's unit; required on a `money_market` or `calibrated` node but an FX spot, which nothing reprices, and refused elsewhere |
+| `tolerance` | The repricing tolerance in the observable's unit; required on a `money_market`, `zero_coupon_inflation_swaps` or `calibrated` node but an FX spot, which nothing reprices, and refused elsewhere |
 | `required` | Whether the curve cannot be built without the node's value; an optional node with no value is left out |
 
 Date rules:
@@ -228,6 +227,44 @@ fits it again on any node's change, the spot's included. In a release build, a g
 the USD and €STR OIS curves at three tenors fits and replays in about 3 ms; with the EUR
 curve under USD collateral beside them, in about 32 ms.
 
+## Inflation curves
+
+An inflation curve holds an index's level by month: the levels published, and those its
+zero-coupon swaps fix. [Inflation curves](CURVE-INFLATION.md) gives the method.
+
+```json
+{"curve_id": "I.CPI", "currency": "USD", "form": {"kind": "zero_coupon_inflation_swaps"},
+ "construction": {"role": {"kind": "Inflation", "index_id": "US.CPI"},
+   "time_basis": "Act365Fixed", "representation": "IndexLevels",
+   "interpolation": "LogLinear", "extrapolation": "None", "calibration": "Piecewise"},
+ "nodes": [{"label": "5Y", "market_data_key": "inflation_zc:US.CPI:5Y", "side": "mid",
+   "date_rule": {"kind": "end_date"}, "tolerance": "0.0000001", "required": true}],
+ "depends_on": []}
+```
+
+- **Its construction.** The representation, interpolation, extrapolation and calibration above
+  are the only ones it takes. `seasonal_factors`, twelve numbers above 0 from January to
+  December, are optional: you supply them, and none are estimated.
+- **Its nodes.** Each is a zero-coupon swap on the role's index, which is in the curve's
+  currency. All pin one [inflation swap convention](MARKET-DATA-KEYS.md#inflation-swap-conventions),
+  so all start on one day and read the index alike.
+- **Swap dates.** A swap starts at the convention's spot and matures the same day whole months
+  later, or the month's last where it has no such day. The maturity is not moved off a weekend.
+- **The levels it reads.** A build reads the [levels](../crates/convex-ports/REFERENCE_MASTER.md)
+  published by its instant, from the month a swap starting that day would read, and names each
+  in the curve's record. A frozen set reads them as they were known when it was frozen, so a
+  level corrected since changes only a later set's curve.
+- **Nothing is estimated.** The build is refused where the month a swap starts on has no level,
+  or where a level is on another base period than its index. A rebasing is a new version of the
+  index and of each level a curve reads, all effective from one instant.
+- **A late level.** Where the latest level due by the index's `publication_due_day` is not held,
+  the curve is `indicative`: its projection starts from an earlier month than it should. A month
+  that was never published, such as October 2025's US CPI, lowers nothing once a later one is
+  held.
+
+`GET /api/v1/market/sets/index-levels` answers a frozen set's curve by month. No bond is priced
+on one yet, and no curve takes a year-on-year swap.
+
 ## Groups
 
 A `curve_group` master record names the curves defined and built together, read by
@@ -266,8 +303,8 @@ The reference master refuses, in both repositories and in the file importer:
 - a node whose key has no observable definition;
 - a node whose observable is a kind its form cannot read, a side it does not consume, or
   a schedule its date rule does not fit;
-- a node whose instrument or rate index is in another currency than the curve, except a
-  cross-currency basis or an FX spot or forward;
+- a node whose instrument, or its rate or inflation index, is in another currency than the
+  curve, except a cross-currency basis or an FX spot or forward;
 - a dependency with no definition, or one whose current definitions lead back to the
   curve within a group's size;
 - a group with an undefined curve, a member depending on a non-member, or more nodes than
@@ -300,7 +337,9 @@ Engine admission runs before any commit through the server and the seed importer
   currency's collateral, which no other node fits; that each pairs the curve's currency
   with its collateral's; that a curve with FX forwards has one FX spot, of the forwards'
   convention, and one without them none; and that a forward's tenor of days is
-  at most 366 business days.
+  at most 366 business days;
+- that `zero_coupon_inflation_swaps` and the inflation role go together, with the shape,
+  factors, index and single convention [above](#inflation-curves).
 
 The offline file importer cannot depend on the engine, so it applies the reference
 master's checks only. A build runs the engine's checks again, so a financial error in a
@@ -313,8 +352,9 @@ definition it imported, or an observable changed since, is refused then.
 - a group and its version, or none;
 - each curve's definition version;
 - the definition of every key a node reads;
-- each resource a definition or observable pins (rates conventions, rate indices),
-  at its pinned version;
+- each resource a definition or observable pins (conventions, rate indices), at its pinned
+  version, and each one named by id (calendars, inflation indices and their levels), at the
+  version in effect;
 - one resolved value per key, with its source, quality, source time and revision, and
   where the values came from: a market data set version, the Live snapshot, or values
   supplied directly;
@@ -333,10 +373,12 @@ Each record names what it was built from in `input_versions`:
 - the group version;
 - the [frozen set's](MARKET-DATA-SETS.md) version, as `dated_market_data_set`, when the
   values came from one;
-- each market override applied.
+- each market override applied, and each calendar read;
+- an inflation curve's index, as `inflation_index`, and each level read, as
+  `inflation_index_level` with an id such as `US.CPI/2026-09`.
 
-Its source time is the latest among its values and its dependencies'. Its quality is
-the worst among them. An invalid value builds no curve.
+Its source time is the latest among its values, its index levels' publications and its
+dependencies'. Its quality is the worst among them. An invalid value builds no curve.
 
 A native curve's records are rebuilt by the library before they are returned. A
 calibrated group is fitted once, and its capture holds the fit's full diagnostics, which
@@ -359,7 +401,6 @@ naming what is missing. Nothing is approximated.
 | A forward-starting `xccy_basis` | The library prices a basis swap only from spot |
 | A basis swap whose resetting leg is outside the collateral currency | The library resets only the collateral currency's leg |
 | `fx_points` dated from another day than spot | The library prices FX forwards only from the curve's spot |
-| `inflation_zc`, `inflation_yoy`, the inflation role | No `form` holds the index's published levels yet. The library has no year-on-year swap |
 | A calibrated group reading more than 32,768 fixings | The fit freezes each fixing's publication once, at most 32,768 in a group: about 130 years of one overnight index's daily fixings. SOFR and €STR curves to 50 years build; to 70 years they are refused with `ResourceLimit` |
 | A native curve over a calibrated one | A calibrated curve exists only in its capture, which no stored recipe reads |
 
@@ -391,7 +432,8 @@ A group is built:
   the millisecond after its oldest field outlives the rule's limit. A heartbeat in
   sequence changes no value;
 - when what its set's groups are built from changes: the set, one of its groups, their
-  definitions or observables, a rule for an observable or source its chains read, or the
+  definitions or observables, a calendar their conventions name, an inflation index of theirs
+  or one of its levels, a rule for an observable or source its chains read, or the
   set's override of an observable or curve a group in force reads, committed or coming
   into or out of force. Any such change builds every group of the set, since one group's
   change can change what another reads.

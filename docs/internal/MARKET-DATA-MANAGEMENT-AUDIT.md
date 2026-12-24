@@ -565,7 +565,7 @@ DiscountFactor | SurvivalProbability | ZeroSpread }`.
 
 **`QuoteUnit`.** `ObservableDefinition.unit` is the ports `QuoteUnit`, extended with
 `DecimalRate`, `PercentRate`, `FuturePrice100MinusRate`, `UpfrontFraction`, `ForwardPoints`,
-`ExchangeRate`, `IndexLevel`, `DiscountFactor` and `SurvivalProbability`. One engine
+`ExchangeRate`, `DiscountFactor` and `SurvivalProbability`. One engine
 function maps each to the curves `QuoteUnit`, and a test checks that the mapping is
 total. That is an extension, not a third unit enum (§5.5).
 
@@ -616,9 +616,10 @@ two outputs:
 
 | Definition source | Output | Store | Replay |
 |---|---|---|---|
-| `CurveValue` nodes, or dated `Deposit`/`Fra` (MoneyMarket chain), or a spread, view or projection over another curve | `SnapshotCurveRecipe`, with `input_versions` naming the definition version, the set version and each override | `CurveStore` (unchanged) | `rebuild_curve_recipes` (unchanged) |
+| `CurveValue` nodes, dated `Deposit`/`Fra` (MoneyMarket chain), `InflationZeroCoupon` with its index's published levels (since Phase 7), or a spread, view or projection over another curve | `SnapshotCurveRecipe`, with `input_versions` naming the definition version, the set version and each override | `CurveStore` (unchanged) | `rebuild_curve_recipes` (unchanged) |
 | `Ois`, `OisFuture`, `Swap`, `RateFuture`, `TenorBasis`, `CdsParSpread`, `CdsUpfront`, `BondLevel`, `RepoRate`; `FxSpot`, `FxSwapPoints`, `CrossCurrencyBasis` (Discount with foreign collateral, since Phase 7) | the existing calibration capture (`LibraryInputs.calibration`: rates, credit, cash), with exact pins | inside the frozen set's snapshot | `CalibrationReplay` (unchanged) |
-| `InflationZeroCoupon`, `InflationYearOnYear`, Volatility role | — | — | Accepted at commit. Refused at build with `Unsupported { kind, reason }`. Never approximated. |
+| Volatility role | — | — | Accepted at commit. Refused at build with `Unsupported { kind, reason }`. Never approximated. |
+| `InflationYearOnYear` | — | — | Accepted as an observable. No form takes it. |
 
 **Coverage against the brief's table:**
 
@@ -652,8 +653,10 @@ two outputs:
   priced. A forward-starting basis swap, a reset outside the collateral currency and FX
   points not from spot are refused at build.
 - **Inflation** has the `CurveRole` and a library source, `CurveSource::ZeroCouponInflationSwaps`, built
-  from published levels and zero-coupon swaps. No definition form holds those levels yet, so
-  the engine still refuses the role at build. Year-on-year swaps have no construction.
+  from published levels and zero-coupon swaps. **Done in Phase 7:** the form
+  `zero_coupon_inflation_swaps` builds it, frozen and Live. The index and each month's level are
+  reference records, a level in effect from its publication, and an inflation swap convention
+  holds the lag and the reading. Year-on-year swaps have no construction.
 
 **What Phase 2 built.**
 
@@ -990,7 +993,7 @@ There is no approve tool, and the server enforces the rule even without one:
                                                          "unit": { "enum": [
                                                            "decimal_rate", "percent_rate", "spread_basis_points",
                                                            "future_price100_minus_rate", "upfront_fraction",
-                                                           "forward_points", "exchange_rate", "index_level",
+                                                           "forward_points", "exchange_rate",
                                                            "discount_factor", "survival_probability",
                                                            "price_per100", "yield_decimal"] } } } } }
           ]

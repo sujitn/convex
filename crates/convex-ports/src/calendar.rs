@@ -224,7 +224,8 @@ impl TryFrom<CalendarWire> for CalendarDefinition {
 }
 
 impl MasterDefinition {
-    /// The calendars it names: a rate index's, each rates leg's, and an FX pair's two.
+    /// The calendars it names: a rate index's, each rates leg's, an FX pair's two, and an
+    /// inflation swap's.
     pub fn calendar_ids(&self) -> Vec<&ReferenceDataId> {
         match self {
             Self::RateIndex(index) => vec![&index.calendar_id],
@@ -233,6 +234,7 @@ impl MasterDefinition {
                     rates.legs.iter().map(|leg| &leg.calendar_id).collect()
                 }
                 ConventionSettings::Fx(fx) => vec![&fx.base_calendar_id, &fx.quote_calendar_id],
+                ConventionSettings::InflationSwap(swap) => vec![&swap.calendar_id],
                 ConventionSettings::Bond(_) => Vec::new(),
             },
             _ => Vec::new(),

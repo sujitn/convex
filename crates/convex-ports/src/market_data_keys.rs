@@ -21,7 +21,7 @@ use std::fmt;
 
 use crate::quote_event::QuoteUnit;
 use crate::reference_master::{
-    EffectiveInterval, ExternalIdentifier, ReferencePin, ReferenceProvenance,
+    EffectiveInterval, ExternalIdentifier, MasterKey, ReferencePin, ReferenceProvenance,
 };
 use crate::reference_repository::ReferenceError;
 
@@ -206,7 +206,7 @@ pub enum ObservableKind {
         /// What the level is.
         measure: LevelMeasure,
     },
-    /// A rate or index fixing. Its values are published fixings; none arrive as
+    /// A rate index's fixing. Its values are published fixings; none arrive as
     /// observations.
     Fixing {
         /// The fixing index.
@@ -311,7 +311,7 @@ pub struct ObservableDefinition {
     /// When its instrument runs; absent for a spot rate, a bond level or a fixing.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub schedule: Option<ObservableSchedule>,
-    /// Rates convention resource, required by every swap- or deposit-like kind.
+    /// Convention resource, required by every kind whose dates come from one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub convention: Option<ReferencePin>,
     /// Distinguishes a non-standard convention on the same subject and schedule.
@@ -360,7 +360,7 @@ impl ObservableSchedule {
                 validate_tenor(tenor)
             }
             Self::Imm { contract } => {
-                if !(1..=12).contains(&contract.month) || !(1900..=2200).contains(&contract.year) {
+                if !is_supported_month(*contract) {
                     return Err(invalid("an IMM contract is a month of 1900 to 2200"));
                 }
                 Ok(())
@@ -400,6 +400,11 @@ impl ObservableSchedule {
             Self::ModelTime { years } => format!("t{}", years.decimal().normalize()),
         }
     }
+}
+
+/// Whether `month` is a calendar month of 1900 to 2200.
+pub(crate) fn is_supported_month(month: YearMonth) -> bool {
+    (1..=12).contains(&month.month) && (1900..=2200).contains(&month.year)
 }
 
 fn validate_tenor(tenor: &Tenor) -> Result<(), ReferenceError> {
@@ -533,7 +538,8 @@ impl ObservableKind {
             | Self::Fra { .. }
             | Self::RepoRate { .. }
             | Self::InflationZeroCoupon { .. }
-            | Self::InflationYearOnYear { .. } => RATE,
+            | Self::InflationYearOnYear { .. }
+            | Self::Fixing { .. } => RATE,
             Self::OisFuture { .. } | Self::RateFuture { .. } => &[U::FuturePrice100MinusRate],
             Self::TenorBasis { .. }
             | Self::CrossCurrencyBasis { .. }
@@ -541,7 +547,6 @@ impl ObservableKind {
             Self::CdsUpfront { .. } => &[U::UpfrontFraction],
             Self::FxSpot { .. } => &[U::ExchangeRate],
             Self::FxSwapPoints { .. } => &[U::ForwardPoints],
-            Self::Fixing { .. } => &[U::DecimalRate, U::PercentRate, U::IndexLevel],
             Self::BondLevel { measure, .. } => match measure {
                 LevelMeasure::Price => &[U::PricePer100],
                 LevelMeasure::Yield => &[U::YieldDecimal],
@@ -595,8 +600,9 @@ impl ObservableKind {
     }
 
     /// The convention this kind's dates come from: a rates convention of one leg for a
-    /// deposit, FRA or repo and two for the other swapped kinds, an FX convention for an FX
-    /// spot or forward, and `None` for a kind that takes no convention.
+    /// deposit, FRA or repo and two for a swap or a basis swap, an FX convention for an FX
+    /// spot or forward, an inflation swap convention for an inflation swap, and `None` for a
+    /// kind that takes no convention.
     fn required_convention(&self) -> Option<RequiredConvention<'_>> {
         match self {
             Self::Deposit { .. } | Self::Fra { .. } | Self::RepoRate { .. } => {
@@ -605,9 +611,10 @@ impl ObservableKind {
             Self::Ois { .. }
             | Self::Swap { .. }
             | Self::TenorBasis { .. }
-            | Self::CrossCurrencyBasis { .. }
-            | Self::InflationZeroCoupon { .. }
-            | Self::InflationYearOnYear { .. } => Some(RequiredConvention::Rates { legs: 2 }),
+            | Self::CrossCurrencyBasis { .. } => Some(RequiredConvention::Rates { legs: 2 }),
+            Self::InflationZeroCoupon { index_id } | Self::InflationYearOnYear { index_id } => {
+                Some(RequiredConvention::InflationSwap { index_id })
+            }
             Self::FxSpot { pair } | Self::FxSwapPoints { pair } => {
                 Some(RequiredConvention::Fx { pair })
             }
@@ -669,6 +676,20 @@ impl ObservableKind {
             | Self::BondLevel { .. }
             | Self::Fixing { .. }
             | Self::CurveValue { .. } => Vec::new(),
+        }
+    }
+
+    /// The rate or inflation indices this kind names, as reference records.
+    pub(crate) fn index_keys(&self) -> Vec<MasterKey> {
+        match self {
+            Self::InflationZeroCoupon { index_id } | Self::InflationYearOnYear { index_id } => {
+                vec![MasterKey::InflationIndex(index_id.clone())]
+            }
+            _ => self
+                .rate_indices()
+                .into_iter()
+                .map(|id| MasterKey::RateIndex(id.clone()))
+                .collect(),
         }
     }
 
@@ -773,6 +794,15 @@ impl ObservableDefinition {
         if let Some(schedule) = &self.schedule {
             schedule.validate()?;
         }
+        if let (
+            Some(RequiredConvention::InflationSwap { .. }),
+            Some(ObservableSchedule::Spot {
+                tenor: Tenor::Days(_) | Tenor::Weeks(_),
+            }),
+        ) = (self.kind.required_convention(), &self.schedule)
+        {
+            return Err(invalid("an inflation swap's tenor is in months or years"));
+        }
         if let Some(ObservableSchedule::Explicit { end, .. }) = &self.schedule {
             let maturity = end
                 .date()
@@ -807,6 +837,9 @@ impl ObservableDefinition {
             (Some(RequiredConvention::Fx { .. }), None) => {
                 Err(invalid("an FX spot or forward requires an FX convention"))
             }
+            (Some(RequiredConvention::InflationSwap { .. }), None) => Err(invalid(
+                "an inflation swap requires an inflation swap convention",
+            )),
             (None, Some(_)) => Err(invalid("the observable's kind takes no convention")),
             _ => Ok(()),
         }
@@ -936,6 +969,8 @@ enum RequiredConvention<'k> {
     Rates { legs: usize },
     /// The convention of this FX pair.
     Fx { pair: &'k CurrencyPair },
+    /// An inflation swap convention on this index.
+    InflationSwap { index_id: &'k IndexId },
 }
 
 /// Refuse a pair whose base and quote are one currency.
@@ -1000,12 +1035,13 @@ fn check_cross_currency_legs(
 
 /// Check market data definitions against the resources they name, at commit:
 /// - an observable's rate indices, listed contract, entity and bond exist;
-/// - an FX spot or forward's convention is an FX convention of its pair;
+/// - an FX spot or forward's convention is an FX convention of its pair, and an inflation
+///   swap's an inflation swap convention on its index;
 /// - any other observable's convention is a rates convention of the kind's leg count,
 ///   whose floating legs pay one of the kind's rate indices, but for a cross-currency
 ///   basis swap's, whose two floating legs pay an index in each of the pair's currencies;
 /// - only a cross-currency basis swap's convention resets a leg's notional;
-/// - a rates convention's indices exist;
+/// - a convention's indices and an index level's index exist;
 /// - a binding's observable exists.
 pub(crate) fn validate_market_data_links(
     commit: &crate::reference_repository::ReferenceCommit,
@@ -1022,18 +1058,18 @@ pub(crate) fn validate_market_data_links(
 ) -> Result<(), ReferenceError> {
     use crate::reference_master::{
         bond_at_commit, ensure_master_exists, ensure_rate_index, ConventionSettings, LegRate,
-        MasterDefinition, MasterKey,
+        MasterDefinition,
     };
     for record in &commit.master_records {
+        if let Some(index_id) = record.definition.inflation_index_id() {
+            let index = MasterKey::InflationIndex(index_id.clone());
+            ensure_master_exists(commit, &index, resource)?;
+        }
         match &record.definition {
             MasterDefinition::Observable(observable) => {
                 let indices = observable.kind.rate_indices();
-                for index in &indices {
-                    ensure_master_exists(
-                        commit,
-                        &MasterKey::RateIndex((*index).clone()),
-                        resource,
-                    )?;
+                for index in observable.kind.index_keys() {
+                    ensure_master_exists(commit, &index, resource)?;
                 }
                 match &observable.kind {
                     ObservableKind::OisFuture { futures_id, .. }
@@ -1090,6 +1126,21 @@ pub(crate) fn validate_market_data_links(
                         (_, Some(RequiredConvention::Fx { .. })) => {
                             return Err(invalid(
                                 "an FX spot or forward's convention is an FX convention",
+                            ))
+                        }
+                        (
+                            ConventionSettings::InflationSwap(swap),
+                            Some(RequiredConvention::InflationSwap { index_id }),
+                        ) => {
+                            if *index_id != swap.index_id {
+                                return Err(invalid(
+                                    "an inflation swap's index is its convention's",
+                                ));
+                            }
+                        }
+                        (_, Some(RequiredConvention::InflationSwap { .. })) => {
+                            return Err(invalid(
+                                "an inflation swap's convention is an inflation swap convention",
                             ))
                         }
                         (

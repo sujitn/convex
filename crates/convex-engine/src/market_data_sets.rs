@@ -41,9 +41,10 @@ use convex_ports::reference_repository::{
 use convex_ports::runtime::PublishedValuation;
 
 use crate::curve_instances::{
-    build_curve_instances, CurveInstanceError, CurveInstances, DefinitionVersion, InstanceRequest,
-    InstanceStamp, ObservationOrigin, ResolvedObservations,
+    build_curve_instances, level_keys, CurveInstanceError, CurveInstances, DefinitionVersion,
+    InstanceRequest, InstanceStamp, ObservationOrigin, ResolvedObservations,
 };
+use crate::snapshot::as_of_date;
 
 /// The construction revision recorded with each curve built from definitions.
 const DEFINED_CURVES_MODEL: &str = "curve-definitions-v1";
@@ -68,9 +69,8 @@ pub(crate) fn defined_curves_stamp(
     })
 }
 
-/// Each resource a group's observables read: rates conventions and rate indices at their
-/// pinned versions, and each calendar at the version read, the one in force where it is
-/// named by id.
+/// Each resource a group's observables read: conventions and rate indices at their pinned
+/// versions, and each calendar, inflation index and index level at the version in effect.
 pub type GroupReferences = BTreeMap<(MasterKey, Version), MasterDefinition>;
 
 /// One curve group in force at one lookup, with its curves and what they read.
@@ -212,13 +212,15 @@ impl GroupInForce {
     }
 
     /// Every convention its observables pin, with the rate indices each pins and the
-    /// calendars each names: an exact version as pinned, an id at the version in force at
-    /// `lookup`, the group's own. A calendar named by id and in force at no version is not
-    /// read, so the build that needs it refuses.
+    /// calendars and inflation index each names: an exact version as pinned, an id at the
+    /// version in force at `lookup`, the group's own. With an inflation index come the
+    /// levels in effect that a curve starting on `reference_date` may read. What is named by
+    /// id and in force at no version is not read, so the build that needs it refuses.
     pub async fn references(
         &self,
         reference: &dyn ReferenceRepository,
         lookup: ReferenceLookup,
+        reference_date: Date,
     ) -> Result<GroupReferences, ReferenceError> {
         let mut read = BTreeMap::new();
         let mut in_force = BTreeSet::new();
@@ -236,20 +238,27 @@ impl GroupInForce {
                 ReferenceError::InvalidInput("missing pinned reference resource"),
             )?;
             if let MasterDefinition::Convention(convention) = &record.definition {
-                if let ConventionSettings::Rates(rates) = &convention.settings {
-                    for leg in &rates.legs {
-                        if let LegRate::Floating { rate_index } = &leg.rate {
-                            let key = MasterKey::RateIndex(rate_index.id.clone());
-                            pinned.push((key, rate_index.version));
+                match &convention.settings {
+                    ConventionSettings::Rates(rates) => {
+                        for leg in &rates.legs {
+                            if let LegRate::Floating { rate_index } = &leg.rate {
+                                let key = MasterKey::RateIndex(rate_index.id.clone());
+                                pinned.push((key, rate_index.version));
+                            }
                         }
                     }
+                    ConventionSettings::InflationSwap(swap) => {
+                        in_force.insert(MasterKey::InflationIndex(swap.index_id.clone()));
+                        in_force.extend(level_keys(swap, reference_date, lookup.as_of));
+                    }
+                    ConventionSettings::Fx(_) | ConventionSettings::Bond(_) => {}
                 }
             }
-            in_force.extend(record.definition.calendar_ids().into_iter().cloned());
+            let calendar_ids = record.definition.calendar_ids().into_iter().cloned();
+            in_force.extend(calendar_ids.map(MasterKey::Calendar));
             read.insert((key, version), record.definition);
         }
-        for calendar_id in in_force {
-            let key = MasterKey::Calendar(calendar_id);
+        for key in in_force {
             if let Some(record) = reference.get_master_at(&key, lookup).await? {
                 read.insert((key, record.version), record.definition);
             }
@@ -654,7 +663,9 @@ impl SetCurves {
         let group = GroupInForce::read(reference, group_id, lookup)
             .await?
             .ok_or(SetCurvesError::NotInForce)?;
-        let references = group.references(reference, lookup).await?;
+        let references = group
+            .references(reference, lookup, as_of_date(as_of))
+            .await?;
         let overrides = image
             .overrides
             .into_iter()
@@ -707,7 +718,7 @@ impl SetCurves {
             &self.references,
             &self.observations,
             &self.overrides,
-            Date::from(self.as_of.datetime().date_naive()),
+            as_of_date(self.as_of),
             self.as_of,
             &self.stamp,
         )?)

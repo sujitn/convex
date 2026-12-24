@@ -836,6 +836,7 @@ async fn a_bond_on_an_approved_holiday_table_is_priced_on_it_and_on_its_revision
 #[tokio::test]
 async fn a_group_reads_its_calendar_at_the_lookup() {
     use convex_core::contracts::{ReferenceDataId, RequestId, Version};
+    use convex_core::Date;
     use convex_engine::market_data_sets::GroupInForce;
     use convex_engine::ports::reference_master::{MasterKey, ReferenceLookup};
     use convex_engine::ports::reference_repository::ReferenceCommand;
@@ -879,7 +880,8 @@ async fn a_group_reads_its_calendar_at_the_lookup() {
                 .await
                 .unwrap()
                 .unwrap();
-            let references = group.references(repository, lookup).await.unwrap();
+            let start = Date::from(lookup.as_of.datetime().date_naive());
+            let references = group.references(repository, lookup, start).await.unwrap();
             let usny = MasterKey::Calendar(ReferenceDataId::new("USNY").unwrap());
             let read: Vec<Version> = references
                 .keys()

@@ -29,6 +29,8 @@ use crate::reference_repository::{ReferenceCommit, ReferenceError};
 pub const MAX_CURVE_NODES: usize = 1_024;
 /// Most nodes a calibrated curve holds; the library's helper bound for a fit.
 pub const MAX_CALIBRATED_NODES: usize = 128;
+/// Most nodes an inflation curve holds.
+pub const MAX_INFLATION_NODES: usize = 128;
 /// Most curves one group holds, so a group fits one snapshot and one calibration graph.
 pub const MAX_GROUP_CURVES: usize = 64;
 /// Most nodes across one group's curves; the snapshot's pillar total.
@@ -54,9 +56,12 @@ pub enum CurveForm {
     PiecewiseConstant,
     /// Dated deposits and FRAs, bootstrapped exactly within the curve's own recipe.
     MoneyMarket,
+    /// An inflation index's published levels, in effect when the curve is built, and
+    /// zero-coupon inflation swaps, each fixing one later month's level.
+    ZeroCouponInflationSwaps,
     /// Instruments the library calibrates as one graph: OIS, swaps, futures, basis swaps,
     /// CDS, bonds and repo. The fit is captured with the snapshot that uses it. A curve
-    /// value or a fixing is not an instrument.
+    /// value or a fixing is not such an instrument, and nor is an inflation swap.
     Calibrated,
     /// A continuous zero spread over a base curve; the one node is the spread.
     ZeroSpread {
@@ -87,13 +92,17 @@ impl CurveForm {
             | Self::MonotoneConvex
             | Self::PiecewiseConstant
             | Self::MoneyMarket
+            | Self::ZeroCouponInflationSwaps
             | Self::Calibrated => None,
         }
     }
 
     /// Whether each node is an instrument repriced to a tolerance.
     pub fn is_repriced(&self) -> bool {
-        matches!(self, Self::MoneyMarket | Self::Calibrated)
+        matches!(
+            self,
+            Self::MoneyMarket | Self::ZeroCouponInflationSwaps | Self::Calibrated
+        )
     }
 
     /// Whether a node of this form may read an observable of `kind`.
@@ -115,9 +124,15 @@ impl CurveForm {
                     ObservableKind::Deposit { .. } | ObservableKind::Fra { .. }
                 )
             }
+            Self::ZeroCouponInflationSwaps => {
+                matches!(kind, ObservableKind::InflationZeroCoupon { .. })
+            }
             Self::Calibrated => !matches!(
                 kind,
-                ObservableKind::CurveValue { .. } | ObservableKind::Fixing { .. }
+                ObservableKind::CurveValue { .. }
+                    | ObservableKind::Fixing { .. }
+                    | ObservableKind::InflationZeroCoupon { .. }
+                    | ObservableKind::InflationYearOnYear { .. }
             ),
             Self::DiscountEquivalent { .. } | Self::OvernightProjection { .. } => false,
         }
@@ -129,6 +144,7 @@ impl CurveForm {
         match self {
             Self::DiscountEquivalent { .. } | Self::OvernightProjection { .. } => (0, 0),
             Self::ZeroSpread { .. } => (1, 1),
+            Self::ZeroCouponInflationSwaps => (1, MAX_INFLATION_NODES),
             Self::Calibrated => (1, MAX_CALIBRATED_NODES),
             Self::Nodes | Self::FlatForward | Self::MonotoneConvex | Self::PiecewiseConstant => {
                 (1, MAX_CURVE_NODES)
@@ -233,7 +249,7 @@ pub struct CurveDefinition {
     pub currency: Currency,
     /// The library's construction, as its JSON: `role`, `time_basis`, `representation`,
     /// `interpolation`, `extrapolation` and `calibration`, plus a calibrated curve's fit
-    /// settings. The engine decodes it strictly.
+    /// settings and an inflation curve's seasonal factors. The engine decodes it strictly.
     pub construction: serde_json::Value,
     /// How the nodes form the curve.
     pub form: CurveForm,
@@ -280,6 +296,7 @@ impl CurveDefinition {
                 }
                 CurveForm::ZeroSpread { .. } => "a zero spread curve holds one node",
                 CurveForm::Calibrated => "a calibrated curve holds 1 to 128 nodes",
+                CurveForm::ZeroCouponInflationSwaps => "an inflation curve holds 1 to 128 nodes",
                 _ => "a curve holds 1 to 1,024 nodes, counting its origin",
             }));
         }
@@ -366,10 +383,14 @@ impl CurveDefinition {
         {
             return Err(invalid(WRONG_CURRENCY));
         }
-        if self.form == CurveForm::MoneyMarket && node.date_rule != NodeDateRule::EndDate {
+        if matches!(
+            self.form,
+            CurveForm::MoneyMarket | CurveForm::ZeroCouponInflationSwaps
+        ) && node.date_rule != NodeDateRule::EndDate
+        {
             // Its stored recipe has no pillar of its own: the library takes the maturity.
             return Err(invalid(
-                "a money market curve's node sits at its instrument's end date",
+                "a money market or inflation curve's node sits at its instrument's end date",
             ));
         }
         // A repriced form reads only instruments, and every other form only curve values.
@@ -568,8 +589,8 @@ where
 }
 
 /// Check curve definitions and groups against the resources they name, at commit.
-/// - Each node's observable exists and passes [`CurveDefinition::check_node`], and its
-///   rate indices are in the curve's currency, but for a cross-currency basis.
+/// - Each node's observable exists and passes [`CurveDefinition::check_node`], and its rate
+///   or inflation indices are in the curve's currency, but for a cross-currency basis.
 /// - Each dependency's definition exists, and following definitions from the curve never
 ///   returns to it within one group's size.
 /// - Each group's curves exist, depend only on members, and hold at most 4,096 nodes, the
@@ -595,17 +616,17 @@ pub(crate) fn validate_curve_links(
                         .observable(&node.market_data_key)?
                         .ok_or(invalid("a node's key has an observable definition"))?;
                     definition.check_node(node, observable)?;
-                    let indices: Vec<_> = match &observable.kind {
+                    let indices = match &observable.kind {
                         ObservableKind::CrossCurrencyBasis { .. } => vec![],
-                        kind => kind.rate_indices().into_iter().cloned().collect(),
+                        kind => kind.index_keys(),
                     };
-                    for id in indices {
-                        let Some(MasterDefinition::RateIndex(index)) =
-                            resources.get(MasterKey::RateIndex(id))?
-                        else {
-                            return Err(invalid("a node's rate index is defined"));
+                    for index in indices {
+                        let currency = match resources.get(index)? {
+                            Some(MasterDefinition::RateIndex(index)) => index.currency,
+                            Some(MasterDefinition::InflationIndex(index)) => index.currency,
+                            _ => return Err(invalid("a node's index is defined")),
                         };
-                        if index.currency != definition.currency {
+                        if currency != definition.currency {
                             return Err(invalid(WRONG_CURRENCY));
                         }
                     }
