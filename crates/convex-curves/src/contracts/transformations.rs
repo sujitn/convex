@@ -39,7 +39,7 @@ pub fn discount_from_rate(rate: f64, tau: f64, compounding: Compounding) -> Resu
     Ok(discount)
 }
 
-fn log_accumulation(rate: f64, tau: f64, compounding: Compounding) -> Result<f64> {
+pub(crate) fn log_accumulation(rate: f64, tau: f64, compounding: Compounding) -> Result<f64> {
     fraction(tau)?;
     if !rate.is_finite() {
         return Err(Error::invalid("rate", "must be finite"));

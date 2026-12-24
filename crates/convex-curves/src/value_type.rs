@@ -18,7 +18,6 @@ use std::fmt;
 /// - Survival probabilities: Q(t) = P(default > t)
 /// - Hazard rates: h(t) instantaneous default intensity
 /// - Credit spreads: additional spread over risk-free rate
-/// - Inflation ratios: I(t) / I(0)
 /// - FX forward points
 ///
 /// The `ValueType` enables automatic conversion between compatible types.
@@ -78,11 +77,6 @@ pub enum ValueType {
         /// Recovery rate assumption (typically 0.40).
         recovery: f64,
     },
-
-    /// Inflation index ratio: I(t) / I(base).
-    ///
-    /// Used for inflation-linked bonds. Values > 1 indicate inflation.
-    InflationIndexRatio,
 
     /// FX forward points in pips.
     ///
@@ -152,7 +146,6 @@ impl ValueType {
             ValueType::SurvivalProbability => "Surv",
             ValueType::HazardRate => "Hazard",
             ValueType::CreditSpread { .. } => "CrSprd",
-            ValueType::InflationIndexRatio => "Infl",
             ValueType::FxForwardPoints => "FxPts",
             ValueType::ParSwapRate { .. } => "ParSwap",
         }
@@ -260,7 +253,6 @@ impl fmt::Display for ValueType {
             } => {
                 write!(f, "{} (R={:.0}%)", spread_type, recovery * 100.0)
             }
-            ValueType::InflationIndexRatio => write!(f, "Inflation Index Ratio"),
             ValueType::FxForwardPoints => write!(f, "FX Forward Points"),
             ValueType::ParSwapRate {
                 frequency,

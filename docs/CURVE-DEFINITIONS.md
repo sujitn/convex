@@ -47,9 +47,9 @@ Two fields are only needed for some curves:
 - `fra_settlement` (`AtStart` or `AtEnd`) is required on a curve with an FRA node.
 - `fit` holds a calibrated curve's fit settings (see below).
 
-A role the library cannot build yet, `{"kind": "Inflation", "index_id": …}`, is accepted
-at commit and refused at build. It is written as the library's role will be, so stored
-definitions do not change when that role arrives.
+An inflation curve, `{"kind": "Inflation", "index_id": …}`, is accepted at commit and refused
+at build. The library [builds one](CURVE-INFLATION.md), but no `form` holds its index's
+published levels yet.
 
 ## Forms
 
@@ -359,7 +359,7 @@ naming what is missing. Nothing is approximated.
 | A forward-starting `xccy_basis` | The library prices a basis swap only from spot |
 | A basis swap whose resetting leg is outside the collateral currency | The library resets only the collateral currency's leg |
 | `fx_points` dated from another day than spot | The library prices FX forwards only from the curve's spot |
-| `inflation_zc`, `inflation_yoy`, the inflation role | The library has no inflation construction yet |
+| `inflation_zc`, `inflation_yoy`, the inflation role | No `form` holds the index's published levels yet. The library has no year-on-year swap |
 | A calibrated group reading more than 32,768 fixings | The fit freezes each fixing's publication once, at most 32,768 in a group: about 130 years of one overnight index's daily fixings. SOFR and €STR curves to 50 years build; to 70 years they are refused with `ResourceLimit` |
 | A native curve over a calibrated one | A calibrated curve exists only in its capture, which no stored recipe reads |
 

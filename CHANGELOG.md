@@ -204,6 +204,8 @@ the changes that matter when you upgrade.
 
 ### convex-core
 
+- **`YearMonth::of(date)`, `months_since(earlier)` and `plus_months(months)`**, and a
+  `YearMonth` orders by date.
 - **`fixings::PublicationRule`**, an index administrator's publication rule: a lag in
   business days on the index's calendar and a UTC time of day, with `expected_publication`.
 - **`SpreadType::AssetSwapYieldYield`**, the yield-yield asset swap spread, labelled
@@ -275,6 +277,19 @@ the changes that matter when you upgrade.
 
 ### convex-curves
 
+- **An inflation curve holds an index's level by month,** from its published levels and
+  zero-coupon inflation swaps (`CurveSource::ZeroCouponInflationSwaps`, role `CurveRole::Inflation`).
+  After the last published month, levels follow a log-linear trend times twelve seasonal
+  factors you supply, and each swap fixes the last month it reads at maturity. Queries are
+  `IndexLevel`, by month, and `ReferenceIndexLevel`, as a contract reads it on a date under its
+  lag. Every level is within 1e-13 of `tests/scripts/inflation_curve_reference.py`. The engine
+  does not build one from a definition yet. See [inflation curves](docs/CURVE-INFLATION.md).
+- **Breaking:** `BuiltCurve::domain` returns a `CurveContractResult`: an inflation curve has no
+  model time. `CurveRole`, `CurveRepresentation`, `CurveSource`, `CurveQuery` and
+  `CurveQueryUnit` have new variants.
+- **Breaking: removed, as nothing used them:** `ValueType::InflationIndexRatio`,
+  `CurveFamily::Inflation` and `CurveBuilder::inflation_curve`, which set a value type and
+  built no inflation curve.
 - **A discount curve of one currency's cash under another's collateral builds** as
   PiecewiseConstant, FlatForward or MonotoneConvex nodes (EUR cash under USD collateral, say),
   as the linear grid already did. They refused it. Nothing prices one currency's cash on another's
@@ -315,6 +330,8 @@ the changes that matter when you upgrade.
 
 ### convex-bonds
 
+- **Breaking: the `InflationLinkedBond` trait and `InflationIndexType` are removed.** Nothing
+  implemented or read them.
 - **`FixedRateBond::yield_discount_times`** gives the time the bond's street yield discounts
   a payment on any date by, past maturity included. The bond's own yield cash is timed
   through it.
@@ -1505,6 +1522,11 @@ the changes that matter when you upgrade.
 
 ### convex-engine
 
+- **Breaking: a definition's `Construction` holds the library's `CurveRole`,** which now has
+  the inflation role. `DefinitionRole`, `PendingCurveRole` and `Construction::library_role` are
+  removed. Stored definitions are written as before. An inflation curve is still accepted when
+  committed and refused when built, and its fit settings are now checked at commit: a piecewise
+  fit has its bracket, and a swap's notional is above 0.
 - **A discount curve under another currency's collateral is built from definitions,**
   frozen and Live: an `fx_spot` node, `fx_points` and `xccy_basis` map to the library's FX
   forward and cross-currency basis swap helpers, each reading its curves by currency and

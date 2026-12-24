@@ -33,7 +33,7 @@ fn full_product_ufr_fits_match_independent_quotes_parameters_and_analytic_joins(
         assert!(curve.interpolation_grid().is_err());
         let tail = curve.ufr_diagnostics().unwrap();
         assert_eq!(
-            curve.domain().extrapolation,
+            curve.domain().unwrap().extrapolation,
             convex_curves::ExtrapolationMethod::UfrConvergence {
                 ufr: tail.ultimate_forward_rate,
                 alpha: tail.convergence_speed

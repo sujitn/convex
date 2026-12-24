@@ -1,8 +1,8 @@
 //! Core term structure trait and type aliases.
 //!
 //! The `TermStructure` trait is the fundamental abstraction for any curve in the
-//! Convex library. It provides a unified interface for yield curves, credit curves,
-//! inflation curves, and FX curves.
+//! Convex library. It provides a unified interface for yield curves, credit curves
+//! and FX curves.
 //!
 //! # Design Philosophy
 //!
@@ -11,7 +11,6 @@
 //!
 //! - `RateCurve<T>`: Provides discount_factor(), zero_rate(), forward_rate()
 //! - `CreditCurve<T>`: Provides survival_probability(), hazard_rate()
-//! - `InflationCurve<T>`: Provides index_ratio(), real_rate()
 //!
 //! # Thread Safety
 //!

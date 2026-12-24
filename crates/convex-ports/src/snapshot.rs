@@ -326,6 +326,8 @@ impl SnapshotCurveRecipe {
             "/PiecewiseConstant/nodes",
             "/Parametric/observations",
             "/Segmented/segments",
+            "/ZeroCouponInflationSwaps/published_levels",
+            "/ZeroCouponInflationSwaps/swaps",
         ]
         .iter()
         .filter_map(|path| source.pointer(path).and_then(|v| v.as_array()))

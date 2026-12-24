@@ -29,11 +29,6 @@ pub enum CurveFamily {
         /// Recovery rate assumption.
         recovery: f64,
     },
-    /// Inflation curve.
-    Inflation {
-        /// Base index value.
-        base_index: f64,
-    },
 }
 
 impl Default for CurveFamily {
@@ -214,18 +209,6 @@ impl CurveBuilder {
             segments: Vec::new(),
             default_interpolation: InterpolationMethod::PiecewiseConstant,
             default_extrapolation: ExtrapolationMethod::Flat,
-        }
-    }
-
-    /// Creates a new curve builder for an inflation curve.
-    #[must_use]
-    pub fn inflation_curve(reference_date: Date, base_index: f64) -> Self {
-        Self {
-            reference_date,
-            curve_family: CurveFamily::Inflation { base_index },
-            segments: Vec::new(),
-            default_interpolation: InterpolationMethod::Linear,
-            default_extrapolation: ExtrapolationMethod::Linear,
         }
     }
 
@@ -518,7 +501,7 @@ impl CurveBuilder {
     pub fn build_credit_curve(self) -> CurveResult<crate::wrappers::CreditCurve<SegmentedCurve>> {
         let recovery = match &self.curve_family {
             CurveFamily::Credit { recovery } => *recovery,
-            _ => 0.40, // Default recovery
+            CurveFamily::Rate => 0.40, // Default recovery
         };
         let curve = self.build()?;
         Ok(crate::wrappers::CreditCurve::new(curve, recovery))

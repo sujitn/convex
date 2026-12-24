@@ -26,6 +26,10 @@ enum CurveValues {
     Structured(super::structured::StructuredCurve),
     Direct(DiscreteCurve),
     Basis(super::basis::BasisGrid),
+    IndexLevels {
+        levels: super::inflation::IndexLevels,
+        diagnostics: super::InflationCurveDiagnostics,
+    },
     Spread {
         base: Arc<BuiltCurve>,
         spread: f64,
@@ -82,6 +86,30 @@ impl BuiltCurve {
         match &self.values {
             CurveValues::Ufr(curve) => Some(&curve.diagnostics),
             _ => None,
+        }
+    }
+    /// Where an inflation curve's projection starts, and the month each swap fixes. Other
+    /// curves have none.
+    pub fn inflation_diagnostics(&self) -> Option<&super::InflationCurveDiagnostics> {
+        match &self.values {
+            CurveValues::IndexLevels { diagnostics, .. } => Some(diagnostics),
+            _ => None,
+        }
+    }
+    pub(super) fn index_levels(&self) -> Result<&super::inflation::IndexLevels> {
+        match &self.values {
+            CurveValues::IndexLevels { levels, .. } => Ok(levels),
+            _ => Err(Error::unsupported(
+                "index level",
+                "requires an inflation curve",
+            )),
+        }
+    }
+    /// Refuse an inflation curve, which is by month and has no model time.
+    pub(super) fn require_model_time(&self) -> Result<()> {
+        match &self.values {
+            CurveValues::IndexLevels { .. } => Err(no_model_time()),
+            _ => Ok(()),
         }
     }
     pub(super) fn extrapolation_policy(&self) -> ExtrapolationMethod {
@@ -186,6 +214,10 @@ impl BuiltCurve {
             CurveValues::Grid(curve) => Ok(curve.grid()),
             CurveValues::Direct(curve) => Ok((curve.tenors(), curve.values())),
             CurveValues::Basis(grid) => Ok((&grid.tenors, &grid.values)),
+            CurveValues::IndexLevels { .. } => Err(Error::unsupported(
+                "interpolation grid",
+                "an inflation curve's nodes are months, not model times",
+            )),
             _ => Err(Error::unsupported(
                 "interpolation grid",
                 "derived views require their own exact integration contract",
@@ -200,6 +232,8 @@ impl BuiltCurve {
             CurveValues::Grid(curve) => curve.bounds(),
             CurveValues::Direct(curve) => curve.tenor_bounds(),
             CurveValues::Basis(grid) => (grid.tenors[0], grid.tenors[grid.tenors.len() - 1]),
+            // No model time is inside.
+            CurveValues::IndexLevels { .. } => (f64::INFINITY, f64::NEG_INFINITY),
             CurveValues::Spread { base, .. } => base.bounds(),
             CurveValues::Equivalent { base } => base.bounds(),
             CurveValues::Rolled {
@@ -217,6 +251,7 @@ impl BuiltCurve {
         }
     }
     pub(crate) fn raw(&self, t: f64) -> Result<f64> {
+        self.require_model_time()?;
         validate_tenor(t)?;
         let (min, max) = self.bounds();
         if (t < min || t > max) && self.recipe.extrapolation == ExtrapolationMethod::None {
@@ -231,6 +266,7 @@ impl BuiltCurve {
             CurveValues::Grid(curve) => curve.value(t)?,
             CurveValues::Structured(curve) => curve.value(t, self.recipe.extrapolation)?,
             CurveValues::Basis(grid) => grid.value(t, self.recipe.extrapolation)?,
+            CurveValues::IndexLevels { .. } => return Err(no_model_time()),
             CurveValues::Direct(curve) => curve
                 .checked_value_at(t)
                 .map_err(|e| Error::Numerical(e.to_string()))?,
@@ -340,6 +376,13 @@ impl BuiltCurve {
             )),
         }
     }
+}
+
+fn no_model_time() -> Error {
+    Error::unsupported(
+        "model time",
+        "an inflation curve is by month: query IndexLevel or ReferenceIndexLevel",
+    )
 }
 
 /// Immutable validated supplied/built values. No lookup reaches outside this set.
@@ -922,6 +965,9 @@ fn validate_representation(recipe: &CurveRecipe) -> Result<()> {
         {
             Ok(())
         }
+        CurveRepresentation::IndexLevels if matches!(recipe.role, CurveRole::Inflation { .. }) => {
+            Ok(())
+        }
         _ => Err(Error::invalid(
             "representation",
             "incompatible with curve role",
@@ -930,6 +976,11 @@ fn validate_representation(recipe: &CurveRecipe) -> Result<()> {
 }
 
 fn validate_methods(recipe: &CurveRecipe) -> Result<()> {
+    if matches!(recipe.source, CurveSource::ZeroCouponInflationSwaps { .. })
+        || recipe.representation == CurveRepresentation::IndexLevels
+    {
+        return super::inflation::validate_shape(recipe);
+    }
     if matches!(recipe.source, CurveSource::MonotoneConvex { .. }) {
         return super::monotone::validate_shape(recipe);
     }
@@ -1069,6 +1120,7 @@ fn build_one(recipe: &CurveRecipe, supplied: &CurveSet) -> Result<BuiltCurve> {
             build_direct(recipe, nodes, "supplied_nodes", vec![])
         }
         CurveSource::MoneyMarket(helpers) => build_money_market(recipe, helpers),
+        CurveSource::ZeroCouponInflationSwaps { .. } => build_inflation(recipe),
         CurveSource::ContinuousZeroSpread { base, spread } => {
             build_spread(recipe, supplied, base, *spread)
         }
@@ -1340,6 +1392,26 @@ fn build_money_market(recipe: &CurveRecipe, helpers: &[MoneyMarketHelper]) -> Re
     }
     built.diagnostics.quotes = diagnostics;
     Ok(built)
+}
+
+fn build_inflation(recipe: &CurveRecipe) -> Result<BuiltCurve> {
+    let solved = super::inflation::solve(recipe)?;
+    Ok(BuiltCurve {
+        recipe: recipe.clone(),
+        values: CurveValues::IndexLevels {
+            levels: solved.levels,
+            diagnostics: solved.diagnostics,
+        },
+        depth: 0,
+        diagnostics: CurveDiagnostics {
+            curve: recipe.key.clone(),
+            method: "zero_coupon_inflation_swaps".into(),
+            iterations: solved.iterations,
+            pillars: vec![],
+            dependencies: vec![],
+            quotes: solved.quotes,
+        },
+    })
 }
 
 fn build_spread(

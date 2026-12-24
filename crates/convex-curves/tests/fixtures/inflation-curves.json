@@ -4,9 +4,9 @@
  "cases": [
   {
    "id": "monthly_lag_3",
-   "convention": {
-    "reading": "monthly",
-    "observation_lag_months": 3
+   "observation": {
+    "lag_months": 3,
+    "reading": "Monthly"
    },
    "published": {
     "2026-09": "330.000",
@@ -136,9 +136,9 @@
   },
   {
    "id": "monthly_lag_2",
-   "convention": {
-    "reading": "monthly",
-    "observation_lag_months": 2
+   "observation": {
+    "lag_months": 2,
+    "reading": "Monthly"
    },
    "published": {
     "2026-10": "330.250",
@@ -239,9 +239,9 @@
   },
   {
    "id": "monthly_base_month_is_the_last_published",
-   "convention": {
-    "reading": "monthly",
-    "observation_lag_months": 3
+   "observation": {
+    "lag_months": 3,
+    "reading": "Monthly"
    },
    "published": {
     "2026-09": "330.000"
@@ -327,9 +327,9 @@
   },
   {
    "id": "monthly_with_an_unpublished_month",
-   "convention": {
-    "reading": "monthly",
-    "observation_lag_months": 3
+   "observation": {
+    "lag_months": 3,
+    "reading": "Monthly"
    },
    "published": {
     "2026-09": "330.000",
@@ -400,9 +400,9 @@
   },
   {
    "id": "interpolated_lag_3",
-   "convention": {
-    "reading": "interpolated",
-    "observation_lag_months": 3
+   "observation": {
+    "lag_months": 3,
+    "reading": "Interpolated"
    },
    "published": {
     "2026-09": "330.000",
@@ -532,9 +532,9 @@
   },
   {
    "id": "interpolated_lag_2",
-   "convention": {
-    "reading": "interpolated",
-    "observation_lag_months": 2
+   "observation": {
+    "lag_months": 2,
+    "reading": "Interpolated"
    },
    "published": {
     "2026-10": "330.250",
@@ -635,9 +635,9 @@
   },
   {
    "id": "interpolated_from_the_first_of_a_month",
-   "convention": {
-    "reading": "interpolated",
-    "observation_lag_months": 3
+   "observation": {
+    "lag_months": 3,
+    "reading": "Interpolated"
    },
    "published": {
     "2026-11": "329.900",
@@ -723,9 +723,9 @@
   },
   {
    "id": "interpolated_from_a_month_end",
-   "convention": {
-    "reading": "interpolated",
-    "observation_lag_months": 3
+   "observation": {
+    "lag_months": 3,
+    "reading": "Interpolated"
    },
    "published": {
     "2027-05": "334.900",
@@ -826,9 +826,9 @@
   },
   {
    "id": "interpolated_from_a_leap_day",
-   "convention": {
-    "reading": "interpolated",
-    "observation_lag_months": 3
+   "observation": {
+    "lag_months": 3,
+    "reading": "Interpolated"
    },
    "published": {
     "2027-11": "338.100",
@@ -923,9 +923,9 @@
   },
   {
    "id": "monthly_from_a_leap_day",
-   "convention": {
-    "reading": "monthly",
-    "observation_lag_months": 3
+   "observation": {
+    "lag_months": 3,
+    "reading": "Monthly"
    },
    "published": {
     "2027-11": "338.100",
@@ -1006,9 +1006,9 @@
   },
   {
    "id": "interpolated_to_a_weekend",
-   "convention": {
-    "reading": "interpolated",
-    "observation_lag_months": 3
+   "observation": {
+    "lag_months": 3,
+    "reading": "Interpolated"
    },
    "published": {
     "2026-09": "330.000",
@@ -1092,9 +1092,9 @@
   },
   {
    "id": "interpolated_short_and_adjacent",
-   "convention": {
-    "reading": "interpolated",
-    "observation_lag_months": 3
+   "observation": {
+    "lag_months": 3,
+    "reading": "Interpolated"
    },
    "published": {
     "2026-09": "330.000",
@@ -1198,9 +1198,9 @@
   },
   {
    "id": "monthly_seasonal",
-   "convention": {
-    "reading": "monthly",
-    "observation_lag_months": 3
+   "observation": {
+    "lag_months": 3,
+    "reading": "Monthly"
    },
    "published": {
     "2026-09": "330.000",
@@ -1311,9 +1311,9 @@
   },
   {
    "id": "interpolated_seasonal",
-   "convention": {
-    "reading": "interpolated",
-    "observation_lag_months": 3
+   "observation": {
+    "lag_months": 3,
+    "reading": "Interpolated"
    },
    "published": {
     "2026-09": "330.000",
@@ -1434,9 +1434,9 @@
   },
   {
    "id": "monthly_falling_prices",
-   "convention": {
-    "reading": "monthly",
-    "observation_lag_months": 3
+   "observation": {
+    "lag_months": 3,
+    "reading": "Monthly"
    },
    "published": {
     "2026-09": "330.000",
@@ -1538,9 +1538,9 @@
   },
   {
    "id": "interpolated_falling_prices",
-   "convention": {
-    "reading": "interpolated",
-    "observation_lag_months": 3
+   "observation": {
+    "lag_months": 3,
+    "reading": "Interpolated"
    },
    "published": {
     "2026-09": "330.000",
@@ -1645,9 +1645,9 @@
   "curves": [
    {
     "id": "starts_after_the_last_published_level",
-    "convention": {
-     "reading": "monthly",
-     "observation_lag_months": 3
+    "observation": {
+     "lag_months": 3,
+     "reading": "Monthly"
     },
     "published": {
      "2026-09": "330.000",
@@ -1666,9 +1666,9 @@
    },
    {
     "id": "starts_on_a_month_without_its_second_level",
-    "convention": {
-     "reading": "interpolated",
-     "observation_lag_months": 3
+    "observation": {
+     "lag_months": 3,
+     "reading": "Interpolated"
     },
     "published": {
      "2026-09": "330.000"
@@ -1685,9 +1685,9 @@
    },
    {
     "id": "starts_on_an_unpublished_month",
-    "convention": {
-     "reading": "interpolated",
-     "observation_lag_months": 3
+    "observation": {
+     "lag_months": 3,
+     "reading": "Interpolated"
     },
     "published": {
      "2026-09": "330.000",
@@ -1705,9 +1705,9 @@
    },
    {
     "id": "reads_only_published_months",
-    "convention": {
-     "reading": "monthly",
-     "observation_lag_months": 3
+    "observation": {
+     "lag_months": 3,
+     "reading": "Monthly"
     },
     "published": {
      "2026-09": "330.000",
@@ -1726,9 +1726,9 @@
    },
    {
     "id": "leaves_no_positive_level",
-    "convention": {
-     "reading": "interpolated",
-     "observation_lag_months": 3
+    "observation": {
+     "lag_months": 3,
+     "reading": "Interpolated"
     },
     "published": {
      "2026-09": "330.000",
@@ -1746,10 +1746,36 @@
     "reason": "level_not_positive"
    },
    {
+    "id": "leaves_no_positive_level_after_a_node",
+    "observation": {
+     "lag_months": 3,
+     "reading": "Interpolated"
+    },
+    "published": {
+     "2026-09": "330.000",
+     "2026-10": "330.250",
+     "2026-11": "329.900"
+    },
+    "seasonal_factors": null,
+    "swaps": [
+     {
+      "start": "2026-12-02",
+      "maturity": "2027-12-02",
+      "rate": "0.0265"
+     },
+     {
+      "start": "2026-12-02",
+      "maturity": "2028-01-02",
+      "rate": "-0.0200"
+     }
+    ],
+    "reason": "level_not_positive"
+   },
+   {
     "id": "two_swaps_with_one_node_month",
-    "convention": {
-     "reading": "monthly",
-     "observation_lag_months": 3
+    "observation": {
+     "lag_months": 3,
+     "reading": "Monthly"
     },
     "published": {
      "2026-09": "330.000",
@@ -1773,9 +1799,9 @@
    },
    {
     "id": "dates_not_whole_months_apart",
-    "convention": {
-     "reading": "monthly",
-     "observation_lag_months": 3
+    "observation": {
+     "lag_months": 3,
+     "reading": "Monthly"
     },
     "published": {
      "2026-09": "330.000",

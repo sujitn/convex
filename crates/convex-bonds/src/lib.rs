@@ -65,13 +65,13 @@ pub mod prelude {
     pub use crate::pricing::{current_yield, current_yield_from_bond, YieldResult, YieldSolver};
     pub use crate::traits::{
         Bond, BondAnalytics, BondCashFlow, CashFlowType, EmbeddedOptionBond, FixedCouponBond,
-        FloatingCouponBond, InflationLinkedBond,
+        FloatingCouponBond,
     };
     pub use crate::types::{
         AccruedConvention, AmortizationEntry, AmortizationSchedule, AmortizationType,
         BondIdentifiers, BondType, CalendarId, CallEntry, CallSchedule, CallType, Cusip, Figi,
-        InflationIndexType, Isin, PriceQuote, PriceQuoteConvention, PutEntry, PutSchedule, PutType,
-        RateIndex, RoundingConvention, Sedol, Tenor, YieldConvention,
+        Isin, PriceQuote, PriceQuoteConvention, PutEntry, PutSchedule, PutType, RateIndex,
+        RoundingConvention, Sedol, Tenor, YieldConvention,
     };
 }
 

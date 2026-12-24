@@ -146,7 +146,7 @@ Against those decisions:
 - Its fields are `key {id, version: String}`, `role`, `currency`, **`reference_date`**, `time_basis`, `representation`, `interpolation`, `extrapolation`, `dependencies`, `calibration` and `source`.
 - `source` holds the values inline as `MarketQuote { value: f64, unit }`.
 - The definition and the daily instance are one object, as the brief says.
-- `CurveRole` (`:155-198`) has Discount{collateral_currency}, Projection{index_id}, Government{benchmark_id}, Credit{entity_id, seniority, recovery}, IssuerSpread{entity_id, model_id}, Repo{collateral_id} and Volatility{model_id}. There is no inflation role.
+- `CurveRole` (`:155-198`) has Discount{collateral_currency}, Projection{index_id}, Government{benchmark_id}, Credit{entity_id, seniority, recovery}, IssuerSpread{entity_id, model_id}, Repo{collateral_id}, Volatility{model_id} and, since Phase 7, Inflation{index_id}.
 - `convex-ports` depends only on `convex-core`, so it cannot name `CurveRole`, and it keeps no mirror of it.
 
 **`recipe_at` callers**
@@ -490,10 +490,9 @@ wire form the library variant will later take (decision 2):
   `LevelSpread`: either `Library(SpreadType)` or one of the pending names
   `AssetSwapYieldYield` and `CrossCurrencyAssetSwapYieldYield`. The library now names
   both, so `LevelSpread` is gone and the measure holds a `SpreadType`, written as before.
-- **Curve roles (engine admission, Phase 2).** A definition's role decodes as
-  `Library(CurveRole)` or a pending `Inflation { index_id }`.
-- **When Phase 7 adds the library variant,** its pending twin is deleted and stored bytes
-  do not change. No pure crate changes before then.
+- **Curve roles (engine admission, Phase 2).** A definition's role decoded as
+  `Library(CurveRole)` or a pending `Inflation { index_id }`. The library now has the role, so
+  a definition's is a `CurveRole`, written as before.
 - **Foreign-collateral discount curves need nothing pending.** One is
   `Discount { collateral_currency }` with a different currency, so it decodes.
   **Amended (Phase 7):** only the monotone and method-grid routes refuse it
@@ -652,7 +651,9 @@ two outputs:
   curve is accepted, since compile checks a role only for a configured swap, and refused when
   priced. A forward-starting basis swap, a reset outside the collateral currency and FX
   points not from spot are refused at build.
-- **Inflation** has no role and no construction.
+- **Inflation** has the `CurveRole` and a library source, `CurveSource::ZeroCouponInflationSwaps`, built
+  from published levels and zero-coupon swaps. No definition form holds those levels yet, so
+  the engine still refuses the role at build. Year-on-year swaps have no construction.
 
 **What Phase 2 built.**
 
@@ -1228,9 +1229,9 @@ review. That review amended five of them and made one definite. Each change is m
        `AssetSwapYieldYield` and `CrossCurrencyAssetSwapYieldYield`.
      - **Engine admission, Phase 2:** a definition's role decodes as `Library(CurveRole)`
        or a pending `Inflation { index_id }`, serialized as `{"kind": "Inflation", …}`.
-     - **When Phase 7 adds the library variant**, its pending twin is deleted. Stored
-       bytes do not change.
-     - **Until then**, each pending value is accepted at commit and refused at build or
+     - **Phase 7 added the library variants** and deleted their pending twins. Stored
+       bytes did not change.
+     - **Until then**, each pending value was accepted at commit and refused at build or
        valuation with `Unsupported`.
    - **Amended: two writers bypass engine admission, and must not.**
      - The seed importer `convex-core-inputs` commits straight to the repository

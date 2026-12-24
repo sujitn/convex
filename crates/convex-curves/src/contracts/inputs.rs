@@ -192,6 +192,11 @@ pub enum CurveRole {
         /// Collateral identity.
         collateral_id: String,
     },
+    /// An inflation index's level by month, which discounts nothing.
+    Inflation {
+        /// Inflation index identity.
+        index_id: String,
+    },
     /// Volatility/model inputs (construction pending).
     Volatility {
         /// Declared model identity.
@@ -202,7 +207,9 @@ impl CurveRole {
     pub(crate) fn validate(&self) -> Result<()> {
         match self {
             Self::Discount { .. } => Ok(()),
-            Self::Projection { index_id } => validate_label(index_id, "index_id"),
+            Self::Projection { index_id } | Self::Inflation { index_id } => {
+                validate_label(index_id, "index_id")
+            }
             Self::Government { benchmark_id } => validate_label(benchmark_id, "benchmark_id"),
             Self::Credit {
                 entity_id,
@@ -256,6 +263,8 @@ pub enum CurveRepresentation {
     /// Signed annualized residual basis nodes, distinct from discount factors
     /// and hazard rates; valuation requires an explicit analytics pricing model.
     IssuerSpreads,
+    /// An inflation index's positive levels, one a month. They have no model time.
+    IndexLevels,
 }
 
 /// Exact calendar date or years in the recipe's declared time basis.
@@ -455,7 +464,7 @@ pub struct CreditGlobalFitSettings {
 pub enum CalibrationMode {
     /// Direct nodes, without instrument calibration.
     Direct,
-    /// Exact supported dated deposit/FRA chain, final native repricing.
+    /// Exact supported dated deposit/FRA chain or inflation swaps, final native repricing.
     Piecewise,
     /// Global objective, requiring a supported product composition.
     Global(GlobalFitSettings),
@@ -531,6 +540,20 @@ pub enum CurveSource {
     Nodes(Vec<CurveNode>),
     /// Supported exact simple-rate helper chain.
     MoneyMarket(Vec<MoneyMarketHelper>),
+    /// An inflation index's published levels, then a trend through one node for each
+    /// zero-coupon inflation swap. The index is the role's.
+    ZeroCouponInflationSwaps {
+        /// How every swap reads the index, at its start and at its maturity.
+        observation: super::IndexObservation,
+        /// The levels held, in any order. The last starts the projection, and a month
+        /// missing between two of them has none.
+        published_levels: Vec<super::PublishedIndexLevel>,
+        /// Each calendar month's factor on the trend, January to December, or none. Only
+        /// their ratios matter.
+        seasonal_factors: Option<[f64; 12]>,
+        /// The swaps, in any order, each fixing a month of its own.
+        swaps: Vec<super::ZeroCouponInflationSwapHelper>,
+    },
     /// Product helper identities resolved by the pure analytics composition layer.
     Helpers(Vec<String>),
     /// Add an annualized continuous zero spread to an exact base curve version.
@@ -580,7 +603,8 @@ pub struct CurveRecipe {
     pub currency: Currency,
     /// Supplied valuation/reference date.
     pub reference_date: Date,
-    /// Date-to-model-time basis (ACT/360, ACT/365F or ACT/ACT ISDA).
+    /// Date-to-model-time basis (ACT/360, ACT/365F or ACT/ACT ISDA). An inflation curve
+    /// states one and never reads it.
     pub time_basis: DayCountConvention,
     /// Interpolated value meaning and compounding.
     pub representation: CurveRepresentation,
@@ -637,7 +661,8 @@ pub struct CurveDiagnostics {
     pub method: String,
     /// Solver iterations; zero for direct/analytic construction.
     pub iterations: usize,
-    /// Sorted model-time pillars, including explicit mathematical origin if needed.
+    /// Sorted model-time pillars, including explicit mathematical origin if needed. Empty
+    /// for an inflation curve, whose nodes are months.
     pub pillars: Vec<f64>,
     /// All resolved dependency versions.
     pub dependencies: Vec<CurveKey>,

@@ -17,36 +17,13 @@ use serde::{Deserialize, Serialize};
 
 use super::calibrated::FitSettings;
 
-/// A definition's curve role: one the library builds, or one a desk can already name
-/// but the library cannot build yet.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(untagged)]
-pub enum DefinitionRole {
-    /// A role the library builds.
-    Library(CurveRole),
-    /// A role the library does not build yet.
-    Pending(PendingCurveRole),
-}
-
-/// Curve roles a definition may name before the library builds them. Each is written as
-/// the library's variant will be, so stored definitions do not change when it arrives.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "kind", deny_unknown_fields)]
-pub enum PendingCurveRole {
-    /// An inflation index curve.
-    Inflation {
-        /// The inflation index.
-        index_id: String,
-    },
-}
-
 /// A curve definition's construction: the library recipe's own fields, without its key,
 /// reference date, values and dependencies, which an instance supplies.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Construction {
     /// Semantic role.
-    pub role: DefinitionRole,
+    pub role: CurveRole,
     /// Date-to-model-time basis.
     pub time_basis: DayCountConvention,
     /// What the curve's values are.
@@ -71,19 +48,6 @@ impl Construction {
         Self::deserialize(&definition.construction).map_err(|_| {
             ReferenceError::InvalidInput("a curve's construction is the library's own fields")
         })
-    }
-
-    /// The library role, or a typed refusal for one it cannot build yet.
-    pub fn library_role(&self) -> Result<&CurveRole, super::CurveInstanceError> {
-        match &self.role {
-            DefinitionRole::Library(role) => Ok(role),
-            DefinitionRole::Pending(PendingCurveRole::Inflation { .. }) => {
-                Err(super::CurveInstanceError::Unsupported {
-                    kind: "inflation curve",
-                    reason: "the library has no inflation curve role or construction yet",
-                })
-            }
-        }
     }
 }
 
@@ -111,7 +75,7 @@ pub(super) fn measure_of(representation: CurveRepresentation) -> Option<CurveVal
         CurveRepresentation::ZeroRates { .. } => Some(CurveValueMeasure::ZeroRate),
         CurveRepresentation::SurvivalProbabilities => Some(CurveValueMeasure::SurvivalProbability),
         CurveRepresentation::IssuerSpreads => Some(CurveValueMeasure::ZeroSpread),
-        CurveRepresentation::HazardRates => None,
+        CurveRepresentation::HazardRates | CurveRepresentation::IndexLevels => None,
     }
 }
 
@@ -128,10 +92,10 @@ pub(super) fn measure_of(representation: CurveRepresentation) -> Option<CurveVal
 ///   collateral's, and a curve with FX forwards has one FX spot, of their convention and
 ///   so of their pair. A forward's tenor of days is at most 366 business days.
 ///
-/// A role, an instrument or a unit the library cannot build yet is admitted, and refused
-/// when built. Returns the decoded construction, which a build uses. The build admits each
-/// definition again, since the offline file importer does not and an observable it reads
-/// may have changed.
+/// An inflation curve, and an instrument or a unit the library cannot build yet, is
+/// admitted, and refused when built. Returns the decoded construction, which a build uses.
+/// The build admits each definition again, since the offline file importer does not and an
+/// observable it reads may have changed.
 pub fn admit_curve_definition<'o>(
     definition: &CurveDefinition,
     mut observable: impl FnMut(
@@ -154,10 +118,7 @@ pub fn admit_curve_definition<'o>(
         return Err(invalid("only a calibrated curve has fit settings"));
     }
     if matches!(definition.form, CurveForm::OvernightProjection { .. })
-        && !matches!(
-            construction.role,
-            DefinitionRole::Library(CurveRole::Projection { .. })
-        )
+        && !matches!(construction.role, CurveRole::Projection { .. })
     {
         return Err(invalid("an overnight projection is a projection curve"));
     }
@@ -222,9 +183,9 @@ pub(super) fn foreign_collateral(
     definition: &CurveDefinition,
 ) -> Option<convex_core::Currency> {
     match construction.role {
-        DefinitionRole::Library(CurveRole::Discount {
+        CurveRole::Discount {
             collateral_currency,
-        }) if collateral_currency != definition.currency => Some(collateral_currency),
+        } if collateral_currency != definition.currency => Some(collateral_currency),
         _ => None,
     }
 }

@@ -52,7 +52,7 @@ use crate::convention_swap::{
     self, profile, stub_type, swap_legs, FloatingIndex, InstrumentDates, SwapHelperTerms,
 };
 
-use super::construction::{foreign_collateral, invalid, DefinitionRole};
+use super::construction::{foreign_collateral, invalid};
 use super::{
     dates, first_version, input_versions, kept_after_clashes, key, latest_and_worst,
     library_recipe, resolve_nodes, retain_kept, tolerance, Construction, CurveInstanceError,
@@ -131,12 +131,10 @@ pub struct HistoryPolicy {
 
 impl FitSettings {
     /// Admit the settings against their curve's construction: a piecewise fit, and only
-    /// one, has its bracket; a swap's notional is above 0; and the family fits the role. A
-    /// role the library cannot build yet is refused when built.
+    /// one, has its bracket; a swap's notional is above 0; and the family fits the role. No
+    /// family fits an inflation curve, which is refused when built.
     pub(super) fn admit(&self, construction: &Construction) -> Result<(), ReferenceError> {
-        let DefinitionRole::Library(role) = &construction.role else {
-            return Ok(());
-        };
+        let role = &construction.role;
         let bracketed = match self {
             Self::Rates(fit) => fit.bootstrap.is_some(),
             Self::Credit(fit) => fit.bootstrap.is_some(),
@@ -166,7 +164,7 @@ impl FitSettings {
                     | CurveRole::IssuerSpread { .. }
             ),
         };
-        if !fits {
+        if !fits && !matches!(role, CurveRole::Inflation { .. }) {
             return Err(invalid(
                 "a rate fit is a discount or projection curve, a credit fit a credit curve, and a cash fit a repo, government or issuer spread curve",
             ));
@@ -285,14 +283,12 @@ pub(super) fn build(
     let curves: Vec<Calibrated<'_, '_>> = members
         .iter()
         .filter_map(|member| Some((member, member.construction.fit.as_ref()?)))
-        .map(|(member, fit)| {
-            Ok(Calibrated {
-                member,
-                role: member.construction.library_role()?.clone(),
-                fit,
-            })
+        .map(|(member, fit)| Calibrated {
+            member,
+            role: member.construction.role.clone(),
+            fit,
         })
-        .collect::<Result<_, CurveInstanceError>>()?;
+        .collect();
     let mut calendars = Calendars::default();
     let mut rates = Vec::new();
     let mut cash = Vec::new();
@@ -441,10 +437,11 @@ fn overnight_projection<'m>(
 ) -> Result<Option<(&'m CurveId, String)>, CurveInstanceError> {
     let mut projections = members.iter().filter_map(|member| {
         match (&member.definition().form, &member.construction.role) {
-            (
-                CurveForm::OvernightProjection { discount },
-                DefinitionRole::Library(CurveRole::Projection { index_id }),
-            ) if discount == curve.member.curve_id() => Some((member, index_id.clone())),
+            (CurveForm::OvernightProjection { discount }, CurveRole::Projection { index_id })
+                if discount == curve.member.curve_id() =>
+            {
+                Some((member, index_id.clone()))
+            }
             _ => None,
         }
     });
@@ -541,9 +538,9 @@ impl CrossCurrencyCurves {
         let mut discounts = curves_where(definition.depends_on.iter(), members, |member| {
             member.definition().currency == collateral_currency
                 && member.construction.role
-                    == DefinitionRole::Library(CurveRole::Discount {
+                    == CurveRole::Discount {
                         collateral_currency,
-                    })
+                    }
         });
         let (Some(collateral_discount), None) = (discounts.next(), discounts.next()) else {
             return Err(CurveInstanceError::Invalid(
@@ -631,11 +628,9 @@ fn rate_recipe(
         let ids = std::iter::once(&definition.curve_id)
             .chain(projection.as_ref().map(|(id, _)| *id))
             .chain(&definition.depends_on);
-        curves_where(ids, members, |member| {
-            matches!(&member.construction.role, DefinitionRole::Library(role) if wanted(role))
-        })
-        .next()
-        .map(|id| key(id, request.stamp))
+        curves_where(ids, members, |member| wanted(&member.construction.role))
+            .next()
+            .map(|id| key(id, request.stamp))
     };
     let discount = reads(&|role| matches!(role, CurveRole::Discount { .. }));
     let project = |index: &RateIndexDefinition| {
@@ -656,7 +651,7 @@ fn rate_recipe(
     let project_in_currency = |index: &RateIndexDefinition| {
         curves_where(definition.depends_on.iter(), members, |member| {
             member.definition().currency == index.currency
-                && matches!(&member.construction.role, DefinitionRole::Library(CurveRole::Projection { index_id }) if index_id == index.index_id.as_str())
+                && matches!(&member.construction.role, CurveRole::Projection { index_id } if index_id == index.index_id.as_str())
         })
         .next()
         .map(|id| key(id, request.stamp))
@@ -1126,7 +1121,7 @@ pub(super) fn unsupported_kind(kind: &ObservableKind) -> CurveInstanceError {
     let (kind, reason) = match kind {
         ObservableKind::InflationZeroCoupon { .. } | ObservableKind::InflationYearOnYear { .. } => (
             "inflation swap node",
-            "the library has no inflation curve construction yet",
+            "no curve form holds its index's published levels yet",
         ),
         ObservableKind::CdsParSpread { .. } | ObservableKind::CdsUpfront { .. } => (
             "CDS node",

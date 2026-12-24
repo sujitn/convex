@@ -110,7 +110,7 @@ fn join_uses_actual_left_interval_and_source_remains_immutable() {
     let join = curve.ufr_diagnostics().unwrap();
     assert!((join.boundary_forward - 0.02).abs() < 1e-14);
     assert_eq!(join.boundary_tenor, 10.0);
-    assert_eq!(curve.domain().maximum_tenor, 10.0);
+    assert_eq!(curve.domain().unwrap().maximum_tenor, 10.0);
     assert!(
         (curve
             .query(&CurveQuery::Raw {
