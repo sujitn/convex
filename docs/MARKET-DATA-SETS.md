@@ -116,8 +116,11 @@ levels without its own is left out:
    {"month": {"year": 2026, "month": 11}, "level": 330.94, "status": "projected"}]}
 ```
 
-A set holds no index level. One corrected after a freeze is read by the next version frozen,
-and a new version is written only where a value of the set has changed.
+A set holds no index level. A version reads the levels published by the instant its values were
+read at, as they were known when it was frozen. A correction published since is read by a later
+desk close. A control set's copy of the earlier close keeps that close's instant and does not
+read it. A new version is written only where a value of the set, or the version it copies, has
+changed.
 
 All five routes need market data access and whole instrument, curve, observable and source
 grants.

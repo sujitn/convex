@@ -247,9 +247,10 @@ zero-coupon swaps fix. [Inflation curves](CURVE-INFLATION.md) gives the method.
   December, are optional: you supply them, and none are estimated.
 - **Its nodes.** Each is a zero-coupon swap on the role's index, which is in the curve's
   currency. All pin one [inflation swap convention](MARKET-DATA-KEYS.md#inflation-swap-conventions),
-  so all start on one day and read the index alike.
-- **Swap dates.** A swap starts at the convention's spot and matures the same day whole months
-  later, or the month's last where it has no such day. The maturity is not moved off a weekend.
+  so all read the index alike.
+- **Swap dates.** A swap quoted for a tenor starts at the convention's spot and matures the same
+  day whole months later, or the month's last where it has no such day. The maturity is not
+  moved off a weekend. A swap with an explicit schedule keeps its own start and end.
 - **The levels it reads.** A build reads the [levels](../crates/convex-ports/REFERENCE_MASTER.md)
   published by its instant, from the month a swap starting that day would read, and names each
   in the curve's record. A frozen set reads them as they were known when it was frozen, so a
@@ -439,8 +440,8 @@ A group is built:
   change can change what another reads.
 
 An override coming into or out of force is seen at that instant. Any other record that
-comes into or out of force without a commit, such as a group whose interval ends, is seen
-within a minute.
+comes into or out of force without a commit, such as a group whose interval ends or an index
+level committed ahead of its publication, is seen within a minute.
 
 A read that fails, of the set or of the observations, is tried again each second, and the
 curves built last keep pricing until one succeeds; the bounds above hold from that read.

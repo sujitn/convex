@@ -1538,7 +1538,8 @@ the changes that matter when you upgrade.
   instant, and a frozen set those known when it was frozen. It names the index and each level in
   the curve's record. A curve whose latest level due is not held is indicative, and levels on two
   base periods are refused. `CurveInstances::inflation_curve_levels` gives a built curve by month.
-  A committed index or level builds a Live runtime's groups again at once. See
+  A committed index or level builds a Live runtime's groups again at once; a level committed
+  ahead of its publication is read within a minute of it. See
   [curve definitions](docs/CURVE-DEFINITIONS.md#inflation-curves).
 - **Breaking:** `Construction` gains `seasonal_factors`, and `GroupInForce::references` takes the
   date its curves start on.
