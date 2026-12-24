@@ -1885,6 +1885,23 @@ the changes that matter when you upgrade.
   solves each benchmark's yield once for each price; `price_in_snapshot` prices a
   snapshot's bond under the rule its reference pins, from the snapshot's benchmark quotes.
 - `g_spread_mid` is a runtime measure (`snapshot::G_SPREAD_MEASURE`).
+- **Breaking: a bond is judged on every curve beneath the ones it reads.** A curve can be
+  built on another. When that one was stale or not valid the snapshot said so, but a bond
+  priced on the upper curve was still published `Valid`, and its `live_valid_until` ignored
+  the lower curve's age. The bond now takes the lower curve's quality too: outside a
+  demonstration it fails until the curve is good again, as it does on a curve it names, and it
+  expires when the first of them does. A cross-currency spread is refused in the same way when
+  a curve beneath one of its basis swap's is not good; the bond's other measures stand.
+- In a demonstration, a Live runtime repeated its tick without pause, hundreds of times a
+  second, once a demonstration curve one of its bonds reads had aged out. It now values that
+  bond once more and waits for the next change. Its health then reads `Demo`, where it read
+  `Stale` while the tick repeated. The bond keeps its past `live_valid_until`, so a level or an
+  RFQ is still refused its price as stale.
+- A Live runtime wakes when any input next ages, a carried fixing moves or an override expires.
+  It used to wait only for the first expiry of each bond it accepts. A bond already refused as
+  stale is therefore judged again, and its failed result published again, when another of its
+  inputs ages in a quiet market. A quote ages once, with the earlier of its source and receive
+  times, and a curve with the earlier of its source and record times.
 
 ### convex-ports
 
@@ -1910,6 +1927,8 @@ the changes that matter when you upgrade.
 - **Breaking:** `LevelMeasure::Spread` holds a `SpreadType`. `LevelSpread` and
   `PendingSpreadType` are removed, since the library now names every spread type a bond level
   can. The wire form and the keys are unchanged.
+- **Breaking:** `MarketSnapshot::inputs` and `curve_inputs` hold every curve the named ones
+  are built on, so `quality_of`, `judge` and `curve_quality` cover them.
 - **Breaking:** `ConventionSettings` gains `Fx(FxConvention)`, written under `fx`: its
   currency pair, a spot lag of at most 5 days, counted on its base and quote calendars, and
   a points scale, a power of ten up to 10^8. An FX spot or forward's observable must name

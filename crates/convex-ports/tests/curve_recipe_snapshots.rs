@@ -38,6 +38,112 @@ fn a_snapshot_holds_recipes() {
     );
 }
 
+/// Records of `VIEW`, built on `MIDDLE`, built on `BASE`, and of `OTHER`, built on `BASE` too.
+fn chain() -> Vec<SnapshotCurveRecipe> {
+    [
+        ("VIEW", Some("MIDDLE")),
+        ("MIDDLE", Some("BASE")),
+        ("BASE", None),
+        ("OTHER", Some("BASE")),
+    ]
+    .map(|(id, dependency)| {
+        let mut record = record();
+        record.curve_id = CurveId::new(id).unwrap();
+        record.recipe["key"]["id"] = id.into();
+        record.recipe["dependencies"] = dependency
+            .iter()
+            .map(|id| serde_json::json!({"id": id, "version": "v1"}))
+            .collect();
+        record
+    })
+    .to_vec()
+}
+
+/// A valuation reads the curves its own are built on, however far down, each once and in
+/// snapshot order, and no other. The lowest one lowers its quality when it is invalid or too
+/// old, and ends the window that quality holds in.
+#[test]
+fn a_lower_curve_lowers_quality_and_ends_its_window() {
+    let read = |curves: &[&str]| -> Vec<String> {
+        let snapshot = MarketSnapshot::new(content(chain())).unwrap();
+        let inputs = snapshot.inputs("BOND-001", curves, &[]);
+        inputs.curves().iter().map(|id| id.to_string()).collect()
+    };
+    assert_eq!(read(&["VIEW"]), ["BASE", "MIDDLE", "VIEW"]);
+    assert_eq!(
+        read(&["VIEW", "OTHER"]),
+        ["BASE", "MIDDLE", "OTHER", "VIEW"]
+    );
+
+    let over_base = |change: &dyn Fn(&mut SnapshotCurveRecipe)| {
+        let mut records = chain();
+        change(&mut records[2]);
+        MarketSnapshot::new(content(records)).unwrap()
+    };
+    let judged =
+        |snapshot: &MarketSnapshot| snapshot.judge(&snapshot.inputs("BOND-001", &["VIEW"], &[]));
+    let issue = |reason| SnapshotIssue {
+        dependency: "curve:BASE".into(),
+        reason,
+    };
+    let invalid = over_base(&|base| base.quality = DataQuality::Invalid);
+    let (quality, _) = judged(&invalid);
+    assert_eq!(quality.quality, DataQuality::Invalid);
+    assert_eq!(quality.issues, [issue(SnapshotIssueKind::Invalid)]);
+    assert_eq!(invalid.curve_quality("VIEW"), DataQuality::Invalid);
+
+    let stale = over_base(&|base| base.source_time = fixture::time("2026-10-02T14:59:49Z"));
+    let (quality, _) = judged(&stale);
+    assert_eq!(quality.quality, DataQuality::Stale);
+    assert_eq!(quality.issues, [issue(SnapshotIssueKind::Stale)]);
+
+    // Five seconds old of ten: the others and the quote are as old as the snapshot.
+    let ageing = over_base(&|base| base.source_time = fixture::time("2026-10-02T14:59:55Z"));
+    let (quality, window) = judged(&ageing);
+    assert_eq!(quality.quality, DataQuality::Valid);
+    let deadline = fixture::time("2026-10-02T15:00:05Z").datetime();
+    assert_eq!(window.until_ms(), Some(deadline.timestamp_millis()));
+}
+
+/// Curves built on each other, or on one the snapshot does not hold, are refused when they
+/// are built, so judging them only has to end.
+#[test]
+fn judging_a_curve_ends_whatever_its_recipe_names() {
+    let mut records = chain();
+    records[2].recipe["dependencies"] = serde_json::json!([{"id": "VIEW", "version": "v1"}]);
+    let cyclic = MarketSnapshot::new(content(records)).unwrap();
+    assert_eq!(cyclic.inputs("BOND-001", &["VIEW"], &[]).curves().len(), 3);
+    let without_base = MarketSnapshot::new(content(chain()[..2].to_vec())).unwrap();
+    let inputs = without_base.inputs("BOND-001", &["VIEW"], &[]);
+    assert_eq!(inputs.curves().len(), 2);
+}
+
+/// A curve the snapshot requires and does not hold is missing for a valuation above it, and
+/// hides nothing about the curves between.
+#[test]
+fn a_missing_lower_curve_is_reported_with_the_curves_above_it() {
+    let mut without_base = content(chain());
+    without_base.curve_recipes.remove(2);
+    without_base.curve_recipes[1].quality = DataQuality::Stale;
+    let snapshot = MarketSnapshot::new(without_base).unwrap();
+    let quality = snapshot.quality_of(&snapshot.inputs("BOND-001", &["VIEW"], &[]));
+    assert_eq!(
+        (quality.complete, quality.quality),
+        (false, DataQuality::Invalid)
+    );
+    let issue = |dependency: &str, reason| SnapshotIssue {
+        dependency: dependency.into(),
+        reason,
+    };
+    assert_eq!(
+        quality.issues,
+        [
+            issue("curve:BASE", SnapshotIssueKind::MissingCurve),
+            issue("curve:MIDDLE", SnapshotIssueKind::Stale),
+        ]
+    );
+}
+
 #[test]
 fn record_and_aggregate_bounds_are_shared_with_original_zero_records() {
     let mut r = record();
@@ -97,24 +203,8 @@ fn content_without_recipes_leaves_them_out_and_a_record_schema_is_checked() {
 /// native version its dependant names, is another input, however far down it is. A revision of
 /// an unrelated curve is not.
 #[test]
-fn a_valuation_reads_the_curves_its_own_are_built_on() {
-    let built_on = |id: &str, dependencies: &[&str]| {
-        let keys = dependencies.iter();
-        let keys: Vec<_> = keys
-            .map(|id| serde_json::json!({"id": id, "version": "v1"}))
-            .collect();
-        let mut record = record();
-        record.curve_id = CurveId::new(id).unwrap();
-        record.recipe["key"]["id"] = id.into();
-        record.recipe["dependencies"] = keys.into();
-        record
-    };
-    let records = [
-        built_on("VIEW", &["MIDDLE"]),
-        built_on("MIDDLE", &["BASE"]),
-        built_on("BASE", &[]),
-        built_on("OTHER", &["BASE"]),
-    ];
+fn a_revised_lower_curve_is_another_input() {
+    let records = chain();
     let previous = MarketSnapshot::new(content(records.to_vec())).unwrap();
     for (revised, is_same) in [(0, false), (1, false), (2, false), (3, true)] {
         let mut records = records.clone();

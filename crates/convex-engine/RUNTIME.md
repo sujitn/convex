@@ -75,12 +75,14 @@ permit it, and unsubscribe. Restart restores dependencies, and each bond fails u
 its source supplies a new image. A restart is a fresh start, also after a delivery
 loss: the stored Live image never holds the loss, so one accepted result makes the
 runtime ready, as at any start (D71). A deadline wakeup revalues expired inputs without
-a periodic calculation poll. It is armed at the earliest expiry among the results
-whose quality is accepted, so a bond that is already stale never re-runs the tick.
+a periodic calculation poll. It is armed at the time an input next changes by itself: a
+quote or a curve ages, a carried fixing moves or an override expires. An input that has
+aged changes no further, so it does not re-run the tick, whether its bond is refused as
+stale or accepted in a demonstration.
 Live records include `live_valid_until`, derived from that bond's own dependency
-times. Consumers must respect that deadline, snapshot
-quality and their own product freshness rules. Analytics readiness never grants
-strategy or execution permission.
+times, those of every curve its curves are built on included. Consumers must respect
+that deadline, snapshot quality and their own product freshness rules. Analytics
+readiness never grants strategy or execution permission.
 
 Live market data is not stored. The actor ingests each event once into quote
 state held in memory and resolves each snapshot from it without publishing the
@@ -106,11 +108,11 @@ before it. Replay and Captured value every event.
 
 A Live tick values only the instruments whose inputs changed since the tick before
 (D55). An instrument is valued when its reference, its quotes, a floating note's
-fixings on its index and source, a curve its valuation reads, or its derived
-quality differs, or when the configuration, its applied overrides, the skew policy
-or the UTC date of `as_of` does. Quality depends on time, so a quote that ages out
-counts as a change. Every other instrument keeps its record exactly as valued: its
-revision, generation, snapshot, valuation time, input versions and
+fixings on its index and source, a curve its valuation reads or one such a curve is
+built on, or its derived quality differs, or when the configuration, its applied
+overrides, the skew policy or the UTC date of `as_of` does. Quality depends on time, so
+a quote that ages out counts as a change. Every other instrument keeps its record
+exactly as valued: its revision, generation, snapshot, valuation time, input versions and
 `live_valid_until` (D60). A kept record is not published again, so the stream
 carries only changed instruments, and `/api/v1/runtime/results` can hold records
 from earlier ticks than the generation and snapshot health reports. The first
@@ -155,9 +157,10 @@ A Live plan that pins no curve data reads its required curves from the engine's
 curve store each time it builds a snapshot, at that snapshot's cutoff. A re-marked
 curve therefore reaches the stream at the next quote, or at the deadline when the
 previous revision expires. A stale revision is still used and makes the snapshot
-`Stale`. An incomplete or oversized curve graph makes it `Invalid` (curve missing). Only a
-storage failure stops the runtime. Each result lists the curve revisions it
-consumed in `provenance.input_versions`.
+`Stale`, and with it each instrument priced on that curve or on one built on it. An
+incomplete or oversized curve graph makes it `Invalid` (curve missing). Only a storage
+failure stops the runtime. Each result lists the curve revisions it consumed in
+`provenance.input_versions`.
 
 ## Construction and lifecycle
 

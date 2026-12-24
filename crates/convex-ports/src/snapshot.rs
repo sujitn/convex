@@ -1106,7 +1106,8 @@ impl<'a> InputSet<'a> {
     pub fn unheld_fixings(&self) -> &[FixingKey] {
         &self.unheld_fixings
     }
-    /// Required curves read.
+    /// Required curves read, in snapshot order: the ones the valuation names and every curve
+    /// those are built on, however far down.
     pub fn curves(&self) -> &[&'a CurveId] {
         &self.curves
     }
@@ -1350,7 +1351,8 @@ impl MarketSnapshot {
     }
     /// What one instrument's valuation reads: its selected quotes, the quotes of
     /// the benchmark securities its pricing rule's set names, the fixings named in
-    /// `fixings` and the required curves named in `curves`, the ones its valuation reads.
+    /// `fixings`, and the required curves its valuation names in `curves`, with those they are
+    /// built on ([`InputSet::curves`]).
     /// A named fixing the snapshot does not hold is missing: the valuation reads it, so the
     /// snapshot was assembled for another. A named curve the snapshot does not require is
     /// not judged.
@@ -1360,7 +1362,6 @@ impl MarketSnapshot {
         curves: &[&str],
         fixings: &[FixingKey],
     ) -> InputSet<'_> {
-        let content = &self.0.content;
         let rule = self.pricing_rule(instrument_id);
         let (fixings, unheld_fixings) = self.fixings_of(fixings);
         InputSet {
@@ -1376,12 +1377,29 @@ impl MarketSnapshot {
             }),
             fixings,
             unheld_fixings,
-            curves: content
-                .required_curves
-                .iter()
-                .filter(|id| curves.contains(&id.as_str()))
-                .collect(),
+            curves: self.required_with_dependencies(curves),
         }
+    }
+    /// The record of the curve `id` that holds a recipe, if this snapshot holds one.
+    fn curve_recipe(&self, id: &str) -> Option<&SnapshotCurveRecipe> {
+        let mut recipes = self.0.content.curve_recipes.iter();
+        recipes.find(|recipe| recipe.curve_id.as_str() == id)
+    }
+    /// [`InputSet::curves`] of a valuation that names `curves`. A curve this snapshot requires
+    /// and does not hold is among them, so it is missing.
+    fn required_with_dependencies(&self, curves: &[&str]) -> Vec<&CurveId> {
+        let mut read = curves.to_vec();
+        let mut next = 0;
+        while let Some(recipe) = read.get(next).map(|id| self.curve_recipe(id)) {
+            for (id, _) in recipe.iter().flat_map(|recipe| recipe.dependencies()) {
+                if !read.contains(&id) {
+                    read.push(id);
+                }
+            }
+            next += 1;
+        }
+        let required = self.0.content.required_curves.iter();
+        required.filter(|id| read.contains(&id.as_str())).collect()
     }
     /// The fixings among `keys` this snapshot holds, and the keys it does not, each in key
     /// order and once. Every snapshot holds its fixings sorted by key without duplicates.
@@ -1431,10 +1449,10 @@ impl MarketSnapshot {
             && now.cross_currency_basis == then.cross_currency_basis
     }
     /// Whether one instrument's valuation reads the same inputs here as in `previous`:
-    /// its reference, its quotes, the fixings in `fixings`, and each curve in
-    /// `curves` with its record, its recipe and those it is built on, or its calibration.
-    /// The frame is compared once, by `same_frame`. A shared reference section or quote
-    /// entry is the same one, so it is not compared.
+    /// its reference, its quotes, the fixings in `fixings`, and the record, recipe or
+    /// calibration of each of its curves ([`InputSet::curves`]), named in `curves`. The frame
+    /// is compared once, by `same_frame`. A shared reference section or quote entry is the
+    /// same one, so it is not compared.
     pub fn same_inputs(
         &self,
         previous: &MarketSnapshot,
@@ -1443,8 +1461,8 @@ impl MarketSnapshot {
         fixings: &[FixingKey],
     ) -> bool {
         let (now, then) = (
-            self.inputs(instrument_id, curves, fixings),
-            previous.inputs(instrument_id, curves, fixings),
+            self.inputs(instrument_id, &[], fixings),
+            previous.inputs(instrument_id, &[], fixings),
         );
         let references = &self.0.content.references;
         (references.ptr_eq(&previous.0.content.references)
@@ -1453,36 +1471,30 @@ impl MarketSnapshot {
             && now.benchmark_quotes == then.benchmark_quotes
             && now.fixings == then.fixings
             && now.unheld_fixings == then.unheld_fixings
-            && now.curves == then.curves
-            && now
-                .curves
-                .iter()
-                .all(|id| self.curve_data(id) == previous.curve_data(id))
+            && {
+                // Last, since following recipes costs more than comparing the rest, and a
+                // tick's bonds differ mostly in their quotes.
+                let read = self.required_with_dependencies(curves);
+                read == previous.required_with_dependencies(curves)
+                    && read
+                        .iter()
+                        .all(|id| self.curve_data(id) == previous.curve_data(id))
+            }
     }
-    /// What one required curve resolves to: its record, its recipe with each it is built on,
-    /// and the calibration that holds it, shared, so two snapshots holding one section compare
-    /// by pointer.
+    /// What one required curve resolves to: its record, its recipe and the calibration
+    /// that holds it, shared, so two snapshots holding one section compare by pointer.
     fn curve_data(
         &self,
         id: &CurveId,
     ) -> (
         Option<&SnapshotCurve>,
-        Option<Vec<&SnapshotCurveRecipe>>,
+        Option<&SnapshotCurveRecipe>,
         Option<&SharedCalibration>,
     ) {
         let content = &self.0.content;
-        let recipe_of = |id: &str| {
-            let mut recipes = content.curve_recipes.iter();
-            recipes.find(|c| c.curve_id.as_str() == id)
-        };
-        // A recipe that lacks a curve it is built on is compared alone.
-        let recipes = recipe_of(id.as_str()).map(|recipe| {
-            let recipes = recipe.self_and_dependencies(recipe_of);
-            recipes.unwrap_or_else(|| vec![recipe])
-        });
         (
             content.curves.iter().find(|c| &c.curve_id == id),
-            recipes,
+            self.curve_recipe(id.as_str()),
             content
                 .calibration
                 .as_ref()
@@ -1557,7 +1569,8 @@ impl MarketSnapshot {
         }
         Some(changed)
     }
-    /// The curves among `curves` this snapshot requires, as an input set of their own.
+    /// The curves among `curves` this snapshot requires, with those they are built on
+    /// ([`InputSet::curves`]), as an input set of their own.
     pub fn curve_inputs(&self, curves: &[&str]) -> InputSet<'_> {
         InputSet {
             own_quotes: &[],
@@ -1565,16 +1578,11 @@ impl MarketSnapshot {
             benchmark_quotes: Vec::new(),
             fixings: Vec::new(),
             unheld_fixings: Vec::new(),
-            curves: self
-                .0
-                .content
-                .required_curves
-                .iter()
-                .filter(|id| curves.contains(&id.as_str()))
-                .collect(),
+            curves: self.required_with_dependencies(curves),
         }
     }
-    /// Quality of one curve alone; a curve the snapshot does not require is `Invalid`.
+    /// Quality of one curve and those it is built on; a curve the snapshot does not require is
+    /// `Invalid`.
     pub fn curve_quality(&self, curve_id: &str) -> DataQuality {
         let inputs = self.curve_inputs(&[curve_id]);
         if inputs.curves.is_empty() {
@@ -2549,23 +2557,14 @@ fn derive_quality(
                             let expiry_ms = applied.expires_at.datetime().timestamp_millis();
                             !before(now_ms, expiry_ms, &mut until)
                         }
-                        None => {
-                            aged(
-                                now_ms,
-                                now_sub_ms,
-                                value.source_time_ms,
-                                0,
-                                max_age_ms,
-                                &mut until,
-                            ) | aged(
-                                now_ms,
-                                now_sub_ms,
-                                value.receive_time_ms,
-                                0,
-                                max_age_ms,
-                                &mut until,
-                            )
-                        }
+                        None => aged(
+                            now_ms,
+                            now_sub_ms,
+                            value.source_time_ms.min(value.receive_time_ms),
+                            0,
+                            max_age_ms,
+                            &mut until,
+                        ),
                     };
                     if ahead || aged {
                         add(format!("{id}:{field:?}"), K::Stale);
@@ -2630,18 +2629,12 @@ fn derive_quality(
                 add(dependency, K::MissingCurve);
             }
             Some((source_time, recorded_at, max_age_ms, curve_quality)) => {
+                let earlier = source_time.min(recorded_at);
                 if aged(
                     now_ms,
                     now_sub_ms,
-                    source_time.datetime().timestamp_millis(),
-                    source_time.datetime().timestamp_subsec_nanos() % 1_000_000,
-                    max_age_ms,
-                    &mut until,
-                ) | aged(
-                    now_ms,
-                    now_sub_ms,
-                    recorded_at.datetime().timestamp_millis(),
-                    recorded_at.datetime().timestamp_subsec_nanos() % 1_000_000,
+                    earlier.datetime().timestamp_millis(),
+                    earlier.datetime().timestamp_subsec_nanos() % 1_000_000,
                     max_age_ms,
                     &mut until,
                 ) {

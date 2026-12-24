@@ -1,11 +1,11 @@
-//! What the Live deadline and health read from the results, kept up record by record.
-//! A tick that values a few pins updates only their entries, so neither
-//! the deadline nor health walks every record. [`ResultView::walk`] walks them, and the
-//! summary returns what it returns, which a test holds.
+//! What health reads from the results, kept up record by record. A tick that values a few
+//! pins updates only their entries, so health does not walk every record.
+//! [`ResultView::walk`] walks them, and the summary returns what it returns, which a test
+//! holds.
 use super::worker::accepted;
-use convex_core::contracts::{DataQuality, ResultStatus, UtcTimestamp};
+use convex_core::contracts::{DataQuality, ResultStatus};
 use convex_ports::runtime::PublishedValuation;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 /// What one record contributes to the view.
@@ -15,8 +15,6 @@ struct Facts {
     accepted: bool,
     /// Complete and accepted.
     complete: bool,
-    /// An accepted record's expiry.
-    expiry: Option<UtcTimestamp>,
 }
 
 impl Facts {
@@ -27,16 +25,11 @@ impl Facts {
             quality,
             accepted,
             complete: accepted && record.result.status() == ResultStatus::Complete,
-            expiry: if accepted {
-                record.live_valid_until
-            } else {
-                None
-            },
         }
     }
 }
 
-/// What health and the deadline read from the records.
+/// What health reads from the records.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(super) struct ResultView {
     /// The first refused quality in plan order, else Demo when any record is Demo, else
@@ -44,12 +37,10 @@ pub(super) struct ResultView {
     pub(super) quality: DataQuality,
     /// The records that are complete and accepted.
     pub(super) accepted: usize,
-    /// The earliest expiry among the accepted records.
-    pub(super) expiry: Option<UtcTimestamp>,
 }
 
 impl ResultView {
-    /// Every record walked: what health and the deadline read when no summary applies.
+    /// Every record walked: what health reads when no summary applies.
     pub(super) fn walk(results: &[Arc<PublishedValuation>], demo: bool) -> Self {
         Self::of(results.iter().map(|record| Facts::of(record, demo)))
     }
@@ -61,8 +52,7 @@ impl ResultView {
                 .find(|f| !f.accepted)
                 .or_else(|| facts.clone().find(|f| f.quality == DataQuality::Demo))
                 .map_or(DataQuality::Valid, |f| f.quality),
-            accepted: facts.clone().filter(|f| f.complete).count(),
-            expiry: facts.filter_map(|f| f.expiry).min(),
+            accepted: facts.filter(|f| f.complete).count(),
         }
     }
 }
@@ -78,8 +68,6 @@ pub(super) struct ResultSummary {
     demo_records: usize,
     /// The records that are complete and accepted.
     accepted: usize,
-    /// The accepted records' expiries, with their plan index.
-    expiries: BTreeSet<(UtcTimestamp, usize)>,
 }
 
 impl ResultSummary {
@@ -91,7 +79,6 @@ impl ResultSummary {
             refused: BTreeMap::new(),
             demo_records: 0,
             accepted: 0,
-            expiries: BTreeSet::new(),
         };
         for (index, record) in results.iter().enumerate() {
             summary.add(index, Facts::of(record, demo));
@@ -142,7 +129,6 @@ impl ResultSummary {
                 |(_, &quality)| quality,
             ),
             accepted: self.accepted,
-            expiry: self.expiries.first().map(|&(expiry, _)| expiry),
         }
     }
 
@@ -156,18 +142,12 @@ impl ResultSummary {
         if facts.complete {
             self.accepted = self.accepted.saturating_add(1);
         }
-        if let Some(expiry) = facts.expiry {
-            self.expiries.insert((expiry, index));
-        }
     }
 
     /// Take back what `facts` added at `index`. False when the summary does not hold
     /// them; the summary may then be part changed, so the caller summarizes again.
     fn remove(&mut self, index: usize, facts: Facts) -> bool {
-        let held = (facts.accepted || self.refused.remove(&index).is_some())
-            && facts
-                .expiry
-                .is_none_or(|expiry| self.expiries.remove(&(expiry, index)));
+        let held = facts.accepted || self.refused.remove(&index).is_some();
         let demo_records = if facts.quality == DataQuality::Demo {
             self.demo_records.checked_sub(1)
         } else {
@@ -217,14 +197,10 @@ mod tests {
     fn facts(rng: &mut Lcg, demo: bool) -> Facts {
         let quality = QUALITIES[rng.next(QUALITIES.len() as u64) as usize];
         let accepted = accepted(quality, demo);
-        let expiry = (rng.next(3) > 0).then(|| {
-            UtcTimestamp::parse(&format!("2026-11-15T10:{:02}:00Z", rng.next(8))).unwrap()
-        });
         Facts {
             quality,
             accepted,
             complete: accepted && rng.next(4) > 0,
-            expiry: if accepted { expiry } else { None },
         }
     }
 
@@ -236,14 +212,7 @@ mod tests {
             let mut rng = Lcg(if demo { 7 } else { 11 });
             for width in [1usize, 2, 5, 64] {
                 let mut current: Vec<Facts> = (0..width).map(|_| facts(&mut rng, demo)).collect();
-                let mut summary = ResultSummary {
-                    results: Arc::default(),
-                    demo,
-                    refused: BTreeMap::new(),
-                    demo_records: 0,
-                    accepted: 0,
-                    expiries: BTreeSet::new(),
-                };
+                let mut summary = ResultSummary::new(Arc::default(), demo);
                 for (index, f) in current.iter().enumerate() {
                     summary.add(index, *f);
                 }
@@ -274,23 +243,14 @@ mod tests {
             quality: DataQuality::Stale,
             accepted: false,
             complete: false,
-            expiry: None,
         };
-        let mut summary = ResultSummary {
-            results: Arc::default(),
-            demo: false,
-            refused: BTreeMap::new(),
-            demo_records: 0,
-            accepted: 0,
-            expiries: BTreeSet::new(),
-        };
+        let mut summary = ResultSummary::new(Arc::default(), false);
         summary.add(0, held);
         assert!(!summary.remove(1, held), "no record at 1");
         let complete = Facts {
             quality: DataQuality::Valid,
             accepted: true,
             complete: true,
-            expiry: None,
         };
         assert!(
             !summary.remove(0, complete),
