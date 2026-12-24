@@ -70,8 +70,6 @@ pub enum QuoteUnit {
     ForwardPoints,
     /// Units of quote currency per unit of base.
     ExchangeRate,
-    /// An index level, such as an inflation index.
-    IndexLevel,
     /// A discount factor.
     DiscountFactor,
     /// A survival probability.

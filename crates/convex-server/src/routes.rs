@@ -104,6 +104,10 @@ pub(crate) fn router_over(state: Arc<AppState>, websocket_enabled: bool) -> Rout
             get(crate::market_data_sets::get_set_curves),
         )
         .route(
+            "/api/v1/market/sets/index-levels",
+            get(crate::market_data_sets::get_set_index_levels),
+        )
+        .route(
             "/api/v1/market/sets/freeze",
             post(crate::market_data_sets::post_freeze),
         )

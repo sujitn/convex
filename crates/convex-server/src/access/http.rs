@@ -437,6 +437,7 @@ fn requirement(
         // source the set holds, as a read of one does, so each needs wildcard grants.
         "/api/v1/market/sets"
         | "/api/v1/market/sets/curves"
+        | "/api/v1/market/sets/index-levels"
         | "/api/v1/market/sets/freeze"
         | "/api/v1/market/sets/sign-off" => {
             req.data = vec![D::Market];

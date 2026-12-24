@@ -166,6 +166,14 @@ async fn calendars_are_revised_open_ended_and_named_by_id() {
 }
 
 #[tokio::test]
+async fn inflation_records_link_to_their_index() {
+    conformance::inflation_records_link_to_their_index(Arc::new(
+        MemoryReferenceRepository::default(),
+    ))
+    .await;
+}
+
+#[tokio::test]
 async fn a_resources_versions_list_in_order_from_any_version() {
     conformance::a_resources_versions_list_in_order_from_any_version(Arc::new(
         MemoryReferenceRepository::default(),

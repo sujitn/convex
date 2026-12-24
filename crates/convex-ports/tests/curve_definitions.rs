@@ -479,18 +479,6 @@ fn a_calibrated_node_reads_any_instrument_at_its_end_date() {
             spot.clone(),
         ),
         (
-            ObservableKind::InflationZeroCoupon {
-                index_id: IndexId::new("US.CPI").unwrap(),
-            },
-            spot.clone(),
-        ),
-        (
-            ObservableKind::InflationYearOnYear {
-                index_id: IndexId::new("US.CPI").unwrap(),
-            },
-            spot.clone(),
-        ),
-        (
             ObservableKind::BondLevel {
                 instrument_id: InstrumentId::new("UST-10Y").unwrap(),
                 measure: LevelMeasure::Yield,
@@ -551,6 +539,34 @@ fn a_calibrated_node_reads_any_instrument_at_its_end_date() {
             .check_node(&model_time, &observable(kind, None))
             .is_err());
     }
+    // An inflation curve takes zero-coupon inflation swaps, which no other form does, at
+    // their maturities.
+    let cpi = || IndexId::new("US.CPI").unwrap();
+    let zero_coupon = observable(
+        ObservableKind::InflationZeroCoupon { index_id: cpi() },
+        spot.clone(),
+    );
+    let year_on_year = observable(
+        ObservableKind::InflationYearOnYear { index_id: cpi() },
+        spot,
+    );
+    assert!(curve.check_node(&end_date, &zero_coupon).is_err());
+    assert!(curve.check_node(&end_date, &year_on_year).is_err());
+    curve.form = CurveForm::ZeroCouponInflationSwaps;
+    curve.check_node(&end_date, &zero_coupon).unwrap();
+    assert!(curve.check_node(&end_date, &year_on_year).is_err());
+    let off_maturity = NodeDefinition {
+        date_rule: NodeDateRule::Explicit {
+            date: BusinessDate::parse("2027-01-04").unwrap(),
+        },
+        ..end_date
+    };
+    assert_eq!(
+        curve.check_node(&off_maturity, &zero_coupon),
+        Err(ReferenceError::InvalidInput(
+            "a money market or inflation curve's node sits at its instrument's end date"
+        ))
+    );
 }
 
 /// A node's instrument is in its curve's currency, and a money market node sits at its

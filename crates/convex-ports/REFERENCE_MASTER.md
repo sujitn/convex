@@ -99,6 +99,32 @@ it, as the result lineage records.
 `floating_mechanics` is optional and omitted when absent.
 Puts, sinking funds and inflation terms remain unsupported.
 
+An `inflation_index` resource declares an index's currency, the `base_period` its levels are
+measured from, and `publication_due_day`, the day of the next month by which a month's level is
+out (its last day, where the month is shorter). The lag a contract reads the index with, and
+whether it interpolates, are the contract's own, so they are in its convention. Each month's
+level is an `inflation_index_level` resource of its own:
+
+```json
+{"index_id": "US.CPI", "currency": "USD", "base_period": "1982-84=100",
+ "publication_due_day": 15,
+ "effective": {"from": "2026-01-01T00:00:00Z", "until": null},
+ "provenance": {"source": "desk", "evidence_reference": "indices"}}
+{"index_id": "US.CPI", "month": {"year": 2026, "month": 9}, "level": "330.000",
+ "base_period": "1982-84=100",
+ "effective": {"from": "2026-10-14T12:30:00Z", "until": null},
+ "provenance": {"source": "statistics-office", "evidence_reference": "release"}}
+```
+
+- A level is in effect from its publication, which is after its month has ended, so a read at an
+  instant finds the levels out by then. Its index must be held. It is above 0 and at most 10^12.
+- A mistyped level is corrected by a new version from the same instant. A read whose `known_at` is
+  earlier still finds the first.
+- A revision that contracts settle on is a new version, from its own publication. Whoever loads the
+  levels leaves out one that contracts ignore.
+- A rebasing is a new version of the index, on its new base period, and of each level a curve still
+  reads. A curve refuses levels on two base periods.
+
 A `calendar` resource declares an inclusive date coverage and either compiled rules or
 a stored table:
 

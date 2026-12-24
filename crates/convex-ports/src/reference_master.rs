@@ -17,6 +17,9 @@ use serde::{Deserialize, Serialize};
 use crate::approval::{ApprovalPolicyDefinition, ApprovalPolicyKey, ProposalDefinition};
 pub use crate::calendar::{CalendarDefinition, CalendarRules, Weekday, MAX_CALENDAR_HOLIDAYS};
 use crate::curve_definition::{CurveDefinition, CurveGroupDefinition};
+use crate::inflation_reference::{
+    InflationIndexDefinition, InflationIndexLevel, InflationIndexMonth, InflationSwapConvention,
+};
 use crate::market_data_keys::{MarketDataKey, ObservableDefinition, ObservationKey, SourceBinding};
 use crate::market_data_rules::{MarketDataRule, RuleSelector};
 use crate::market_data_set::{
@@ -397,8 +400,9 @@ pub struct ConventionDefinition {
     pub provenance: ReferenceProvenance,
 }
 
-/// A convention pack's settings: a bond's, a rates instrument's or an FX pair's. A bond's
-/// are written bare; a rates instrument's under `rates`, and an FX pair's under `fx`.
+/// A convention pack's settings: a bond's, a rates instrument's, an FX pair's or an
+/// inflation swap's. A bond's are written bare; a rates instrument's under `rates`, an FX
+/// pair's under `fx`, and an inflation swap's under `inflation_swap`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ConventionSettings {
@@ -406,6 +410,8 @@ pub enum ConventionSettings {
     Rates(RatesConvention),
     /// An FX pair's spot lag, calendars and forward points' scale.
     Fx(FxConvention),
+    /// An inflation swap's spot lag, and how it reads its index.
+    InflationSwap(InflationSwapConvention),
     /// Bond schedule and settlement settings.
     #[serde(untagged)]
     Bond(BondConvention),
@@ -418,6 +424,7 @@ impl ConventionSettings {
             Self::Bond(settings) => settings.validate(),
             Self::Rates(settings) => settings.validate(),
             Self::Fx(settings) => settings.validate(),
+            Self::InflationSwap(settings) => settings.validate(),
         }
     }
 }
@@ -434,6 +441,12 @@ struct FxSettings {
     fx: FxConvention,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct InflationSwapSettings {
+    inflation_swap: InflationSwapConvention,
+}
+
 impl<'de> Deserialize<'de> for ConventionSettings {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         use serde::de::Error;
@@ -448,6 +461,9 @@ impl<'de> Deserialize<'de> for ConventionSettings {
                 .map(|settings| Self::Rates(settings.rates))
         } else if is_tagged("fx") {
             serde_json::from_value::<FxSettings>(value).map(|settings| Self::Fx(settings.fx))
+        } else if is_tagged("inflation_swap") {
+            serde_json::from_value::<InflationSwapSettings>(value)
+                .map(|settings| Self::InflationSwap(settings.inflation_swap))
         } else {
             serde_json::from_value(value).map(Self::Bond)
         }
@@ -936,6 +952,10 @@ pub enum MasterKey {
     Book(BookId),
     /// Rate index publication rule and declared conventions.
     RateIndex(ReferenceDataId),
+    /// Inflation index base period and publication day.
+    InflationIndex(IndexId),
+    /// An inflation index's published level for one month.
+    InflationIndexLevel(InflationIndexMonth),
     /// A book's approved limits.
     LimitSet(BookId),
     /// A proposed change to a book's limits, awaiting a second subject.
@@ -996,6 +1016,10 @@ pub enum MasterKind {
     Book,
     /// Rate indices.
     RateIndex,
+    /// Inflation indices.
+    InflationIndex,
+    /// Published inflation index levels.
+    InflationIndexLevel,
     /// Book limit sets.
     LimitSet,
     /// Proposed book limit changes.
@@ -1059,7 +1083,8 @@ impl MasterKind {
             | Self::MarketDataSet
             | Self::MarketOverride
             | Self::ApprovalPolicy
-            | Self::MarketDataRule => VersionSelection::NewestStarted,
+            | Self::MarketDataRule
+            | Self::InflationIndexLevel => VersionSelection::NewestStarted,
             Self::IssuerScope
             | Self::Calculation
             | Self::Entity
@@ -1069,6 +1094,7 @@ impl MasterKind {
             | Self::Basket
             | Self::CashUniverse
             | Self::RateIndex
+            | Self::InflationIndex
             | Self::LimitSet
             | Self::LimitProposal
             | Self::LimitAcknowledgements
@@ -1091,6 +1117,8 @@ impl MasterKind {
             Self::CashUniverse => "cash_universe",
             Self::Book => "book",
             Self::RateIndex => "rate_index",
+            Self::InflationIndex => "inflation_index",
+            Self::InflationIndexLevel => "inflation_index_level",
             Self::LimitSet => "limit_set",
             Self::LimitProposal => "limit_proposal",
             Self::LimitAcknowledgements => "limit_acknowledgements",
@@ -1138,6 +1166,8 @@ impl MasterKey {
             Self::CashUniverse(_) => MasterKind::CashUniverse,
             Self::Book(_) => MasterKind::Book,
             Self::RateIndex(_) => MasterKind::RateIndex,
+            Self::InflationIndex(_) => MasterKind::InflationIndex,
+            Self::InflationIndexLevel(_) => MasterKind::InflationIndexLevel,
             Self::LimitSet(_) => MasterKind::LimitSet,
             Self::LimitProposal(_) => MasterKind::LimitProposal,
             Self::LimitAcknowledgements(_) => MasterKind::LimitAcknowledgements,
@@ -1178,6 +1208,10 @@ impl MasterKey {
             Self::CashUniverse(id) => format!("cash_universe/{}", id.as_str()),
             Self::Book(id) => format!("book/{}", id.as_str()),
             Self::RateIndex(id) => format!("rate_index/{}", id.as_str()),
+            Self::InflationIndex(id) => format!("inflation_index/{}", id.as_str()),
+            Self::InflationIndexLevel(key) => {
+                format!("inflation_index_level/{}", key.storage_text())
+            }
             Self::LimitSet(id) => format!("limit_set/{}", id.as_str()),
             Self::LimitProposal(id) => format!("limit_proposal/{}", id.as_str()),
             Self::LimitAcknowledgements(id) => {
@@ -1241,6 +1275,10 @@ pub enum MasterDefinition {
     Book(Box<BookDefinition>),
     /// Rate index publication rule and declared conventions.
     RateIndex(Box<RateIndexDefinition>),
+    /// Inflation index base period and publication day.
+    InflationIndex(Box<InflationIndexDefinition>),
+    /// An inflation index's published level for one month.
+    InflationIndexLevel(Box<InflationIndexLevel>),
     /// A book's approved limits; written only through the book limit routes.
     LimitSet(Box<crate::limits::LimitSetDefinition>),
     /// A proposed change to a book's limits; written only through the book limit routes.
@@ -1300,6 +1338,8 @@ impl MasterDefinition {
             Self::CashUniverse(_) => MasterKind::CashUniverse,
             Self::Book(_) => MasterKind::Book,
             Self::RateIndex(_) => MasterKind::RateIndex,
+            Self::InflationIndex(_) => MasterKind::InflationIndex,
+            Self::InflationIndexLevel(_) => MasterKind::InflationIndexLevel,
             Self::LimitSet(_) => MasterKind::LimitSet,
             Self::LimitProposal(_) => MasterKind::LimitProposal,
             Self::LimitAcknowledgements(_) => MasterKind::LimitAcknowledgements,
@@ -1332,6 +1372,8 @@ impl MasterDefinition {
             Self::CashUniverse(v) => MasterKey::CashUniverse(v.universe.stamp.id.clone()),
             Self::Book(v) => MasterKey::Book(v.book_id.clone()),
             Self::RateIndex(v) => MasterKey::RateIndex(v.rate_index_id.clone()),
+            Self::InflationIndex(v) => MasterKey::InflationIndex(v.index_id.clone()),
+            Self::InflationIndexLevel(v) => MasterKey::InflationIndexLevel(v.index_month()),
             Self::LimitSet(v) => MasterKey::LimitSet(v.book_id.clone()),
             Self::LimitProposal(v) => MasterKey::LimitProposal(v.book_id.clone()),
             Self::LimitAcknowledgements(v) => MasterKey::LimitAcknowledgements(v.book_id.clone()),
@@ -1364,6 +1406,8 @@ impl MasterDefinition {
             Self::CashUniverse(v) => v.effective,
             Self::Book(v) => v.effective,
             Self::RateIndex(v) => v.effective,
+            Self::InflationIndex(v) => v.effective,
+            Self::InflationIndexLevel(v) => v.effective,
             Self::LimitSet(v) => v.effective,
             Self::LimitProposal(v) => v.effective,
             Self::LimitAcknowledgements(v) => v.effective,
@@ -1446,6 +1490,14 @@ impl MasterDefinition {
                     ));
                 }
                 v.conventions.validate(Some(v.kind))?;
+                &v.provenance
+            }
+            Self::InflationIndex(v) => {
+                v.validate()?;
+                &v.provenance
+            }
+            Self::InflationIndexLevel(v) => {
+                v.validate()?;
                 &v.provenance
             }
             Self::LimitSet(v) => {
@@ -2692,7 +2744,7 @@ pub fn select_mapping_at(
     Ok(found)
 }
 
-fn bounded_text(value: &str, limit: usize) -> Result<(), ReferenceError> {
+pub(crate) fn bounded_text(value: &str, limit: usize) -> Result<(), ReferenceError> {
     if value.trim().is_empty() || value.len() > limit || value.chars().any(char::is_control) {
         return Err(ReferenceError::InvalidInput(
             "invalid or oversized reference text",

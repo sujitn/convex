@@ -43,6 +43,8 @@ export const LISTED_KINDS = [
   'calendar',
   'convention',
   'rate_index',
+  'inflation_index',
+  'inflation_index_level',
   'identifier',
   'issuer_scope',
   'calculation',
@@ -82,6 +84,11 @@ export function masterLabel(record: MasterRecord): string {
   if (record.definition.kind === 'market_data_rule') {
     const selector = definition.selector as { market_data_key?: string; source?: string }
     return `${selector.market_data_key ?? 'every observable'} · ${selector.source ?? 'every source'}`
+  }
+  // An inflation index has a level for each month.
+  if (record.definition.kind === 'inflation_index_level') {
+    const { year, month } = definition.month as { year: number; month: number }
+    return `${definition.index_id} · ${year}-${String(month).padStart(2, '0')}`
   }
   // A market data key names an observable; a binding is that key on one source.
   if (typeof definition.market_data_key === 'string') {

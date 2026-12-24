@@ -131,8 +131,7 @@ pub struct HistoryPolicy {
 
 impl FitSettings {
     /// Admit the settings against their curve's construction: a piecewise fit, and only
-    /// one, has its bracket; a swap's notional is above 0; and the family fits the role. No
-    /// family fits an inflation curve, which is refused when built.
+    /// one, has its bracket; a swap's notional is above 0; and the family fits the role.
     pub(super) fn admit(&self, construction: &Construction) -> Result<(), ReferenceError> {
         let role = &construction.role;
         let bracketed = match self {
@@ -164,7 +163,7 @@ impl FitSettings {
                     | CurveRole::IssuerSpread { .. }
             ),
         };
-        if !fits && !matches!(role, CurveRole::Inflation { .. }) {
+        if !fits {
             return Err(invalid(
                 "a rate fit is a discount or projection curve, a credit fit a credit curve, and a cash fit a repo, government or issuer spread curve",
             ));
@@ -1119,10 +1118,6 @@ fn cash_recipe(
 /// The typed refusal for a node kind no calibration builds yet.
 pub(super) fn unsupported_kind(kind: &ObservableKind) -> CurveInstanceError {
     let (kind, reason) = match kind {
-        ObservableKind::InflationZeroCoupon { .. } | ObservableKind::InflationYearOnYear { .. } => (
-            "inflation swap node",
-            "no curve form holds its index's published levels yet",
-        ),
         ObservableKind::CdsParSpread { .. } | ObservableKind::CdsUpfront { .. } => (
             "CDS node",
             "a CDS's dates and terms come from a CDS convention, which the convention master does not hold yet",

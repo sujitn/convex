@@ -16,8 +16,9 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::{Extension, Json};
 use convex_core::contracts::{
-    BusinessDate, ReferenceDataId, RequestId, SourceId, UtcTimestamp, Version,
+    BusinessDate, CurveId, ReferenceDataId, RequestId, SourceId, UtcTimestamp, Version,
 };
+use convex_engine::curve_instances::{CurveInstanceError, CurveInstances};
 use convex_engine::market_data_sets::{
     control_image, levels_read, overrides_in_force, ChainSelection, SetCurves, SetCurvesError,
 };
@@ -527,21 +528,70 @@ pub(crate) async fn get_set_curves(
     Extension(admission): Extension<Arc<Admission>>,
     query: Result<Query<SetCurvesQuery>, QueryRejection>,
 ) -> Response {
-    build_set_curves(&state, admission, query)
-        .await
-        .unwrap_or_else(|response| response)
+    let Ok(Query(query)) = query else {
+        return reference_error(ReferenceError::InvalidInput(
+            "name one business date of one market data set, and a curve group",
+        ));
+    };
+    match build_set_curves(&state, admission, query, Ok).await {
+        Ok((version, curves)) => with_reference_version(Json(curves).into_response(), version),
+        Err(response) => response,
+    }
 }
 
-async fn build_set_curves(
+/// `GET /api/v1/market/sets/index-levels` query.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct SetIndexLevelsQuery {
+    set_id: MarketDataSetId,
+    business_date: BusinessDate,
+    curve_group_id: ReferenceDataId,
+    curve_id: CurveId,
+    #[serde(default)]
+    version: Option<Version>,
+}
+
+/// `GET /api/v1/market/sets/index-levels?set_id=&business_date=&curve_group_id=&curve_id=`
+/// `[&version=]`: an inflation curve's index levels by month, published and projected, with
+/// its group built from a frozen set. Nothing is stored.
+pub(crate) async fn get_set_index_levels(
+    State(state): State<Arc<AppState>>,
+    Extension(admission): Extension<Arc<Admission>>,
+    query: Result<Query<SetIndexLevelsQuery>, QueryRejection>,
+) -> Response {
+    let Ok(Query(query)) = query else {
+        return reference_error(ReferenceError::InvalidInput(
+            "name one business date of one market data set, a curve group and a curve",
+        ));
+    };
+    let curve_id = query.curve_id;
+    let set_curves = SetCurvesQuery {
+        set_id: query.set_id,
+        business_date: query.business_date,
+        curve_group_id: query.curve_group_id,
+        version: query.version,
+    };
+    let index_levels = move |curves: CurveInstances| curves.inflation_curve_levels(&curve_id);
+    match build_set_curves(&state, admission, set_curves, index_levels).await {
+        Ok((version, Some(levels))) => {
+            with_reference_version(Json(levels).into_response(), version)
+        }
+        Ok((_, None)) => typed_error(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "NOT_AN_INFLATION_CURVE",
+            "the curve group builds no inflation curve of this id",
+        ),
+        Err(response) => response,
+    }
+}
+
+/// `read` of the curves `query`'s group builds from its frozen set, and the set's version.
+async fn build_set_curves<T: Send + 'static>(
     state: &AppState,
     admission: Arc<Admission>,
-    query: Result<Query<SetCurvesQuery>, QueryRejection>,
-) -> Result<Response, Response> {
-    let Ok(Query(query)) = query else {
-        return Err(reference_error(ReferenceError::InvalidInput(
-            "name one business date of one market data set, and a curve group",
-        )));
-    };
+    query: SetCurvesQuery,
+    read: impl FnOnce(CurveInstances) -> Result<T, CurveInstanceError> + Send + 'static,
+) -> Result<(Version, T), Response> {
     let permit = state
         .analytics_slots
         .clone()
@@ -567,12 +617,12 @@ async fn build_set_curves(
         // Both belong to the calculation, not to the request awaiting it.
         let _permit = permit;
         let _admission = admission;
-        curves.build()
+        read(curves.build()?).map_err(SetCurvesError::from)
     })
     .await
     .map_err(|_| reference_error(ReferenceError::Unavailable))?
     .map_err(curves_error)?;
-    Ok(with_reference_version(Json(built).into_response(), version))
+    Ok((version, built))
 }
 
 fn curves_error(error: SetCurvesError) -> Response {

@@ -1,33 +1,36 @@
 //! Curve instances: a group's curve definitions plus one set of resolved observations,
 //! built into the records pricing already reads.
 //!
-//! A native curve (supplied values, a dated deposit and FRA chain, or a curve taken from
-//! another) becomes today's [`SnapshotCurveRecipe`], so the curve store, replay and
-//! pricing read it unchanged. A calibrated curve, with every curve connected to it by
-//! dependencies, becomes a calibration capture, which the snapshot that uses it holds and
-//! replays. Each record names the definition, group
-//! and set versions behind it. Units are never converted, and an exact decimal becomes a
-//! binary64 by the correctly rounded parse of its own text.
+//! A native curve (supplied values, a dated deposit and FRA chain, an inflation index's
+//! levels, or a curve taken from another) becomes today's [`SnapshotCurveRecipe`], so the
+//! curve store, replay and pricing read it unchanged. A calibrated curve, with every curve
+//! connected to it by dependencies, becomes a calibration capture, which the snapshot that
+//! uses it holds and replays. Each record names the definition, group and set versions
+//! behind it. Units are never converted, and an exact decimal becomes a binary64 by the
+//! correctly rounded parse of its own text.
 #![forbid(unsafe_code)]
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 mod calibrated;
 mod construction;
 mod dates;
+mod inflation;
 
 pub use calibrated::FitSettings;
 pub use construction::{admit_curve_definition, library_unit, Construction};
+pub(crate) use inflation::level_keys;
+pub use inflation::{IndexLevelStatus, InflationCurveLevels, MonthlyIndexLevel};
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use convex_core::contracts::{
-    BusinessDate, CurveId, DataQuality, ExactDecimal, InputVersion, ModelId, ReferenceDataId,
-    SourceId, UtcTimestamp, Version,
+    BusinessDate, CurveId, DataQuality, ExactDecimal, IndexId, InputVersion, ModelId,
+    ReferenceDataId, SourceId, UtcTimestamp, Version,
 };
+use convex_core::ids::YearMonth;
 use convex_core::Date;
 use convex_curves::contracts::{
-    CurveContractError, CurveKey, CurveNode, CurvePoint, CurveRecipe, CurveRole, CurveSource,
-    MarketQuote,
+    CurveContractError, CurveKey, CurveNode, CurvePoint, CurveRecipe, CurveSource, MarketQuote,
 };
 use convex_ports::curve_definition::{
     ClashDrop, CurveDefinition, CurveForm, CurveGroupDefinition, NodeDateRule, NodeDefinition,
@@ -46,6 +49,8 @@ use convex_ports::reference_repository::{ReferenceCommand, ReferenceError, Refer
 use convex_ports::snapshot::{SharedCalibration, SnapshotCurveRecipe};
 use convex_ports::TraitError;
 use serde::Serialize;
+
+use inflation::InflationReferences;
 
 /// Overrides and calendars one curve reads together: its record names 256 inputs, of which
 /// its definition, its group and its market data set are three.
@@ -66,6 +71,18 @@ pub enum CurveInstanceError {
         label: ReferenceDataId,
         /// The key it reads.
         market_data_key: MarketDataKey,
+    },
+    /// A published level is on another base period than its index.
+    #[error("{index_id}'s level for {month} is on base period {base_period}, and the index on {index_base_period}")]
+    MixedBasePeriods {
+        /// The inflation index.
+        index_id: IndexId,
+        /// The level's month.
+        month: YearMonth,
+        /// The level's base period.
+        base_period: String,
+        /// The base period of the index's version in force.
+        index_base_period: String,
     },
     /// Accepted as configuration, but the library cannot build it. Nothing is
     /// approximated.
@@ -173,7 +190,8 @@ pub struct InstanceRequest<'a> {
     /// The overrides that apply to them, by target. The caller reads those in force.
     pub overrides: &'a BTreeMap<OverrideTarget, OverrideVersion>,
     /// Each resource a definition or observable reads, at the version read: rates
-    /// conventions and rate indices as pinned, and one version of each calendar.
+    /// conventions and rate indices as pinned, and one version of each calendar, inflation
+    /// index and index level, the one in effect at the build's cutoff.
     pub references: &'a BTreeMap<(MasterKey, Version), MasterDefinition>,
     /// The curves' reference date.
     pub reference_date: Date,
@@ -286,7 +304,18 @@ pub fn build_curve_instances(
         }
         let role = member.construction.role.clone();
         let nodes = resolve_nodes(definition, request)?;
-        let (source, nodes) = native_source(member, &role, nodes, request)?;
+        let inflation = match definition.form {
+            CurveForm::ZeroCouponInflationSwaps => {
+                Some(InflationReferences::read(definition, &nodes, request)?)
+            }
+            _ => None,
+        };
+        let (source, nodes) = match &inflation {
+            Some(references) => {
+                references.source(member.construction.seasonal_factors, nodes, request)?
+            }
+            None => native_source(member, &role, nodes, request)?,
+        };
         let (source_time, quality) = latest_and_worst(
             nodes
                 .iter()
@@ -296,13 +325,16 @@ pub fn build_curve_instances(
                         .depends_on
                         .iter()
                         .filter_map(|id| read.get(id).copied()),
-                ),
+                )
+                .chain(inflation.iter().filter_map(InflationReferences::latest)),
         )
-        .ok_or(CurveInstanceError::Invalid(
-            "a curve reads at least one value, itself or through its dependencies",
-        ))?;
+        .ok_or(CurveInstanceError::Invalid(NO_VALUE))?;
         read.insert(member.curve_id(), (source_time, quality));
         let recipe = library_recipe(member, role, source, request);
+        let mut inputs = input_versions(member.version, request)?;
+        if let Some(references) = &inflation {
+            inputs.extend(references.input_versions()?);
+        }
         let record = SnapshotCurveRecipe {
             schema_version: 1,
             curve_id: definition.curve_id.clone(),
@@ -311,7 +343,7 @@ pub fn build_curve_instances(
             recorded_at: request.stamp.recorded_at,
             source: request.stamp.source.clone(),
             model_id: request.stamp.model_id.clone(),
-            input_versions: input_versions(member.version, request)?,
+            input_versions: inputs,
             quality,
             max_age_ms: request.stamp.max_age_ms,
             recipe: serde_json::to_value(&recipe)?,
@@ -508,12 +540,6 @@ fn build_order(request: InstanceRequest<'_>) -> Result<Vec<Member<'_>>, CurveIns
                     ))
             })
             .map_err(refused)?;
-            if matches!(construction.role, CurveRole::Inflation { .. }) {
-                return Err(CurveInstanceError::Unsupported {
-                    kind: "inflation curve",
-                    reason: "no curve form holds its index's published levels yet",
-                });
-            }
             Ok(Member {
                 construction,
                 version,
@@ -700,6 +726,9 @@ fn resolve_nodes<'a>(
     Ok(nodes)
 }
 
+/// Why a curve that reads no value of its own or of another curve's is not built.
+const NO_VALUE: &str = "a curve reads at least one value, itself or through its dependencies";
+
 /// The latest source time and worst quality of `read`, or none if it is empty.
 fn latest_and_worst(
     read: impl Iterator<Item = (UtcTimestamp, DataQuality)>,
@@ -849,34 +878,46 @@ fn native_source<'a>(
                 index_id: index_id.clone(),
             }
         }
-        CurveForm::MoneyMarket | CurveForm::Calibrated => {
+        CurveForm::MoneyMarket | CurveForm::ZeroCouponInflationSwaps | CurveForm::Calibrated => {
             return Err(CurveInstanceError::Invalid(
-                "a calibrated curve is captured, not stored as a recipe",
+                "a curve of dated instruments is not built from supplied values",
             ))
         }
     };
     Ok((source, nodes))
 }
 
-/// The definition, group and set versions behind one curve.
+/// One of a record's inputs: `version` of the `kind` resource `id`.
+fn input_version(
+    kind: &str,
+    id: &str,
+    version: Version,
+) -> Result<InputVersion, CurveInstanceError> {
+    let token = |text| {
+        SourceId::new(text).map_err(|_| CurveInstanceError::Invalid("an input names a token"))
+    };
+    Ok(InputVersion {
+        kind: token(kind)?,
+        id: token(id)?,
+        version,
+    })
+}
+
+/// The versions behind one curve: its definition, group and set, and the calendars and
+/// overrides it reads.
 fn input_versions(
     definition: &DefinitionVersion,
     request: InstanceRequest<'_>,
 ) -> Result<Vec<InputVersion>, CurveInstanceError> {
-    let id = |text: &str| {
-        SourceId::new(text).map_err(|_| CurveInstanceError::Invalid("an input names a token"))
-    };
-    let mut inputs = vec![InputVersion {
-        kind: id("curve_definition")?,
-        id: id(definition.definition.curve_id.as_str())?,
-        version: definition.version,
-    }];
+    let curve_id = definition.definition.curve_id.as_str();
+    let mut inputs = vec![input_version(
+        "curve_definition",
+        curve_id,
+        definition.version,
+    )?];
     if let Some((group, version)) = request.group {
-        inputs.push(InputVersion {
-            kind: id("curve_group")?,
-            id: id(group.group_id.as_str())?,
-            version,
-        });
+        let group_id = group.group_id.as_str();
+        inputs.push(input_version("curve_group", group_id, version)?);
     }
     if let ObservationOrigin::Set {
         set_id,
@@ -884,15 +925,8 @@ fn input_versions(
         version,
     } = &request.observations.origin
     {
-        inputs.push(InputVersion {
-            kind: id("dated_market_data_set")?,
-            id: id(&format!(
-                "{}/{}",
-                set_id.as_str(),
-                String::from(*business_date)
-            ))?,
-            version: *version,
-        });
+        let set = format!("{}/{}", set_id.as_str(), String::from(*business_date));
+        inputs.push(input_version("dated_market_data_set", &set, *version)?);
     }
     let definition = &definition.definition;
     let calendars = calendars_read(definition, request)?;
@@ -909,25 +943,18 @@ fn input_versions(
         ));
     }
     for (calendar_id, version) in calendars {
-        inputs.push(InputVersion {
-            kind: id(crate::snapshot::CALENDAR_INPUT_KIND)?,
-            id: id(calendar_id.as_str())?,
-            version,
-        });
+        let kind = crate::snapshot::CALENDAR_INPUT_KIND;
+        inputs.push(input_version(kind, calendar_id.as_str(), version)?);
     }
     for (override_id, version) in applied {
-        inputs.push(InputVersion {
-            kind: id("market_override")?,
-            id: id(&override_id)?,
-            version,
-        });
+        inputs.push(input_version("market_override", &override_id, version)?);
     }
     Ok(inputs)
 }
 
 /// Each calendar `definition`'s dates are taken on, at the version the build reads: the
-/// calendars of the rates conventions' legs of its nodes that have a value, and of the
-/// rate indices they pay, and an FX convention's two.
+/// calendars its nodes' conventions name, of those that have a value, and those of the rate
+/// indices their legs pay.
 fn calendars_read(
     definition: &CurveDefinition,
     request: InstanceRequest<'_>,

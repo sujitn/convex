@@ -104,11 +104,13 @@ between two published levels without one of its own. Nothing is extrapolated.
 A curve takes 1 to 1,024 published levels and 1 to 1,024 swaps. Its levels do not hold when a
 month was published, so whoever supplies them chooses those known at the reference date.
 
-## Not built yet
+## From a definition
 
-The engine accepts a curve definition with the inflation role and refuses it when built; see
-[curve definitions](CURVE-DEFINITIONS.md). Year-on-year inflation swaps and inflation-linked
-bonds are not priced.
+The engine builds one from a [curve definition](CURVE-DEFINITIONS.md#inflation-curves), Live or
+from a frozen set. It reads the index's levels from the reference master, each in effect from its
+publication, and dates the swaps from their convention.
+
+Year-on-year inflation swaps and inflation-linked bonds are not priced.
 
 ## Checks
 
@@ -120,4 +122,5 @@ without seasonal factors. The library's levels are within 1e-13 of it, relative.
 python3 tests/scripts/inflation_curve_reference.py check
 cargo test --locked -p convex-curves --test inflation_contracts
 cargo test --locked -p convex --test inflation_curves
+cargo test --locked -p convex-engine --test inflation_curve_instances
 ```

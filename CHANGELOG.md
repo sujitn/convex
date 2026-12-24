@@ -282,8 +282,8 @@ the changes that matter when you upgrade.
   After the last published month, levels follow a log-linear trend times twelve seasonal
   factors you supply, and each swap fixes the last month it reads at maturity. Queries are
   `IndexLevel`, by month, and `ReferenceIndexLevel`, as a contract reads it on a date under its
-  lag. Every level is within 1e-13 of `tests/scripts/inflation_curve_reference.py`. The engine
-  does not build one from a definition yet. See [inflation curves](docs/CURVE-INFLATION.md).
+  lag. Every level is within 1e-13 of `tests/scripts/inflation_curve_reference.py`. See
+  [inflation curves](docs/CURVE-INFLATION.md).
 - **Breaking:** `BuiltCurve::domain` returns a `CurveContractResult`: an inflation curve has no
   model time. `CurveRole`, `CurveRepresentation`, `CurveSource`, `CurveQuery` and
   `CurveQueryUnit` have new variants.
@@ -941,6 +941,11 @@ the changes that matter when you upgrade.
 
 ### convex-server
 
+- **`GET /api/v1/market/sets/index-levels`** gives an inflation curve of a frozen set by month:
+  each level, published or projected. See
+  [frozen market data sets](docs/MARKET-DATA-SETS.md#routes). `inflation_index` and
+  `inflation_index_level` records are committed with `POST /api/v1/reference/transactions`, and
+  the admin lists them.
 - **A EUR curve under USD collateral is built from a frozen set and Live,** fitted from the
   EURUSD spot, FX forwards and €STR/SOFR basis swaps beside the USD and €STR OIS curves in
   one calibrated group. A tick of the spot alone fits the group again. See
@@ -1528,11 +1533,19 @@ the changes that matter when you upgrade.
 
 ### convex-engine
 
+- **An inflation curve is built from its definition,** frozen and Live, from its index's
+  published levels and the day's zero-coupon swaps. A build reads the levels published by its
+  instant, and a frozen set those known when it was frozen. It names the index and each level in
+  the curve's record. A curve whose latest level due is not held is indicative, and levels on two
+  base periods are refused. `CurveInstances::inflation_curve_levels` gives a built curve by month.
+  A committed index or level builds a Live runtime's groups again at once; a level committed
+  ahead of its publication is read within a minute of it. See
+  [curve definitions](docs/CURVE-DEFINITIONS.md#inflation-curves).
+- **Breaking:** `Construction` gains `seasonal_factors`, and `GroupInForce::references` takes the
+  date its curves start on.
 - **Breaking: a definition's `Construction` holds the library's `CurveRole`,** which now has
   the inflation role. `DefinitionRole`, `PendingCurveRole` and `Construction::library_role` are
-  removed. Stored definitions are written as before. An inflation curve is still accepted when
-  committed and refused when built, and its fit settings are now checked at commit: a piecewise
-  fit has its bracket, and a swap's notional is above 0.
+  removed.
 - **A discount curve under another currency's collateral is built from definitions,**
   frozen and Live: an `fx_spot` node, `fx_points` and `xccy_basis` map to the library's FX
   forward and cross-currency basis swap helpers, each reading its curves by currency and
@@ -1933,6 +1946,17 @@ the changes that matter when you upgrade.
 
 ### convex-ports
 
+- **Inflation indices and their published levels are reference records**
+  (`InflationIndexDefinition`, `InflationIndexLevel`), one level a month, each in effect from its
+  publication. An `InflationSwapConvention`, under `inflation_swap`, holds a swap's index, spot
+  lag, observation lag and reading. `CurveForm::ZeroCouponInflationSwaps`
+  (`zero_coupon_inflation_swaps`) builds a curve of the two. See the
+  [reference master](crates/convex-ports/REFERENCE_MASTER.md).
+- **Breaking:** an inflation swap observable takes an inflation swap convention on its own index,
+  where it took a two-leg rates convention, and a tenor in months or years. A `calibrated` curve
+  takes no inflation swap. `QuoteUnit::IndexLevel` is removed: no observable arrives in it, and a
+  `fixing` is a rate. `MasterKey`, `MasterKind`, `MasterDefinition` and `ConventionSettings` have
+  new variants.
 - **`SnapshotCurveRecipe::dependencies`** lists the curves a recipe is built on, and
   `self_and_dependencies` their records after its own. `MarketSnapshot::same_inputs` compares
   all of them, where it compared the curve's own.

@@ -8,6 +8,7 @@ use convex_core::contracts::{ReferenceDataId, Version};
 use convex_core::ids::Tenor;
 use convex_core::{ConvexError, Currency, Date};
 use convex_curves::contracts::{FraSettlement, MoneyMarketHelper, MoneyMarketTerms};
+use convex_ports::inflation_reference::InflationSwapConvention;
 use convex_ports::market_data_keys::{ObservableDefinition, ObservableKind, ObservableSchedule};
 use convex_ports::reference_master::{
     CalendarDefinition, ConventionSettings, FxConvention, LegConvention, LegRate, MasterDefinition,
@@ -45,9 +46,9 @@ pub(super) fn convention<'a>(
 ) -> Result<&'a RatesConvention, CurveInstanceError> {
     match convention_settings(observable, request)? {
         ConventionSettings::Rates(rates) => Ok(rates),
-        ConventionSettings::Fx(_) | ConventionSettings::Bond(_) => Err(
-            CurveInstanceError::Invalid("an observable's convention is a rates convention"),
-        ),
+        _ => Err(CurveInstanceError::Invalid(
+            "an observable's convention is a rates convention",
+        )),
     }
 }
 
@@ -58,9 +59,22 @@ pub(super) fn fx_convention<'a>(
 ) -> Result<&'a FxConvention, CurveInstanceError> {
     match convention_settings(observable, request)? {
         ConventionSettings::Fx(fx) => Ok(fx),
-        ConventionSettings::Rates(_) | ConventionSettings::Bond(_) => Err(
-            CurveInstanceError::Invalid("an FX observable's convention is an FX convention"),
-        ),
+        _ => Err(CurveInstanceError::Invalid(
+            "an FX observable's convention is an FX convention",
+        )),
+    }
+}
+
+/// An inflation swap's convention, at its pinned version.
+pub(super) fn inflation_swap_convention<'a>(
+    observable: &ObservableDefinition,
+    request: InstanceRequest<'a>,
+) -> Result<&'a InflationSwapConvention, CurveInstanceError> {
+    match convention_settings(observable, request)? {
+        ConventionSettings::InflationSwap(swap) => Ok(swap),
+        _ => Err(CurveInstanceError::Invalid(
+            "an inflation swap's convention is an inflation swap convention",
+        )),
     }
 }
 
@@ -77,27 +91,36 @@ pub(super) fn rate_index<'a>(
     }
 }
 
-/// The one version of calendar `calendar_id` the build reads: the one in force at its
-/// cutoff. A build reads one revision of each calendar.
+/// The record `key`, named by id, at the one version the build reads: the one in effect at
+/// its cutoff. None where the build is supplied none.
+pub(super) fn read_by_id<'a>(
+    key: &MasterKey,
+    request: InstanceRequest<'a>,
+) -> Result<Option<(Version, &'a MasterDefinition)>, CurveInstanceError> {
+    let mut held = request
+        .references
+        .range((key.clone(), Version::FIRST)..)
+        .take_while(|((held, _), _)| held == key);
+    let read = held.next();
+    if held.next().is_some() {
+        return Err(CurveInstanceError::Invalid(
+            "a build reads one version of each record named by id",
+        ));
+    }
+    Ok(read.map(|((_, version), definition)| (*version, definition)))
+}
+
+/// Calendar `calendar_id` at the version the build reads.
 pub(super) fn calendar_read<'a>(
     calendar_id: &ReferenceDataId,
     request: InstanceRequest<'a>,
 ) -> Result<(Version, &'a CalendarDefinition), CurveInstanceError> {
     let key = MasterKey::Calendar(calendar_id.clone());
-    let mut held = request
-        .references
-        .range((key.clone(), Version::FIRST)..)
-        .take_while(|((held, _), _)| *held == key);
-    let ((_, version), definition) = held.next().ok_or(CurveInstanceError::Invalid(
+    let (version, definition) = read_by_id(&key, request)?.ok_or(CurveInstanceError::Invalid(
         "every calendar a build reads is supplied",
     ))?;
-    if held.next().is_some() {
-        return Err(CurveInstanceError::Invalid(
-            "a build reads one revision of each calendar",
-        ));
-    }
     match definition {
-        MasterDefinition::Calendar(definition) => Ok((*version, definition)),
+        MasterDefinition::Calendar(definition) => Ok((version, definition)),
         _ => Err(CurveInstanceError::Invalid(
             "a calendar reference names a calendar",
         )),
@@ -177,7 +200,7 @@ pub(super) fn spot_date(
 }
 
 /// The spot date `spot_lag` business days of `calendar` after `reference_date`.
-fn spot_on(
+pub(super) fn spot_on(
     reference_date: Date,
     spot_lag: u32,
     calendar: &(impl Calendar + ?Sized),

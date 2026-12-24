@@ -2615,7 +2615,8 @@ fn note_at(
         .ok()
 }
 
-fn as_of_date(as_of: UtcTimestamp) -> convex_core::Date {
+/// The UTC date of `as_of`.
+pub(crate) fn as_of_date(as_of: UtcTimestamp) -> convex_core::Date {
     convex_core::Date::from(as_of.datetime().date_naive())
 }
 
