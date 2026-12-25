@@ -1619,7 +1619,8 @@ the changes that matter when you upgrade.
   weekend or a holiday started the swap with a period of a few days. Some days built no curve,
   and most built none under the stub `none`. They now roll back from the end before it is
   adjusted, and keep to month ends only from a month-end start. A tenor from the 29th to the
-  31st that ends in a shorter month is still refused under `none`.
+  31st that ends in a shorter month is still refused under `none`, unless it keeps to month
+  ends.
   - Curves move wherever a tenor ends on such a day: zero rates by up to 0.12 bp on an overnight
     curve and 0.5 bp on a 3M curve in the tests' group. A stored snapshot replays as it was.
   - Nine cases have the periods and zero rates of `tests/scripts/curve_swap_periods_reference.py`

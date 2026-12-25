@@ -175,30 +175,53 @@ fn a_curve_builds_on_every_weekday_without_a_stub() {
 
 /// A start on a day its end's month does not have is not a whole number of periods before
 /// the end. A convention without a stub refuses that swap, and one with a short first
-/// period starts it with the days to the first date rolled back.
+/// period starts it with the days to the first date rolled back. Keeping to month ends
+/// makes the periods whole from a month end, and from no other day.
 #[test]
-fn a_tenor_ending_in_a_shorter_month_needs_a_stub() {
+fn a_tenor_ending_in_a_shorter_month_needs_a_stub_or_month_ends() {
     let mut rates = Rates::new();
     with_more_term_swaps(&mut rates);
     let mut group = usd_group();
     group.truncate(3);
     group[2].nodes[2] = calibrated_node("swap:USD.TERM3M:18M", "18M");
-    let mut build = |stub| {
-        change_swap_legs(&mut rates, |leg| leg.stub = stub);
-        // 18 months from 31 August 2027 end on 28 February 2029.
-        build_group_on(&rates, group.clone(), "2027-08-27")
+    let mut build = |reference_date, stub, end_of_month| {
+        change_swap_legs(&mut rates, |leg| {
+            leg.stub = stub;
+            leg.end_of_month = end_of_month;
+        });
+        build_group_on(&rates, group.clone(), reference_date)
     };
-    let refusal = build(BondStub::None).unwrap_err().to_string();
-    assert!(
-        refusal.contains("irregular boundary requires explicit stub terms"),
-        "{refusal}"
-    );
-    let recipe = captured_recipe(&build(BondStub::ShortFirst).unwrap(), "P.3M");
-    let (swap, _) = swap_at(&recipe, "18M");
-    assert_eq!(swap.effective_date.to_string(), "2027-08-31");
-    assert_eq!(swap.maturity_date.to_string(), "2029-02-28");
-    assert_eq!(
-        accrual_dates(swap, &SIFMACalendar::new())[..3],
-        ["2027-08-31", "2027-11-29", "2028-02-28"]
-    );
+    // 18 months from Monday 30 and Tuesday 31 August 2027 both end on 28 February 2029.
+    for (reference_date, end_of_month) in [
+        ("2027-08-27", false),
+        ("2027-08-26", false),
+        ("2027-08-26", true),
+    ] {
+        let refusal = build(reference_date, BondStub::None, end_of_month)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            refusal.contains("irregular boundary requires explicit stub terms"),
+            "{reference_date}, end of month {end_of_month}: {refusal}"
+        );
+    }
+    for (stub, end_of_month, first_dates) in [
+        (
+            BondStub::None,
+            true,
+            ["2027-08-31", "2027-11-30", "2028-02-29"],
+        ),
+        (
+            BondStub::ShortFirst,
+            false,
+            ["2027-08-31", "2027-11-29", "2028-02-28"],
+        ),
+    ] {
+        let built = build("2027-08-27", stub, end_of_month).unwrap();
+        let recipe = captured_recipe(&built, "P.3M");
+        let (swap, _) = swap_at(&recipe, "18M");
+        assert_eq!(swap.effective_date.to_string(), "2027-08-31");
+        assert_eq!(swap.maturity_date.to_string(), "2029-02-28");
+        assert_eq!(accrual_dates(swap, &SIFMACalendar::new())[..3], first_dates);
+    }
 }

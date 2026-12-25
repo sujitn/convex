@@ -119,7 +119,7 @@ and payment lags, plus the rate index's fixing offset and overnight conventions.
 is inferred from a currency or an index name.
 
 An overnight, term, tenor basis or cross-currency basis swap has whole periods where its tenor
-is a whole number of them, on whatever day the tenor ends:
+is a whole number of them, on whatever day the tenor ends, except in a shorter last month:
 
 - **Its periods roll back from the tenor's end as counted from its start,** before that end is
   adjusted to a business day. Each leg then adjusts its own dates on its calendar. Two years
@@ -129,9 +129,11 @@ is a whole number of them, on whatever day the tenor ends:
   one, and its periods keep to them. From any other day they do not, even where the tenor
   happens to end on a month's last day. Last means the calendar's last day: a start on Friday
   29 January 2027, the month's last business day, is not one.
-- **A shorter last month.** 18 months from 31 August end on 28 February, which is not whole
-  quarters from the 31st. The stub `short_first` starts the swap with a period to 29 November,
-  and `none` refuses it.
+- **A shorter last month.** A tenor from the 29th, 30th or 31st that ends in a month without
+  that day is not a whole number of periods, unless the leg has `end_of_month` and starts on
+  its month's last day. The stub `short_first` starts the swap with a short period, and `none`
+  refuses it. 18 months from 31 August 2027 end on 28 February 2029, and the short period ends
+  on 29 November 2027, since the 28th is a Sunday.
 - **Explicit dates** are taken as given, and the periods roll back from the end given.
 - **A cross-currency basis swap** exchanges both notionals on the same dates. It is refused on
   a day its legs' calendars or adjustments would start or end them apart, so give both legs
@@ -575,7 +577,9 @@ its curves are read as stored until it is built again.
     spot and forward, have the periods and zero rates of
     `tests/scripts/curve_swap_periods_reference.py`, to 0.001 bp. QuantLib 1.40 gives the same
     periods, and its zero rates are within 1e-14 of the script's.
-  - The multi-curve group builds on every weekday of a year under the stub `none`.
+  - The multi-curve group, whose swaps are of whole years, builds on every weekday of a year
+    under the stub `none`. An 18-month swap from 30 or 31 August 2027 is refused, unless it
+    starts on the 31st with `end_of_month`.
 - **Refusals.** The commit check accepts every instrument kind at its end date on a
   calibrated curve. Each one the library cannot build yet passes engine admission under its
   role and is refused at build with its reason.

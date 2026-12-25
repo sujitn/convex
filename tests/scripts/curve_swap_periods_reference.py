@@ -8,7 +8,8 @@ is the tenor after its start, or that month's last day where it has no such day.
 end-of-month rule, a start on a month's last day ends on one too. That end is not adjusted: the
 periods roll back from it, each a whole number of months from it, and only then is each date
 adjusted, Modified Following. With the rule, and only from a month-end start, each date rolled back
-is its month's last day. So a tenor that is a whole number of periods has only whole periods.
+is its month's last day. So a tenor that is a whole number of periods has only whole periods,
+unless it ends in a month without its start's day and does not keep to month ends.
 
 Rolling back from the adjusted end instead starts the swap with a period of a few days wherever
 the tenor ends on a weekend or a holiday. So does keeping to month ends from a start inside its
