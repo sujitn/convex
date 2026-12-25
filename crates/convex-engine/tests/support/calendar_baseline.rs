@@ -14,6 +14,8 @@
 //! that produce its values.
 #[path = "configuration_setup.rs"]
 mod configuration;
+#[path = "cross_currency_bond.rs"]
+mod cross_currency_bond;
 #[path = "level_rules.rs"]
 mod level_rules;
 #[path = "products.rs"]
@@ -56,7 +58,9 @@ use convex_engine::ports::reference_master::{
 };
 use convex_engine::ports::reference_repository::{ReferenceChange, ReferenceCommand};
 use convex_engine::pricing_router::{PricingInput, PricingRouter};
-use convex_engine::snapshot::{RUNTIME_MEASURES, SINKING_FUND_MEASURES};
+use convex_engine::snapshot::{
+    CROSS_CURRENCY_BASIS_MEASURES, RUNTIME_MEASURES, SINKING_FUND_MEASURES, YIELD_YIELD_MEASURES,
+};
 use convex_engine::workout_valuation::{calculate_on_workouts, Redemption, WORKOUT_MEASURES};
 use convex_engine::{PricingEngine, RuntimeInput};
 use convex_ports::configuration::InstrumentPin;
@@ -1364,6 +1368,30 @@ async fn book_close_entitled_cash_and_rolled_prices() {
     check("book_close", values);
 }
 
+/// The fixture bond funded into EUR, its curves and its basis swap's read from one calibrated
+/// group's capture.
+#[tokio::test]
+async fn a_bond_funded_into_eur_valued_on_a_captured_group() {
+    let rates = curves::eurusd_rates();
+    let capture = rates::build_group_on(&rates, rates::eurusd_group(), "2026-10-02")
+        .unwrap()
+        .calibration
+        .unwrap();
+    let mut setup = baseline_setup().await;
+    cross_currency_bond::fund_bond_into_eur(&mut setup, &rates, capture).await;
+    setup.plan.measures = measures(
+        RUNTIME_MEASURES
+            .iter()
+            .chain(&YIELD_YIELD_MEASURES)
+            .chain(&CROSS_CURRENCY_BASIS_MEASURES),
+    );
+    let engine = started(&setup).await;
+    let mut values = Values::default();
+    record_result(&mut values, "", &published(&engine)["BOND-001"]);
+    engine.shutdown().await.unwrap();
+    check("runtime_funded_into_eur", values);
+}
+
 /// Curves built from their definitions: a native money-market curve, and calibrated
 /// curves on a weekends-only calendar and on SIFMA.
 mod curves {
@@ -1417,8 +1445,18 @@ mod curves {
     }
 
     /// The multi-curve resources with each calendar in the run's form.
-    fn rates() -> Rates {
+    pub fn rates() -> Rates {
+        put_in_form(Rates::new())
+    }
+
+    /// [`rates`] with the EURUSD resources and quotes.
+    pub fn eurusd_rates() -> Rates {
         let mut rates = Rates::new();
+        with_eurusd(&mut rates);
+        put_in_form(rates)
+    }
+
+    fn put_in_form(mut rates: Rates) -> Rates {
         for definition in rates.references.values_mut() {
             *definition = super::in_form(definition.clone());
         }
@@ -1518,5 +1556,14 @@ mod curves {
         let mut values = Values::default();
         record_curves(&mut values, &rebuilt_group(&rates(), usd_group()));
         check("curve_calibrated_usd_group", values);
+    }
+
+    /// The USD and EUR OIS curves with their overnight projections, and EUR under USD
+    /// collateral fitted over them from FX forwards and basis swaps.
+    #[test]
+    fn a_calibrated_eurusd_group_on_target_and_usny() {
+        let mut values = Values::default();
+        record_curves(&mut values, &rebuilt_group(&eurusd_rates(), eurusd_group()));
+        check("curve_calibrated_eurusd_group", values);
     }
 }
