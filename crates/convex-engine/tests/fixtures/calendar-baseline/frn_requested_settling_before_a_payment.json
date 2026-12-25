@@ -1,12 +1,12 @@
 {
   "accrued_interest": "1.2330120577451917",
   "clean_price_mid": "99.25",
-  "cs01_mid": "0.03079590701459267",
-  "dirty_price_mid": "100.48301205774519",
-  "discount_margin_mid": "69.59189699765268",
-  "dv01_mid": "0.00015242380725055682",
-  "effective_duration_mid": "0.015169112084634017",
+  "cs01_mid": "0.030795906445362675",
+  "dirty_price_mid": "100.48301205774517",
+  "discount_margin_mid": "69.59202478726178",
+  "dv01_mid": "0.0001523998225039236",
+  "effective_duration_mid": "0.015166725139204931",
   "quality": "Valid",
-  "spread_duration_mid": "3.064787408730841",
+  "spread_duration_mid": "3.0647873520814652",
   "status": "Complete"
 }
