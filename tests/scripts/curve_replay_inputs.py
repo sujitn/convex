@@ -27,7 +27,7 @@ def check():
     if actual != generated:
         raise ValueError('Original input pack or exact replay corpus drift')
     capture = json.loads((ROOT / 'tests/fixtures/library/curve-replay-snapshot-zero-curve.json').read_bytes())
-    if capture['snapshot_id'] != 'sha256:93f8df1516417b8a6864c4c9b43a8e1501a0beafcdbd874d3e27d3341e79908c':
+    if capture['snapshot_id'] != 'sha256:0b42959e02a0497eb69deb87686d0c777087467645396a98b00b68503f1aea51':
         raise ValueError('Pinned zero-curve snapshot changed')
     rows = expected()['cases']
     counts = [len(rows), sum(r['expected_error'] is None for r in rows)]

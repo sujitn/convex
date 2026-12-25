@@ -21,7 +21,7 @@ use convex_ports::{
         FieldUpdate, QuoteChange, QuoteEvent, QuoteEventKind, QuoteField, QuoteQuality, QuoteValue,
     },
     reference_data::BondReferenceData,
-    reference_master::{MasterChange, MasterDefinition},
+    reference_master::{MasterChange, MasterDefinition, SUPPORTED_BOND_CALENDAR_RULES},
     reference_repository::{ReferenceChange, ReferenceCommand},
     runtime::PublishedValuation,
 };
@@ -80,7 +80,7 @@ fn rule_and_set(method: Value) -> Vec<MasterChange> {
             json!({
                 "calendar_id": TREASURY_CALENDAR,
                 "code": "sifma",
-                "rule_version": "convex-calendar-v1",
+                "rule_version": SUPPORTED_BOND_CALENDAR_RULES,
                 "coverage_from": "1900-01-01",
                 "coverage_until": "2100-12-31",
                 "effective": {"from": "2000-01-01T00:00:00Z", "until": null},

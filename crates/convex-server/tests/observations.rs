@@ -11,6 +11,7 @@ use axum::{
     body::Body,
     http::{Request, StatusCode},
 };
+use convex_engine::ports::reference_master::SUPPORTED_BOND_CALENDAR_RULES;
 use convex_engine::{PricingEngine, RuntimeInput};
 use http_body_util::BodyExt;
 use serde_json::{json, Value};
@@ -84,7 +85,7 @@ fn rates_resources() -> Value {
         create(
             "calendar",
             json!({
-                "calendar_id": "USNY", "code": "sifma", "rule_version": "convex-calendar-v1",
+                "calendar_id": "USNY", "code": "sifma", "rule_version": SUPPORTED_BOND_CALENDAR_RULES,
                 "coverage_from": "1900-01-01", "coverage_until": "2100-12-31",
                 "effective": effective(), "provenance": provenance()
             })

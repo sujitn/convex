@@ -11,7 +11,7 @@ mod support;
 use axum::http::StatusCode;
 use axum::Router;
 use convex_core::contracts::RequestId;
-use convex_engine::ports::reference_master::MasterChange;
+use convex_engine::ports::reference_master::{MasterChange, SUPPORTED_BOND_CALENDAR_RULES};
 use convex_engine::ports::reference_repository::ReferenceCommand;
 use convex_engine::PricingEngineBuilder;
 use convex_server::access::*;
@@ -162,7 +162,7 @@ impl Server {
 /// A compiled calendar definition, `id`, covering this century.
 fn calendar(id: &str) -> Value {
     json!({
-        "calendar_id": id, "code": "sifma", "rule_version": "convex-calendar-v1",
+        "calendar_id": id, "code": "sifma", "rule_version": SUPPORTED_BOND_CALENDAR_RULES,
         "coverage_from": "2000-01-01", "coverage_until": "2099-12-31",
         "effective": {"from": "2000-01-01T00:00:00Z", "until": null},
         "provenance": {"source": "fixture", "evidence_reference": "calendar-approval"},

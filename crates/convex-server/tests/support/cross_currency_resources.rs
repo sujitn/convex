@@ -3,6 +3,7 @@
 //! and the EUR curve fitted from the EURUSD spot, two FX forwards and two resetting
 //! €STR/SOFR basis swaps.
 use crate::live_server::master_change as change;
+use convex_engine::ports::reference_master::SUPPORTED_BOND_CALENDAR_RULES;
 use serde_json::{json, Value};
 
 /// The EURUSD spot's key.
@@ -220,7 +221,7 @@ pub fn eur_under_usd_resources(source: &str, group_id: &str, usd_discount_id: &s
             None,
             "calendar",
             json!({
-                "calendar_id": calendar_id, "code": code, "rule_version": "convex-calendar-v1",
+                "calendar_id": calendar_id, "code": code, "rule_version": SUPPORTED_BOND_CALENDAR_RULES,
                 "coverage_from": "1900-01-01", "coverage_until": "2100-12-31",
             }),
         ));

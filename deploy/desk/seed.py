@@ -563,7 +563,7 @@ def references(universe: Universe, recorded: str, curve_masters: list, cutoff_ut
     assert not unheld, f'every bond is held or a benchmark: {unheld}'
     entities = [master('entity', {'entity_id': issuer_id, 'legal_name': issuer.legal_name, 'parent': None, 'country': 'US',
                                   'effective': EFFECTIVE, 'provenance': PROVENANCE}) for issuer_id, issuer in ISSUERS.items()]
-    calendar = master('calendar', {'calendar_id': CALENDAR, 'code': 'sifma', 'rule_version': 'convex-calendar-v1',
+    calendar = master('calendar', {'calendar_id': CALENDAR, 'code': 'sifma', 'rule_version': 'convex-calendar-v2',
                                    'coverage_from': '1990-01-01', 'coverage_until': '2100-12-31',
                                    'effective': EFFECTIVE, 'provenance': PROVENANCE})
     rate_index = master('rate_index', {

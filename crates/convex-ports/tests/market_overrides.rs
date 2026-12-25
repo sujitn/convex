@@ -7,7 +7,9 @@ use convex_ports::market_data_keys::MarketDataKey;
 use convex_ports::market_data_set::*;
 use convex_ports::market_override::*;
 use convex_ports::quote_event::QuoteField;
-use convex_ports::reference_master::{CalendarDefinition, MasterDefinition, MasterKind};
+use convex_ports::reference_master::{
+    CalendarDefinition, MasterDefinition, MasterKind, SUPPORTED_BOND_CALENDAR_RULES,
+};
 use convex_ports::reference_repository::ReferenceError;
 use convex_ports::TraitError;
 use serde_json::{json, Value};
@@ -301,7 +303,7 @@ fn a_proposal_ends_exactly_when_it_is_closed() {
     assert!(invalid.validate().is_err());
     // A calendar is proposed whole, and checked as it would be on its own.
     let mut calendar: CalendarDefinition = serde_json::from_value(json!({
-        "calendar_id": "USNY", "code": "sifma", "rule_version": "convex-calendar-v1",
+        "calendar_id": "USNY", "code": "sifma", "rule_version": SUPPORTED_BOND_CALENDAR_RULES,
         "coverage_from": "2000-01-01", "coverage_until": "2100-12-31",
         "effective": {"from": FROM, "until": null},
         "provenance": {"source": "fixture", "evidence_reference": "calendar-proposal"},

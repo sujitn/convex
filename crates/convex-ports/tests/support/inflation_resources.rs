@@ -1,6 +1,7 @@
 //! US CPI as reference master changes: the index, its zero-coupon swap convention, a 5-year
 //! swap, and a curve of the two. Its levels are committed as they are published.
 #![allow(dead_code)] // Suites use different subsets of these fixtures.
+use convex_ports::reference_master::SUPPORTED_BOND_CALENDAR_RULES;
 use serde_json::{json, Value};
 
 /// The key of the 5-year zero-coupon swap.
@@ -23,7 +24,7 @@ pub fn usny() -> Value {
         "calendar",
         "2025-01-01T00:00:00Z",
         json!({
-            "calendar_id": "USNY", "code": "sifma", "rule_version": "convex-calendar-v1",
+            "calendar_id": "USNY", "code": "sifma", "rule_version": SUPPORTED_BOND_CALENDAR_RULES,
             "coverage_from": "1900-01-01", "coverage_until": "2100-12-31",
         }),
     )

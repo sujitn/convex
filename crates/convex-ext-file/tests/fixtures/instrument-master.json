@@ -100,7 +100,7 @@
           "definition": {
             "calendar_id": "calendar-example",
             "code": "weekends_only",
-            "rule_version": "convex-calendar-v1",
+            "rule_version": "convex-calendar-v2",
             "coverage_from": "1900-01-01",
             "coverage_until": "2100-12-31",
             "effective": {

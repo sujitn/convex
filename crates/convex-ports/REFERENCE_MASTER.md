@@ -129,7 +129,7 @@ A `calendar` resource declares an inclusive date coverage and either compiled ru
 a stored table:
 
 ```json
-{"calendar_id": "USNY", "code": "sifma", "rule_version": "convex-calendar-v1",
+{"calendar_id": "USNY", "code": "sifma", "rule_version": "convex-calendar-v2",
  "coverage_from": "1990-01-01", "coverage_until": "2100-12-31",
  "effective": {"from": "2026-01-01T00:00:00Z", "until": null},
  "provenance": {"source": "desk", "evidence_reference": "calendars"}}
@@ -139,7 +139,7 @@ a stored table:
 ```
 
 Compiled rules dispatch to the implemented `weekends_only`, `sifma` and `target2`
-paths with rule version `convex-calendar-v1`. Bump the rule version when their
+paths with rule version `convex-calendar-v2`. Bump the rule version when their
 semantics change; do not replay an older pin through a changed implementation. A
 stored table lists every holiday in its coverage: at most 6 weekend days, in week
 order, and at most 4,096 holidays, strictly increasing, inside coverage and on working
