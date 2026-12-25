@@ -118,6 +118,25 @@ schedule and its rates convention: the spot lag, adjustment, end-of-month rule, 
 and payment lags, plus the rate index's fixing offset and overnight conventions. Nothing
 is inferred from a currency or an index name.
 
+An overnight, term, tenor basis or cross-currency basis swap has whole periods where its tenor
+is a whole number of them, on whatever day the tenor ends:
+
+- **Its periods roll back from the tenor's end as counted from its start,** before that end is
+  adjusted to a business day. Each leg then adjusts its own dates on its calendar. Two years
+  from Friday 9 October 2026 end on 9 October 2028, Columbus Day. The swap pays on the 10th,
+  and its periods still run from the 9th.
+- **Month ends.** On a leg with `end_of_month`, a tenor from the last day of a month ends on
+  one, and its periods keep to them. From any other day they do not, even where the tenor
+  happens to end on a month's last day. Last means the calendar's last day: a start on Friday
+  29 January 2027, the month's last business day, is not one.
+- **A shorter last month.** 18 months from 31 August end on 28 February, which is not whole
+  quarters from the 31st. The stub `short_first` starts the swap with a period to 29 November,
+  and `none` refuses it.
+- **Explicit dates** are taken as given, and the periods roll back from the end given.
+- **A cross-currency basis swap** exchanges both notionals on the same dates. It is refused on
+  a day its legs' calendars or adjustments would start or end them apart, so give both legs
+  one calendar that holds both centres' holidays.
+
 A build refuses to take a date from a pinned calendar that does not cover it. Each calendar
 in a capture also covers 400 days before the reference date and 400 days after the last
 instrument date. An FX convention's two calendars are in the capture of any curve whose
@@ -551,6 +570,12 @@ its curves are read as stored until it is built again.
   from a deposit, FRA and swaps, and a 6M curve from a deposit and 3M/6M basis swaps
   calibrate together and replay. A projection's swaps are collateralized on the discount
   curve it depends on, even beside another discount curve.
+- **Swap periods** (`crates/convex-engine/tests/curve_swap_periods.rs`).
+  - Nine groups whose tenors end on weekends, holidays and month ends, on USNY and TARGET, from
+    spot and forward, have the periods and zero rates of
+    `tests/scripts/curve_swap_periods_reference.py`, to 0.001 bp. QuantLib 1.40 gives the same
+    periods, and its zero rates are within 1e-14 of the script's.
+  - The multi-curve group builds on every weekday of a year under the stub `none`.
 - **Refusals.** The commit check accepts every instrument kind at its end date on a
   calibrated curve. Each one the library cannot build yet passes engine admission under its
   role and is refused at build with its reason.

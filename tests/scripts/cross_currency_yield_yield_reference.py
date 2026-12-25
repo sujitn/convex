@@ -114,17 +114,6 @@ def pair_of(row):
     return next(pair for pair in xccy.PAIRS if set(xccy.currencies(pair)) == wanted)
 
 
-def roll_back(start, end, months, calendars):
-    """Adjusted accrual dates from `start` to `end`, whole periods back from `end`."""
-    dates, step = [end], 1
-    while xccy.add_months(end, -months * step) > start:
-        dates.append(xccy.add_months(end, -months * step))
-        step += 1
-    dates.append(start)
-    adjusted = [xccy.modified_following(day, calendars) for day in reversed(dates)]
-    return list(zip(adjusted, adjusted[1:]))
-
-
 def dates_of(row):
     return tuple(map(date.fromisoformat, (row['valuation_date'], row['settlement'],
                                           row['bond']['maturity_date'])))
@@ -143,7 +132,7 @@ def dated_swap(row):
     assert xccy.is_business_day(settlement, [currency])
     spec, discount, projected = SWAPS[currency], OIS[currency], projection(row, currency)
     day_count = xccy.INDICES[spec['index']]['day_count']
-    periods = roll_back(settlement, maturity, 12, [currency])
+    periods = xccy.roll_back(settlement, maturity, 12, [currency])
     annuity = floating = D(0)
     for start, end in periods:
         paid = xccy.discount_factor(discount, valuation, xccy.add_business_days(
@@ -169,7 +158,7 @@ def basis_legs(row):
 
 def basis_periods(row):
     _, settlement, maturity = dates_of(row)
-    return roll_back(settlement, maturity, BASIS_MONTHS, xccy.currencies(pair_of(row)))
+    return xccy.roll_back(settlement, maturity, BASIS_MONTHS, xccy.currencies(pair_of(row)))
 
 
 def basis_leg_value(row, leg, other_curve):

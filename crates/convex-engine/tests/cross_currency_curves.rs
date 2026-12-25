@@ -13,8 +13,7 @@ mod rates;
 mod recipes;
 
 use configuration::runtime;
-use convex::library::LibraryInputs;
-use convex::rate_calibration::{RateCalibrationTerms, RateCurveRecipe};
+use convex::rate_calibration::RateCalibrationTerms;
 use convex::rates::cross_currency::LegNotional as LibraryLegNotional;
 use convex_core::contracts::*;
 use convex_core::ids::{CurrencyPair, Tenor};
@@ -29,50 +28,7 @@ use convex_ports::reference_repository::ReferenceError;
 use cross_currency_bond::{fund_bond_into_eur, fund_into_eur};
 use rates::*;
 use runtime::fixture;
-use serde_json::{json, Value};
-
-/// The library inputs a group's capture holds.
-fn captured_inputs(built: &CurveInstances) -> LibraryInputs {
-    let capture = built
-        .calibration
-        .as_ref()
-        .expect("a calibrated group is captured");
-    serde_json::from_value(capture.inputs.clone()).unwrap()
-}
-
-/// The captured recipe of `curve_id`.
-fn captured_recipe(built: &CurveInstances, curve_id: &str) -> RateCurveRecipe {
-    captured_inputs(built)
-        .calibration
-        .expect("a capture holds its calibration")
-        .rates
-        .into_iter()
-        .map(|input| input.recipe)
-        .find(|recipe| recipe.curve.key.id == curve_id)
-        .unwrap_or_else(|| panic!("no recipe of {curve_id}"))
-}
-
-/// The fit of `curve_id` in the capture's diagnostics.
-fn fitted(built: &CurveInstances, curve_id: &str) -> Value {
-    let capture = built.calibration.as_ref().unwrap();
-    capture.expected["calibrations"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|fit| fit["curve"]["diagnostics"]["curve"]["id"] == curve_id)
-        .unwrap_or_else(|| panic!("no fit of {curve_id}"))
-        .clone()
-}
-
-/// The fitted zero rates of `curve_id`, one at each pillar.
-fn zero_rates(built: &CurveInstances, curve_id: &str) -> Vec<f64> {
-    fitted(built, curve_id)["curve"]["interpolation_grid"]["values"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|value| value.as_f64().unwrap())
-        .collect()
-}
+use serde_json::json;
 
 fn date(text: &str) -> Date {
     Date::parse(text).unwrap()
@@ -484,6 +440,29 @@ fn fx_and_cross_currency_nodes_fit_only_a_curve_under_foreign_collateral() {
     let mut nodes = eur_under_usd().nodes;
     nodes.drain(0..3);
     admit_curve_definition(&with_nodes(nodes), |key| Ok(&rates.observables[key])).unwrap();
+}
+
+/// A basis swap whose legs end on different days would return its two notionals apart, so it
+/// is refused. Its legs' calendars may differ where both are open on its end.
+#[test]
+fn a_basis_swaps_legs_end_on_one_day() {
+    let mut rates = Rates::new();
+    with_eurusd(&mut rates);
+    rates.change("EURUSD-XCCY", |convention| {
+        convention.legs[0].calendar_id = ReferenceDataId::new("TARGET").unwrap();
+    });
+    // Two years end on 9 October 2028, Columbus Day, when only TARGET is open.
+    match build_group(&rates, eurusd_group()) {
+        Err(CurveInstanceError::Invalid(reason)) => assert_eq!(
+            reason,
+            "a cross-currency basis swap exchanges both notionals on the same dates"
+        ),
+        other => panic!("{other:?}"),
+    }
+    // Five years end on Thursday 9 October 2031.
+    let mut group = eurusd_group();
+    group[4].nodes.retain(|node| node.label.as_str() != "2Y");
+    build_group(&rates, group).unwrap();
 }
 
 /// What a foreign-collateral curve's instruments need but no source supplies is refused

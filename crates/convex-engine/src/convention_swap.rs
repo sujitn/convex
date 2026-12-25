@@ -86,13 +86,27 @@ pub(crate) enum SwapTermsError {
     Swap(SwapError),
 }
 
-/// A rates instrument's start and end.
+/// A swap's start and end, before each leg adjusts them on its own calendar.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct InstrumentDates {
+pub(crate) struct UnadjustedDates {
     /// Accrual start.
     pub start: Date,
-    /// Accrual end: adjusted for a tenor, as given for explicit dates.
+    /// Accrual end, which the periods roll back from.
     pub end: Date,
+    /// Whether a leg with the end-of-month rule keeps its periods to month ends, where `end`
+    /// is one.
+    pub keeps_month_end: bool,
+}
+
+impl UnadjustedDates {
+    /// A swap between two given dates, such as settlement and a bond's maturity.
+    pub(crate) fn between(start: Date, end: Date) -> Self {
+        Self {
+            start,
+            end,
+            keeps_month_end: true,
+        }
+    }
 }
 
 /// The convention's two legs, one fixed and one floating, in either order.
@@ -121,14 +135,14 @@ fn date_rules(leg: &LegConvention) -> DateRules {
     }
 }
 
-/// A leg's coupon schedule over the instrument's dates, with `stub` for an irregular period.
-fn leg_schedule(leg: &LegConvention, instrument: InstrumentDates, stub: StubType) -> ScheduleSpec {
+/// A leg's coupon schedule over the swap's dates, with `stub` for an irregular period.
+fn leg_schedule(leg: &LegConvention, swap_dates: UnadjustedDates, stub: StubType) -> ScheduleSpec {
     ScheduleSpec {
-        start_date: instrument.start,
-        end_date: instrument.end,
+        start_date: swap_dates.start,
+        end_date: swap_dates.end,
         frequency: leg.frequency,
         stub_type: stub,
-        end_of_month: leg.end_of_month,
+        end_of_month: leg.end_of_month && swap_dates.keeps_month_end,
         first_regular_date: None,
         penultimate_date: None,
     }
@@ -138,11 +152,11 @@ fn leg_schedule(leg: &LegConvention, instrument: InstrumentDates, stub: StubType
 pub(crate) fn last_payment(
     leg: &LegConvention,
     calendar: &ResolvedCalendar,
-    instrument: InstrumentDates,
+    swap_dates: UnadjustedDates,
     stub: StubType,
 ) -> Result<Date, SwapTermsError> {
     CouponSchedule::generate(
-        &leg_schedule(leg, instrument, stub),
+        &leg_schedule(leg, swap_dates, stub),
         &date_rules(leg),
         calendar,
     )
@@ -166,7 +180,7 @@ pub(crate) fn profile(leg: &LegTerms, value: Decimal) -> Vec<DatedValue> {
 pub(crate) fn leg_terms(
     leg: &LegConvention,
     calendar: &ResolvedCalendar,
-    instrument: InstrumentDates,
+    swap_dates: UnadjustedDates,
     stub: StubType,
     swaps: &SwapHelperTerms,
 ) -> Result<LegTerms, SwapTermsError> {
@@ -177,7 +191,7 @@ pub(crate) fn leg_terms(
             .map_err(|_| SwapTermsError::Invalid("an instrument date falls outside its calendar"))
     };
     Ok(LegTerms {
-        schedule: leg_schedule(leg, instrument, stub),
+        schedule: leg_schedule(leg, swap_dates, stub),
         dates: date_rules(leg),
         calendars: LegCalendarPins {
             accrual: pin.clone(),
@@ -185,8 +199,8 @@ pub(crate) fn leg_terms(
         },
         day_count: leg.day_count,
         notionals: vec![DatedValue {
-            start: adjusted(instrument.start)?,
-            end: adjusted(instrument.end)?,
+            start: adjusted(swap_dates.start)?,
+            end: adjusted(swap_dates.end)?,
             value: swaps.notional.decimal(),
         }],
         rounding: swaps.rounding,
