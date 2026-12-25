@@ -80,9 +80,12 @@ def add_months(day: date, months: int) -> date:
     return date(index // 12, index % 12 + 1, day.day)
 
 
-def observed(day: date) -> date:
-    """A fixed holiday on a weekend is observed on the Friday before or the Monday after."""
-    return day - timedelta(days=1) if day.weekday() == 5 else day + timedelta(days=1) if day.weekday() == 6 else day
+def observed(day: date, saturday_to_friday: bool = False) -> date:
+    """A fixed holiday on a Sunday is observed on the Monday after; one on a Saturday, on the
+    Friday before if `saturday_to_friday`."""
+    if day.weekday() == 5 and saturday_to_friday:
+        return day - timedelta(days=1)
+    return day + timedelta(days=1) if day.weekday() == 6 else day
 
 
 def nth_weekday(year: int, month: int, weekday: int, nth: int) -> date:
@@ -112,11 +115,12 @@ def sifma_holidays(year: int) -> set[date]:
     """The SIFMA holidays of `year`, as the server's calendar holds them."""
     monday, thursday = 0, 3
     holidays = {observed(date(year, 1, 1)), nth_weekday(year, 1, monday, 3), nth_weekday(year, 2, monday, 3),
-                easter(year) - timedelta(days=2), last_weekday(year, 5, monday), observed(date(year, 7, 4)),
+                easter(year) - timedelta(days=2), last_weekday(year, 5, monday),
+                observed(date(year, 7, 4), saturday_to_friday=True),
                 nth_weekday(year, 9, monday, 1), nth_weekday(year, 10, monday, 2), observed(date(year, 11, 11)),
-                nth_weekday(year, 11, thursday, 4), observed(date(year, 12, 25))}
-    if year >= 2021:
-        holidays.add(observed(date(year, 6, 19)))
+                nth_weekday(year, 11, thursday, 4), observed(date(year, 12, 25), saturday_to_friday=True)}
+    if year >= 2022:
+        holidays.add(observed(date(year, 6, 19), saturday_to_friday=True))
     return holidays
 
 

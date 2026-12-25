@@ -3,7 +3,9 @@
 //! The SIFMA calendar is the standard for US fixed income markets.
 //! It differs slightly from the Federal Reserve calendar.
 
-use super::bitmap::{HolidayBitmap, HolidayCalendarBuilder, WeekendType, MAX_YEAR, MIN_YEAR};
+use super::bitmap::{
+    HolidayBitmap, HolidayCalendarBuilder, WeekendObservance, WeekendType, MAX_YEAR, MIN_YEAR,
+};
 use super::Calendar;
 use crate::types::Date;
 use std::sync::OnceLock;
@@ -15,18 +17,22 @@ static SIFMA_CALENDAR: OnceLock<SIFMACalendar> = OnceLock::new();
 ///
 /// ## Holidays
 ///
-/// - New Year's Day (January 1, observed)
+/// - New Year's Day (January 1)
 /// - Martin Luther King Jr. Day (3rd Monday in January)
 /// - Presidents' Day (3rd Monday in February)
 /// - Good Friday (Friday before Easter)
 /// - Memorial Day (Last Monday in May)
-/// - Juneteenth (June 19, observed) - since 2021
-/// - Independence Day (July 4, observed)
+/// - Juneteenth (June 19) - since 2022
+/// - Independence Day (July 4)
 /// - Labor Day (1st Monday in September)
 /// - Columbus Day (2nd Monday in October)
-/// - Veterans Day (November 11, observed)
+/// - Veterans Day (November 11)
 /// - Thanksgiving Day (4th Thursday in November)
-/// - Christmas Day (December 25, observed)
+/// - Christmas Day (December 25)
+///
+/// A holiday on a Sunday closes the Monday after. One on a Saturday closes the Friday
+/// before for Juneteenth, Independence Day and Christmas, and no weekday for New Year's Day
+/// and Veterans Day: the market trades on those Fridays, and SOFR is published for them.
 ///
 /// ## Early Closes (not modeled as full holidays)
 ///
@@ -80,7 +86,7 @@ fn build_sifma_holidays() -> HolidayBitmap {
         .weekend(WeekendType::SaturdaySunday)
         .year_range(MIN_YEAR, MAX_YEAR)
         // New Year's Day (January 1)
-        .add_fixed_holiday(1, 1, true)
+        .add_fixed_holiday(1, 1, WeekendObservance::SundayToMonday)
         // Martin Luther King Jr. Day (3rd Monday in January)
         .add_nth_weekday_holiday(1, chrono::Weekday::Mon, 3)
         // Presidents' Day (3rd Monday in February)
@@ -89,20 +95,21 @@ fn build_sifma_holidays() -> HolidayBitmap {
         .add_easter_holiday(-2)
         // Memorial Day (Last Monday in May)
         .add_last_weekday_holiday(5, chrono::Weekday::Mon)
-        // Juneteenth (June 19) - observed since 2021
-        .add_fixed_holiday_from(6, 19, 2021, true)
+        // Juneteenth (June 19): signed into law on 17 June 2021, and the market stayed open on
+        // the 18th
+        .add_fixed_holiday_from(6, 19, 2022, WeekendObservance::NearestWeekday)
         // Independence Day (July 4)
-        .add_fixed_holiday(7, 4, true)
+        .add_fixed_holiday(7, 4, WeekendObservance::NearestWeekday)
         // Labor Day (1st Monday in September)
         .add_nth_weekday_holiday(9, chrono::Weekday::Mon, 1)
         // Columbus Day (2nd Monday in October)
         .add_nth_weekday_holiday(10, chrono::Weekday::Mon, 2)
         // Veterans Day (November 11)
-        .add_fixed_holiday(11, 11, true)
+        .add_fixed_holiday(11, 11, WeekendObservance::SundayToMonday)
         // Thanksgiving Day (4th Thursday in November)
         .add_nth_weekday_holiday(11, chrono::Weekday::Thu, 4)
         // Christmas Day (December 25)
-        .add_fixed_holiday(12, 25, true)
+        .add_fixed_holiday(12, 25, WeekendObservance::NearestWeekday)
         .build()
 }
 
@@ -227,6 +234,44 @@ mod tests {
         assert!(!cal.is_business_day(july4_2026)); // Saturday anyway
         let july3_2026 = Date::from_ymd(2026, 7, 3).unwrap();
         assert!(!cal.is_business_day(july3_2026)); // Observed
+    }
+
+    /// SOFR was published for each open Friday here, and for neither closed one.
+    #[test]
+    fn a_saturday_holiday_closes_the_friday_before_only_where_the_market_does() {
+        let cal = SIFMACalendar::new();
+        for (friday, is_open) in [
+            ("2021-12-31", true),  // New Year's Day
+            ("2023-11-10", true),  // Veterans Day
+            ("2021-06-18", true),  // Juneteenth, before the market observed it
+            ("2020-07-03", false), // Independence Day
+            ("2021-12-24", false), // Christmas Day
+        ] {
+            assert_eq!(
+                cal.is_business_day(Date::parse(friday).unwrap()),
+                is_open,
+                "{friday}"
+            );
+        }
+        // Juneteenth's first Saturday since the market observed it is still ahead.
+        assert!(!cal.is_business_day(Date::parse("2027-06-18").unwrap()));
+    }
+
+    #[test]
+    fn a_sunday_holiday_closes_the_monday_after() {
+        let cal = SIFMACalendar::new();
+        for monday in [
+            "2023-01-02", // New Year's Day
+            "2022-06-20", // Juneteenth
+            "2021-07-05", // Independence Day
+            "2018-11-12", // Veterans Day
+            "2022-12-26", // Christmas Day
+        ] {
+            assert!(
+                !cal.is_business_day(Date::parse(monday).unwrap()),
+                "{monday}"
+            );
+        }
     }
 
     #[test]

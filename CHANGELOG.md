@@ -103,6 +103,8 @@ the changes that matter when you upgrade.
 
 ### Web apps
 
+- **Convex Terminal's `US.SIFMA` calendar opens the Friday before a Saturday Veterans Day,** such
+  as 10 November 2028, as the library's now does.
 - **The desk calculator and pricing sheet take the yield-yield asset swap method.** The
   sheet labels it `ASW yy`, and the calculator shows `dated_swap_rate_mid` as a yield.
 - **They take the cross-currency yield-yield method too.** The sheet labels it
@@ -204,6 +206,17 @@ the changes that matter when you upgrade.
 
 ### convex-core
 
+- **Breaking: the SIFMA calendar opens three kinds of Friday it closed.** It observed every
+  Saturday holiday on the Friday before, but the US bond market trades on the Friday before a
+  Saturday New Year's Day or Veterans Day (31 December 2021 and 2027, 10 November 2023 and
+  2028). Juneteenth starts in 2022, so Friday 18 June 2021 is open too. The Friday before a
+  Saturday Juneteenth, Independence Day or Christmas stays closed.
+  - `SIFMACalendar` and `USGovernmentCalendar` both change. A payment, settlement or fixing on
+    one of those Fridays, or counted across one, moves.
+- **Breaking:** `add_fixed_holiday` and `add_fixed_holiday_from` take a `WeekendObservance`,
+  `NotObserved`, `SundayToMonday` or `NearestWeekday`, on `HolidayCalendarBuilder`, in place of
+  a flag, and on `CustomCalendarBuilder`, whose `add_fixed_holiday_observed` is removed.
+  `observed_date` takes one too.
 - **`YearMonth::of(date)`, `months_since(earlier)` and `plus_months(months)`**, and a
   `YearMonth` orders by date.
 - **`fixings::PublicationRule`**, an index administrator's publication rule: a lag in
@@ -1946,6 +1959,8 @@ the changes that matter when you upgrade.
 
 ### convex-ports
 
+- **Breaking: compiled calendars are at rule version `convex-calendar-v2`,** since SIFMA's
+  holidays changed. A stored calendar at `convex-calendar-v1` is refused: seed the store again.
 - **Inflation indices and their published levels are reference records**
   (`InflationIndexDefinition`, `InflationIndexLevel`), one level a month, each in effect from its
   publication. An `InflationSwapConvention`, under `inflation_swap`, holds a swap's index, spot

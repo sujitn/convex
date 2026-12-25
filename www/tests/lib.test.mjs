@@ -51,9 +51,10 @@ test('US calendars follow published practice: Juneteenth from 2022, Saturday hol
     assert.equal(isBusinessDay(code, '2021-06-18'), true, `${code} open on 18 June 2021`);
     assert.equal(isBusinessDay(code, '2022-06-20'), false, `${code} Juneteenth 2022 observed Monday`);
     assert.equal(isBusinessDay(code, '2021-12-31'), true, `${code} open before a Saturday New Year's Day`);
+    assert.equal(isBusinessDay(code, '2023-11-10'), true, `${code} open before a Saturday Veterans Day`);
   }
-  // SIFMA closes the Friday before other Saturday holidays; the Fed stays open.
-  for (const d of ['2023-11-10', '2026-07-03', '2021-12-24']) {
+  // SIFMA closes the Friday before these Saturday holidays; the Fed stays open.
+  for (const d of ['2026-07-03', '2021-12-24']) {
     assert.equal(isBusinessDay('US.SIFMA', d), false, `SIFMA ${d}`);
     assert.equal(isBusinessDay('US.FED', d), true, `Fed ${d}`);
   }

@@ -3,7 +3,9 @@
 //! TARGET2 (Trans-European Automated Real-time Gross Settlement Express Transfer)
 //! is the real-time gross settlement system owned and operated by the Eurosystem.
 
-use super::bitmap::{HolidayBitmap, HolidayCalendarBuilder, WeekendType, MAX_YEAR, MIN_YEAR};
+use super::bitmap::{
+    HolidayBitmap, HolidayCalendarBuilder, WeekendObservance, WeekendType, MAX_YEAR, MIN_YEAR,
+};
 use super::Calendar;
 use crate::types::Date;
 use std::sync::OnceLock;
@@ -69,18 +71,18 @@ fn build_target2_holidays() -> HolidayBitmap {
     HolidayCalendarBuilder::new("TARGET2")
         .weekend(WeekendType::SaturdaySunday)
         .year_range(MIN_YEAR, MAX_YEAR)
-        // New Year's Day (January 1) - NO weekend observation
-        .add_fixed_holiday(1, 1, false)
+        // New Year's Day (January 1)
+        .add_fixed_holiday(1, 1, WeekendObservance::NotObserved)
         // Good Friday (Friday before Easter)
         .add_easter_holiday(-2)
         // Easter Monday (Monday after Easter)
         .add_easter_holiday(1)
-        // Labour Day (May 1) - NO weekend observation
-        .add_fixed_holiday(5, 1, false)
-        // Christmas Day (December 25) - NO weekend observation
-        .add_fixed_holiday(12, 25, false)
-        // Boxing Day (December 26) - NO weekend observation
-        .add_fixed_holiday(12, 26, false)
+        // Labour Day (May 1)
+        .add_fixed_holiday(5, 1, WeekendObservance::NotObserved)
+        // Christmas Day (December 25)
+        .add_fixed_holiday(12, 25, WeekendObservance::NotObserved)
+        // Boxing Day (December 26)
+        .add_fixed_holiday(12, 26, WeekendObservance::NotObserved)
         .build()
 }
 
