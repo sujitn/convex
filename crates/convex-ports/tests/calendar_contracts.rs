@@ -26,7 +26,7 @@ fn date(text: &str) -> BusinessDate {
 
 #[test]
 fn a_calendar_writes_back_to_the_bytes_it_was_stored_as() {
-    let compiled = calendar(r#""code":"sifma","rule_version":"convex-calendar-v1""#);
+    let compiled = calendar(r#""code":"sifma","rule_version":"convex-calendar-v2""#);
     let held = parse(&compiled).unwrap();
     assert!(matches!(
         held.rules,
@@ -55,7 +55,7 @@ fn a_calendar_writes_back_to_the_bytes_it_was_stored_as() {
 #[test]
 fn a_calendar_has_exactly_one_pair_of_rule_fields() {
     for rules in [
-        r#""code":"sifma","rule_version":"convex-calendar-v1","weekend_days":[],"holidays":[]"#,
+        r#""code":"sifma","rule_version":"convex-calendar-v2","weekend_days":[],"holidays":[]"#,
         r#""code":"sifma","weekend_days":[],"holidays":[]"#,
         r#""code":"sifma""#,
         r#""holidays":[]"#,

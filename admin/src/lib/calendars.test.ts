@@ -3,8 +3,8 @@ import { calendarRules, holidaysByMonth } from './calendars'
 
 describe('calendars', () => {
   it('describe compiled rules and a stored table', () => {
-    expect(calendarRules({ code: 'sifma', rule_version: 'convex-calendar-v1' })).toBe(
-      'compiled sifma, rules convex-calendar-v1',
+    expect(calendarRules({ code: 'sifma', rule_version: 'convex-calendar-v2' })).toBe(
+      'compiled sifma, rules convex-calendar-v2',
     )
     expect(calendarRules({ weekend_days: ['saturday', 'sunday'], holidays: ['2026-01-01', '2026-12-25'] })).toBe(
       'stored table: weekend saturday, sunday, 2 holidays',

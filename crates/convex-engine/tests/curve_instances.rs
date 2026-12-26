@@ -1783,7 +1783,7 @@ fn a_calendar_is_compiled_to_the_rules_this_build_implements() {
     let mut rates = Rates::new();
     rates.calendar_mut("USNY").rules = CalendarRules::Compiled {
         code: BondCalendar::Sifma,
-        rule_version: ModelId::new("convex-calendar-v2").unwrap(),
+        rule_version: ModelId::new("convex-calendar-v1").unwrap(),
     };
     assert_eq!(
         unsupported(build_group(&rates, usd_group())),

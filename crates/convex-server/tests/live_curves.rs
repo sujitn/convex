@@ -21,6 +21,7 @@ mod live_server;
 #[path = "../../convex-engine/tests/support/runtime_setup.rs"]
 mod support;
 
+use convex_engine::ports::reference_master::SUPPORTED_BOND_CALENDAR_RULES;
 use convex_server::access::identity::{AccessMode, AccessSettings, TlsBoundary};
 use convex_server::access::*;
 use convex_server::ServerConfig;
@@ -237,7 +238,7 @@ fn calibrated_resources() -> Vec<Value> {
         None,
         "calendar",
         json!({
-            "calendar_id": "USNY", "code": "sifma", "rule_version": "convex-calendar-v1",
+            "calendar_id": "USNY", "code": "sifma", "rule_version": SUPPORTED_BOND_CALENDAR_RULES,
             "coverage_from": "1900-01-01", "coverage_until": "2100-12-31",
         }),
     );

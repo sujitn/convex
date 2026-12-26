@@ -52,7 +52,7 @@ mod us_calendar;
 // Re-export bitmap types
 pub use bitmap::{
     easter_sunday, last_weekday_of_month, nth_weekday_of_month, observed_date, HolidayBitmap,
-    HolidayCalendarBuilder, WeekendType, MAX_YEAR, MIN_YEAR,
+    HolidayCalendarBuilder, WeekendObservance, WeekendType, MAX_YEAR, MIN_YEAR,
 };
 
 // Re-export dynamic calendar types

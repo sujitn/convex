@@ -51,7 +51,7 @@ fn a_captured_snapshot_keeps_its_id() {
             .unwrap()
             .id()
             .as_str(),
-        "sha256:6be34011c603609785d06ecb4022a4583e5f207db8dd8e71d77fd3f5dc575eb4"
+        "sha256:8e5a62fa4c35e473608150c6bf946ae35e9531b42fcffb7099e1ed8e40dfcf71"
     );
 }
 

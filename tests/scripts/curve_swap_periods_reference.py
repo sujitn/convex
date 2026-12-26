@@ -55,8 +55,7 @@ FORWARD_STARTS = {'3M2Y': ('3M', '2Y')}
 
 def sifma_holidays(year):
     """The Federal Reserve's holidays and Good Friday. A Saturday Juneteenth, Independence Day or
-    Christmas closes the Friday before. The engine's `USNY` also closes the Friday before a
-    Saturday New Year's Day or Veterans Day, and no case has a date there."""
+    Christmas closes the Friday before."""
     moved = {day - timedelta(1) for day in xccy.us_holidays(year)
              if day.weekday() == 5 and day.month in (6, 7, 12)}
     return xccy.us_holidays(year) | moved | {xccy.easter(year) - timedelta(2)}

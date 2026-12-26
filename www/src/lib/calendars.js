@@ -1,9 +1,9 @@
 // Rule-generated holiday calendars. The library never infers a calendar from
 // a name, so every request carries the actual holiday table; these rules are
 // how the browser produces it. Each pin names the rule set and its year span.
-// The US, UK and TARGET2 rules mirror the repository's Rust calendars in
-// crates/convex-core/src/calendars (sifma.rs, us_calendar.rs, uk.rs,
-// target2.rs); Canada has no Rust counterpart.
+// The SIFMA, UK and TARGET2 rules mirror the repository's Rust calendars in
+// crates/convex-core/src/calendars (sifma.rs, uk.rs, target2.rs); the Fed
+// follows its published practice, and Canada has no Rust counterpart.
 
 import { ymd, weekday, addDays } from './dates.js';
 
@@ -59,12 +59,11 @@ function nextMonday(iso) {
 
 // Saturday fixed-date holidays observed on the Friday before, per calendar,
 // as published: SIFMA closes the Friday before a Saturday Juneteenth,
-// Independence Day, Veterans Day or Christmas, but not before a Saturday New
-// Year's Day; the Federal Reserve Banks stay open on the Friday before any
-// Saturday holiday. The Rust calendars move all of them (crates/convex-core),
-// which these deliberately do not follow.
+// Independence Day or Christmas, but not before a Saturday New Year's Day or
+// Veterans Day; the Federal Reserve Banks stay open on the Friday before any
+// Saturday holiday, where the Rust us_calendar.rs closes it.
 const SATURDAY_TO_FRIDAY = {
-  'US.SIFMA': new Set(['Juneteenth', 'Independence Day', 'Veterans Day', 'Christmas Day']),
+  'US.SIFMA': new Set(['Juneteenth', 'Independence Day', 'Christmas Day']),
   'US.FED': new Set(),
 };
 // Juneteenth became a federal holiday on 17 June 2021, too late for markets:
@@ -178,12 +177,13 @@ function canada(y) {
   ];
 }
 
+/** Each calendar's rules; `version` counts the tables they have given. */
 export const CALENDAR_RULES = {
-  'US.SIFMA': { label: 'US bond market (SIFMA full closes)', rule: usSifma },
-  'US.FED': { label: 'US Federal Reserve / Fedwire', rule: usFedwire },
-  'EU.TARGET2': { label: 'Euro area TARGET2', rule: target2 },
-  'GB.LON': { label: 'England & Wales bank holidays', rule: ukEnglandWales },
-  'CA.TOR': { label: 'Canada federal statutory (Bank of Canada)', rule: canada },
+  'US.SIFMA': { label: 'US bond market (SIFMA full closes)', rule: usSifma, version: 2 },
+  'US.FED': { label: 'US Federal Reserve / Fedwire', rule: usFedwire, version: 1 },
+  'EU.TARGET2': { label: 'Euro area TARGET2', rule: target2, version: 1 },
+  'GB.LON': { label: 'England & Wales bank holidays', rule: ukEnglandWales, version: 1 },
+  'CA.TOR': { label: 'Canada federal statutory (Bank of Canada)', rule: canada, version: 1 },
 };
 
 const cache = new Map();
@@ -218,7 +218,8 @@ export function calendarInput(code) {
 
 /** The pin is a statement of exactly which table was supplied. */
 export function calendarPin(code) {
-  return { id: `${code}.rules.${CALENDAR_YEARS[0]}-${CALENDAR_YEARS[1]}`, version: 1 };
+  const { version } = CALENDAR_RULES[code];
+  return { id: `${code}.rules.${CALENDAR_YEARS[0]}-${CALENDAR_YEARS[1]}`, version };
 }
 
 export function isBusinessDay(code, iso) {

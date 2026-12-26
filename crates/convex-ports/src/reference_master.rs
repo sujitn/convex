@@ -30,7 +30,7 @@ use crate::reference_data::{BondReferenceData, BondType};
 use crate::reference_repository::{ReferenceError, ReferenceRecord, MAX_REFERENCE_VERSIONS};
 
 /// Currently dispatched compiled calendar rule family. Bump when its semantics change.
-pub const SUPPORTED_BOND_CALENDAR_RULES: &str = "convex-calendar-v1";
+pub const SUPPORTED_BOND_CALENDAR_RULES: &str = "convex-calendar-v2";
 
 /// Economic time and information cutoff; both are supplied, never inferred from now().
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

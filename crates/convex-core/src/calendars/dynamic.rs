@@ -20,7 +20,7 @@
 //! assert!(cal.is_business_day(Date::from_ymd(2025, 1, 2).unwrap()));
 //! ```
 
-use super::bitmap::{WeekendType, MAX_YEAR, MIN_YEAR};
+use super::bitmap::{observed_date, WeekendObservance, WeekendType, MAX_YEAR, MIN_YEAR};
 use super::Calendar;
 use crate::error::{ConvexError, ConvexResult};
 use crate::types::Date;
@@ -482,14 +482,14 @@ impl<'de> Deserialize<'de> for WeekendType {
 /// # Example
 ///
 /// ```
-/// use convex_core::calendars::{CustomCalendarBuilder, WeekendType, Calendar};
+/// use convex_core::calendars::{Calendar, CustomCalendarBuilder, WeekendObservance, WeekendType};
 /// use convex_core::types::Date;
 /// use chrono::NaiveDate;
 ///
 /// let cal = CustomCalendarBuilder::new("Trading Calendar")
 ///     .weekend(WeekendType::SaturdaySunday)
-///     .add_fixed_holiday(1, 1)  // New Year's Day
-///     .add_fixed_holiday(12, 25)  // Christmas
+///     .add_fixed_holiday(1, 1, WeekendObservance::SundayToMonday)  // New Year's Day
+///     .add_fixed_holiday(12, 25, WeekendObservance::NearestWeekday)  // Christmas
 ///     .add_custom(|year| {
 ///         // Add company-specific holidays
 ///         vec![NaiveDate::from_ymd_opt(year, 7, 4).unwrap()]
@@ -545,31 +545,24 @@ impl CustomCalendarBuilder {
         self
     }
 
-    /// Add a fixed holiday (same date every year).
-    pub fn add_fixed_holiday(mut self, month: u32, day: u32) -> Self {
-        for year in self.start_year..=self.end_year {
-            if let Some(date) = NaiveDate::from_ymd_opt(year, month, day) {
-                self.holidays.insert(date);
-            }
-        }
-        self
-    }
-
-    /// Add a fixed holiday with weekend observation.
-    pub fn add_fixed_holiday_observed(mut self, month: u32, day: u32) -> Self {
-        for year in self.start_year..=self.end_year {
-            if let Some(date) = NaiveDate::from_ymd_opt(year, month, day) {
-                self.holidays.insert(super::bitmap::observed_date(date));
-            }
-        }
-        self
+    /// Add a fixed holiday (same date every year), observed under `observance` when it
+    /// falls on a weekend.
+    pub fn add_fixed_holiday(self, month: u32, day: u32, observance: WeekendObservance) -> Self {
+        let from_year = self.start_year;
+        self.add_fixed_holiday_from(month, day, from_year, observance)
     }
 
     /// Add a fixed holiday starting from a specific year.
-    pub fn add_fixed_holiday_from(mut self, month: u32, day: u32, from_year: i32) -> Self {
+    pub fn add_fixed_holiday_from(
+        mut self,
+        month: u32,
+        day: u32,
+        from_year: i32,
+        observance: WeekendObservance,
+    ) -> Self {
         for year in from_year.max(self.start_year)..=self.end_year {
             if let Some(date) = NaiveDate::from_ymd_opt(year, month, day) {
-                self.holidays.insert(date);
+                self.holidays.insert(observed_date(date, observance));
             }
         }
         self
@@ -781,8 +774,8 @@ mod tests {
         let cal = CustomCalendarBuilder::new("Custom")
             .weekend(WeekendType::SaturdaySunday)
             .year_range(2025, 2025)
-            .add_fixed_holiday(1, 1) // New Year's
-            .add_fixed_holiday(12, 25) // Christmas
+            .add_fixed_holiday(1, 1, WeekendObservance::SundayToMonday) // New Year's
+            .add_fixed_holiday(12, 25, WeekendObservance::NearestWeekday) // Christmas
             .add_nth_weekday(1, chrono::Weekday::Mon, 3) // MLK Day
             .build();
 

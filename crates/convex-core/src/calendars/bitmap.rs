@@ -254,19 +254,11 @@ impl HolidayCalendarBuilder {
         self
     }
 
-    /// Add a fixed holiday (same date every year).
-    /// Handles weekend observation rules.
-    pub fn add_fixed_holiday(mut self, month: u32, day: u32, observe_weekend: bool) -> Self {
-        for year in self.start_year..=self.end_year {
-            if let Some(date) = NaiveDate::from_ymd_opt(year, month, day) {
-                if observe_weekend {
-                    self.holidays.insert(observed_date(date));
-                } else {
-                    self.holidays.insert(date);
-                }
-            }
-        }
-        self
+    /// Add a fixed holiday (same date every year), observed under `observance` when it
+    /// falls on a weekend.
+    pub fn add_fixed_holiday(self, month: u32, day: u32, observance: WeekendObservance) -> Self {
+        let from_year = self.start_year;
+        self.add_fixed_holiday_from(month, day, from_year, observance)
     }
 
     /// Add a fixed holiday starting from a specific year.
@@ -275,15 +267,11 @@ impl HolidayCalendarBuilder {
         month: u32,
         day: u32,
         from_year: i32,
-        observe_weekend: bool,
+        observance: WeekendObservance,
     ) -> Self {
         for year in from_year.max(self.start_year)..=self.end_year {
             if let Some(date) = NaiveDate::from_ymd_opt(year, month, day) {
-                if observe_weekend {
-                    self.holidays.insert(observed_date(date));
-                } else {
-                    self.holidays.insert(date);
-                }
+                self.holidays.insert(observed_date(date, observance));
             }
         }
         self
@@ -345,14 +333,24 @@ impl HolidayCalendarBuilder {
     }
 }
 
-/// Calculate the observed date for a holiday that falls on a weekend.
-///
-/// - Saturday holidays are observed on Friday
-/// - Sunday holidays are observed on Monday
-pub fn observed_date(date: NaiveDate) -> NaiveDate {
-    match date.weekday() {
-        chrono::Weekday::Sat => date.pred_opt().unwrap_or(date), // Friday
-        chrono::Weekday::Sun => date.succ_opt().unwrap_or(date), // Monday
+/// Which weekday closes for a fixed holiday that falls on a weekend.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WeekendObservance {
+    /// No weekday closes.
+    NotObserved,
+    /// The Monday after a Sunday; no weekday for a Saturday.
+    SundayToMonday,
+    /// The Friday before a Saturday, and the Monday after a Sunday.
+    NearestWeekday,
+}
+
+/// The date a holiday is observed on: `date` itself, unless it falls on a weekend and
+/// `observance` moves it to a weekday.
+pub fn observed_date(date: NaiveDate, observance: WeekendObservance) -> NaiveDate {
+    use WeekendObservance::{NearestWeekday, SundayToMonday};
+    match (date.weekday(), observance) {
+        (chrono::Weekday::Sat, NearestWeekday) => date.pred_opt().unwrap_or(date),
+        (chrono::Weekday::Sun, NearestWeekday | SundayToMonday) => date.succ_opt().unwrap_or(date),
         _ => date,
     }
 }
@@ -474,26 +472,25 @@ mod tests {
 
     #[test]
     fn test_observed_date() {
-        // Saturday -> Friday (July 4, 2026 is Saturday)
-        let sat_july4 = NaiveDate::from_ymd_opt(2026, 7, 4).unwrap();
-        assert_eq!(
-            observed_date(sat_july4),
-            NaiveDate::from_ymd_opt(2026, 7, 3).unwrap()
-        );
-
-        // Sunday -> Monday
-        let sun_july4 = NaiveDate::from_ymd_opt(2027, 7, 4).unwrap();
-        assert_eq!(
-            observed_date(sun_july4),
-            NaiveDate::from_ymd_opt(2027, 7, 5).unwrap()
-        );
+        use WeekendObservance::{NearestWeekday, NotObserved, SundayToMonday};
+        let july = |year, day| NaiveDate::from_ymd_opt(year, 7, day).unwrap();
+        // 4 July is a Saturday in 2026, a Sunday in 2027 and a Tuesday in 2028.
+        for (observance, saturday_observed, sunday_observed) in [
+            (NotObserved, july(2026, 4), july(2027, 4)),
+            (SundayToMonday, july(2026, 4), july(2027, 5)),
+            (NearestWeekday, july(2026, 3), july(2027, 5)),
+        ] {
+            assert_eq!(observed_date(july(2026, 4), observance), saturday_observed);
+            assert_eq!(observed_date(july(2027, 4), observance), sunday_observed);
+            assert_eq!(observed_date(july(2028, 4), observance), july(2028, 4));
+        }
     }
 
     #[test]
     fn test_builder() {
         let calendar = HolidayCalendarBuilder::new("Test")
             .year_range(2025, 2025)
-            .add_fixed_holiday(1, 1, true) // New Year's Day
+            .add_fixed_holiday(1, 1, WeekendObservance::SundayToMonday) // New Year's Day
             .build();
 
         let new_years = NaiveDate::from_ymd_opt(2025, 1, 1).unwrap();
