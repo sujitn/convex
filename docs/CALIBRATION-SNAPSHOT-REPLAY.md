@@ -5,14 +5,14 @@ fitted curves and every diagnostic. Replay rebuilds the curves from the inputs
 and checks that the result matches what was stored. This document covers that
 capture format and the replay workflow.
 
-`SnapshotAssembly.calibrations` holds the captures, one for each graph. `convex::library::CalibrationReplay`
-reuses the existing Rust resource resolution, the validating product builders
-and the quote-risk operations. `convex_engine::calibration_replay` validates a
-capture when it is taken, compares replay output against the stored output, and
-connects replay to the application. The ports crate keeps bounded JSON and
-metadata and does not depend on the financial crates. The engine adds one
-dependency on the existing pure facade, and no external package, backend or
-provider enters pricing.
+`SnapshotAssembly.calibrations` holds the captures, one for each graph.
+`convex::library::CalibrationReplay` reuses the existing Rust resource
+resolution, the validating product builders and the quote-risk operations.
+`convex_engine::calibration_replay` validates a capture when it is taken,
+compares replay output against the stored output, and connects replay to the
+application. The ports crate keeps bounded JSON and metadata and does not depend
+on the financial crates. The engine adds one dependency on the existing pure
+facade, and no external package, backend or provider enters pricing.
 
 ## What a capture holds
 
@@ -109,10 +109,11 @@ endpoints are not covered.
 
 Rust `Build`, full product `Price`, the quote, node and recovery `Scenario`,
 `ProductScenario`, `ProductRisk` and bucket reconciliation all reuse the
-calibration action. Exact quote keys and units, frozen versus rebuilt
-response, five-PV and half-step stability, and product and model restrictions
-still apply. An action runs on one capture, named by its `graph_id`. Risk, scenario and
-bucket actions must name this exact snapshot ID, and their product time and cutoffs get the same capture-time checks.
+calibration action. Exact quote keys and units, frozen versus rebuilt response,
+five-PV and half-step stability, and product and model restrictions still apply.
+An action runs on one capture, named by its `graph_id`. Risk, scenario and
+bucket actions must name this exact snapshot ID, and their product time and
+cutoffs get the same capture-time checks.
 
 If an action fails, the inputs and last good results are unchanged. Data
 quality and provenance are returned with the result. The calculation does not
@@ -127,7 +128,8 @@ and callers must supply conservative source metadata.
 ## Limits
 
 - Snapshots keep the shared 16 MiB limit, 64 curves in total, and 4,096 input
-  nodes, helpers, observations and segments, every capture counted.
+  nodes, helpers, observations and segments, every capture counted. The captures
+  hash at most 16 MiB together, in a Live snapshot too.
 - Inputs keep the library's 2 MiB and 32,768 JSON values, 64 levels, 4,096
   entries and 8,192-byte text bounds.
 - Output diagnostics allow 262,144 JSON values within the snapshot byte limit.

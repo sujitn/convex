@@ -6,9 +6,11 @@
 //! and a bond prices on its capture; a holiday table approved for its calendar reaches the
 //! curve, and so does the table's revision. A bond's own calendar approved as a holiday
 //! table prices the bond, and the table's revision prices it from the instant it takes
-//! effect. A EUR curve under USD collateral is fitted in the calibrated group, and fitted again
-//! when the EURUSD spot ticks. A group that observes the day's own term rate is indicative
-//! until its fixing is posted, and its next fit reads it.
+//! effect. A runtime fits every calibrated group its curves come from, and a tick in one
+//! leaves the others' captures and their bonds alone. A EUR curve under USD collateral is
+//! fitted in the calibrated group, and fitted again when the EURUSD spot ticks. A group that
+//! observes the day's own term rate is indicative until its fixing is posted, and its next
+//! fit reads it.
 #[allow(dead_code)] // This suite grants through it, and calls a running server.
 #[path = "support/approval_routes.rs"]
 mod approval_routes;
@@ -28,7 +30,9 @@ use convex_engine::ports::reference_master::SUPPORTED_BOND_CALENDAR_RULES;
 use convex_server::access::identity::{AccessMode, AccessSettings, TlsBoundary};
 use convex_server::access::*;
 use convex_server::ServerConfig;
-use cross_currency_resources::{eur_under_usd_resources, quotes_with_spot, EUR_UNDER_USD, FX_SPOT};
+use cross_currency_resources::{
+    eur_under_usd_resources, observable, quotes_with_spot, EUR_UNDER_USD, FX_SPOT,
+};
 use live_server::{
     built_curve_live_setup, calibrated_curve_live_setup, configured_curve_live_setup,
     master_change as change, Running, OVERRIDE_SET,
@@ -165,7 +169,7 @@ async fn a_posted_observation_moves_the_bond_on_a_new_curve_version() {
         StatusCode::ACCEPTED
     );
 
-    // `OTHER`'s node is never observed, so it is never built; the bond's group is.
+    // `D.OTHER`'s node is never observed, so its group is never built; the bond's is.
     let observed = [(ONE_YEAR, "0.04"), (TEN_YEAR, "0.04")];
     server.observe(SOURCE, 1, 0, &observed).await;
     let (first_spread, first_version) = priced_after(&server, None).await;
@@ -248,7 +252,7 @@ async fn a_posted_observation_moves_the_bond_on_a_new_curve_version() {
 
 /// The SIFMA calendar, the SOFR index and its OIS convention; for each OIS tenor in years its
 /// observable and binding to [`SOURCE`]; the bond's curve fitted to them as group `USD`,
-/// with the zero-basis SOFR projection fitted with it; and the set reading the group.
+/// with the zero-basis SOFR projection fitted with it.
 fn calibrated_resources() -> Vec<Value> {
     let usny = change(
         None,
@@ -264,7 +268,7 @@ fn calibrated_resources() -> Vec<Value> {
 }
 
 /// SOFR, its OIS convention and the OIS of [`OIS`], each reading the calendar USNY by id,
-/// and the group of [`calibrated_group`] in the set.
+/// and the group of [`calibrated_group`].
 fn sofr_resources() -> Vec<Value> {
     let pin = |id: &str| json!({"id": id, "version": 1});
     let leg = |rate: Value| {
@@ -298,29 +302,31 @@ fn sofr_resources() -> Vec<Value> {
             }),
         ),
     ];
-    for (key, years) in OIS {
-        changes.push(change(
-            None,
-            "observable",
-            json!({
-                "market_data_key": key,
-                "kind": {"kind": "ois", "rate_index_id": "USD.SOFR"},
-                "schedule": {"kind": "spot", "tenor": {"Years": years}},
-                "convention": pin("USD-SOFR-OIS"),
-                "unit": "decimal_rate", "sides": "mid",
-            }),
-        ));
-        changes.push(binding(key));
-    }
-    changes.extend(calibrated_group("USD", "USD-FIXTURE", "P.SOFR"));
-    changes.push(set(1, &["USD"]));
+    changes.extend(ois_observables(&OIS));
+    changes.extend(calibrated_group("USD", "USD-FIXTURE", "P.SOFR", &OIS));
     changes
 }
 
-/// Group `group_id` of `discount_id`, fitted to [`OIS`], and the zero-basis SOFR projection
-/// `projection_id` fitted with it.
-fn calibrated_group(group_id: &str, discount_id: &str, projection_id: &str) -> Vec<Value> {
-    let nodes: Vec<Value> = OIS
+/// Each OIS of `swaps`, a key and its tenor in years, bound to [`SOURCE`].
+fn ois_observables(swaps: &[(&str, u32)]) -> Vec<Value> {
+    let ois = |(key, years): &(&str, u32)| {
+        let kind = json!({"kind": "ois", "rate_index_id": "USD.SOFR"});
+        let schedule = json!({"kind": "spot", "tenor": {"Years": years}});
+        let observable = observable(key, kind, Some(schedule), "USD-SOFR-OIS", "decimal_rate");
+        [observable, binding(key)]
+    };
+    swaps.iter().flat_map(ois).collect()
+}
+
+/// Group `group_id` of `discount_id`, fitted to `swaps`, each an OIS key and its tenor in
+/// years, and the zero-basis SOFR projection `projection_id` fitted with it.
+fn calibrated_group(
+    group_id: &str,
+    discount_id: &str,
+    projection_id: &str,
+    swaps: &[(&str, u32)],
+) -> Vec<Value> {
+    let nodes: Vec<Value> = swaps
         .iter()
         .map(|(key, years)| {
             json!({
@@ -434,9 +440,9 @@ fn is_named(inputs: &Value, kind: &str, id: &str) -> bool {
 async fn a_calibrated_group_is_fitted_off_the_loop_and_a_bond_prices_on_its_capture() {
     let (_dir, config) = calibrated_curve_live_setup().await;
     let server = Running::start(config).await;
-    server
-        .commit("calibrated-curves", calibrated_resources())
-        .await;
+    let mut resources = calibrated_resources();
+    resources.push(set(1, &["USD"]));
+    server.commit("calibrated-curves", resources).await;
     let prices = live_server::images(&[support::fixture::quote_requirement().key], 1, "99.25");
     assert_eq!(
         server.post_quotes(prices).await.status(),
@@ -470,19 +476,87 @@ async fn a_calibrated_group_is_fitted_off_the_loop_and_a_bond_prices_on_its_capt
         assert!(metrics.lines().any(|line| line.starts_with(name)), "{name}");
     }
 
-    // A runtime fits one calibrated group, the first by ID: once the set reads one that
-    // sorts before the bond's, that one is fitted, and the bond is valued without its curve.
-    let mut first = calibrated_group("AAA", "D.AAA", "P.AAA");
-    first.push(set(2, &["AAA", "USD"]));
-    server.commit("first-calibrated-group", first).await;
+    // Once the set reads another calibrated group, of curves the runtime does not require,
+    // the bond's group is fitted again and that one is not built.
+    let mut other = calibrated_group("AAA", "D.AAA", "P.AAA", &OIS);
+    other.push(set(2, &["AAA", "USD"]));
+    server.commit("another-calibrated-group", other).await;
+    let (_, third_version) = priced_after(&server, Some(second_version)).await;
+    let inputs = inputs_at(&server, third_version).await;
+    assert!(is_named(&inputs, "calibration", "USD"), "{inputs}");
+    assert!(!is_named(&inputs, "calibration", "AAA"), "{inputs}");
+    server.stop().await;
+}
+
+/// A runtime fits both calibrated groups its curves come from, each a capture of its own. A
+/// tick of the second group's swap fits it alone: the bond, which reads the first, is not
+/// valued again, and its next value reads the first group's capture beside the new one.
+#[tokio::test]
+async fn a_tick_in_one_calibrated_group_leaves_the_others_capture_and_bond_alone() {
+    const THREE_YEAR: &str = "ois:USD.SOFR:3Y";
+    let (_dir, config) = configured_curve_live_setup(
+        Vec::new(),
+        |pricing| pricing.analytics_curves.government_curve = Some("D.GOV".into()),
+        &[],
+    )
+    .await;
+    let server = Running::start(config).await;
+    let mut resources = calibrated_resources();
+    resources.extend(ois_observables(&[(THREE_YEAR, 3)]));
+    resources.extend(calibrated_group(
+        "GOV",
+        "D.GOV",
+        "P.GOV",
+        &[(THREE_YEAR, 3)],
+    ));
+    resources.push(set(1, &["USD", "GOV"]));
+    server.commit("two-calibrated-groups", resources).await;
+    let prices = live_server::images(&[support::fixture::quote_requirement().key], 1, "99.25");
+    assert_eq!(
+        server.post_quotes(prices).await.status(),
+        StatusCode::ACCEPTED
+    );
+    // The bond's result once it names both captures: its curve's version, and each capture's.
+    let versions = |record: &Value| {
+        let result = &record["result"];
+        let inputs = &result["provenance"]["input_versions"];
+        let capture = |group_id| named_input(inputs, "calibration", group_id)?["version"].as_u64();
+        Some((curve_version(result)?, capture("USD")?, capture("GOV")?))
+    };
+    let at_quote = |sequence: u64| {
+        move |record: &Value| {
+            let is_priced_on = record["quote_input"]["observation"]["sequence"] == sequence;
+            is_priced_on.then(|| versions(record)).flatten()
+        }
+    };
+
+    // The second group is fitted first, so the first one's fit values the bond on both.
+    let unfitted = server.runtime().await["snapshot_id"].clone();
+    server.observe(SOURCE, 1, 0, &[(THREE_YEAR, "0.036")]).await;
     server
-        .wait_for_result(|record| {
-            let result = &record["result"];
-            (result["provenance"]["subject"]["instrument_id"] == BOND
-                && result["status"] != "Complete")
-                .then_some(())
-        })
+        .wait_for_runtime(|runtime| runtime["snapshot_id"] != unfitted)
         .await;
+    server.observe(SOURCE, 2, 0, &ois_at("0.034")).await;
+    let (curve, usd, gov) = server.wait_for_result(at_quote(1)).await;
+
+    // The second group's swap ticks: a later snapshot holds its new capture, and no result
+    // is made.
+    let before = server.wait_ready().await;
+    server.observe(SOURCE, 3, 0, &[(THREE_YEAR, "0.046")]).await;
+    let after = server
+        .wait_for_runtime(|runtime| runtime["snapshot_id"] != before["snapshot_id"])
+        .await;
+    assert_eq!(after["revision"], before["revision"]);
+
+    // The bond's next value reads the first group's capture as it was, and the new one.
+    let prices = live_server::images(&[support::fixture::quote_requirement().key], 2, "99.5");
+    assert_eq!(
+        server.post_quotes(prices).await.status(),
+        StatusCode::ACCEPTED
+    );
+    let (later_curve, later_usd, later_gov) = server.wait_for_result(at_quote(2)).await;
+    assert_eq!((later_curve, later_usd), (curve, usd));
+    assert!(later_gov > gov, "{later_gov} {gov}");
     server.stop().await;
 }
 
@@ -776,7 +850,9 @@ async fn an_approved_holiday_table_reaches_a_live_curve_and_so_does_its_revision
     assert_eq!(approved(&server, &usny_table(&first), None, 1).await, 1);
 
     server.client = client_of("writer-a");
-    server.commit("sofr-curves", sofr_resources()).await;
+    let mut resources = sofr_resources();
+    resources.push(set(1, &["USD"]));
+    server.commit("sofr-curves", resources).await;
     let prices = live_server::images(&[support::fixture::quote_requirement().key], 1, "99.25");
     assert_eq!(
         server.post_quotes(prices).await.status(),
@@ -897,11 +973,7 @@ async fn a_group_reads_its_calendar_at_the_lookup() {
         }
     };
     // The group, without the set that reads it.
-    let group = calibrated_resources()
-        .into_iter()
-        .filter(|change| change["definition"]["kind"] != "market_data_set")
-        .collect();
-    commit("usd-group", group, "2025-06-01T00:00:00Z").await;
+    commit("usd-group", calibrated_resources(), "2025-06-01T00:00:00Z").await;
     let mut revision = calibrated_resources().remove(0);
     let usny = &mut revision["definition"]["definition"];
     usny["coverage_from"] = json!("1850-01-01");

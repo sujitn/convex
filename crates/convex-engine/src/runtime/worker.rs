@@ -1048,7 +1048,7 @@ pub(super) fn expiry(
             deadlines.push(after(curve.source_time, curve.max_age_ms)?);
         } else if let Some(curve) = content.curve_recipes.iter().find(|c| &c.curve_id == id) {
             deadlines.push(after(curve.source_time, curve.max_age_ms)?);
-        } else if let Some((capture, _)) = capture_of(&content.calibrations, id.as_str()) {
+        } else if let Some(capture) = capture_of(&content.calibrations, id.as_str()) {
             deadlines.push(after(capture.source_time, capture.max_age_ms)?);
         }
     }

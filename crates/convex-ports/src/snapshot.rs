@@ -12,7 +12,7 @@ use std::collections::BTreeSet;
 use std::io::Write as _;
 use std::sync::{Arc, OnceLock};
 
-use crate::calibration::{CalibrationCurvePin, SnapshotCalibration};
+use crate::calibration::SnapshotCalibration;
 use crate::fixing::{FixingKey, PublishedFixing};
 use crate::level_pricing::{
     BenchmarkSecurity, PricingMethod, ResolvedBenchmarkSet, ResolvedCrossCurrencyBasis,
@@ -45,10 +45,11 @@ pub const MAX_LIVE_SNAPSHOT_INSTRUMENTS: usize = 4096;
 /// The JSON a Live snapshot's identity hashes. 4,096 instruments with every text at the
 /// bound its validator sets, each with a pricing rule, and 64 benchmark sets at theirs,
 /// write 128.1 MiB with a small frame, each note with two calendars of its own, which
-/// leaves 1.9 MiB for the rest of the frame, and its captures the 16 MiB a stored
-/// snapshot has; a frame at its own bounds is not counted. Past it, every tick fails with
+/// leaves 1.9 MiB of 130 for the rest of the frame; a frame at its own bounds is not
+/// counted. The captures have the bytes of a stored snapshot besides, which is all any
+/// snapshot holds of them ([`is_within_curve_bounds`]). Past it, every tick fails with
 /// `CapacityExceeded`. Live snapshots are never stored, and the JSON streams into the hash.
-pub const MAX_LIVE_IDENTITY_BYTES: usize = 146 * 1024 * 1024;
+pub const MAX_LIVE_IDENTITY_BYTES: usize = 130 * 1024 * 1024 + MAX_SNAPSHOT_BYTES;
 /// Maximum explicitly required fixings in one information set.
 pub const MAX_SNAPSHOT_FIXINGS: usize = 1024;
 /// Maximum supplied curves in one information set.
@@ -623,19 +624,15 @@ impl<'de> Deserialize<'de> for SharedCalibration {
     }
 }
 
-/// The capture among `calibrations` that holds curve `curve_id`, and its pin of the curve. A
-/// snapshot holds each curve once, so at most one of its captures does.
+/// The capture among `calibrations` that holds curve `curve_id`. A snapshot holds each curve
+/// once, so at most one of its captures does.
 pub fn capture_of<'a>(
     calibrations: &'a [SharedCalibration],
     curve_id: &str,
-) -> Option<(&'a SharedCalibration, &'a CalibrationCurvePin)> {
-    calibrations.iter().find_map(|capture| {
-        let pin = capture
-            .curves
-            .iter()
-            .find(|pin| pin.curve_id.as_str() == curve_id)?;
-        Some((capture, pin))
-    })
+) -> Option<&'a SharedCalibration> {
+    calibrations
+        .iter()
+        .find(|capture| capture.curve_pin(curve_id).is_some())
 }
 
 /// Put `calibrations`, and each capture among them, in the order a snapshot holds them: by
@@ -1522,7 +1519,7 @@ impl MarketSnapshot {
         (
             content.curves.iter().find(|c| &c.curve_id == id),
             self.curve_recipe(id.as_str()),
-            capture_of(&content.calibrations, id.as_str()).map(|(capture, _)| capture),
+            capture_of(&content.calibrations, id.as_str()),
         )
     }
     /// Quality of this snapshot's inputs in `inputs` alone, at the snapshot's own time.
@@ -2007,8 +2004,9 @@ fn normalize(content: &mut SnapshotContent, bounds: SnapshotBounds) -> Result<()
 }
 
 /// Whether one snapshot holds a curve section of `required_curves` curves required, with
-/// `curves`, `curve_recipes` and `calibrations`: their curves, and their points and inputs.
-/// Each capture holds a curve, so the bound on curves bounds the captures too.
+/// `curves`, `curve_recipes` and `calibrations`: their curves, their points and inputs, and
+/// the captures' JSON within [`MAX_SNAPSHOT_BYTES`] together, in a Live snapshot too. Each
+/// capture holds a curve, so the bound on curves bounds the captures' number.
 pub fn is_within_curve_bounds(
     required_curves: usize,
     curves: &[SnapshotCurve],
@@ -2024,9 +2022,18 @@ pub fn is_within_curve_bounds(
             .map(SnapshotCurveRecipe::input_count)
             .sum::<usize>()
         + calibrations.iter().map(|c| c.input_count()).sum::<usize>();
+    // Last, as it hashes each capture not hashed yet.
+    let is_within_bytes = || {
+        let mut bytes = calibrations
+            .iter()
+            .map(|capture| capture.section_digest().map(|digest| digest.len));
+        let total = bytes.try_fold(0_usize, |total, len| Some(total.saturating_add(len.ok()?)));
+        total.is_some_and(|total| total <= MAX_SNAPSHOT_BYTES)
+    };
     required_curves <= MAX_SNAPSHOT_CURVES
         && held <= MAX_SNAPSHOT_CURVES
         && pillars <= MAX_SNAPSHOT_PILLARS
+        && is_within_bytes()
 }
 
 /// [`normalize`] for what does not grow with the instruments: the bounds and order of the
@@ -2648,7 +2655,7 @@ fn derive_quality(
             })
             .or_else(|| {
                 capture_of(&content.calibrations, id.as_str())
-                    .map(|(c, _)| (c.source_time, c.recorded_at, c.max_age_ms, c.quality))
+                    .map(|c| (c.source_time, c.recorded_at, c.max_age_ms, c.quality))
             });
         match retained {
             None => {

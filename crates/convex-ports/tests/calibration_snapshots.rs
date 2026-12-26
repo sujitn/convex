@@ -118,7 +118,8 @@ fn a_snapshot_refuses_two_captures_of_one_graph_or_one_curve() {
     );
 }
 
-/// The captures share the snapshot's bounds on curves and on inputs.
+/// The captures share the snapshot's bounds on curves and on inputs, and hash at most
+/// [`MAX_SNAPSHOT_BYTES`] together whatever snapshot holds them.
 #[test]
 fn a_snapshots_bounds_count_every_capture() {
     let curves = |count: usize| -> Vec<SnapshotCalibration> {
@@ -143,6 +144,18 @@ fn a_snapshots_bounds_count_every_capture() {
         MarketSnapshot::new(content_of(captures(half + 1))),
         Err(TraitError::CapacityExceeded)
     ));
+
+    let hashed = |capture: &SnapshotCalibration| serde_json::to_vec(capture).unwrap().len();
+    let sized = |graph_id: &str, bytes: usize| -> SharedCalibration {
+        let mut capture = record_of(graph_id, graph_id);
+        capture.expected = json!("");
+        capture.expected = json!("x".repeat(bytes - hashed(&capture)));
+        capture.into()
+    };
+    let half = MAX_SNAPSHOT_BYTES / 2;
+    let is_held = |last| is_within_curve_bounds(0, &[], &[], &[sized("A", half), sized("B", last)]);
+    assert!(is_held(half));
+    assert!(!is_held(half + 1));
 }
 
 /// A snapshot shares its capture's section, so the digest and what was built from it

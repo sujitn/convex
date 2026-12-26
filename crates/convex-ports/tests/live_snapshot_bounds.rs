@@ -282,8 +282,9 @@ fn bytes<T: serde::Serialize + ?Sized>(value: &T) -> usize {
 /// an event at every bound, written twice. The schema writes each calendar once and the
 /// bonds naming them by pin; here no two notes share a calendar, so every calendar is
 /// written and every pin besides, each at its bound. That is no less than the largest
-/// content validation admits: 134,341,086 bytes with the fixture's frame, 128.1 MiB. It fits the Live bound, with 1.9 MiB left
-/// for a larger frame, and would not fit a stored snapshot's.
+/// content validation admits: 134,341,086 bytes with the fixture's frame, 128.1 MiB. It
+/// fits the Live bound beside captures at their own, with 1.9 MiB left for a larger frame,
+/// and would not fit a stored snapshot's.
 #[test]
 fn the_largest_admitted_instruments_fit_the_live_identity_bound() {
     let content = fixture::content();
@@ -315,7 +316,7 @@ fn the_largest_admitted_instruments_fit_the_live_identity_bound() {
         + instruments * quote
         + bytes(&frame);
     assert!(
-        total <= MAX_LIVE_IDENTITY_BYTES && total > MAX_SNAPSHOT_BYTES,
+        total + MAX_SNAPSHOT_BYTES <= MAX_LIVE_IDENTITY_BYTES && total > MAX_SNAPSHOT_BYTES,
         "{total}: a note {note}, a callable {callable}, a quote {quote}"
     );
 }

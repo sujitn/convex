@@ -395,26 +395,12 @@ impl ConfigurationDocument {
                 }
             }
         }
-        if self
-            .assembly
-            .curves
-            .iter()
-            .map(|c| c.points.len())
-            .sum::<usize>()
-            + self
-                .assembly
-                .curve_recipes
-                .iter()
-                .map(SnapshotCurveRecipe::input_count)
-                .sum::<usize>()
-            + self
-                .assembly
-                .calibrations
-                .iter()
-                .map(|c| c.input_count())
-                .sum::<usize>()
-            > crate::snapshot::MAX_SNAPSHOT_PILLARS
-        {
+        if !crate::snapshot::is_within_curve_bounds(
+            self.assembly.required_curves.len(),
+            &self.assembly.curves,
+            &self.assembly.curve_recipes,
+            &self.assembly.calibrations,
+        ) {
             return Err(TraitError::CapacityExceeded);
         }
         let mut tiers = BTreeSet::new();

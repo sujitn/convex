@@ -1929,6 +1929,7 @@ impl SnapshotValuator {
                             .map(Some);
                     }
                     let (capture, pin) = capture_of(&snapshot.content().calibrations, id.as_str())
+                        .and_then(|capture| Some((capture, capture.curve_pin(id.as_str())?)))
                         .ok_or(TraitError::InvalidInput("missing calibration curve pin"))?;
                     return BuiltCurve::from_calibration(capture, pin, selected.clone()).map(Some);
                 }
@@ -2720,7 +2721,7 @@ impl<'a> StoredCurves<'a> {
             .map(|record| &record.recipe);
         let recipe = match stored {
             Some(recipe) => recipe,
-            None => captured_recipe(capture_of(self.calibrations, curve_id)?.0, curve_id)?,
+            None => captured_recipe(capture_of(self.calibrations, curve_id)?, curve_id)?,
         };
         serde::Deserialize::deserialize(recipe.get("reference_date")?).ok()
     }

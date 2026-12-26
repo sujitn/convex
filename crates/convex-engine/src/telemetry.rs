@@ -20,7 +20,7 @@ pub const PUBLISH_SECONDS: &str = "convex_publish_seconds";
 /// One curve graph built from stored recipes, or a Live group fitted, labelled by
 /// [`CurvePath`].
 pub const CURVE_BUILD_SECONDS: &str = "convex_curve_build_seconds";
-/// How old the calibration capture a Live tick prices on is: the tick's `as_of` less the
+/// How old each calibration capture a Live tick prices on is: the tick's `as_of` less the
 /// capture's source time.
 pub const LIVE_CAPTURE_AGE_SECONDS: &str = "convex_live_capture_age_seconds";
 /// One request-time valuation context: the activation read. Each product path reads its
@@ -53,7 +53,7 @@ pub const HISTOGRAMS: [(&str, &str); 10] = [
     ),
     (
         LIVE_CAPTURE_AGE_SECONDS,
-        "Age of the calibration capture a Live tick prices on",
+        "Age of each calibration capture a Live tick prices on",
     ),
     (REQUEST_CONTEXT_SECONDS, "Request-time valuation context"),
     (QUOTE_SECONDS, "POST /api/v1/quote"),

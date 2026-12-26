@@ -5,7 +5,7 @@ mod original_rates;
 #[path = "support/calibration_replay.rs"]
 mod support;
 use convex::library::*;
-use convex_core::Date;
+use convex_core::{contracts::SourceId, Date};
 use convex_curves::contracts::*;
 use convex_engine::{
     calibration_replay::*, curve_replay::replay_snapshot_curves, CalculationGraph,
@@ -361,6 +361,53 @@ async fn actual_file_reopen_and_failed_operation_leave_original_graph_unchanged(
     invalid.curves.push(unrelated);
     let invalid = MarketSnapshot::new(invalid).unwrap();
     assert!(build(&invalid).is_err());
+}
+/// [`runtime_capture`] as graph `graph_id`, its curve named `curve_id`.
+fn deposit_capture(graph_id: &str, curve_id: &str) -> SharedCalibration {
+    let inputs = native::runtime_inputs().to_string();
+    let inputs = serde_json::from_str(&inputs.replace("USD-FIXTURE", curve_id)).unwrap();
+    let at = timestamp("2026-10-02T15:00:00Z");
+    let mut capture = unsealed(inputs, at);
+    capture.graph_id = SourceId::new(graph_id).unwrap();
+    capture_calibration(capture, at, at).unwrap()
+}
+/// A snapshot rebuilds the curves of every capture it holds, and an operation runs on the
+/// capture of the graph it names. It is refused for a graph the snapshot does not hold, and
+/// while any capture, its own or another, is not what its inputs fit.
+#[test]
+fn an_operation_runs_on_the_capture_of_the_graph_it_names() {
+    let graphs = [("EUR", "EUR-FIXTURE"), ("USD", "USD-FIXTURE")];
+    let captures = graphs.map(|(graph_id, curve_id)| deposit_capture(graph_id, curve_id));
+    let mut both = content(fixture::content(), captures[0].clone());
+    both.calibrations.push(captures[1].clone());
+    let second = captures[1].curves.iter().map(|pin| pin.curve_id.clone());
+    both.required_curves.extend(second);
+    let snapshot = MarketSnapshot::new(both).unwrap();
+    let rebuilt = replay_snapshot_curves(&snapshot).unwrap();
+    let rebuilt: Vec<_> = rebuilt.curves.keys().map(|key| key.id.as_str()).collect();
+    assert_eq!(rebuilt, ["EUR-FIXTURE", "USD-FIXTURE"]);
+
+    let build = |snapshot: &MarketSnapshot, graph_id: &str| {
+        let graph_id = SourceId::new(graph_id).unwrap();
+        replay_calibration_operation(snapshot, &graph_id, &CalibrationOperation::Build {})
+    };
+    for (graph_id, curve_id) in graphs {
+        let built = build(&snapshot, graph_id).unwrap();
+        assert_eq!(built["graph_id"], graph_id);
+        assert_eq!(built["curves"][0]["curve_id"], curve_id);
+    }
+    assert!(matches!(
+        build(&snapshot, "GBP"),
+        Err(CalibrationReplayError::Record(TraitError::InvalidInput(
+            "snapshot has no product calibration of this graph"
+        )))
+    ));
+    let mut tampered = snapshot.content().clone();
+    tampered.calibrations[1].make_mut().expected["build_order"] = json!([]);
+    let tampered = MarketSnapshot::new(tampered).unwrap();
+    for (graph_id, _) in graphs {
+        assert!(build(&tampered, graph_id).is_err(), "{graph_id}");
+    }
 }
 #[test]
 fn later_known_history_wrong_economic_date_and_quality_deadlines_stay_explicit() {

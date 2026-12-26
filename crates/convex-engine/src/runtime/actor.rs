@@ -279,13 +279,17 @@ impl Actor {
             &engine.observations,
         ) {
             (Some(store), Some(set_id), Some(observations)) => {
+                let required = &services.plan.assembly.required_curves;
                 let (curves, signals) = super::live_curves::LiveCurves::new(
                     engine.storage.bonds.clone(),
                     store.clone(),
-                    set_id.clone(),
-                    services.plan.settlement_date.date(),
                     observations.clone(),
                     services.fixings.clone(),
+                    super::live_curves::LiveCurvePlan {
+                        set_id: set_id.clone(),
+                        required: required.iter().cloned().collect(),
+                        settlement_date: services.plan.settlement_date.date(),
+                    },
                     engine.subscribe_reference_commits(),
                 );
                 (Some(curves), signals)
@@ -494,7 +498,7 @@ impl Actor {
             let mut request = self.request()?;
             read_curves(
                 self.stored_curves.as_ref(),
-                self.live_curves.as_ref(),
+                self.live_curves.as_mut(),
                 &mut request,
             )
             .await?;
@@ -516,7 +520,7 @@ impl Actor {
         };
         read_curves(
             self.stored_curves.as_ref(),
-            self.live_curves.as_ref(),
+            self.live_curves.as_mut(),
             request,
         )
         .await?;
@@ -1489,21 +1493,17 @@ impl Actor {
 /// build or fit, and the others from `store`.
 async fn read_curves(
     store: Option<&Arc<dyn convex_ports::storage::CurveStore>>,
-    live: Option<&super::live_curves::LiveCurves>,
+    live: Option<&mut super::live_curves::LiveCurves>,
     request: &mut SnapshotAssembly,
 ) -> Result<(), RuntimeError> {
-    let (required, as_of, known_at) = (&request.required_curves, request.as_of, request.known_at);
     // A re-marked curve reaches the stream at the next tick or data deadline.
     match (live, store) {
-        (Some(live), _) => {
-            let tick = bounded(live.read(required, as_of, known_at)).await?;
-            tick.assemble(request);
-        }
+        (Some(live), _) => bounded(live.read_into(request)).await?,
         (None, Some(store)) => {
             request.curve_recipes = bounded(crate::curve_resolution::live_curve_records(
                 store.as_ref(),
-                required,
-                known_at,
+                &request.required_curves,
+                request.known_at,
             ))
             .await?;
         }

@@ -132,6 +132,7 @@ fn inputs_hash(content: &SnapshotContent, curve_id: &str) -> Result<String, Fail
         Some(record) => recipe_inputs_hash(record, &content.curve_recipes),
         None => {
             let (capture, pin) = capture_of(&content.calibrations, curve_id)
+                .and_then(|capture| Some((capture, capture.curve_pin(curve_id)?)))
                 .ok_or_else(|| missing_curve(curve_id))?;
             calibration_inputs_hash(capture, pin)
         }

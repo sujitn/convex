@@ -478,10 +478,13 @@ returns none, and the snapshot reports every configured curve missing.
 
 A Live runtime whose plan pins no curve reads its curves at each tick. With a market data
 set named (by `market_data_set_id` in the server's settings; a desk close freezes it), it
-builds each curve group the set selects from the observations posted to
+builds curve groups the set selects from the observations posted to
 `POST /api/v1/market/observations`, each read through its fallback chain under the
 [rules](MARKET-DATA-RULES.md) in force, with the set's [overrides](MARKET-OVERRIDES.md) of
-observations, nodes and curves applied. Every other curve is read from the store.
+observations, nodes and curves applied. It builds only the groups that define one of its
+configured curves, which change only with a restart. The curves of the set's other groups
+are missing, so a stored curve built on one is not read. Every curve no group of the set
+defines is read from the store.
 
 A group is built:
 
@@ -495,8 +498,8 @@ A group is built:
   definitions or observables, a calendar their conventions name, an inflation index of theirs
   or one of its levels, a rule for an observable or source its chains read, or the
   set's override of an observable or curve a group in force reads, committed or coming
-  into or out of force. Any such change builds every group of the set, since one group's
-  change can change what another reads.
+  into or out of force. Any such change builds every group the runtime builds, since one
+  group's change can change what another reads.
 
 An override coming into or out of force is seen at that instant. Any other record that
 comes into or out of force without a commit, such as a group whose interval ends or an index
@@ -521,13 +524,13 @@ it.
 
 A group that cannot be built has no curves until it builds again: a node without a value,
 for example. Only the bonds priced on its curves fail. A curve two selected groups define
-has none either, nor does any curve of a group the set still selects once that group
-leaves force, even one a group in force defines too. The runtime values again at once
-when curves are lost this way, as it does after a build. Until a group is first built, its
-curves are read from the store. A curve is read only where every curve it is built on is
-read from the same place, so a snapshot never holds one curve twice: a stored curve built
-on a curve a group builds is not read, and neither is a built curve built on one that two
-groups define.
+is missing too, whether or not the runtime builds both, and so is any curve of a group the
+set still selects once that group leaves force, even one a group in force defines too. The
+runtime values again at once when curves are lost this way, as it does after a build.
+Until a group the runtime builds is first built, its curves are read from the store. A
+curve is read only where every curve it is built on is read from the same place, so a
+snapshot never holds one curve twice: a stored curve built on a curve a group builds is
+not read, and neither is a built curve built on one that two groups define.
 
 A projection curve built Live cannot forecast a fixing observed before it starts and not
 yet published: Friday's SOFR over a weekend, or yesterday's before its publication hour. A
@@ -558,6 +561,9 @@ A calibrated group is fitted off the runtime's loop, so a fit never holds up a t
 
 - **While a fit runs,** ticks price on the group's last fit. The group is not built again
   until the fit lands; a value that changes meanwhile asks for the next build then.
+- **Each group is fitted on its own,** and has its own capture. A tick in one group leaves the
+  others' captures alone, and only the bonds priced on its curves are valued again. A group
+  that fails leaves the others' fits to land.
 - **When it lands,** the runtime values again at once, before any build that is due, at
   the instant its values were read or at the last valuation's cutoff if that is later: a
   fit moves the cutoffs on, never back. A fit that lands after the set's groups were read
@@ -575,22 +581,20 @@ A calibrated group is fitted off the runtime's loop, so a fit never holds up a t
   so no tick or valuation fits it again or hashes its inputs again.
 - **On its own date.** A tick prices on a capture whose values were read earlier on its
   UTC date, whatever curves it fits. From midnight UTC, the bonds priced on it fail until
-  that date's fit lands.
-- **Within a snapshot's bounds.** A capture that, with the tick's other curves, would take
-  the snapshot past its curves or inputs is left out whole, so only the bonds priced on its
-  curves fail.
+  that date's fit lands. Where fits read on either side of midnight land together, only the
+  new date's is priced on.
+- **Within a snapshot's bounds.** Captures that, with the tick's other curves, would take the
+  snapshot past its curves or inputs, or that pass 16 MiB together, are left out whole, the
+  last by group ID first, with a warning when ticks start to leave one out. So only the bonds
+  priced on their curves fail.
 - **Whole.** A calibrated group is not fitted while another group, in force or not,
   defines one of its curves: a tick reads that curve as missing, and the capture would
   restore it.
 
-Two limits hold for now:
-
-- **One calibrated group.** A runtime fits the first calibrated group the set selects, by
-  group ID. Any other fails with that reason, as one snapshot holds one capture.
-- **Its settlement date.** A runtime that settled before today fits nothing, since a
-  capture is valued on the date it is read. Its calibrated group fails with that reason,
-  and its native groups keep building on the settlement date. A runtime that settles
-  after today fits on today's values, as its native groups build on them.
+A runtime that settled before today fits nothing, since a capture is valued on the date it
+is read. Its calibrated groups fail with that reason, and its native groups keep building on
+the settlement date. A runtime that settles after today fits on today's values, as its
+native groups build on them.
 
 A refused group loses its last fit at once, and is not tried again until what the set's
 groups are built from changes; a changed value does not try it.
@@ -670,12 +674,15 @@ fixings, and `convex_live_capture_age_seconds` records how old each tick's captu
     missing, and an unbuilt group's from the store.
   - A calibrated group: an OIS discount curve and the SOFR projection fitted with it.
     Posted OIS move the bond's Z-spread on a new capture, whose fit is timed and whose
-    age is recorded. Once a calibrated group that sorts first is selected, it is the one
-    fitted and the bond is valued without its curve.
+    age is recorded. A calibrated group that defines no curve the runtime requires is not
+    built.
+  - Two calibrated groups: a tick in one leaves the other's capture alone, and the bond
+    priced on it is not valued again.
   - A fit lands as its group's build and values again at its read; one started for an
     earlier selection is dropped. A tick reads a capture on its own date and no earlier
-    than its read, sharing the section and its fit. A runtime fits only its first
-    calibrated group, and nothing once it outlives its settlement date.
+    than its read, sharing the section and its fit. A runtime builds only the groups that
+    define a curve it requires, and fits nothing once it outlives its settlement date.
+    Captures past a snapshot's bounds are left out, the last group first.
   - A group is fitted at the hour its date's rates are due, is indicative while they are late,
     and is fitted once more within a minute of their being posted. A fixing posted to the
     server is read by its next fit.
@@ -697,8 +704,8 @@ identities in its access scope, so a 1,024-node definition commits and lists.
 
 ## Not covered yet
 
-More than one calibrated group in a Live runtime, request-time pricing on built curves
-and the definition editor come later.
+A group built on another group's curves, request-time pricing on built curves and the
+definition editor come later.
 
 A runtime knows the curves of a group the set selects that is not in force only once it
 has seen the group in force. After a cold start, such a group's curves are read as stored,

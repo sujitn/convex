@@ -281,10 +281,16 @@ impl Running {
     }
 
     pub async fn wait_ready(&self) -> Value {
+        self.wait_for_runtime(|runtime| runtime["ready"] == true)
+            .await
+    }
+
+    /// The runtime's health once `is_reached` holds of it.
+    pub async fn wait_for_runtime(&self, is_reached: impl Fn(&Value) -> bool) -> Value {
         tokio::time::timeout(Duration::from_secs(10), async {
             loop {
                 let runtime = self.runtime().await;
-                if runtime["ready"] == true {
+                if is_reached(&runtime) {
                     return runtime;
                 }
                 tokio::time::sleep(Duration::from_millis(50)).await;
@@ -582,9 +588,13 @@ pub async fn level_live_setup_from(
 /// [`OVERRIDE_SET`] define as built from the observations posted, and any other as stored.
 /// The set is committed, selecting nothing, and named in the configuration. The runtime
 /// settles on the fixture's past date, so its curves start on that date, and also computes
-/// the Z-spread, which reads the discount curve.
+/// the Z-spread, which reads the discount curve. Its government curve is `D.OTHER`, which no
+/// bond reads.
 pub async fn built_curve_live_setup() -> (tempfile::TempDir, ServerConfig) {
-    built_curve_setup(false, Vec::new(), |_| {}, &[]).await
+    let configure = |pricing: &mut convex_engine::ports::storage::BondPricingConfig| {
+        pricing.analytics_curves.government_curve = Some("D.OTHER".into());
+    };
+    built_curve_setup(false, Vec::new(), configure, &[]).await
 }
 
 /// [`built_curve_live_setup`] whose runtime settles today, as a desk's does, so it may fit
@@ -594,8 +604,8 @@ pub async fn calibrated_curve_live_setup() -> (tempfile::TempDir, ServerConfig) 
 }
 
 /// [`calibrated_curve_live_setup`] with the master changes `resources` committed before the
-/// server starts, its configuration changed by `configure`, and its runtime computing
-/// `measures` too.
+/// server starts, its configuration changed by `configure`, each curve that names required,
+/// and its runtime computing `measures` too.
 pub async fn configured_curve_live_setup(
     resources: Vec<Value>,
     configure: impl FnOnce(&mut convex_engine::ports::storage::BondPricingConfig),
@@ -610,7 +620,7 @@ async fn built_curve_setup(
     configure: impl FnOnce(&mut convex_engine::ports::storage::BondPricingConfig),
     measures: &[&str],
 ) -> (tempfile::TempDir, ServerConfig) {
-    use convex_core::contracts::{BusinessDate, MeasureId, RequestId};
+    use convex_core::contracts::{BusinessDate, CurveId, MeasureId, RequestId};
     use convex_engine::ports::reference_repository::ReferenceCommand;
     let s = setup().await;
     let mut plan = live_plan(&s);
@@ -627,6 +637,13 @@ async fn built_curve_setup(
     let stored = configs.get(configuration.id.as_str()).await.unwrap();
     let mut pricing = stored.unwrap();
     configure(&mut pricing);
+    let required = &mut plan.assembly.required_curves;
+    for curve_id in pricing.curve_ids() {
+        let curve_id = CurveId::new(curve_id.as_str()).unwrap();
+        if !required.contains(&curve_id) {
+            required.push(curve_id);
+        }
+    }
     pricing.version += 1;
     configs.save(&pricing).await.unwrap();
     configuration.version = convex_core::contracts::Version::new(pricing.version).unwrap();

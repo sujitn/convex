@@ -66,9 +66,10 @@ refused. Its identity is sectioned: SHA-256 under `convex.snapshot.v7\0` over, i
 5. the canonical JSON of the frame: every other content field, in its order and under
    its skip rules.
 
-The sections' domains keep the schema numbers they were first written under. Each digest is its raw 32 bytes. The frame runs to the end, so one byte string
-names one content. The JSON hashed for the sections stays within the snapshot's bound
-together: 16 MiB, or 146 MiB for a Live runtime's snapshot, which is never stored.
+The sections' domains keep the schema numbers they were first written under. Each digest
+is its raw 32 bytes. The frame runs to the end, so one byte string names one content.
+The JSON hashed for the sections stays within the snapshot's bound together: 16 MiB, or
+146 MiB for a Live runtime's snapshot, which is never stored.
 
 The references are an object: `calendars`, every calendar record a bond reads, once each,
 sorted by id and version, then `bonds`, each bond's resolved reference in its order with
@@ -119,8 +120,8 @@ or segments**. A Live runtime's snapshots, which are never stored, hold up to 4,
 instruments and selected quote keys, and their identity hashes up to 146 MiB
 (`SnapshotBounds::Live`, D101, D109): 4,096 instruments with every text at its validator's
 bound, each with a pricing rule, and 64 benchmark sets of 32 securities write 128.1 MiB
-with a small frame, each note with two calendars of its own. The rest leaves the captures
-the 16 MiB a stored snapshot has. A frame at its own bounds (64 curves, 256 overrides,
+with a small frame, each note with two calendars of its own. The rest is the captures',
+which hash at most 16 MiB together in any snapshot. A frame at its own bounds (64 curves, 256 overrides,
 1,024 fixings) is not counted; past the bound, every tick fails with `CapacityExceeded`. A
 snapshot holds each benchmark set its references' rules name once, at most 64, and each
 reference a compact pin of its rule (version, recording time, method and set id). Each

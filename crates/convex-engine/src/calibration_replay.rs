@@ -418,12 +418,6 @@ pub fn replay_calibration_operation(
 ) -> Result<Value, CalibrationReplayError> {
     snapshot.verify()?;
     let content = snapshot.content();
-    // Verify every retained native graph, including independent records that
-    // this action does not consume. No invalid snapshot receives a risk result.
-    for curve in &content.curves {
-        crate::BuiltCurve::from_snapshot(curve)?;
-    }
-    crate::curve_replay::rebuild_curve_recipes(&content.curve_recipes)?;
     let record = content
         .calibrations
         .iter()
@@ -437,6 +431,9 @@ pub fn replay_calibration_operation(
         content.known_at,
         RateInstant::Equal,
     )?;
+    // Rebuild every curve the snapshot holds, those of captures this action does not
+    // consume too. No invalid snapshot receives a risk result.
+    crate::curve_replay::replay_snapshot_curves(snapshot)?;
     let fitted = fitted_at(record, content.as_of, content.known_at, RateInstant::Equal)?;
     let result = fitted.replay().evaluate(action)?;
     Ok(
