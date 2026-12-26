@@ -49,7 +49,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::calendars::ResolvedCalendar;
 use crate::convention_swap::{
-    self, profile, stub_type, swap_legs, FloatingIndex, InstrumentDates, SwapHelperTerms,
+    self, profile, stub_type, swap_legs, FloatingIndex, SwapHelperTerms, UnadjustedDates,
 };
 
 use super::construction::{foreign_collateral, invalid};
@@ -481,7 +481,7 @@ fn overnight_projection<'m>(
 struct SwapSetup<'a> {
     swaps: &'a SwapHelperTerms,
     convention: &'a RatesConvention,
-    instrument: InstrumentDates,
+    swap_dates: UnadjustedDates,
     collateral: CollateralTerms,
 }
 
@@ -499,11 +499,11 @@ fn swap_setup<'a>(
         "a swap is collateralized on a discount curve in its group",
     ))?;
     let convention = dates::convention(observable, request)?;
-    let instrument = dates::instrument_dates(observable, convention, request)?;
+    let swap_dates = dates::swap_dates(observable, convention, request)?;
     Ok(SwapSetup {
         swaps,
         convention,
-        instrument,
+        swap_dates,
         collateral: CollateralTerms {
             agreement: swaps.collateral_agreement.clone(),
             currency,
@@ -709,24 +709,24 @@ fn rate_recipe(
             ObservableKind::Ois { .. } | ObservableKind::Swap { .. } => {
                 let setup = swap_setup(fit, &discount, observable, definition.currency, request)?;
                 let SwapLegs { fixed, floating } = swap_legs(setup.convention)?;
-                let instrument = setup.instrument;
-                let last = last_payment(fixed, floating, instrument, request)?;
-                let fixed = leg_terms(fixed, instrument, setup.swaps, calendars, request)?;
+                let swap_dates = setup.swap_dates;
+                let last = last_payment(fixed, floating, swap_dates, request)?;
+                let fixed = leg_terms(fixed, swap_dates, setup.swaps, calendars, request)?;
                 let swap = SwapTerms {
                     schema_version: 1,
                     trade_id: trade_id(node.node)?,
                     version: first_version()?,
                     currency: definition.currency,
                     side: setup.swaps.side,
-                    effective_date: instrument.start,
-                    maturity_date: instrument.end,
+                    effective_date: swap_dates.start,
+                    maturity_date: swap_dates.end,
                     fixed: FixedLegTerms {
                         rates: profile(&fixed, decimal_rate(node)?),
                         leg: fixed,
                     },
                     floating: floating_terms(
                         floating,
-                        instrument,
+                        swap_dates,
                         setup.swaps,
                         Decimal::ZERO,
                         calendars,
@@ -748,11 +748,11 @@ fn rate_recipe(
                     "one leg of a basis swap pays the basis index",
                 )?;
                 let spread = decimal_rate(node)?;
-                let instrument = setup.instrument;
+                let swap_dates = setup.swap_dates;
                 let mut leg = |convention: &LegConvention, quoted: BasisQuotedLeg| {
                     floating_terms(
                         convention,
-                        instrument,
+                        swap_dates,
                         setup.swaps,
                         if quoted == quoted_leg {
                             spread
@@ -766,14 +766,14 @@ fn rate_recipe(
                 };
                 let pay_leg = leg(pay, BasisQuotedLeg::Pay)?;
                 let receive_leg = leg(receive, BasisQuotedLeg::Receive)?;
-                let last = last_payment(pay, receive, instrument, request)?;
+                let last = last_payment(pay, receive, swap_dates, request)?;
                 let basis = BasisSwapTerms {
                     schema_version: 1,
                     trade_id: trade_id(node.node)?,
                     version: first_version()?,
                     currency: definition.currency,
-                    effective_date: instrument.start,
-                    maturity_date: instrument.end,
+                    effective_date: swap_dates.start,
+                    maturity_date: swap_dates.end,
                     pay: pay_leg,
                     receive: receive_leg,
                     collateral: setup.collateral,
@@ -792,10 +792,10 @@ fn rate_recipe(
                     "a curve with a swap node declares its swap terms",
                 ))?;
                 let convention = dates::convention(observable, request)?;
-                let instrument = dates::instrument_dates(observable, convention, request)?;
+                let swap_dates = dates::swap_dates(observable, convention, request)?;
                 // A spot schedule starts at spot by construction.
                 let is_from_spot = matches!(observable.schedule, Some(ObservableSchedule::Spot { .. }))
-                    || instrument.start == dates::spot_date(convention, request)?;
+                    || swap_dates.start == dates::spot_date(convention, request)?;
                 if !is_from_spot {
                     return Err(CurveInstanceError::Unsupported {
                         kind: "forward-starting cross-currency basis swap",
@@ -817,7 +817,7 @@ fn rate_recipe(
                     let currency = dates::rate_index(rate_index, request)?.currency;
                     let floating = floating_terms(
                         convention,
-                        instrument,
+                        swap_dates,
                         swaps,
                         if side == quoted_leg {
                             spread
@@ -843,13 +843,19 @@ fn rate_recipe(
                         "a cross-currency basis swap's legs are in two currencies",
                     ));
                 }
-                let last = last_payment(pay, receive, instrument, request)?;
+                // Each leg's notional is out between that leg's own accrual dates.
+                if pay_leg.floating.leg().notionals != receive_leg.floating.leg().notionals {
+                    return Err(CurveInstanceError::Invalid(
+                        "a cross-currency basis swap exchanges both notionals on the same dates",
+                    ));
+                }
+                let last = last_payment(pay, receive, swap_dates, request)?;
                 let swap = CrossCurrencyBasisSwapTerms {
                     schema_version: 1,
                     trade_id: trade_id(node.node)?,
                     version: first_version()?,
-                    effective_date: instrument.start,
-                    maturity_date: instrument.end,
+                    effective_date: swap_dates.start,
+                    maturity_date: swap_dates.end,
                     pay: pay_leg,
                     receive: receive_leg,
                     collateral: CrossCurrencyCollateral {
@@ -964,7 +970,7 @@ fn trade_id(node: &NodeDefinition) -> Result<TradeId, CurveInstanceError> {
 fn last_payment(
     one: &LegConvention,
     other: &LegConvention,
-    instrument: InstrumentDates,
+    swap_dates: UnadjustedDates,
     request: InstanceRequest<'_>,
 ) -> Result<Date, CurveInstanceError> {
     let paid = |leg: &LegConvention| -> Result<Date, CurveInstanceError> {
@@ -972,7 +978,7 @@ fn last_payment(
         Ok(convention_swap::last_payment(
             leg,
             &calendar,
-            instrument,
+            swap_dates,
             stub_type(leg.stub),
         )?)
     };
@@ -982,7 +988,7 @@ fn last_payment(
 /// One leg's coupon terms, from its convention and the swap's declared terms.
 fn leg_terms(
     leg: &LegConvention,
-    instrument: InstrumentDates,
+    swap_dates: UnadjustedDates,
     swaps: &SwapHelperTerms,
     calendars: &mut Calendars,
     request: InstanceRequest<'_>,
@@ -991,7 +997,7 @@ fn leg_terms(
     Ok(convention_swap::leg_terms(
         leg,
         &calendar,
-        instrument,
+        swap_dates,
         stub_type(leg.stub),
         swaps,
     )?)
@@ -1001,7 +1007,7 @@ fn leg_terms(
 /// declared reset rules, paying `spread`.
 fn floating_terms(
     leg: &LegConvention,
-    instrument: InstrumentDates,
+    swap_dates: UnadjustedDates,
     swaps: &SwapHelperTerms,
     spread: Decimal,
     calendars: &mut Calendars,
@@ -1015,7 +1021,7 @@ fn floating_terms(
     };
     let index = dates::rate_index(rate_index, request)?;
     let index_calendar = calendars.observe(index, request)?;
-    let terms = leg_terms(leg, instrument, swaps, calendars, request)?;
+    let terms = leg_terms(leg, swap_dates, swaps, calendars, request)?;
     let projection_curve = project(index)?;
     Ok(convention_swap::floating_terms(
         terms,

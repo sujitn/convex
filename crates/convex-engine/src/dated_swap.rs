@@ -33,7 +33,7 @@ use crate::configured_swap::{
     terms_failure, LastBuilt, ObservedRate, SwapCache, SwapCalendarSet, SwapDates, SwapFixings,
 };
 use crate::convention_swap::{
-    self, profile, FloatingIndex, InstrumentDates, SwapHelperTerms, TermResetSettings,
+    self, profile, FloatingIndex, SwapHelperTerms, TermResetSettings, UnadjustedDates,
 };
 use crate::index_fixings::IndexFixings;
 use crate::optional_valuation::{failure, Failure};
@@ -189,15 +189,12 @@ impl DatedSwap {
         discount: CurveKey,
         projection: CurveKey,
     ) -> Result<SwapContract, Failure> {
-        let instrument = InstrumentDates {
-            start: settlement,
-            end: maturity,
-        };
+        let swap_dates = UnadjustedDates::between(settlement, maturity);
         let leg = |convention: &LegConvention| {
             convention_swap::leg_terms(
                 convention,
                 self.calendars.get(&convention.calendar_id)?,
-                instrument,
+                swap_dates,
                 StubType::ShortFirst,
                 &self.terms,
             )

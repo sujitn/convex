@@ -34,7 +34,7 @@ use crate::configured_swap::{
     cashflow_context, curve_key, helper_terms, invalid, observation_context, swap_failure,
     terms_failure, LastBuilt, ObservedRate, SwapCache, SwapCalendarSet, SwapDates, SwapFixings,
 };
-use crate::convention_swap::{self, FloatingIndex, InstrumentDates, SwapHelperTerms};
+use crate::convention_swap::{self, FloatingIndex, SwapHelperTerms, UnadjustedDates};
 use crate::curve_builder::{calibration_inputs_hash, recipe_inputs_hash};
 use crate::index_fixings::IndexFixings;
 use crate::optional_valuation::{failure, Failure};
@@ -322,17 +322,14 @@ impl CrossCurrencyBasis {
         collateral_currency: Currency,
         notionals: [LegNotional; 2],
     ) -> Result<CrossCurrencyBasisSwapContract, Failure> {
-        let instrument = InstrumentDates {
-            start: settlement,
-            end: maturity,
-        };
+        let swap_dates = UnadjustedDates::between(settlement, maturity);
         let leg = |leg: &BasisLeg, notional, projection_curve, discount_curve| {
             let currency = leg.rate_index.currency;
             let calendar = self.calendars.get(&leg.convention.calendar_id)?;
             convention_swap::leg_terms(
                 &leg.convention,
                 calendar,
-                instrument,
+                swap_dates,
                 StubType::ShortFirst,
                 &self.terms,
             )

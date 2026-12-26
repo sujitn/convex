@@ -1,9 +1,12 @@
 //! Reference resources, observables and definitions of the curve suites: a deposit curve
-//! on a fictional index, and a USD multi-curve group on a SIFMA calendar.
+//! on a fictional index, and a USD multi-curve group on a SIFMA calendar. And what a built
+//! group's capture holds.
 #![allow(dead_code)] // Suites use different subsets of these fixtures.
 
 use std::collections::BTreeMap;
 
+use convex::library::LibraryInputs;
+use convex::rate_calibration::RateCurveRecipe;
 use convex_core::contracts::*;
 use convex_core::Date;
 use convex_engine::curve_instances::*;
@@ -912,4 +915,47 @@ pub fn eurusd_group() -> Vec<CurveDefinition> {
     let mut group = sofr_and_estr_group(&[1, 2, 5]);
     group.push(eur_under_usd());
     group
+}
+
+/// The library inputs a group's capture holds.
+pub fn captured_inputs(built: &CurveInstances) -> LibraryInputs {
+    let capture = built
+        .calibration
+        .as_ref()
+        .expect("a calibrated group is captured");
+    serde_json::from_value(capture.inputs.clone()).unwrap()
+}
+
+/// The captured recipe of `curve_id`.
+pub fn captured_recipe(built: &CurveInstances, curve_id: &str) -> RateCurveRecipe {
+    captured_inputs(built)
+        .calibration
+        .expect("a capture holds its calibration")
+        .rates
+        .into_iter()
+        .map(|input| input.recipe)
+        .find(|recipe| recipe.curve.key.id == curve_id)
+        .unwrap_or_else(|| panic!("no recipe of {curve_id}"))
+}
+
+/// The fit of `curve_id` in the capture's diagnostics.
+pub fn fitted(built: &CurveInstances, curve_id: &str) -> Value {
+    let capture = built.calibration.as_ref().unwrap();
+    capture.expected["calibrations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|fit| fit["curve"]["diagnostics"]["curve"]["id"] == curve_id)
+        .unwrap_or_else(|| panic!("no fit of {curve_id}"))
+        .clone()
+}
+
+/// The fitted zero rates of `curve_id`: at the reference date, then at each pillar.
+pub fn zero_rates(built: &CurveInstances, curve_id: &str) -> Vec<f64> {
+    fitted(built, curve_id)["curve"]["interpolation_grid"]["values"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|value| value.as_f64().unwrap())
+        .collect()
 }

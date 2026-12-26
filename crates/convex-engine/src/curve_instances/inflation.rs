@@ -17,11 +17,11 @@ use convex_ports::market_data_keys::{ObservableDefinition, ObservableSchedule};
 use convex_ports::reference_master::{MasterDefinition, MasterKey};
 use serde::Serialize;
 
+use super::dates::InstrumentDates;
 use super::{
     binary64, dates, input_version, kept_after_clashes, retain_kept, tolerance, CurveInstanceError,
     CurveInstances, InstanceRequest, ResolvedNode, NO_VALUE,
 };
-use crate::convention_swap::InstrumentDates;
 use crate::snapshot::as_of_date;
 
 /// The published levels an inflation curve starting on `reference_date` may read under
@@ -157,7 +157,7 @@ impl<'a> InflationReferences<'a> {
         )?;
         let mut swaps = Vec::with_capacity(nodes.len());
         for node in &mut nodes {
-            let dates = swap_dates(node.observable, spot)?;
+            let dates = inflation_swap_dates(node.observable, spot)?;
             node.pillar = Some(CurvePoint::Date(dates.end));
             swaps.push(ZeroCouponInflationSwapHelper {
                 id: node.node.label.as_str().to_owned(),
@@ -197,7 +197,7 @@ impl<'a> InflationReferences<'a> {
 /// An inflation swap's start and maturity: for a tenor, `spot` and the same day whole months
 /// later, or that month's last where it has no such day; otherwise the observable's own
 /// dates. A maturity is not moved off a weekend.
-fn swap_dates(
+fn inflation_swap_dates(
     observable: &ObservableDefinition,
     spot: Date,
 ) -> Result<InstrumentDates, CurveInstanceError> {

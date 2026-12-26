@@ -1627,6 +1627,20 @@ the changes that matter when you upgrade.
   quoted over, where it took the rule's curve, with the cross-currency basis swap.
   `PricingInput` gains `dated_swap` and `cross_currency_basis`, and `LevelError` gains
   `SwapRefused`, carrying the swap's own code.
+- **A swap on a calibrated curve has whole periods whatever day its tenor ends on.** Its periods
+  rolled back from the end after it was adjusted to a business day, so a tenor ending on a
+  weekend or a holiday started the swap with a period of a few days. Some days built no curve,
+  and most built none under the stub `none`. They now roll back from the end before it is
+  adjusted, and keep to month ends only from a month-end start. A tenor from the 29th to the
+  31st that ends in a shorter month is still refused under `none`, unless it keeps to month
+  ends.
+  - Curves move wherever a tenor ends on such a day: zero rates by up to 0.12 bp on an overnight
+    curve and 0.5 bp on a 3M curve in the tests' group. A stored snapshot replays as it was.
+  - Nine cases have the periods and zero rates of `tests/scripts/curve_swap_periods_reference.py`
+    and QuantLib 1.40. A month end is the calendar's: QuantLib's overnight helper also counts
+    a month's last business day as one.
+  - A cross-currency basis swap whose legs would start or end on different days is refused. See
+    [calibrated curves](docs/CURVE-DEFINITIONS.md#calibrated-curves).
 - **A calibrated swap's pillar is its last payment as the swap pays it,** read from each leg's
   generated schedule. Broken dates were lagged from their unadjusted end, so with the lag now
   counted from the adjusted end such a swap paid after its pillar and was refused: dates ending
