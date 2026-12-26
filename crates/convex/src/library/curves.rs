@@ -5,6 +5,7 @@ use convex_analytics::{
     cash_calibration as c, credit_calibration as d, quote_risk as q, rate_calibration as r,
 };
 use convex_core::contracts::*;
+use convex_core::fixings::FixingRequirement;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 
@@ -460,13 +461,64 @@ pub(super) fn reprice_rate_helpers(
         },
         &resources.curves,
         &resources.history,
-        r::RateCalibrationContext {
-            cashflows: context.cashflows,
-            as_of: context.as_of,
-        },
+        fit_context(context),
         resources.publications.callback(),
     )?;
     Ok(serde_json::json!({"repricing": result, "quote_versions": input.quote_versions}))
+}
+/// The context a rate curve is fitted in.
+fn fit_context(context: &CalibrationContext) -> r::RateCalibrationContext {
+    r::RateCalibrationContext {
+        cashflows: context.cashflows,
+        as_of: context.as_of,
+    }
+}
+/// Every fixing the helpers of `inputs`' rate calibration observe by its valuation date,
+/// each once with its publication time, in index and date order: the revisions to supply in
+/// [`LibraryInputs::fixings`] before the calibration is built.
+pub fn observed_calibration_fixings(
+    inputs: &LibraryInputs,
+) -> LibraryResult<Vec<FixingRequirement>> {
+    let Some(calibration) = &inputs.calibration else {
+        return Ok(vec![]);
+    };
+    let Some(context) = &calibration.rate_context else {
+        return Ok(vec![]);
+    };
+    let resources = ResolvedInputs::resources(inputs)?;
+    with_rate_builds(&calibration.rates, &resources, |builds| {
+        Ok(r::observed_fixings(
+            builds,
+            fit_context(context),
+            resources.publications.callback(),
+        )?)
+    })
+}
+/// `consume` of each of `rates`' builds: its recipe, with the calendars and history
+/// `resources` binds to each helper.
+fn with_rate_builds<T>(
+    rates: &[RateCalibrationInput],
+    resources: &ResolvedInputs<'_>,
+    consume: impl FnOnce(&[r::RateCurveBuildInput<'_>]) -> LibraryResult<T>,
+) -> LibraryResult<T> {
+    let histories = rates
+        .iter()
+        .map(|rate| rate_histories(rate, resources))
+        .collect::<LibraryResult<Vec<_>>>()?;
+    let bindings = rates
+        .iter()
+        .zip(&histories)
+        .map(|(rate, histories)| rate_bindings(rate, histories, resources))
+        .collect::<LibraryResult<Vec<_>>>()?;
+    let builds = rates
+        .iter()
+        .zip(&bindings)
+        .map(|(rate, resources)| r::RateCurveBuildInput {
+            recipe: &rate.recipe,
+            resources,
+        })
+        .collect::<Vec<_>>();
+    consume(&builds)
 }
 pub(super) fn with_graph<T>(
     input: &CalibrationInput,
@@ -477,27 +529,23 @@ pub(super) fn with_graph<T>(
         return Err(LibraryError::limit("at most256 curve recipes"));
     }
     // Each existing native builder is borrowed intact into the original graph.
-    let future_histories = input
-        .rates
-        .iter()
-        .map(|rate| rate_histories(rate, resources))
-        .collect::<LibraryResult<Vec<_>>>()?;
-    let rate_resources = input
-        .rates
-        .iter()
-        .zip(&future_histories)
-        .map(|(rate, histories)| rate_bindings(rate, histories, resources))
-        .collect::<LibraryResult<Vec<_>>>()?;
+    with_rate_builds(&input.rates, resources, |builds| {
+        with_rate_graph(input, builds, resources, consume)
+    })
+}
+fn with_rate_graph<T>(
+    input: &CalibrationInput,
+    builds: &[r::RateCurveBuildInput<'_>],
+    resources: &ResolvedInputs<'_>,
+    consume: impl FnOnce(&q::PreparedQuoteRiskGraph<'_>) -> LibraryResult<T>,
+) -> LibraryResult<T> {
     let rates = input
         .rates
         .iter()
-        .zip(&rate_resources)
-        .map(|(i, resources)| q::RateRiskCurveInput {
-            build: r::RateCurveBuildInput {
-                recipe: &i.recipe,
-                resources,
-            },
-            quote_versions: &i.quote_versions,
+        .zip(builds)
+        .map(|(rate, build)| q::RateRiskCurveInput {
+            build: *build,
+            quote_versions: &rate.quote_versions,
         })
         .collect::<Vec<_>>();
     let credit_calendars = input
@@ -530,13 +578,7 @@ pub(super) fn with_graph<T>(
             resources,
         })
         .collect::<Vec<_>>();
-    let rate_context = input
-        .rate_context
-        .as_ref()
-        .map(|c| r::RateCalibrationContext {
-            cashflows: c.cashflows,
-            as_of: c.as_of,
-        });
+    let rate_context = input.rate_context.as_ref().map(fit_context);
     let graph = q::prepare_quote_risk_graph(
         q::QuoteRiskGraphInput {
             rates: &rates,

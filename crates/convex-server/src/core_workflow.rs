@@ -18,8 +18,11 @@ use convex_engine::core_workflow::{CoreWorkflow, CoreWorkflowError};
 use convex_engine::ports::{core_workflow::CoreSnapshotPlan, fixing::PublishedFixing, TraitError};
 use std::sync::Arc;
 
-type Service = Option<Extension<Arc<CoreWorkflow>>>;
-fn service(value: Service) -> Result<Arc<CoreWorkflow>, (StatusCode, Json<serde_json::Value>)> {
+/// The core workflow a composed server holds.
+pub(crate) type CoreWorkflowExtension = Option<Extension<Arc<CoreWorkflow>>>;
+fn service(
+    value: CoreWorkflowExtension,
+) -> Result<Arc<CoreWorkflow>, (StatusCode, Json<serde_json::Value>)> {
     value.map(|Extension(v)| v).ok_or_else(|| {
         (
             StatusCode::SERVICE_UNAVAILABLE,
@@ -92,7 +95,7 @@ async fn admitted(
     }
 }
 pub(crate) async fn save_fixings(
-    core: Service,
+    core: CoreWorkflowExtension,
     Json(values): Json<Vec<PublishedFixing>>,
 ) -> Response {
     let core = match service(core) {
@@ -107,7 +110,7 @@ pub(crate) async fn save_fixings(
 pub(crate) async fn assemble(
     State(state): State<Arc<AppState>>,
     Extension(admission): Extension<Arc<Admission>>,
-    core: Service,
+    core: CoreWorkflowExtension,
     Json(plan): Json<CoreSnapshotPlan>,
 ) -> Response {
     let core = match service(core) {
@@ -120,7 +123,7 @@ pub(crate) async fn assemble(
     })
     .await
 }
-pub(crate) async fn snapshot(core: Service, Path(id): Path<String>) -> Response {
+pub(crate) async fn snapshot(core: CoreWorkflowExtension, Path(id): Path<String>) -> Response {
     let core = match service(core) {
         Ok(v) => v,
         Err(r) => return r.into_response(),
@@ -143,7 +146,7 @@ pub(crate) struct RunOptions {
 pub(crate) async fn run(
     State(state): State<Arc<AppState>>,
     Extension(admission): Extension<Arc<Admission>>,
-    core: Service,
+    core: CoreWorkflowExtension,
     Path((id, name)): Path<(String, String)>,
     Json(options): Json<RunOptions>,
 ) -> Response {
@@ -160,7 +163,7 @@ pub(crate) async fn run(
     })
     .await
 }
-pub(crate) async fn result(core: Service, Path(id): Path<String>) -> Response {
+pub(crate) async fn result(core: CoreWorkflowExtension, Path(id): Path<String>) -> Response {
     let core = match service(core) {
         Ok(v) => v,
         Err(r) => return r.into_response(),

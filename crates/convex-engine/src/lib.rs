@@ -50,6 +50,10 @@ mod reference_terms;
 #[path = "../tests/support/products.rs"]
 mod products;
 
+// The name the integration tests' support modules know this crate by.
+#[cfg(test)]
+extern crate self as convex_engine;
+
 pub mod book_close;
 pub mod builder;
 pub mod calc_graph;

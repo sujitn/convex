@@ -132,7 +132,9 @@ or discount-to-projection fallback for missing due history.
 Both publication and receipt must be on or before known-at. The highest eligible
 revision wins. Late corrections and future-date observations cannot leak into the
 run. A past observation awaiting publication may be projected only under
-`Forecast`, with the `AwaitingPublication` origin. A future observation has the
+`Forecast` or `ForecastUntilHeld`, with the `AwaitingPublication` origin. The second
+also projects the valuation date's own observation when it is due and not held, with
+the `NotHeld` origin. A future observation has the
 `FutureObservation` origin. Preliminary observations fail when final-only is
 true. Published resets are copied unchanged when a future forecast changes.
 

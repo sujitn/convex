@@ -1212,7 +1212,23 @@ fn a_swap_sits_at_its_last_payment() {
 
 /// Two versions of one index that publish at different times cannot time one capture.
 #[test]
-fn one_index_publishes_by_one_rule_in_a_capture() {
+fn one_index_publishes_by_one_rule_from_one_source_in_a_capture() {
+    let later_hour = |index: &mut RateIndexDefinition| index.publication_utc_seconds = 3_600;
+    let other_source =
+        |index: &mut RateIndexDefinition| index.fixing_source = SourceId::new("vendor").unwrap();
+    let changes: [fn(&mut RateIndexDefinition); 2] = [later_hour, other_source];
+    for change in changes {
+        let mut group = usd_group();
+        group.truncate(2);
+        assert_eq!(
+            invalid(build_group(&sofr_published_two_ways(change), group)),
+            "one index publishes by one rule, from one source, in a capture"
+        );
+    }
+}
+
+/// [`Rates`] whose 2-year OIS observes a second version of SOFR, with `change` made to it.
+fn sofr_published_two_ways(change: fn(&mut RateIndexDefinition)) -> Rates {
     let mut rates = Rates::new();
     let second = Version::new(2).unwrap();
     let sofr = MasterKey::RateIndex(ReferenceDataId::new("USD.SOFR").unwrap());
@@ -1220,7 +1236,7 @@ fn one_index_publishes_by_one_rule_in_a_capture() {
     let MasterDefinition::RateIndex(later) = &mut index else {
         unreachable!()
     };
-    later.publication_utc_seconds = 3_600;
+    change(later);
     rates.references.insert((sofr, second), index);
     let convention = MasterKey::Convention(ReferenceDataId::new("USD-SOFR-OIS").unwrap());
     let mut other = rates.references[&(convention.clone(), Version::new(1).unwrap())].clone();
@@ -1239,12 +1255,7 @@ fn one_index_publishes_by_one_rule_in_a_capture() {
     if let Some(pin) = &mut rates.observables.get_mut(&key).unwrap().convention {
         pin.version = second;
     }
-    let mut group = usd_group();
-    group.truncate(2);
-    assert_eq!(
-        invalid(build_group(&rates, group)),
-        "one index publishes by one rule in a capture"
-    );
+    rates
 }
 
 /// A deposit and an FRA from its end build a stored money market curve that reprices both.

@@ -14,8 +14,9 @@ use convex::cash_calibration::{
 };
 use convex::credit_calibration::CdsBootstrapSettings;
 use convex::library::{
-    CalendarInput, CalibrationContext, CalibrationInput, CashCalibrationInput, CashHelperCalendars,
-    LibraryInputs, PublicationRuleInput, RateCalibrationInput,
+    observed_calibration_fixings, CalendarInput, CalibrationContext, CalibrationInput,
+    CashCalibrationInput, CashHelperCalendars, LibraryInputs, PublicationRuleInput,
+    RateCalibrationInput,
 };
 use convex::rate_calibration::{
     DatedRateHelper, OvernightProjectionBinding, RateBootstrapSettings, RateCalibrationHelper,
@@ -26,12 +27,18 @@ use convex::rates::cross_currency::{
     CrossCurrencyBasisSwapTerms, CrossCurrencyCollateral, FxForwardTerms, FxSpot,
 };
 use convex::rates::{
-    CashflowContext, CollateralTerms, FixedLegTerms, FloatingLegTerms, LegTerms, SwapTerms,
+    CashflowContext, CollateralTerms, FixedLegTerms, FixingPolicy, FloatingLegTerms, LegTerms,
+    SwapTerms,
 };
 use convex_core::calendars::Calendar;
 use convex_core::cashflows::PaymentDateEntitlement;
-use convex_core::contracts::{CurveId, IndexId, InputVersion, ReferenceDataId, TradeId, Version};
-use convex_core::fixings::{FixingContext, UnpublishedFixingPolicy};
+use convex_core::contracts::{
+    BusinessDate, CurveId, DataQuality, IndexId, InputVersion, ReferenceDataId, SourceId, TradeId,
+    UtcTimestamp, Version,
+};
+use convex_core::fixings::{
+    FixingContext, FixingRequirement, FixingSeries, UnpublishedFixingPolicy,
+};
 use convex_core::{Currency, Date};
 use convex_curves::contracts::{
     CalibrationMode, CurveKey, CurvePoint, CurveRecipe, CurveRole, CurveSource,
@@ -39,24 +46,28 @@ use convex_curves::contracts::{
 };
 use convex_ports::calibration::{CalibrationCurvePin, SnapshotCalibration};
 use convex_ports::curve_definition::{CurveForm, NodeDateRule, NodeDefinition};
+use convex_ports::fixing::{FixingKey, PublishedFixing};
 use convex_ports::market_data_keys::{ObservableDefinition, ObservableKind, ObservableSchedule};
 use convex_ports::reference_master::{
     LegConvention, LegRate, RateIndexDefinition, RatesConvention, SwapLegs,
 };
 use convex_ports::reference_repository::ReferenceError;
+use convex_ports::snapshot::{SharedCalibration, SnapshotCurveRecipe};
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 
 use crate::calendars::ResolvedCalendar;
+use crate::calibration_replay::capture_calibration;
 use crate::convention_swap::{
     self, profile, stub_type, swap_legs, FloatingIndex, SwapHelperTerms, UnadjustedDates,
 };
+use crate::core_workflow::fixing_observation;
 
 use super::construction::{foreign_collateral, invalid};
 use super::{
-    dates, first_version, input_versions, kept_after_clashes, key, latest_and_worst,
-    library_recipe, resolve_nodes, retain_kept, tolerance, Construction, CurveInstanceError,
-    InstanceRequest, Member, ResolvedNode,
+    dates, first_version, input_version, input_versions, kept_after_clashes, key, latest_and_worst,
+    library_recipe, resolve_nodes, retain_kept, tolerance, worse, Construction, CurveInstanceError,
+    InstanceRequest, Member, ResolvedNode, UnheldFixing,
 };
 
 /// Calendar days a holiday table reaches past the last instrument date, so payment
@@ -121,7 +132,7 @@ pub struct CashFit {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct HistoryPolicy {
-    /// An observation not yet due for publication.
+    /// An observation by the reference date whose rate is not held.
     pub unpublished: UnpublishedFixingPolicy,
     /// Whether preliminary revisions are ineligible.
     pub final_only: bool,
@@ -131,7 +142,8 @@ pub struct HistoryPolicy {
 
 impl FitSettings {
     /// Admit the settings against their curve's construction: a piecewise fit, and only
-    /// one, has its bracket; a swap's notional is above 0; and the family fits the role.
+    /// one, has its bracket; a swap's notional is above 0, and its fixing policy the curve's
+    /// own; and the family fits the role.
     pub(super) fn admit(&self, construction: &Construction) -> Result<(), ReferenceError> {
         let role = &construction.role;
         let bracketed = match self {
@@ -143,11 +155,22 @@ impl FitSettings {
             return Err(invalid("a piecewise fit, and only one, has a bracket"));
         }
         if let Self::Rates(RateFit {
-            swaps: Some(swaps), ..
+            swaps: Some(swaps),
+            history,
+            ..
         }) = self
         {
             if swaps.notional.decimal() <= Decimal::ZERO {
                 return Err(invalid("a swap helper's notional is above 0"));
+            }
+            let read_by_the_fit = FixingPolicy {
+                unpublished: history.unpublished,
+                final_only: history.final_only,
+            };
+            if swaps.fixing_policy != read_by_the_fit {
+                return Err(invalid(
+                    "a swap helper's fixing policy is its curve's history policy",
+                ));
             }
         }
         let fits = match self {
@@ -188,12 +211,19 @@ struct Calibrated<'m, 'a> {
     fit: &'m FitSettings,
 }
 
-/// Every calendar a capture reads, and the publication rule of every rate index its
-/// floating legs observe.
+/// Where and when a rate index's fixings are published.
+#[derive(Clone, PartialEq)]
+struct IndexPublication {
+    rule: PublicationRuleInput,
+    source: SourceId,
+}
+
+/// Every calendar a capture reads, and the publication of every rate index its floating
+/// legs observe.
 #[derive(Default)]
 struct Calendars {
     read: BTreeSet<ReferenceDataId>,
-    publication_rules: BTreeMap<IndexId, PublicationRuleInput>,
+    publications: BTreeMap<IndexId, IndexPublication>,
     last: Option<Date>,
 }
 
@@ -210,29 +240,55 @@ impl Calendars {
     }
 
     /// Record a rate index whose fixings a leg observes: its calendar and its
-    /// publication rule. Return the index calendar's pin.
+    /// publication. Return the index calendar's pin.
     fn observe(
         &mut self,
         index: &RateIndexDefinition,
         request: InstanceRequest<'_>,
     ) -> Result<convex::rates::ReferencePin, CurveInstanceError> {
         let calendar = self.note(&index.calendar_id, request)?.pin().clone();
-        let rule = PublicationRuleInput {
-            index_id: index.index_id.clone(),
-            calendar: calendar.clone(),
-            lag_business_days: index.publication_lag_business_days,
-            utc_seconds: index.publication_utc_seconds,
+        let publication = IndexPublication {
+            rule: PublicationRuleInput {
+                index_id: index.index_id.clone(),
+                calendar: calendar.clone(),
+                lag_business_days: index.publication_lag_business_days,
+                utc_seconds: index.publication_utc_seconds,
+            },
+            source: index.fixing_source.clone(),
         };
         if self
-            .publication_rules
-            .insert(index.index_id.clone(), rule.clone())
-            .is_some_and(|held| held != rule)
+            .publications
+            .insert(index.index_id.clone(), publication.clone())
+            .is_some_and(|held| held != publication)
         {
             return Err(CurveInstanceError::Invalid(
-                "one index publishes by one rule in a capture",
+                "one index publishes by one rule, from one source, in a capture",
             ));
         }
         Ok(calendar)
+    }
+
+    /// The fixing that meets `requirement`, from its index's source.
+    fn fixing_for(
+        &self,
+        requirement: FixingRequirement,
+    ) -> Result<ObservedFixing, CurveInstanceError> {
+        let publication =
+            self.publications
+                .get(&requirement.index_id)
+                .ok_or(CurveInstanceError::Invalid(
+                    "a floating leg's index is one its calendars observe",
+                ))?;
+        let observation_date = BusinessDate::try_from(requirement.observation_date)
+            .map_err(|_| CurveInstanceError::Invalid("a fixing is observed on a business date"))?;
+        Ok(ObservedFixing {
+            key: FixingKey {
+                index_id: requirement.index_id.clone(),
+                observation_date,
+                source: publication.source.clone(),
+            },
+            requirement,
+        })
     }
 
     fn reach(&mut self, date: Date) {
@@ -272,13 +328,112 @@ impl Calendars {
     }
 }
 
-/// Build the calibration capture of a build's calibrated members, over the `natives` it
+/// One fixing a capture's helpers observe by its reference date.
+struct ObservedFixing {
+    key: FixingKey,
+    requirement: FixingRequirement,
+}
+
+/// A capture whose curves are not fitted yet: all but the published fixings its helpers
+/// observe.
+pub(super) struct UnfittedCapture {
+    /// The capture, its inputs and fit still to come.
+    record: SnapshotCalibration,
+    /// Its inputs, without fixings.
+    inputs: LibraryInputs,
+    /// The instant its rate curves are fitted at.
+    as_of: UtcTimestamp,
+    /// Each fixing its helpers observe by the reference date, in index and date order.
+    observed: Vec<ObservedFixing>,
+}
+
+impl UnfittedCapture {
+    /// Each fixing its helpers observe by the reference date, once.
+    pub(super) fn fixing_keys(&self) -> Vec<FixingKey> {
+        self.observed
+            .iter()
+            .map(|fixing| fixing.key.clone())
+            .collect()
+    }
+
+    /// Fit it on those of `fixings` its helpers observe, and list the rates it projects
+    /// until their fixing is held.
+    pub(super) fn fit(
+        mut self,
+        fixings: &[PublishedFixing],
+    ) -> Result<(SharedCalibration, Vec<UnheldFixing>), CurveInstanceError> {
+        let projected = self.hold(fixings)?;
+        self.record.inputs = serde_json::to_value(&self.inputs)?;
+        let known_at = self.record.recorded_at;
+        let capture = capture_calibration(self.record, self.as_of, known_at)
+            .map_err(|error| CurveInstanceError::Calibration(Box::new(error)))?;
+        Ok((capture, projected))
+    }
+
+    /// Put each of `fixings` its fit reads in its inputs, named among its versions, and list
+    /// those it projects. One it reads that is preliminary, and one that is due and not
+    /// held, makes its quality no better than indicative.
+    fn hold(
+        &mut self,
+        fixings: &[PublishedFixing],
+    ) -> Result<Vec<UnheldFixing>, CurveInstanceError> {
+        let rate_context = (self.inputs.calibration.as_ref())
+            .and_then(|calibration| calibration.rate_context.as_ref());
+        let Some(context) = rate_context.map(|context| context.cashflows.fixings) else {
+            return Ok(Vec::new());
+        };
+        let by_key: BTreeMap<&FixingKey, &PublishedFixing> =
+            fixings.iter().map(|fixing| (&fixing.key, fixing)).collect();
+        let mut projected = Vec::new();
+        let mut missing = Vec::new();
+        for observed in &self.observed {
+            let held = by_key.get(&observed.key).copied();
+            let history = FixingSeries::new(held.map(fixing_observation).into_iter().collect())?;
+            let resolution =
+                history.resolve(std::slice::from_ref(&observed.requirement), context)?;
+            if let (Some(fixing), Some(observation)) = (held, resolution.published().next()) {
+                if !fixing.entitled {
+                    return Err(CurveInstanceError::FixingNotEntitled(fixing.key.clone()));
+                }
+                if fixing.is_preliminary {
+                    self.record.quality = worse(self.record.quality, DataQuality::Indicative);
+                }
+                self.record.input_versions.push(input_version(
+                    "fixing",
+                    &fixing.key.input_id(),
+                    fixing.version,
+                )?);
+                self.inputs.fixings.push(observation.clone());
+                continue;
+            }
+            let unheld = UnheldFixing {
+                key: observed.key.clone(),
+                due_at: observed.requirement.expected_publication,
+                final_only: context.final_only,
+            };
+            if !resolution.missing().is_empty() {
+                missing.push(unheld);
+                continue;
+            }
+            if unheld.due_at <= context.known_at {
+                self.record.quality = worse(self.record.quality, DataQuality::Indicative);
+            }
+            projected.push(unheld);
+        }
+        if !missing.is_empty() {
+            return Err(CurveInstanceError::MissingFixings(missing));
+        }
+        Ok(projected)
+    }
+}
+
+/// Prepare the calibration capture of a build's calibrated members, over the `natives` it
 /// holds with them.
-pub(super) fn build(
+pub(super) fn prepare(
     members: &[Member<'_>],
-    natives: &[convex_ports::snapshot::SnapshotCurveRecipe],
+    natives: &[SnapshotCurveRecipe],
     request: InstanceRequest<'_>,
-) -> Result<convex_ports::snapshot::SharedCalibration, CurveInstanceError> {
+) -> Result<UnfittedCapture, CurveInstanceError> {
     let curves: Vec<Calibrated<'_, '_>> = members
         .iter()
         .filter_map(|member| Some((member, member.construction.fit.as_ref()?)))
@@ -378,8 +533,16 @@ pub(super) fn build(
         })),
         fixings: vec![],
         publications: vec![],
-        publication_rules: calendars.publication_rules.into_values().collect(),
+        publication_rules: calendars
+            .publications
+            .values()
+            .map(|publication| publication.rule.clone())
+            .collect(),
     };
+    let observed = observed_calibration_fixings(&inputs)?
+        .into_iter()
+        .map(|requirement| calendars.fixing_for(requirement))
+        .collect::<Result<_, _>>()?;
     let mut seen = BTreeSet::new();
     let mut versions: Vec<InputVersion> = Vec::new();
     // Every curve in the capture names its definition, a fitted projection's included.
@@ -390,7 +553,7 @@ pub(super) fn build(
             }
         }
     }
-    let unsealed = SnapshotCalibration {
+    let record = SnapshotCalibration {
         schema_version: 1,
         graph_id: graph_id(request)?,
         version: request.stamp.version,
@@ -409,11 +572,15 @@ pub(super) fn build(
                 version: request.stamp.version,
             })
             .collect(),
-        inputs: serde_json::to_value(&inputs)?,
+        inputs: serde_json::Value::Null,
         expected: serde_json::json!({}),
     };
-    crate::calibration_replay::capture_calibration(unsealed, request.as_of, known_at)
-        .map_err(|error| CurveInstanceError::Calibration(Box::new(error)))
+    Ok(UnfittedCapture {
+        record,
+        inputs,
+        as_of: request.as_of,
+        observed,
+    })
 }
 
 /// The capture's graph identity: its group's, or the curves'.

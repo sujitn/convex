@@ -10,7 +10,7 @@ mod helpers;
 mod inputs;
 mod reprice;
 
-pub use build::build_rate_curve_set;
+pub use build::{build_rate_curve_set, observed_fixings};
 pub use inputs::*;
 pub use reprice::{reprice_rate_helpers, RateHelperRepricing};
 

@@ -832,7 +832,8 @@ async fn or_never<F: std::future::Future>(future: Option<F>) -> F::Output {
         None => std::future::pending().await,
     }
 }
-const IO_BUDGET: Duration = Duration::from_secs(10);
+/// How long one read or write of a store may take.
+pub(crate) const IO_BUDGET: Duration = Duration::from_secs(10);
 async fn bounded<T>(
     future: impl std::future::Future<Output = Result<T, TraitError>>,
 ) -> Result<T, RuntimeError> {

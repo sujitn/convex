@@ -110,8 +110,9 @@ publication and receipt must meet the information cutoff. Before the expected
 publication, the caller either allows forecasts or requires publication. Missing
 due observations fail; a curve cannot invent a historical fixing. Published
 observations keep their rates, source, revision and timestamps, and the manifest
-source must match. Forecasts keep the distinction between `FutureProjection` and
-`AwaitingPublication`, and the curve queries consumed.
+source must match. Forecasts keep the distinction between `FutureProjection`,
+`AwaitingPublication` and, under `ForecastUntilHeld`, `NotHeld`, and the curve queries
+consumed.
 
 `FuturesFixings` explicitly selects `FirstPublished` or `LatestEligible`, matching
 the clearing rules. First publication requires revision 1; a correction cannot

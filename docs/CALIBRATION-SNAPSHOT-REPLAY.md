@@ -19,7 +19,9 @@ provider enters pricing.
 The record keeps the complete `LibraryInputs`:
 
 - calendar tables and their revisions;
-- fixing revisions, and publication decisions or each index's publication rule;
+- fixing revisions, and publication decisions or each index's publication rule. A capture
+  built from curve definitions names each fixing it read among its `input_versions`, as kind
+  `fixing`, at its revision;
 - curves you supply;
 - helper, product and legal terms;
 - quote units and revisions;

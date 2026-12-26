@@ -171,94 +171,142 @@ def swap_row(tenor, swap, periods):
             'accrual_dates': [str(periods[0][0])] + [str(end) for _, end in periods]}
 
 
-def evaluate(row):
-    market = Market(row)
-    overnight, term = Curve(market.reference), Curve(market.reference)
+def annuity(discount, periods, fraction):
+    return sum(fraction(*period) * discount.discount(period[1]) for period in periods)
 
-    def annuity(periods, fraction):
-        return sum(fraction(*period) * overnight.discount(period[1]) for period in periods)
 
-    swaps = []
-    for tenor, rate in OVERNIGHT[row['calendar']].items():
+def floating_leg(discount, projection, periods, published=None):
+    """The value of a leg paying ACT/360 what `projection` accrues over each of `periods`, or
+    the rate `published` over the first."""
+    (start, end), *rest = periods
+    first = projection.growth(start, end) if published is None \
+        else D(published) * act_360(start, end)
+    return first * discount.discount(end) + sum(
+        projection.growth(start, end) * discount.discount(end) for start, end in rest)
+
+
+def fit_overnight(market, swaps):
+    """The overnight curve of `swaps`, and their periods."""
+    curve, rows = Curve(market.reference), []
+    for tenor, rate in swaps.items():
         swap = market.swap(tenor)
         years = market.periods(swap, 12)
         start, end = years[0][0], years[-1][1]
-        overnight.fit(end, lambda: overnight.discount(start) - overnight.discount(end)
-                      - D(rate) * annuity(years, act_360))
-        swaps.append(swap_row(tenor, swap, years))
-    curves = [overnight.row('D.OIS' if row['calendar'] == 'USNY' else 'D.ESTR', swaps)]
-    if not row['term_swaps']:
-        return {**row, 'curves': curves}
+        curve.fit(end, lambda: curve.discount(start) - curve.discount(end)
+                  - D(rate) * annuity(curve, years, act_360))
+        rows.append(swap_row(tenor, swap, years))
+    return curve, rows
 
+
+def fit_term(market, overnight, tenors, published=None):
+    """The 3M curve of the deposit, the FRA and the swaps of `tenors`, whose first coupons pay
+    `published` where that rate is known; and the swaps' periods."""
+    curve, rows = Curve(market.reference), []
     middle = market.after(market.spot, '3M')
     for start, end, rate in ((market.spot, middle, DEPOSIT),
                              (middle, market.after(middle, '3M'), FRA)):
-        term.fit(end, lambda: term.growth(start, end) - D(rate) * act_360(start, end))
-    swaps = []
-    for tenor in row['term_swaps']:
+        curve.fit(end, lambda: curve.growth(start, end) - D(rate) * act_360(start, end))
+    for tenor in tenors:
         swap = market.swap(tenor)
         quarters, halves = market.periods(swap, 3), market.periods(swap, 6)
-        term.fit(quarters[-1][1], lambda: sum(
-            term.growth(start, end) * overnight.discount(end) for start, end in quarters)
-            - D(TERM[tenor]) * annuity(halves, thirty_360))
-        swaps.append(swap_row(tenor, swap, quarters))
-    return {**row, 'curves': curves + [term.row('P.3M', swaps)]}
+        curve.fit(quarters[-1][1], lambda: floating_leg(overnight, curve, quarters, published)
+                  - D(TERM[tenor]) * annuity(overnight, halves, thirty_360))
+        rows.append(swap_row(tenor, swap, quarters))
+    return curve, rows
+
+
+def evaluate(row):
+    market = Market(row)
+    overnight, swaps = fit_overnight(market, OVERNIGHT[row['calendar']])
+    curves = [overnight.row('D.OIS' if row['calendar'] == 'USNY' else 'D.ESTR', swaps)]
+    if row['term_swaps']:
+        term, swaps = fit_term(market, overnight, row['term_swaps'])
+        curves.append(term.row('P.3M', swaps))
+    return {**row, 'curves': curves}
+
+
+class QuantLibCurves:
+    """The same curves through QuantLib's own calendars, indices and rate helpers."""
+
+    def __init__(self, row):
+        import QuantLib as ql
+        if ql.__version__ != QUANTLIB_VERSION:
+            raise SystemExit(f'QuantLib {QUANTLIB_VERSION} is needed, not {ql.__version__}')
+        self.ql, self.row, self.market = ql, row, Market(row)
+        self.calendar = ql.UnitedStates(ql.UnitedStates.GovernmentBond) \
+            if row['calendar'] == 'USNY' else ql.TARGET()
+        self.reference = self.date(self.market.reference)
+        ql.Settings.instance().evaluationDate = self.reference
+        ql.IndexManager.instance().clearHistories()
+
+    def date(self, day):
+        return self.ql.Date(day.day, day.month, day.year)
+
+    def handle(self, rate):
+        return self.ql.QuoteHandle(self.ql.SimpleQuote(float(rate)))
+
+    def term_index(self, months, curve=None):
+        ql = self.ql
+        curve = ql.YieldTermStructureHandle(curve) if curve else ql.YieldTermStructureHandle()
+        return ql.IborIndex(f'{months}M', ql.Period(months, ql.Months), 2, ql.USDCurrency(),
+                            self.calendar, ql.ModifiedFollowing, False, ql.Actual360(), curve)
+
+    def accrual_dates(self, tenor, step):
+        """The periods of the schedule QuantLib's helper builds between the same two dates."""
+        ql = self.ql
+        start, end, keeps = self.market.swap(tenor)
+        schedule = ql.Schedule(self.date(start), self.date(end), ql.Period(step, ql.Months),
+                               self.calendar, ql.ModifiedFollowing, ql.ModifiedFollowing,
+                               ql.DateGeneration.Backward, keeps)
+        return [day.ISO() for day in schedule]
+
+    def bootstrap(self, helpers):
+        ql = self.ql
+        return ql.PiecewiseLinearZero(self.reference, helpers, ql.Actual365Fixed(),
+                                      [], [], ql.Linear(), ql.IterativeBootstrap(1e-15))
+
+    def overnight(self):
+        ql = self.ql
+        index = ql.OvernightIndex('overnight', 0, ql.USDCurrency(), self.calendar, ql.Actual360())
+        # Left to itself, the overnight helper keeps to month ends from a month-end start.
+        rule = {} if self.row['end_of_month'] else {'endOfMonth': False}
+        return self.bootstrap([
+            ql.OISRateHelper(2, ql.Period(tenor), self.handle(rate), index,
+                             paymentConvention=ql.ModifiedFollowing, **rule)
+            for tenor, rate in OVERNIGHT[self.row['calendar']].items()])
+
+    def term(self, overnight):
+        ql, index = self.ql, self.term_index(3)
+        discount = ql.YieldTermStructureHandle(overnight)
+        helpers = [ql.DepositRateHelper(self.handle(DEPOSIT), index),
+                   ql.FraRateHelper(self.handle(FRA), 3, index)]
+        for tenor in self.row['term_swaps']:
+            forward, length = FORWARD_STARTS.get(tenor, ('0D', tenor))
+            _, _, keeps = self.market.swap(tenor)
+            helpers.append(ql.SwapRateHelper(
+                self.handle(TERM[tenor]), ql.Period(length), self.calendar, ql.Semiannual,
+                ql.ModifiedFollowing, ql.Thirty360(ql.Thirty360.USA), index, ql.QuoteHandle(),
+                ql.Period(forward), discount, 2, ql.Pillar.LastRelevantDate, ql.Date(), keeps))
+        return self.bootstrap(helpers)
+
+
+def quantlib_zeros(curve):
+    return [repr(zero) for _, zero in curve.nodes()][1:]
 
 
 def quantlib(row):
     """QuantLib's periods, and its curves through its own helpers."""
-    import QuantLib as ql
-    if ql.__version__ != QUANTLIB_VERSION:
-        raise SystemExit(f'QuantLib {QUANTLIB_VERSION} is needed, not {ql.__version__}')
-    market = Market(row)
-    calendar = ql.UnitedStates(ql.UnitedStates.GovernmentBond) if row['calendar'] == 'USNY' \
-        else ql.TARGET()
-    following, actual = ql.ModifiedFollowing, ql.Actual360()
-
-    def q(day):
-        return ql.Date(day.day, day.month, day.year)
-
-    def handle(rate):
-        return ql.QuoteHandle(ql.SimpleQuote(float(rate)))
-
-    def accrual_dates(tenor, step):
-        """The periods of the schedule QuantLib's helper builds between the same two dates."""
-        start, end, keeps = market.swap(tenor)
-        schedule = ql.Schedule(q(start), q(end), ql.Period(step, ql.Months), calendar, following,
-                               following, ql.DateGeneration.Backward, keeps)
-        return [day.ISO() for day in schedule]
-
-    def bootstrap(helpers):
-        return ql.PiecewiseLinearZero(q(market.reference), helpers, ql.Actual365Fixed(),
-                                      [], [], ql.Linear(), ql.IterativeBootstrap(1e-15))
+    curves = QuantLibCurves(row)
 
     def curve_row(tenors, step, curve):
-        return {'accrual_dates': [accrual_dates(tenor, step) for tenor in tenors],
-                'zero_rates': [repr(zero) for _, zero in curve.nodes()][1:]}
+        return {'accrual_dates': [curves.accrual_dates(tenor, step) for tenor in tenors],
+                'zero_rates': quantlib_zeros(curve)}
 
-    ql.Settings.instance().evaluationDate = q(market.reference)
-    index = ql.OvernightIndex('overnight', 0, ql.USDCurrency(), calendar, actual)
-    # Left to itself, the overnight helper keeps to month ends from a month-end start.
-    rule = {} if row['end_of_month'] else {'endOfMonth': False}
-    overnight = bootstrap([
-        ql.OISRateHelper(2, ql.Period(tenor), handle(rate), index, paymentConvention=following,
-                         **rule) for tenor, rate in OVERNIGHT[row['calendar']].items()])
-    curves = [curve_row(OVERNIGHT[row['calendar']], 12, overnight)]
-    if not row['term_swaps']:
-        return curves
-
-    ibor = ql.IborIndex('3M', ql.Period(3, ql.Months), 2, ql.USDCurrency(), calendar, following,
-                        False, actual)
-    discount = ql.YieldTermStructureHandle(overnight)
-    helpers = [ql.DepositRateHelper(handle(DEPOSIT), ibor), ql.FraRateHelper(handle(FRA), 3, ibor)]
-    for tenor in row['term_swaps']:
-        forward, length = FORWARD_STARTS.get(tenor, ('0D', tenor))
-        _, _, keeps = market.swap(tenor)
-        helpers.append(ql.SwapRateHelper(
-            handle(TERM[tenor]), ql.Period(length), calendar, ql.Semiannual, following,
-            ql.Thirty360(ql.Thirty360.USA), ibor, ql.QuoteHandle(), ql.Period(forward),
-            discount, 2, ql.Pillar.LastRelevantDate, ql.Date(), keeps))
-    return curves + [curve_row(row['term_swaps'], 3, bootstrap(helpers))]
+    overnight = curves.overnight()
+    rows = [curve_row(OVERNIGHT[row['calendar']], 12, overnight)]
+    if row['term_swaps']:
+        rows.append(curve_row(row['term_swaps'], 3, curves.term(overnight)))
+    return rows
 
 
 def compare(rows, compared):

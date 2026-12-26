@@ -136,12 +136,17 @@ impl PublicationRule {
     }
 }
 
-/// Explicit treatment of a past observation that is not yet due for publication.
+/// Explicit treatment of an observation by the valuation date whose rate is not held.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 pub enum UnpublishedFixingPolicy {
-    /// Forecast, retaining an AwaitingPublication origin distinct from future dates.
+    /// Forecast one not yet due for publication, retaining an AwaitingPublication origin
+    /// distinct from future dates. One that is due and not held is missing.
     Forecast,
+    /// [`Self::Forecast`], and also forecast the valuation date's own observation from its
+    /// publication time until it is held, with a NotHeld origin. An earlier date's is
+    /// missing.
+    ForecastUntilHeld,
     /// Return the requirement as missing; do not invoke a curve.
     RequirePublished,
 }
@@ -161,13 +166,30 @@ pub struct FixingContext {
     pub final_only: bool,
 }
 
-/// Reason a curve may be used. Missing already-published history is never one.
+impl FixingContext {
+    /// Why an observation by the valuation date that is not held may be forecast, if it may.
+    fn forecast_reason(&self, requirement: &FixingRequirement) -> Option<ProjectionReason> {
+        use UnpublishedFixingPolicy::{Forecast, ForecastUntilHeld, RequirePublished};
+        let is_due = requirement.expected_publication <= self.known_at;
+        match self.unpublished {
+            Forecast | ForecastUntilHeld if !is_due => Some(ProjectionReason::AwaitingPublication),
+            ForecastUntilHeld if requirement.observation_date == self.valuation_date => {
+                Some(ProjectionReason::NotHeld)
+            }
+            Forecast | ForecastUntilHeld | RequirePublished => None,
+        }
+    }
+}
+
+/// Reason a curve may be used. Missing history of an earlier date is never one.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
 pub enum ProjectionReason {
     /// The observation date is after valuation date.
     FutureObservation,
     /// A past observation is not yet due for publication under explicit policy.
     AwaitingPublication,
+    /// The valuation date's observation is due and not held, under explicit policy.
+    NotHeld,
 }
 
 /// Provenance of a consumed or projected rate.
@@ -209,6 +231,15 @@ impl FixingResolution {
     /// Complete list of absent published/required observations, in request order.
     pub fn missing(&self) -> &[FixingRequirement] {
         &self.missing
+    }
+    /// The published revisions selected, in request order.
+    pub fn published(&self) -> impl Iterator<Item = &FixingObservation> {
+        self.selected
+            .iter()
+            .filter_map(|(_, selection)| match selection {
+                Selection::Published(observation) => Some(observation),
+                Selection::Project(_) | Selection::Missing => None,
+            })
     }
     /// Permitted forecasts, without creating placeholder rate values. This
     /// inspects eligibility only; missing history must still be supplied.
@@ -340,10 +371,8 @@ impl FixingSeries {
                 })
             }) {
                 Selection::Published(observation.clone())
-            } else if requirement.expected_publication > context.known_at
-                && context.unpublished == UnpublishedFixingPolicy::Forecast
-            {
-                Selection::Project(ProjectionReason::AwaitingPublication)
+            } else if let Some(reason) = context.forecast_reason(requirement) {
+                Selection::Project(reason)
             } else {
                 missing.push(requirement.clone());
                 Selection::Missing
