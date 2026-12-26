@@ -260,6 +260,7 @@ pub enum RateHelperResources<'a> {
 }
 
 /// Recipe/resources pair; helpers and resources align in original source order.
+#[derive(Clone, Copy)]
 pub struct RateCurveBuildInput<'a> {
     /// Complete economic/numerical recipe.
     pub recipe: &'a RateCurveRecipe,

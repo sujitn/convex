@@ -19,6 +19,7 @@ use convex_core::contracts::{
 use convex_core::Date;
 use convex_ports::config::UpdateFrequency;
 use convex_ports::curve_definition::{CurveForm, CurveGroupDefinition};
+use convex_ports::fixing::{FixingKey, FixingRepository, PublishedFixing};
 use convex_ports::market_data_keys::{
     MarketDataKey, ObservableDefinition, ObservationKey, ObservationSide,
 };
@@ -39,11 +40,13 @@ use convex_ports::reference_repository::{
     ReferenceCommand, ReferenceError, ReferenceRepository, MAX_REFERENCE_PAGE,
 };
 use convex_ports::runtime::PublishedValuation;
+use convex_ports::TraitError;
 
 use crate::curve_instances::{
-    build_curve_instances, level_keys, CurveInstanceError, CurveInstances, DefinitionVersion,
-    InstanceRequest, InstanceStamp, ObservationOrigin, ResolvedObservations,
+    level_keys, prepare_curve_instances, CurveBuild, CurveInstanceError, DefinitionVersion,
+    InstanceRequest, InstanceStamp, ObservationOrigin, PreparedCurves, ResolvedObservations,
 };
+use crate::runtime::IO_BUDGET;
 use crate::snapshot::as_of_date;
 
 /// The construction revision recorded with each curve built from definitions.
@@ -187,18 +190,18 @@ impl GroupInForce {
             .any(|curve| curve.definition.form == CurveForm::Calibrated)
     }
 
-    /// Build its curves from `observations` at `as_of`, starting on `reference_date`, with
-    /// `overrides` applied. A calibrated group is fitted here, so this can be blocking work.
-    pub fn build(
-        &self,
-        references: &GroupReferences,
-        observations: &ResolvedObservations,
-        overrides: &BTreeMap<OverrideTarget, OverrideVersion>,
+    /// The build of its curves from `observations` at `as_of`, starting on
+    /// `reference_date`, with `overrides` applied.
+    pub(crate) fn request<'a>(
+        &'a self,
+        references: &'a GroupReferences,
+        observations: &'a ResolvedObservations,
+        overrides: &'a BTreeMap<OverrideTarget, OverrideVersion>,
         reference_date: Date,
         as_of: UtcTimestamp,
-        stamp: &InstanceStamp,
-    ) -> Result<CurveInstances, CurveInstanceError> {
-        build_curve_instances(InstanceRequest {
+        stamp: &'a InstanceStamp,
+    ) -> InstanceRequest<'a> {
+        InstanceRequest {
             group: Some((&self.group, self.version)),
             definitions: &self.definitions,
             observables: &self.observables,
@@ -208,7 +211,7 @@ impl GroupInForce {
             reference_date,
             as_of,
             stamp,
-        })
+        }
     }
 
     /// Every convention its observables pin, with the rate indices each pins and the
@@ -629,9 +632,15 @@ pub enum SetCurvesError {
     /// The reference repository refused a read.
     #[error(transparent)]
     Reference(#[from] ReferenceError),
+    /// The published fixings its instruments observe could not be read.
+    #[error("the published fixings could not be read: {0}")]
+    FixingsUnavailable(TraitError),
     /// The curves could not be built.
     #[error(transparent)]
     Build(#[from] CurveInstanceError),
+    /// The build stopped before it finished.
+    #[error("the build stopped before it finished")]
+    Stopped,
 }
 
 /// One curve group, ready to build from one read of a set's values: a frozen version, or
@@ -711,18 +720,73 @@ impl SetCurves {
         }
     }
 
-    /// Build the curves, starting on the date they are read at. A calibrated group is
-    /// fitted here, so this is blocking work.
-    pub fn build(&self) -> Result<CurveInstances, SetCurvesError> {
-        Ok(self.group.build(
+    /// Build the curves, starting on the date they are read at: prepare them, read once
+    /// from `fixings` what their instruments observe, as known when the curves are
+    /// recorded, and fit them. With no store, only curves whose instruments observe no
+    /// fixing build. Preparing and fitting are blocking work, on the blocking pool.
+    pub async fn build(
+        self,
+        fixings: Option<&dyn FixingRepository>,
+    ) -> Result<CurveBuild, SetCurvesError> {
+        let known_at = self.stamp.recorded_at;
+        let prepared = on_blocking_pool(move || self.prepare()).await?;
+        let keys = prepared.fixing_keys();
+        let held = match fixings {
+            _ if keys.is_empty() => Ok(Vec::new()),
+            Some(fixings) => read_fixings(fixings, &keys, known_at).await,
+            None => Err(TraitError::SourceNotAvailable(
+                "no fixing store is configured".to_owned(),
+            )),
+        }
+        .map_err(SetCurvesError::FixingsUnavailable)?;
+        on_blocking_pool(move || {
+            let held: Vec<PublishedFixing> = held.into_iter().flatten().collect();
+            prepared.build(&held)
+        })
+        .await
+    }
+
+    fn prepare(&self) -> Result<PreparedCurves, CurveInstanceError> {
+        prepare_curve_instances(self.group.request(
             &self.references,
             &self.observations,
             &self.overrides,
             as_of_date(self.as_of),
             self.as_of,
             &self.stamp,
-        )?)
+        ))
     }
+}
+
+/// The fixing of each of `keys` known at `known_at`, read from `fixings` within
+/// [`IO_BUDGET`].
+pub(crate) async fn read_fixings(
+    fixings: &dyn FixingRepository,
+    keys: &[FixingKey],
+    known_at: UtcTimestamp,
+) -> Result<Vec<Option<PublishedFixing>>, TraitError> {
+    let held = tokio::time::timeout(IO_BUDGET, fixings.get_many_at(keys, known_at))
+        .await
+        .unwrap_or_else(|_| {
+            let reason = "the read ran out of time".to_owned();
+            Err(TraitError::SourceNotAvailable(reason))
+        })?;
+    if held.len() != keys.len() {
+        return Err(TraitError::Conflict(
+            "the fixing store answered another number of keys",
+        ));
+    }
+    Ok(held)
+}
+
+/// What `work` on a set's curves gives, run on the blocking pool.
+pub async fn on_blocking_pool<T: Send + 'static>(
+    work: impl FnOnce() -> Result<T, CurveInstanceError> + Send + 'static,
+) -> Result<T, SetCurvesError> {
+    tokio::task::spawn_blocking(work)
+        .await
+        .map_err(|_| SetCurvesError::Stopped)?
+        .map_err(SetCurvesError::Build)
 }
 
 #[cfg(test)]

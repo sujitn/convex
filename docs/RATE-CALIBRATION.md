@@ -175,6 +175,11 @@ overwrite an eligible known rate. Futures keep their explicit FirstPublished
 versus LatestEligible clearing rules; swap/FRA history keeps its checked
 eligible-revision selection. No calendar or fixing source is invented.
 
+`observed_fixings` lists the fixings a graph's helpers observe by the valuation date, each once
+with its publication time, before any is held. A caller reads those from its own store, then
+builds. Under `ForecastUntilHeld` the valuation date's own observation is projected until its
+fixing is supplied; see [cash-flow primitives](CASHFLOW-PRIMITIVES.md).
+
 Parameter dates and helper pillars are explicit. Every projected quotation end
 and fitted-curve payment date must fit that helper's pillar; delayed payments
 and index-tenor dates can exceed contractual maturity. Enabling extrapolation

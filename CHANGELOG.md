@@ -203,6 +203,8 @@ the changes that matter when you upgrade.
   for a note compounding in arrears and one fixed in advance, on discount-factor and zero
   discount curves, on flat-forward, piecewise-constant and monotone-convex curves, on a
   zero-basis overnight projection view, and with every coupon fixed.
+- **`observed_calibration_fixings`** lists the fixings a rate calibration's helpers observe by
+  its valuation date, each with its publication time: the revisions to supply before the build.
 
 ### convex-core
 
@@ -287,6 +289,14 @@ the changes that matter when you upgrade.
   a holiday. A business-day lag is inverted exactly, with no search past the
   calendar's coverage. A calendar-day lag tries the settlement and the closed days
   the convention moves onto it, however long the closure.
+- **A rate that is due and not held can be projected until it is.**
+  `UnpublishedFixingPolicy::ForecastUntilHeld` forecasts the valuation date's own observation
+  from its publication time until its fixing is held, with the new origin
+  `ProjectionReason::NotHeld`. An earlier date's is still missing. `Forecast` and
+  `RequirePublished` are unchanged. Swaps, notes, futures and curve builds all take the new
+  policy.
+  - **Breaking:** an exhaustive match on either enum has a new variant.
+  - `FixingResolution::published` gives the revisions selected.
 
 ### convex-curves
 
@@ -795,6 +805,9 @@ the changes that matter when you upgrade.
   every path, it inverts it: the yield to worst at the selected price is the
   given yield, on the same path. Holder puts are reported but never selected, and
   a supplied notice forces its path.
+- **`rate_calibration::observed_fixings`** lists the fixings a curve graph's helpers observe by
+  the valuation date, before any is held. `RateCurveBuildInput` is `Copy`.
+- **Breaking:** `FuturesRateOrigin` gains `NotHeld`.
 
 ### convex-math
 
@@ -1543,6 +1556,12 @@ the changes that matter when you upgrade.
   level is a `mid_yield` or `mid_spread` quote, a `manual` one is the desk's mark, and a
   tick on a benchmark reprices exactly the bonds quoted to it. `g_spread_mid` is
   published for a bullet whose rule names a set it matures within.
+- **Curves built from a frozen set, and Live's, read the published rates they observe.** A
+  fixing posted to `POST /api/v1/analytics/fixings` is read by the next Live fit and by a set
+  frozen after it. A frozen version's curves are unchanged by one recorded after the freeze; one
+  posted with an earlier `recorded_at` does change them. A build whose rate is due and not held
+  answers `SET_CURVES_NOT_BUILT`, naming the index and the date, unless the group projects it.
+  See [published rates](docs/CURVE-DEFINITIONS.md#published-rates).
 
 ### convex-engine
 
@@ -1645,6 +1664,32 @@ the changes that matter when you upgrade.
   generated schedule. Broken dates were lagged from their unadjusted end, so with the lag now
   counted from the adjusted end such a swap paid after its pillar and was refused: dates ending
   Saturday 9 October 2027, with Monday a SIFMA holiday, pay on Thursday the 14th.
+- **A calibrated curve reads the rates published on its own date.** A swap from spot pays first
+  a rate observed on that date. No fixing was ever read, so from the hour the rate was due, a
+  group whose swaps observe it built no curves until midnight. A build now reads each fixing its
+  instruments observe by its date, from the index's `fixing_source`, as known at its cutoff. Its
+  capture holds each and names it. See
+  [published rates](docs/CURVE-DEFINITIONS.md#published-rates).
+  - A group whose fits say `ForecastUntilHeld` projects its own date's rate while it is due and
+    not held, and its curves are `Indicative` until then. Under `Forecast` the build is refused,
+    naming the index and the date.
+  - Live fits an `immediate` or `throttled` group again at the hour a rate it projects is due,
+    and within a minute of a late one being held.
+  - Curves move from the hour a rate is published where it differs from its deposit: at 2 years,
+    by 0.13 bp on a 3M curve and 0.26 bp on a 6M curve for each basis point. Seven cases have
+    the zero rates of `tests/scripts/curve_published_fixings_reference.py`, six of them compared
+    with QuantLib 1.40. A capture that reads no fixing keeps its bytes.
+  - A capture names up to 1,280 inputs, from 256, so swaps that started months ago can read each
+    daily rate since.
+  - A swap helper's `fixing_policy` that differs from its fit's `history` is refused at commit.
+    A build with such a swap was refused before.
+- **Breaking:** `SetCurves::build` is async, takes the `FixingRepository` it reads from, and
+  returns a `CurveBuild`: the curves, and the fixings they project. With no repository, only
+  a group whose instruments observe no fixing builds. `prepare_curve_instances`
+  gives a build's `PreparedCurves`, whose `fixing_keys` the caller reads before `build`.
+  `CurveInstanceError` gains `MissingFixings`, `FixingsNotEntitled` and `FixingRefused`, and
+  `SetCurvesError` gains `FixingsUnavailable` and `Stopped`. `market_data_sets::on_blocking_pool`
+  runs other work on a set's curves as a build runs its own.
 
 - **`ResolvedCalendar::holidays_in`** reads one calendar version's weekend days and holidays
   in a year, over the dates of the year it covers, as pricing reads them.
@@ -2302,6 +2347,7 @@ the changes that matter when you upgrade.
   (`NewestHolding`). `MasterDefinition::kind` gives a definition's kind. A book's interval cannot end
   after the commit that closes it, so `BookDefinition::is_retired` (the interval is
   closed) means it has ended.
+- `FixingKey::input_id` names a fixing among a curve's inputs: `USD.TERM3M/2026-10-07/official-fixings`.
 
 ### convex-ext-redb
 

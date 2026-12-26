@@ -11,6 +11,7 @@ use convex_core::contracts::*;
 use convex_core::Date;
 use convex_engine::curve_instances::*;
 use convex_ports::curve_definition::*;
+use convex_ports::fixing::{FixingKey, PublishedFixing};
 use convex_ports::market_data_keys::*;
 use convex_ports::market_data_set::ResolvedObservation;
 use convex_ports::quote_event::QuoteUnit as PortsUnit;
@@ -492,6 +493,19 @@ impl Rates {
         );
     }
 
+    /// Publish the 3M and 6M term rates on the day they are observed, at `utc_seconds` after
+    /// midnight UTC.
+    pub fn publish_term_rates_same_day(&mut self, utc_seconds: u32) {
+        for definition in self.references.values_mut() {
+            if let MasterDefinition::RateIndex(index) = definition {
+                if index.kind == RateIndexKind::Term {
+                    index.publication_lag_business_days = 0;
+                    index.publication_utc_seconds = utc_seconds;
+                }
+            }
+        }
+    }
+
     /// Calendar `id`, version 1, to change.
     pub fn calendar_mut(&mut self, id: &str) -> &mut CalendarDefinition {
         let key = MasterKey::Calendar(ReferenceDataId::new(id).unwrap());
@@ -638,6 +652,18 @@ pub fn build_group_on(
     definitions: Vec<CurveDefinition>,
     reference_date: &str,
 ) -> Result<CurveInstances, CurveInstanceError> {
+    let noon = format!("{reference_date}T12:00:00Z");
+    build_group_at(rates, definitions, &noon, &[]).map(|built| built.instances)
+}
+
+/// [`build_group`] at the instant `at`, on its date, from values observed no later and the
+/// fixings `held`.
+pub fn build_group_at(
+    rates: &Rates,
+    definitions: Vec<CurveDefinition>,
+    at: &str,
+    held: &[PublishedFixing],
+) -> Result<CurveBuild, CurveInstanceError> {
     let definitions: Vec<DefinitionVersion> = definitions
         .into_iter()
         .map(|definition| DefinitionVersion {
@@ -645,39 +671,107 @@ pub fn build_group_on(
             definition,
         })
         .collect();
-    let noon = time(&format!("{reference_date}T12:00:00Z"));
+    let at = time(at);
     let mut values = rates.values.clone();
     for observation in values.values_mut() {
-        observation.source_time = observation.source_time.min(noon);
+        observation.source_time = observation.source_time.min(at);
     }
     let observations = ResolvedObservations {
         origin: ObservationOrigin::Supplied,
         values,
     };
     let stamp = InstanceStamp {
-        recorded_at: noon,
+        recorded_at: at,
         ..stamp("1")
     };
-    let built = build_curve_instances(InstanceRequest {
+    let built = prepare_curve_instances(InstanceRequest {
         group: None,
         definitions: &definitions,
         observables: &rates.observables,
         observations: &observations,
         overrides: &BTreeMap::new(),
         references: &rates.references,
-        reference_date: Date::parse(reference_date).unwrap(),
-        as_of: stamp.recorded_at,
+        reference_date: Date::from(at.datetime().date_naive()),
+        as_of: at,
         stamp: &stamp,
-    })?;
+    })?
+    .build(held)?;
     // Whatever builds, a snapshot rebuilds.
+    let instances = &built.instances;
     convex_engine::calibration_replay::rebuild_captured_curves(
-        &built.recipes,
-        built.calibration.as_ref(),
-        stamp.recorded_at,
-        stamp.recorded_at,
+        &instances.recipes,
+        instances.calibration.as_ref(),
+        at,
+        at,
     )
     .unwrap_or_else(|error| panic!("a build replays: {error:?}"));
     Ok(built)
+}
+
+/// The first revision of `index_id`'s fixing observed on `date`, at `rate`, published and
+/// recorded at `published_at`.
+pub fn fixing(index_id: &str, date: &str, rate: &str, published_at: &str) -> PublishedFixing {
+    PublishedFixing {
+        schema_version: 1,
+        key: FixingKey {
+            index_id: IndexId::new(index_id).unwrap(),
+            observation_date: BusinessDate::parse(date).unwrap(),
+            source: SourceId::new("official-fixings").unwrap(),
+        },
+        version: Version::FIRST,
+        rate: DecimalRate::new(ExactDecimal::parse(rate).unwrap()),
+        published_at: time(published_at),
+        recorded_at: time(published_at),
+        is_preliminary: false,
+        entitled: true,
+        evidence_reference: "fixture".into(),
+    }
+}
+
+/// `definitions`, each fit under `policy` for a rate whose fixing is not held.
+pub fn with_unpublished_policy(
+    mut definitions: Vec<CurveDefinition>,
+    policy: &str,
+) -> Vec<CurveDefinition> {
+    for definition in &mut definitions {
+        if let Some(fit) = definition.construction.get_mut("fit") {
+            fit["history"]["unpublished"] = policy.into();
+            fit["swaps"]["fixing_policy"]["unpublished"] = policy.into();
+        }
+    }
+    definitions
+}
+
+/// Each of `rates`' resources and observables, `definitions` as curve group `USD`, and Live
+/// set `DESK` reading it from `rates-feed`, as first versions.
+pub fn first_versions(rates: &Rates, definitions: Vec<CurveDefinition>) -> Vec<MasterChange> {
+    let effective = serde_json::to_value(effective()).unwrap();
+    let provenance = serde_json::to_value(provenance()).unwrap();
+    let defined = |kind: &str, mut definition: Value| -> MasterDefinition {
+        definition["effective"] = effective.clone();
+        definition["provenance"] = provenance.clone();
+        serde_json::from_value(json!({"kind": kind, "definition": definition})).unwrap()
+    };
+    let curve_ids: Vec<_> = definitions.iter().map(|d| d.curve_id.clone()).collect();
+    let group = json!({"group_id": "USD", "curves": curve_ids,
+        "rebuild": {"kind": "immediate"}});
+    let fallback = json!({"sources": ["rates-feed"], "when_exhausted": "leave_missing"});
+    let set = json!({"set_id": "DESK", "purpose": "live", "cutoff_utc_seconds": 0,
+        "observations": [{"curve_group_id": "USD", "fallback": fallback}]});
+    let observables = rates.observables.values().cloned().map(Box::new);
+    let definitions = definitions.into_iter().map(Box::new);
+    (rates.references.values().cloned())
+        .chain(observables.map(MasterDefinition::Observable))
+        .chain(definitions.map(MasterDefinition::CurveDefinition))
+        .chain([
+            defined("curve_group", group),
+            defined("market_data_set", set),
+        ])
+        .map(|definition| MasterChange {
+            expected_version: None,
+            definition,
+        })
+        .collect()
 }
 
 /// The 3M projection as a native curve of its deposit and its FRA.

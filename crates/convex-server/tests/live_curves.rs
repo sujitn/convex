@@ -7,7 +7,8 @@
 //! curve, and so does the table's revision. A bond's own calendar approved as a holiday
 //! table prices the bond, and the table's revision prices it from the instant it takes
 //! effect. A EUR curve under USD collateral is fitted in the calibrated group, and fitted again
-//! when the EURUSD spot ticks.
+//! when the EURUSD spot ticks. A group that observes the day's own term rate is indicative
+//! until its fixing is posted, and its next fit reads it.
 #[allow(dead_code)] // This suite grants through it, and calls a running server.
 #[path = "support/approval_routes.rs"]
 mod approval_routes;
@@ -20,6 +21,8 @@ mod fixture;
 mod live_server;
 #[path = "../../convex-engine/tests/support/runtime_setup.rs"]
 mod support;
+#[path = "support/term_rate_resources.rs"]
+mod term_rate_resources;
 
 use convex_engine::ports::reference_master::SUPPORTED_BOND_CALENDAR_RULES;
 use convex_server::access::identity::{AccessMode, AccessSettings, TlsBoundary};
@@ -33,6 +36,7 @@ use live_server::{
 use reqwest::{Method, StatusCode};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
+use term_rate_resources::{published_rate, term_rate_resources, QUOTES};
 
 const BOND: &str = "BOND-001";
 const SOURCE: &str = "rates-feed";
@@ -125,17 +129,29 @@ fn curve_version(result: &Value) -> Option<u64> {
         .as_u64()
 }
 
-/// The bond's first result over its curve at a version other than `previous`: its Z-spread
-/// and the version it names.
-async fn priced_after(server: &Running, previous: Option<u64>) -> (f64, u64) {
+/// What `read` finds first in a result of the bond over its curve at a version other than
+/// `previous`, and that version.
+async fn read_after<T>(
+    server: &Running,
+    previous: Option<u64>,
+    read: impl Fn(&Value) -> Option<T>,
+) -> (T, u64) {
     server
         .wait_for_result(|record| {
             let result = &record["result"];
-            let version = curve_version(result)?;
-            let spread = result["results"]["z_spread_mid"]["value"]["value"].as_f64()?;
-            (Some(version) != previous).then_some((spread, version))
+            let version = curve_version(result).filter(|v| Some(*v) != previous)?;
+            Some((read(result)?, version))
         })
         .await
+}
+
+/// The bond's first Z-spread over its curve at a version other than `previous`, and that
+/// version.
+async fn priced_after(server: &Running, previous: Option<u64>) -> (f64, u64) {
+    read_after(server, previous, |result| {
+        result["results"]["z_spread_mid"]["value"]["value"].as_f64()
+    })
+    .await
 }
 
 #[tokio::test]
@@ -519,6 +535,37 @@ async fn a_eur_curve_under_usd_collateral_is_fitted_live_and_again_on_a_spot_tic
     server.stop().await;
 }
 
+/// A group whose swap observes the day's own term rate is fitted while its fixing is not held,
+/// and the bond is indicative. The fixing is posted through its route, and the next fit reads
+/// it.
+#[tokio::test]
+async fn a_posted_fixing_is_read_by_the_next_live_fit() {
+    let (_dir, config) = calibrated_curve_live_setup().await;
+    let server = Running::start(config).await;
+    let mut resources = term_rate_resources(SOURCE, "USD", "USD-FIXTURE");
+    resources.push(set(1, &["USD"]));
+    server.commit("term-rate-curves", resources).await;
+    let prices = live_server::images(&[support::fixture::quote_requirement().key], 1, "99.25");
+    assert_eq!(
+        server.post_quotes(prices).await.status(),
+        StatusCode::ACCEPTED
+    );
+    let quality = |result: &Value| Some(result["quality"].clone());
+    server.observe(SOURCE, 1, 0, &QUOTES).await;
+    let (quality_before, version) = read_after(&server, None, quality).await;
+    assert_eq!(quality_before, "Indicative");
+
+    let published = published_rate(&chrono::Utc::now().date_naive().to_string());
+    let path = "/api/v1/analytics/fixings";
+    let (status, body) = server.send(Method::POST, path, Some(&published)).await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    server.observe(SOURCE, 2, 0, &QUOTES).await;
+    let (quality_after, later) = read_after(&server, Some(version), quality).await;
+    assert_eq!(quality_after, "Valid");
+    assert!(later > version);
+    server.stop().await;
+}
+
 /// A bond funded into EUR reads the calibrated group's EUR curve in its basis swap alone. A
 /// tick of the EURUSD spot moves the basis and the cross-currency spread together, and
 /// leaves its yield-yield spread, on the USD curves, where it was.
@@ -556,25 +603,16 @@ async fn a_spot_tick_moves_a_bonds_cross_currency_spread_and_not_its_yield_yield
         server.post_quotes(prices).await.status(),
         StatusCode::ACCEPTED
     );
-    let spreads_after = |previous: Option<u64>| {
-        let server = &server;
-        async move {
-            server
-                .wait_for_result(|record| {
-                    let result = &record["result"];
-                    let version = curve_version(result).filter(|v| Some(*v) != previous)?;
-                    let read = |name: &str| result["results"][name]["value"]["value"].as_f64();
-                    let basis = read("xccy_funding_leg_basis_mid")?;
-                    let spread = read("xccy_asw_yield_yield_mid")?;
-                    Some((read("asw_yield_yield_mid")?, basis, spread, version))
-                })
-                .await
-        }
+    let spreads = |result: &Value| {
+        let read = |name: &str| result["results"][name]["value"]["value"].as_f64();
+        let basis = read("xccy_funding_leg_basis_mid")?;
+        let spread = read("xccy_asw_yield_yield_mid")?;
+        Some((read("asw_yield_yield_mid")?, basis, spread))
     };
     server
         .observe_in_units(SOURCE, 1, 0, &quotes_with_spot("1.10"))
         .await;
-    let (yield_yield, basis, spread, version) = spreads_after(None).await;
+    let ((yield_yield, basis, spread), version) = read_after(&server, None, spreads).await;
     // The group's basis swaps are quoted at -10 and -12 basis points either side.
     assert!((-13.0..-9.0).contains(&basis), "{basis}");
     assert!((yield_yield + basis - spread).abs() < 2e-4);
@@ -582,7 +620,8 @@ async fn a_spot_tick_moves_a_bonds_cross_currency_spread_and_not_its_yield_yield
     server
         .observe_in_units(SOURCE, 2, 0, &[(FX_SPOT, "1.30", "exchange_rate")])
         .await;
-    let (later_yield_yield, later_basis, later_spread, _) = spreads_after(Some(version)).await;
+    let ((later_yield_yield, later_basis, later_spread), _) =
+        read_after(&server, Some(version), spreads).await;
     assert!((later_yield_yield - yield_yield).abs() < 1e-9);
     let moved = later_basis - basis;
     assert!(moved.abs() > 1e-3, "{basis} to {later_basis}");

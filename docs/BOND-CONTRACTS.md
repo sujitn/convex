@@ -145,7 +145,9 @@ fails the current default curve policy; coupon ICMA references remain supported.
 publication callback and explicit `BondProjectionPolicy`. It resolves the
 **entire missing published history list before any forecast callback**. Core
 resolution uses batches of at most 4,096; an already-due missing fixing cannot
-become zero, a current-rate estimate or a forecast. Highest eligible revisions,
+become zero, a current-rate estimate or a forecast. Only `ForecastUntilHeld`
+forecasts the valuation date's own fixing when it is due and not held, with a NotHeld
+origin. Highest eligible revisions,
 publication/known-at cutoff, preliminary/final policy, FutureObservation and
 AwaitingPublication origins remain visible. Future projections never rewrite
 known coupon amounts or accrued cash.

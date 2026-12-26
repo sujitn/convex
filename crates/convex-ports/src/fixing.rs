@@ -19,6 +19,14 @@ pub struct FixingKey {
     pub source: SourceId,
 }
 
+impl FixingKey {
+    /// The identity a curve built from the fixing records it by.
+    pub fn input_id(&self) -> String {
+        let date = self.observation_date.date();
+        format!("{}/{date}/{}", self.index_id, self.source)
+    }
+}
+
 /// Immutable published rate fixing revision, schema 1.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

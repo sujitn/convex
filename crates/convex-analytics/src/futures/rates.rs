@@ -125,6 +125,8 @@ pub enum FuturesRateOrigin {
     FutureProjection {},
     /// Past/today observation not yet due, under explicit forecast policy.
     AwaitingPublication {},
+    /// Today's observation, due and not held, under explicit forecast policy.
+    NotHeld {},
 }
 impl From<RateOrigin> for FuturesRateOrigin {
     fn from(origin: RateOrigin) -> Self {
@@ -140,6 +142,9 @@ impl From<RateOrigin> for FuturesRateOrigin {
             }
             RateOrigin::Projected(convex_core::fixings::ProjectionReason::AwaitingPublication) => {
                 Self::AwaitingPublication {}
+            }
+            RateOrigin::Projected(convex_core::fixings::ProjectionReason::NotHeld) => {
+                Self::NotHeld {}
             }
         }
     }

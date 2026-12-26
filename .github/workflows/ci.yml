@@ -1408,6 +1408,9 @@ jobs:
       - name: Check independent curve swap period reference
         run: python3 tests/scripts/curve_swap_periods_reference.py check
 
+      - name: Check independent curve published fixing reference
+        run: python3 tests/scripts/curve_published_fixings_reference.py check
+
       - name: Check independent current and simple yield reference
         run: python3 tests/scripts/yas_yield_reference.py check
 

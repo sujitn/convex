@@ -181,6 +181,33 @@ pub(super) fn alias(recipe: &RateCurveRecipe) -> Option<CurveRecipe> {
     })
 }
 
+/// Every fixing the recipes' helpers observe by the valuation date, each once with its
+/// publication time, in index and date order: the history [`build_rate_curve_set`] reads.
+/// Each helper is prepared as the build prepares it, before any curve or history.
+pub fn observed_fixings<P>(
+    inputs: &[RateCurveBuildInput<'_>],
+    context: RateCalibrationContext,
+    mut administrator_publication: P,
+) -> Result<Vec<FixingRequirement>, RateCalibrationError>
+where
+    P: FnMut(&IndexId, Date) -> Result<UtcTimestamp, CashflowError>,
+{
+    let mut publications = Publications::new();
+    for input in inputs {
+        // With no history supplied, what is due is missing; the caller has yet to read it.
+        helpers::prepare(
+            input,
+            &FixingSeries::default(),
+            context,
+            &mut publications,
+            &mut Publications::new(),
+            &mut administrator_publication,
+        )?;
+    }
+    publications.retain(|(_, date), _| *date <= context.cashflows.fixings.valuation_date);
+    Ok(publications.into_values().collect())
+}
+
 /// Build/rebuild a complete supplied mixed-product curve graph through public
 /// pure pricers. Freeze publication times once per unique observation and resolve
 /// the entire graph's due history before any trial index projection. Quote order

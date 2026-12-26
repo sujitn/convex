@@ -183,7 +183,42 @@ Each family has its own fit settings:
 The curves of one group share their numerical controls and history policy. The capture
 holds the publication rule of each rate index an FRA or a swap observes: its business-day
 lag on its calendar, at its time of day. The library times each fixing by it, so the
-capture no longer grows with each daily fixing.
+capture no longer grows with each daily fixing. An index has one rule and one fixing source
+in a group.
+
+### Published rates
+
+A swap from spot pays first a rate observed on the curve's own date, two business days before
+spot. Once that rate is published the first coupon is known, and the swap fits the curve's
+later rates instead. So a build reads each fixing its instruments observe by the curve's
+date:
+
+- **From the index's `fixing_source`,** as posted to `POST /api/v1/analytics/fixings`, and as
+  known at the build's cutoff: when a frozen set was frozen, or when Live's values were read.
+  One posted before its publication hour is used at once.
+- **The capture holds each fixing read,** and names it among its inputs as
+  `USD.TERM3M/2026-10-07/official-fixings` at its revision. A capture that reads none is
+  unchanged.
+
+Until a rate is due for publication the curve projects it. The fit's `history.unpublished`
+says what happens to a rate that is due and not held:
+
+| `unpublished` | The curve's own date | An earlier date |
+|---|---|---|
+| `Forecast` | Refused, naming the index and date | Refused, naming the index and date |
+| `ForecastUntilHeld` | Projected until it is held, and the curves are no better than `Indicative` | Refused, naming the index and date |
+| `RequirePublished` | Refused, before it is due as well | Refused, naming the index and date |
+
+Use `ForecastUntilHeld` for a group that Live builds, so a rate published a minute late does
+not cost the desk its curves.
+
+- **A preliminary fixing** is not held where `final_only` is true. Otherwise it is read, and
+  the curves are no better than `Indicative`.
+- **A fixing that is not entitled** refuses the build until an entitled revision is held.
+- **A curve starting on a weekend or a holiday** reads the rate of the last business day, which
+  is an earlier date's.
+- **`swaps.fixing_policy`** states the same two settings as `history`, and is refused where it
+  differs.
 
 A build writes each curve once:
 
@@ -424,6 +459,9 @@ naming what is missing. Nothing is approximated.
 | A basis swap whose resetting leg is outside the collateral currency | The library resets only the collateral currency's leg |
 | `fx_points` dated from another day than spot | The library prices FX forwards only from the curve's spot |
 | A calibrated group reading more than 32,768 fixings | The fit freezes each fixing's publication once, at most 32,768 in a group: about 130 years of one overnight index's daily fixings. SOFR and €STR curves to 50 years build; to 70 years they are refused with `ResourceLimit` |
+| A calibrated group whose capture names more than 1,280 inputs | Each published rate it reads counts as one, beside its definitions, conventions and calendars |
+| A swap of one period on the index its curve projects, once its rate is held | Its cash no longer depends on the curve, so it fits no node of it |
+| An overnight swap that observes a rate from before the curve starts, not yet due | The curve cannot project a date before its own |
 | A native curve over a calibrated one | A calibrated curve exists only in its capture, which no stored recipe reads |
 
 ## Required curves
@@ -524,6 +562,15 @@ A calibrated group is fitted off the runtime's loop, so a fit never holds up a t
   the instant its values were read or at the last valuation's cutoff if that is later: a
   fit moves the cutoffs on, never back. A fit that lands after the set's groups were read
   again, after a commit for example, is dropped, and the group fits again on what was read.
+- **When a rate it projects is published.** An `immediate` or `throttled` group is fitted
+  again at the hour each [projected rate](#published-rates) falls due. While one is due and not
+  held, or the group was refused for one, its fixing is looked for once a minute, and the group
+  is fitted again only once one it may read is held.
+  A throttled group keeps its interval. A group on any other trigger reads what is held when
+  it is next built. The earlier fit prices ticks until the new one lands. A correction to a
+  fixing already read is read by the next build, and does not ask for one.
+- **When fixings cannot be read,** the last fit is kept, and the group is tried again each
+  second.
 - **One fit for each build.** Every tick that prices on it shares its capture and the fit,
   so no tick or valuation fits it again or hashes its inputs again.
 - **On its own date.** A tick prices on a capture whose values were read earlier on its
@@ -552,8 +599,8 @@ When the set's groups are read again, a group keeps its last build while it is b
 only if it defines the same curves, and a capture only if it is still calibrated. Otherwise
 its curves are read as stored until it is built again.
 
-`convex_curve_build_seconds{path="live_fit"}` times each fit, and
-`convex_live_capture_age_seconds` records how old each tick's capture is.
+`convex_curve_build_seconds{path="live_fit"}` times each fit with its read of published
+fixings, and `convex_live_capture_age_seconds` records how old each tick's capture is.
 
 ## Tests
 
@@ -580,6 +627,18 @@ its curves are read as stored until it is built again.
   - The multi-curve group, whose swaps are of whole years, builds on every weekday of a year
     under the stub `none`. An 18-month swap from 30 or 31 August 2027 is refused, unless it
     starts on the 31st with `end_of_month`.
+- **Published rates** (`crates/convex-engine/tests/published_fixings.rs`).
+  - Six weekday groups and a Saturday's, with the 3M and 6M rates of their date held, projected
+    or one of each, have the zero rates of `tests/scripts/curve_published_fixings_reference.py`,
+    to 0.001 bp. QuantLib 1.40 with its indices' fixings stored is within 1e-14 of the script's
+    on the weekday ones. A rate published 1 bp over its deposit moves the 2-year zero rate by
+    -0.13 bp on the 3M curve and by -0.26 bp on the 6M curve.
+  - One group before its rates are due, once they are and none is held, and once they are held:
+    its quality, the fixings its capture names, and its replay. A rate held early is used, and
+    each policy, a preliminary rate and one that is not entitled act as above.
+  - A frozen set builds the same curves before and after a later fixing is published, and one
+    frozen since reads it. The server does the same through its routes
+    (`crates/convex-server/tests/market_data_sets.rs`).
 - **Refusals.** The commit check accepts every instrument kind at its end date on a
   calibrated curve. Each one the library cannot build yet passes engine admission under its
   role and is refused at build with its reason.
@@ -617,6 +676,9 @@ its curves are read as stored until it is built again.
     earlier selection is dropped. A tick reads a capture on its own date and no earlier
     than its read, sharing the section and its fit. A runtime fits only its first
     calibrated group, and nothing once it outlives its settlement date.
+  - A group is fitted at the hour its date's rates are due, is indicative while they are late,
+    and is fitted once more within a minute of their being posted. A fixing posted to the
+    server is read by its next fit.
 
 ## Bounds
 

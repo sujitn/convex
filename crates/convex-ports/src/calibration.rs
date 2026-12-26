@@ -3,13 +3,19 @@
 #![forbid(unsafe_code)]
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 use crate::{
-    snapshot::{SnapshotCurveRecipe, MAX_SNAPSHOT_CURVES, MAX_SNAPSHOT_PILLARS},
+    snapshot::{
+        SnapshotCurveRecipe, MAX_SNAPSHOT_CURVES, MAX_SNAPSHOT_FIXINGS, MAX_SNAPSHOT_PILLARS,
+    },
     TraitError,
 };
 use convex_core::contracts::*;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeSet;
+
+/// Most input revisions one capture names in all, its published fixings among them: a
+/// snapshot's bound on fixings, and 256 more.
+pub const MAX_CALIBRATION_INPUTS: usize = 256 + MAX_SNAPSHOT_FIXINGS;
 
 /// Original native key and separately supplied immutable capture revision.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -63,7 +69,6 @@ impl SnapshotCalibration {
             || !(1..=86_400_000).contains(&self.max_age_ms)
             || self.curves.is_empty()
             || self.curves.len() > MAX_SNAPSHOT_CURVES
-            || self.input_versions.len() > 256
             || !self.inputs.is_object()
             || !self.inputs.get("calibration").is_some_and(Value::is_object)
             || !self.expected.is_object()
@@ -71,6 +76,9 @@ impl SnapshotCalibration {
             return Err(TraitError::InvalidInput(
                 "invalid complete calibration capture",
             ));
+        }
+        if self.input_versions.len() > MAX_CALIBRATION_INPUTS {
+            return Err(TraitError::CapacityExceeded);
         }
         validate_payload(&self.inputs, 32_768)?;
         validate_payload(&self.expected, 262_144)?;

@@ -287,6 +287,7 @@ impl Actor {
                     set_id.clone(),
                     services.plan.settlement_date.date(),
                     observations.clone(),
+                    services.fixings.clone(),
                     engine.subscribe_reference_commits(),
                 );
                 (Some(curves), signals)

@@ -188,10 +188,14 @@ or before the cutoff. A later revision never changes an earlier result.
 
 Future observation dates stay projected even when they appear in a restated
 history. A historical rate that is already due but missing at the cutoff goes
-into the full missing list. It cannot become zero or a forecast.
+into the full missing list. It cannot become zero, nor a forecast except as
+`ForecastUntilHeld` allows below.
 
 A historical observation that is not yet due is labelled `AwaitingPublication`.
-The caller must choose either to forecast it or to require publication. Future
+The caller must choose either to forecast it or to require publication. Under
+`ForecastUntilHeld` the caller also forecasts the valuation date's own
+observation once it is due, until it is held. Its origin is `NotHeld`. An earlier
+date's observation is still missing. Future
 observations have the origin `FutureObservation`. Preliminary values need an
 explicit policy. `FixingResolution::project` checks the whole missing list before
 it calls any forecast callback, and callback failures propagate.

@@ -1,6 +1,7 @@
 //! Frozen market data sets over a Live server: a book's close freezes and pins the desk's
 //! set, a later freeze replaces it without changing it, a control set copies it, and a curve
-//! group builds from it, a EUR curve under USD collateral and an inflation curve among them.
+//! group builds from it, a EUR curve under USD collateral, an inflation curve and one whose
+//! swap observes the day's own term rate among them.
 //! Who may freeze and sign off is covered with the overrides.
 #[path = "support/cross_currency_resources.rs"]
 mod cross_currency_resources;
@@ -10,6 +11,8 @@ mod inflation_resources;
 mod live_server;
 #[path = "../../convex-engine/tests/support/runtime_setup.rs"]
 mod support;
+#[path = "support/term_rate_resources.rs"]
+mod term_rate_resources;
 
 use convex_mcp::server::ConvexMcpServer;
 use convex_mcp::server_tools::{CurveDefinitionParams, MarketDataSetParams, ServerClient};
@@ -22,6 +25,7 @@ use reqwest::{Method, StatusCode};
 use rmcp::handler::server::wrapper::Parameters;
 use serde_json::{json, Value};
 use std::time::Duration;
+use term_rate_resources::{published_rate, term_rate_resources, QUOTES};
 
 const DESK: &str = "desk";
 const BOND: &str = "BOND-001";
@@ -620,6 +624,56 @@ async fn a_frozen_sets_inflation_curve_reads_its_levels_by_month() {
     let (status, body) = index_levels(&close, "D.GOV").await;
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
     assert_eq!(body["code"], "NOT_AN_INFLATION_CURVE");
+    desk.server.stop().await;
+}
+
+/// A curve read from a frozen set projects the day's own term rate where its fixing was not
+/// held when the set was frozen, and is indicative. A fixing published since changes no build
+/// of that set, and the next set frozen reads it.
+#[tokio::test]
+async fn a_frozen_sets_curve_reads_the_fixings_held_when_it_was_frozen() {
+    let desk = desk().await;
+    let mut resources = term_rate_resources("rates-feed", "USD-TERM", "D.OIS");
+    resources.push(desk_set(
+        2,
+        json!([
+            {"curve_group_id": "USD-GOV", "fallback": chain(&["rates-feed"])},
+            {"curve_group_id": "USD-TERM", "fallback": chain(&["rates-feed"])},
+        ]),
+    ));
+    desk.server.commit("term-rate-curves", resources).await;
+    desk.server.observe("rates-feed", 2, 1_000, &QUOTES).await;
+    let close = desk.freeze("close", json!({"set_id": OVERRIDE_SET})).await;
+    let (status, projected) = desk.group_curves(&pin(&close), "USD-TERM").await;
+    assert_eq!(status, StatusCode::OK, "{projected}");
+    let quality_and_fixings = |built: &Value| {
+        let capture = &built["calibration"];
+        let inputs = capture["input_versions"].as_array().unwrap();
+        let fixings = inputs.iter().filter(|input| input["kind"] == "fixing");
+        let named: Vec<_> = fixings.map(|input| input["id"].clone()).collect();
+        (capture["quality"].clone(), named)
+    };
+    assert_eq!(
+        quality_and_fixings(&projected),
+        (json!("Indicative"), vec![])
+    );
+
+    let date = pin(&close)["business_date"].as_str().unwrap().to_owned();
+    let path = "/api/v1/analytics/fixings";
+    let published = published_rate(&date);
+    let (status, body) = desk.post(path, "fixing", None, Some(&published)).await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    assert_eq!(
+        desk.group_curves(&pin(&close), "USD-TERM").await,
+        (StatusCode::OK, projected)
+    );
+
+    desk.mark("130").await;
+    let later = desk.freeze("later", json!({"set_id": OVERRIDE_SET})).await;
+    let (status, read) = desk.group_curves(&pin(&later), "USD-TERM").await;
+    assert_eq!(status, StatusCode::OK, "{read}");
+    let fixing = json!(format!("USD.TERM3M/{date}/official-fixings"));
+    assert_eq!(quality_and_fixings(&read), (json!("Valid"), vec![fixing]));
     desk.server.stop().await;
 }
 

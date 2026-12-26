@@ -102,6 +102,13 @@ a Live runtime builds the set's groups from the observations, on each group's re
 trigger: only an `immediate` or `throttled` group builds when an observation changes. See
 [Live curves](CURVE-DEFINITIONS.md#live-curves).
 
+**Published rates** a curve's swaps observe are read as they were known when the set was frozen,
+and are not values of the set. A rate due by then and not held is projected or refuses the
+curves, by [its group's policy](CURVE-DEFINITIONS.md#published-rates). A fixing recorded since
+is read by a later version. When a fixing was recorded is its own `recorded_at`, which its
+publisher states, so post each as it is recorded: one posted with an earlier time does change a
+frozen version's curves.
+
 **Index levels** are an [inflation curve's](CURVE-DEFINITIONS.md#inflation-curves), built with its
 group as above. Each month has its level and a `status`, `published` or `projected`. The months
 run from the first published level read to the last a swap fixes; one between two published
@@ -150,7 +157,7 @@ signed off by anyone with the role and identity the policy names.
 | `CURVE_GROUP_NOT_IN_FORCE` | 422 | The group, or something it reads, was not in force at the freeze |
 | `SET_CURVES_NOT_BUILT` | 422 | A required value is missing, or the curves do not fit |
 | `NOT_AN_INFLATION_CURVE` | 422 | The curve group builds no inflation curve of the id named |
-| `UNAVAILABLE` | 503 | A curve group or rule changed each of the three times the chains were read |
+| `UNAVAILABLE` | 503 | A curve group or rule changed each of the three times the chains were read, or the published rates a group observes could not be read |
 
 ## Bounds
 

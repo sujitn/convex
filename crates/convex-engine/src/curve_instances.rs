@@ -23,6 +23,7 @@ pub use inflation::{IndexLevelStatus, InflationCurveLevels, MonthlyIndexLevel};
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use convex_core::cashflows::CashflowError;
 use convex_core::contracts::{
     BusinessDate, CurveId, DataQuality, ExactDecimal, IndexId, InputVersion, ModelId,
     ReferenceDataId, SourceId, UtcTimestamp, Version,
@@ -36,6 +37,7 @@ use convex_ports::curve_definition::{
     ClashDrop, CurveDefinition, CurveForm, CurveGroupDefinition, NodeDateRule, NodeDefinition,
     OriginPillar,
 };
+use convex_ports::fixing::{FixingKey, PublishedFixing};
 use convex_ports::market_data_keys::{
     MarketDataKey, ObservableDefinition, ObservableSchedule, ObservationSide,
 };
@@ -84,6 +86,12 @@ pub enum CurveInstanceError {
         /// The base period of the index's version in force.
         index_base_period: String,
     },
+    /// Fixings an instrument observes are not held, and may not be projected.
+    #[error("no fixing is held of {}", listed(.0))]
+    MissingFixings(Vec<AwaitedFixing>),
+    /// Fixings an instrument observes are held, and may not be used.
+    #[error("no entitled fixing is held of {}", listed(.0))]
+    FixingsNotEntitled(Vec<AwaitedFixing>),
     /// Accepted as configuration, but the library cannot build it. Nothing is
     /// approximated.
     #[error("{kind} is not built: {reason}")]
@@ -99,6 +107,9 @@ pub enum CurveInstanceError {
     /// The library refused a swap node's terms.
     #[error(transparent)]
     Swap(#[from] convex::rates::SwapError),
+    /// The library refused a published fixing.
+    #[error(transparent)]
+    FixingRefused(#[from] CashflowError),
     /// The library refused the calibrated curves' fit.
     #[error(transparent)]
     Calibration(Box<crate::calibration_replay::CalibrationReplayError>),
@@ -108,6 +119,24 @@ pub enum CurveInstanceError {
     /// A library value did not encode.
     #[error(transparent)]
     Encoding(#[from] serde_json::Error),
+}
+
+/// Each of `fixings`: its index and observation date.
+fn listed(fixings: &[AwaitedFixing]) -> String {
+    let listed: Vec<String> = fixings
+        .iter()
+        .map(|fixing| {
+            let key = &fixing.key;
+            format!("{} on {}", key.index_id, key.observation_date.date())
+        })
+        .collect();
+    listed.join(", ")
+}
+
+impl From<convex::library::LibraryError> for CurveInstanceError {
+    fn from(error: convex::library::LibraryError) -> Self {
+        Self::Calibration(Box::new(error.into()))
+    }
 }
 
 impl From<crate::convention_swap::SwapTermsError> for CurveInstanceError {
@@ -266,6 +295,71 @@ pub struct CurveInstances {
     pub calibration: Option<SharedCalibration>,
 }
 
+/// A fixing observed by the curves' reference date with no revision a build may read: none is
+/// held, or the one held is preliminary or not entitled.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AwaitedFixing {
+    /// The fixing.
+    pub key: FixingKey,
+    /// When its index publishes it.
+    pub due_at: UtcTimestamp,
+    /// Whether a preliminary revision of it is not taken.
+    pub final_only: bool,
+}
+
+impl AwaitedFixing {
+    /// Whether a build would read `fixing` for it.
+    pub fn is_met_by(&self, fixing: &PublishedFixing) -> bool {
+        fixing.key == self.key && fixing.entitled && !(self.final_only && fixing.is_preliminary)
+    }
+}
+
+/// One build's curves, and the fixings whose rates they project until each is held.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CurveBuild {
+    /// The curves.
+    pub instances: CurveInstances,
+    /// The fixings, in index and date order.
+    pub projected_fixings: Vec<AwaitedFixing>,
+}
+
+/// A request's curves with everything they are built from but the published fixings, which
+/// the caller reads by [`Self::fixing_keys`] as known at the request's cutoff.
+pub struct PreparedCurves {
+    recipes: Vec<SnapshotCurveRecipe>,
+    calibration: Option<calibrated::UnfittedCapture>,
+}
+
+impl PreparedCurves {
+    /// Each fixing the calibrated curves' instruments observe by the reference date, once.
+    pub fn fixing_keys(&self) -> Vec<FixingKey> {
+        self.calibration
+            .as_ref()
+            .map_or_else(Vec::new, calibrated::UnfittedCapture::fixing_keys)
+    }
+
+    /// Build the curves from those of `fixings` the calibrated curves observe. One that is
+    /// due and not held is projected or refuses the build, by the definitions' history
+    /// policy.
+    pub fn build(self, fixings: &[PublishedFixing]) -> Result<CurveBuild, CurveInstanceError> {
+        let (calibration, projected_fixings) = match self.calibration {
+            Some(unfitted) => {
+                let (capture, projected) = unfitted.fit(fixings)?;
+                (Some(capture), projected)
+            }
+            None => (None, Vec::new()),
+        };
+        crate::calibration_replay::check_captured_capacity(&self.recipes, calibration.as_deref())?;
+        Ok(CurveBuild {
+            instances: CurveInstances {
+                recipes: self.recipes,
+                calibration,
+            },
+            projected_fixings,
+        })
+    }
+}
+
 /// One curve of a build: its definition version and its construction, decoded once.
 struct Member<'a> {
     version: &'a DefinitionVersion,
@@ -282,10 +376,19 @@ impl Member<'_> {
     }
 }
 
-/// Build every curve the request defines, dependencies first.
+/// Build every curve the request defines, dependencies first, with no published fixing
+/// held.
 pub fn build_curve_instances(
     request: InstanceRequest<'_>,
 ) -> Result<CurveInstances, CurveInstanceError> {
+    Ok(prepare_curve_instances(request)?.build(&[])?.instances)
+}
+
+/// Prepare every curve the request defines, dependencies first: the native curves are
+/// built, and the calibrated ones are ready to fit.
+pub fn prepare_curve_instances(
+    request: InstanceRequest<'_>,
+) -> Result<PreparedCurves, CurveInstanceError> {
     let members = build_order(request)?;
     let fitted = fitted_curves(&members);
     let mut recipes = Vec::new();
@@ -380,10 +483,9 @@ pub fn build_curve_instances(
     let calibration = if fitted.is_empty() {
         None
     } else {
-        Some(calibrated::build(&members, &natives, request)?)
+        Some(calibrated::prepare(&members, &natives, request)?)
     };
-    crate::calibration_replay::check_captured_capacity(&recipes, calibration.as_deref())?;
-    Ok(CurveInstances {
+    Ok(PreparedCurves {
         recipes,
         calibration,
     })

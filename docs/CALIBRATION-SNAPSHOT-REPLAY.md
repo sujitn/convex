@@ -19,7 +19,9 @@ provider enters pricing.
 The record keeps the complete `LibraryInputs`:
 
 - calendar tables and their revisions;
-- fixing revisions, and publication decisions or each index's publication rule;
+- fixing revisions, and publication decisions or each index's publication rule. A capture
+  built from curve definitions names each fixing it read among its `input_versions`, as kind
+  `fixing`, at its revision;
 - curves you supply;
 - helper, product and legal terms;
 - quote units and revisions;
@@ -130,7 +132,8 @@ and callers must supply conservative source metadata.
 - Output diagnostics allow 262,144 JSON values within the snapshot byte limit.
 - The 64-recipe and 128-helper graph limits and the family, grid, history and
   solver bounds are unchanged.
-- Result lineage keeps its 256-record limit.
+- A capture names at most 1,280 input revisions, the published fixings it reads among them.
+  Result lineage keeps its 256-record limit.
 
 This is bounded setup and batch work with ordinary allocations. There is no
 hot-loop or colocation latency claim.

@@ -145,7 +145,7 @@ pub struct FloatingProfiles {
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct FixingPolicy {
-    /// Treatment of a past observation not yet due for publication.
+    /// Treatment of an observation by the valuation date whose rate is not held.
     pub unpublished: UnpublishedFixingPolicy,
     /// Whether preliminary published revisions are ineligible.
     pub final_only: bool,

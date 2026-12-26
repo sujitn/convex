@@ -1095,6 +1095,66 @@ fn ac2_not_yet_published_is_distinct_from_future_and_policy_is_explicit() {
 }
 
 #[test]
+fn ac2_a_due_rate_is_projected_until_held_only_on_the_valuation_date_and_when_asked() {
+    use ProjectionReason::{AwaitingPublication, FutureObservation, NotHeld};
+    use UnpublishedFixingPolicy::{Forecast, ForecastUntilHeld, RequirePublished};
+    let earlier = requirement("2025-01-02", "2025-01-02T12:00:00Z");
+    let today = requirement("2025-01-03", "2025-01-03T12:00:00Z");
+    let future = requirement("2025-01-06", "2025-01-06T12:00:00Z");
+    let reqs = [earlier.clone(), today.clone(), future];
+    let resolved = |history: &FixingSeries, known_at: &str, unpublished| {
+        let context = FixingContext {
+            unpublished,
+            ..context("2025-01-03", known_at)
+        };
+        history.resolve(&reqs, context).unwrap()
+    };
+    let origins = |resolution: &FixingResolution| {
+        let rates = resolution.project(|_| Ok(dec!(0.035))).unwrap();
+        rates.into_iter().map(|r| r.origin).collect::<Vec<_>>()
+    };
+    let held_on =
+        |date: &str, published: &str| observation(date, dec!(0.036), published, published, 1);
+    let earlier_held = held_on("2025-01-02", "2025-01-02T12:00:00Z");
+    let yesterday = FixingSeries::new(vec![earlier_held.clone()]).unwrap();
+    let projected = |reason| {
+        [
+            RateOrigin::Published(earlier_held.clone()),
+            RateOrigin::Projected(reason),
+            RateOrigin::Projected(FutureObservation),
+        ]
+    };
+
+    // Before it is due, both forecasts project it for the same reason.
+    for policy in [Forecast, ForecastUntilHeld] {
+        let before = resolved(&yesterday, "2025-01-03T11:59:59Z", policy);
+        assert_eq!(origins(&before), projected(AwaitingPublication));
+        assert_eq!(before.published().collect::<Vec<_>>(), [&earlier_held]);
+    }
+
+    // From the instant it is due, only one does, and never for an earlier date.
+    let due = "2025-01-03T12:00:00Z";
+    let late = resolved(&yesterday, due, ForecastUntilHeld);
+    assert_eq!(origins(&late), projected(NotHeld));
+    for policy in [Forecast, RequirePublished] {
+        assert_eq!(
+            resolved(&yesterday, due, policy).missing(),
+            std::slice::from_ref(&today)
+        );
+    }
+    let nothing_held = resolved(&FixingSeries::default(), due, ForecastUntilHeld);
+    assert_eq!(nothing_held.missing(), [earlier]);
+
+    // Held, it is read.
+    let today_held = held_on("2025-01-03", due);
+    let both = FixingSeries::new(vec![earlier_held.clone(), today_held.clone()]).unwrap();
+    let held = resolved(&both, due, ForecastUntilHeld);
+    let published: Vec<_> = held.published().collect();
+    assert_eq!(published, [&earlier_held, &today_held]);
+    assert_eq!(held.missing(), []);
+}
+
+#[test]
 fn ac2_future_observation_history_does_not_leak_into_a_restated_context() {
     let history = FixingSeries::new(vec![observation(
         "2025-01-06",

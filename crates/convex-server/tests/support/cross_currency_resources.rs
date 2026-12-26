@@ -45,11 +45,11 @@ pub fn quotes_with_spot(spot: &'static str) -> Vec<(&'static str, &'static str, 
 
 const OIS_YEARS: [u32; 3] = [1, 2, 5];
 
-fn pin(id: &str) -> Value {
+pub(crate) fn pin(id: &str) -> Value {
     json!({"id": id, "version": 1})
 }
 
-fn leg(rate: Value, frequency: &str, calendar: &str, payment_lag: u32) -> Value {
+pub(crate) fn leg(rate: Value, frequency: &str, calendar: &str, payment_lag: u32) -> Value {
     json!({
         "rate": rate, "frequency": frequency, "day_count": "Act360",
         "business_day_convention": "ModifiedFollowing", "calendar": calendar,
@@ -58,13 +58,18 @@ fn leg(rate: Value, frequency: &str, calendar: &str, payment_lag: u32) -> Value 
     })
 }
 
-fn floating(rate_index_id: &str) -> Value {
+pub(crate) fn floating(rate_index_id: &str) -> Value {
     json!({"kind": "floating", "rate_index": pin(rate_index_id)})
 }
 
 /// An overnight index of `currency` on `calendar`, its OIS convention, and its OIS at
 /// [`OIS_YEARS`] bound to `source`.
-fn overnight(rate_index_id: &str, currency: &str, calendar: &str, source: &str) -> Vec<Value> {
+pub(crate) fn overnight(
+    rate_index_id: &str,
+    currency: &str,
+    calendar: &str,
+    source: &str,
+) -> Vec<Value> {
     let convention_id = format!("{rate_index_id}-OIS");
     let mut changes = vec![
         change(
@@ -102,7 +107,7 @@ fn overnight(rate_index_id: &str, currency: &str, calendar: &str, source: &str) 
     changes
 }
 
-fn observable(
+pub(crate) fn observable(
     key: &str,
     kind: Value,
     schedule: Option<Value>,
@@ -119,7 +124,7 @@ fn observable(
     change(None, "observable", definition)
 }
 
-fn binding(key: &str, source: &str) -> Value {
+pub(crate) fn binding(key: &str, source: &str) -> Value {
     change(
         None,
         "source_binding",
@@ -132,7 +137,7 @@ fn binding(key: &str, source: &str) -> Value {
 }
 
 /// A calibrated node of `key`; the FX spot takes no tolerance.
-fn node(label: &str, key: &str) -> Value {
+pub(crate) fn node(label: &str, key: &str) -> Value {
     let mut node = json!({
         "label": label, "market_data_key": key, "side": "mid",
         "date_rule": {"kind": "end_date"}, "required": true,
@@ -143,7 +148,7 @@ fn node(label: &str, key: &str) -> Value {
     node
 }
 
-fn construction(role: Value, calibration: &str) -> Value {
+pub(crate) fn construction(role: Value, calibration: &str) -> Value {
     let mut construction = json!({
         "role": role, "time_basis": "Act365Fixed",
         "representation": {"ZeroRates": {"compounding": "Continuous"}},
@@ -166,7 +171,7 @@ fn construction(role: Value, calibration: &str) -> Value {
 
 /// An OIS discount curve of `currency`, collateralised in it and fitted to its index's OIS,
 /// and that index's overnight projection.
-fn ois_curves(
+pub(crate) fn ois_curves(
     discount_id: &str,
     projection_id: &str,
     rate_index_id: &str,

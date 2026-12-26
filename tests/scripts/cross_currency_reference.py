@@ -194,10 +194,12 @@ def modified_following(day, currencies):
 
 
 def add_business_days(day, count, currencies):
-    while count > 0:
-        day += timedelta(1)
-        if is_business_day(day, currencies):
-            count -= 1
+    """`count` business days after `day`, or before it where `count` is negative."""
+    step = timedelta(1 if count > 0 else -1)
+    for _ in range(abs(count)):
+        day += step
+        while not is_business_day(day, currencies):
+            day += step
     return day
 
 

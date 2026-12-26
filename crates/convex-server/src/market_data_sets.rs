@@ -20,7 +20,8 @@ use convex_core::contracts::{
 };
 use convex_engine::curve_instances::{CurveInstanceError, CurveInstances};
 use convex_engine::market_data_sets::{
-    control_image, levels_read, overrides_in_force, ChainSelection, SetCurves, SetCurvesError,
+    control_image, levels_read, on_blocking_pool, overrides_in_force, ChainSelection, SetCurves,
+    SetCurvesError,
 };
 use convex_engine::ports::approval::{ApprovalRule, ApprovalScope};
 use convex_engine::ports::market_data_set::{
@@ -37,6 +38,7 @@ use crate::access::{recorded_subject, AccessContext, Admission};
 use crate::approvals::{evidence, grantee, policy_rule, refused, require_role, written};
 use crate::book_close::{utc_date, BOOK_CLOSE};
 use crate::books::typed_error;
+use crate::core_workflow::CoreWorkflowExtension;
 use crate::error::ApiError;
 use crate::handlers::AppState;
 use crate::limits::{
@@ -526,6 +528,7 @@ pub(crate) struct SetCurvesQuery {
 pub(crate) async fn get_set_curves(
     State(state): State<Arc<AppState>>,
     Extension(admission): Extension<Arc<Admission>>,
+    core: CoreWorkflowExtension,
     query: Result<Query<SetCurvesQuery>, QueryRejection>,
 ) -> Response {
     let Ok(Query(query)) = query else {
@@ -533,7 +536,7 @@ pub(crate) async fn get_set_curves(
             "name one business date of one market data set, and a curve group",
         ));
     };
-    match build_set_curves(&state, admission, query, Ok).await {
+    match build_set_curves(&state, admission, core, query, Ok).await {
         Ok((version, curves)) => with_reference_version(Json(curves).into_response(), version),
         Err(response) => response,
     }
@@ -557,6 +560,7 @@ pub(crate) struct SetIndexLevelsQuery {
 pub(crate) async fn get_set_index_levels(
     State(state): State<Arc<AppState>>,
     Extension(admission): Extension<Arc<Admission>>,
+    core: CoreWorkflowExtension,
     query: Result<Query<SetIndexLevelsQuery>, QueryRejection>,
 ) -> Response {
     let Ok(Query(query)) = query else {
@@ -572,7 +576,7 @@ pub(crate) async fn get_set_index_levels(
         version: query.version,
     };
     let index_levels = move |curves: CurveInstances| curves.inflation_curve_levels(&curve_id);
-    match build_set_curves(&state, admission, set_curves, index_levels).await {
+    match build_set_curves(&state, admission, core, set_curves, index_levels).await {
         Ok((version, Some(levels))) => {
             with_reference_version(Json(levels).into_response(), version)
         }
@@ -589,6 +593,7 @@ pub(crate) async fn get_set_index_levels(
 async fn build_set_curves<T: Send + 'static>(
     state: &AppState,
     admission: Arc<Admission>,
+    core: CoreWorkflowExtension,
     query: SetCurvesQuery,
     read: impl FnOnce(CurveInstances) -> Result<T, CurveInstanceError> + Send + 'static,
 ) -> Result<(Version, T), Response> {
@@ -613,11 +618,13 @@ async fn build_set_curves<T: Send + 'static>(
     )
     .await
     .map_err(curves_error)?;
-    let built = tokio::task::spawn_blocking(move || {
+    let built = tokio::spawn(async move {
         // Both belong to the calculation, not to the request awaiting it.
         let _permit = permit;
         let _admission = admission;
-        read(curves.build()?).map_err(SetCurvesError::from)
+        let fixings = core.as_ref().map(|core| core.fixings.as_ref());
+        let built = curves.build(fixings).await?;
+        on_blocking_pool(move || read(built.instances)).await
     })
     .await
     .map_err(|_| reference_error(ReferenceError::Unavailable))?
@@ -633,6 +640,9 @@ fn curves_error(error: SetCurvesError) -> Response {
             &error.to_string(),
         ),
         SetCurvesError::Reference(error) => reference_error(error),
+        SetCurvesError::FixingsUnavailable(_) | SetCurvesError::Stopped => {
+            reference_error(ReferenceError::Unavailable)
+        }
         SetCurvesError::Build(error) => typed_error(
             StatusCode::UNPROCESSABLE_ENTITY,
             "SET_CURVES_NOT_BUILT",
