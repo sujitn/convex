@@ -88,10 +88,10 @@ pub enum CurveInstanceError {
     },
     /// Fixings an instrument observes are not held, and may not be projected.
     #[error("no fixing is held of {}", listed(.0))]
-    MissingFixings(Vec<UnheldFixing>),
-    /// A fixing an instrument observes may not be used.
-    #[error("the fixing of {} on {} is not entitled", .0.index_id, .0.observation_date.date())]
-    FixingNotEntitled(FixingKey),
+    MissingFixings(Vec<AwaitedFixing>),
+    /// Fixings an instrument observes are held, and may not be used.
+    #[error("no entitled fixing is held of {}", listed(.0))]
+    FixingsNotEntitled(Vec<AwaitedFixing>),
     /// Accepted as configuration, but the library cannot build it. Nothing is
     /// approximated.
     #[error("{kind} is not built: {reason}")]
@@ -122,7 +122,7 @@ pub enum CurveInstanceError {
 }
 
 /// Each of `fixings`: its index and observation date.
-fn listed(fixings: &[UnheldFixing]) -> String {
+fn listed(fixings: &[AwaitedFixing]) -> String {
     let listed: Vec<String> = fixings
         .iter()
         .map(|fixing| {
@@ -295,9 +295,10 @@ pub struct CurveInstances {
     pub calibration: Option<SharedCalibration>,
 }
 
-/// A fixing observed by the curves' reference date that a build had none of to read.
+/// A fixing observed by the curves' reference date with no revision a build may read: none is
+/// held, or the one held is preliminary or not entitled.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct UnheldFixing {
+pub struct AwaitedFixing {
     /// The fixing.
     pub key: FixingKey,
     /// When its index publishes it.
@@ -306,10 +307,10 @@ pub struct UnheldFixing {
     pub final_only: bool,
 }
 
-impl UnheldFixing {
+impl AwaitedFixing {
     /// Whether a build would read `fixing` for it.
     pub fn is_met_by(&self, fixing: &PublishedFixing) -> bool {
-        fixing.key == self.key && !(self.final_only && fixing.is_preliminary)
+        fixing.key == self.key && fixing.entitled && !(self.final_only && fixing.is_preliminary)
     }
 }
 
@@ -319,7 +320,7 @@ pub struct CurveBuild {
     /// The curves.
     pub instances: CurveInstances,
     /// The fixings, in index and date order.
-    pub projected_fixings: Vec<UnheldFixing>,
+    pub projected_fixings: Vec<AwaitedFixing>,
 }
 
 /// A request's curves with everything they are built from but the published fixings, which

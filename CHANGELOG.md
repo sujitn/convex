@@ -1558,9 +1558,10 @@ the changes that matter when you upgrade.
   published for a bullet whose rule names a set it matures within.
 - **Curves built from a frozen set, and Live's, read the published rates they observe.** A
   fixing posted to `POST /api/v1/analytics/fixings` is read by the next Live fit and by a set
-  frozen after it. A frozen version's curves are unchanged by one posted later. A build whose
-  rate is due and not held answers `SET_CURVES_NOT_BUILT`, naming the index and the date, unless
-  the group projects it. See [published rates](docs/CURVE-DEFINITIONS.md#published-rates).
+  frozen after it. A frozen version's curves are unchanged by one recorded after the freeze; one
+  posted with an earlier `recorded_at` does change them. A build whose rate is due and not held
+  answers `SET_CURVES_NOT_BUILT`, naming the index and the date, unless the group projects it.
+  See [published rates](docs/CURVE-DEFINITIONS.md#published-rates).
 
 ### convex-engine
 
@@ -1678,13 +1679,15 @@ the changes that matter when you upgrade.
     by 0.13 bp on a 3M curve and 0.26 bp on a 6M curve for each basis point. Seven cases have
     the zero rates of `tests/scripts/curve_published_fixings_reference.py`, six of them compared
     with QuantLib 1.40. A capture that reads no fixing keeps its bytes.
+  - A capture names up to 1,280 inputs, from 256, so swaps that started months ago can read each
+    daily rate since.
   - A swap helper's `fixing_policy` that differs from its fit's `history` is refused at commit.
     A build with such a swap was refused before.
 - **Breaking:** `SetCurves::build` is async, takes the `FixingRepository` it reads from, and
   returns a `CurveBuild`: the curves, and the fixings they project. With no repository, only
   a group whose instruments observe no fixing builds. `prepare_curve_instances`
   gives a build's `PreparedCurves`, whose `fixing_keys` the caller reads before `build`.
-  `CurveInstanceError` gains `MissingFixings`, `FixingNotEntitled` and `FixingRefused`, and
+  `CurveInstanceError` gains `MissingFixings`, `FixingsNotEntitled` and `FixingRefused`, and
   `SetCurvesError` gains `FixingsUnavailable` and `Stopped`. `market_data_sets::on_blocking_pool`
   runs other work on a set's curves as a build runs its own.
 

@@ -66,8 +66,8 @@ use crate::core_workflow::fixing_observation;
 use super::construction::{foreign_collateral, invalid};
 use super::{
     dates, first_version, input_version, input_versions, kept_after_clashes, key, latest_and_worst,
-    library_recipe, resolve_nodes, retain_kept, tolerance, worse, Construction, CurveInstanceError,
-    InstanceRequest, Member, ResolvedNode, UnheldFixing,
+    library_recipe, resolve_nodes, retain_kept, tolerance, worse, AwaitedFixing, Construction,
+    CurveInstanceError, InstanceRequest, Member, ResolvedNode,
 };
 
 /// Calendar days a holiday table reaches past the last instrument date, so payment
@@ -361,7 +361,7 @@ impl UnfittedCapture {
     pub(super) fn fit(
         mut self,
         fixings: &[PublishedFixing],
-    ) -> Result<(SharedCalibration, Vec<UnheldFixing>), CurveInstanceError> {
+    ) -> Result<(SharedCalibration, Vec<AwaitedFixing>), CurveInstanceError> {
         let projected = self.hold(fixings)?;
         self.record.inputs = serde_json::to_value(&self.inputs)?;
         let known_at = self.record.recorded_at;
@@ -376,7 +376,7 @@ impl UnfittedCapture {
     fn hold(
         &mut self,
         fixings: &[PublishedFixing],
-    ) -> Result<Vec<UnheldFixing>, CurveInstanceError> {
+    ) -> Result<Vec<AwaitedFixing>, CurveInstanceError> {
         let rate_context = (self.inputs.calibration.as_ref())
             .and_then(|calibration| calibration.rate_context.as_ref());
         let Some(context) = rate_context.map(|context| context.cashflows.fixings) else {
@@ -386,14 +386,21 @@ impl UnfittedCapture {
             fixings.iter().map(|fixing| (&fixing.key, fixing)).collect();
         let mut projected = Vec::new();
         let mut missing = Vec::new();
+        let mut not_entitled = Vec::new();
         for observed in &self.observed {
             let held = by_key.get(&observed.key).copied();
             let history = FixingSeries::new(held.map(fixing_observation).into_iter().collect())?;
             let resolution =
                 history.resolve(std::slice::from_ref(&observed.requirement), context)?;
+            let awaited = AwaitedFixing {
+                key: observed.key.clone(),
+                due_at: observed.requirement.expected_publication,
+                final_only: context.final_only,
+            };
             if let (Some(fixing), Some(observation)) = (held, resolution.published().next()) {
                 if !fixing.entitled {
-                    return Err(CurveInstanceError::FixingNotEntitled(fixing.key.clone()));
+                    not_entitled.push(awaited);
+                    continue;
                 }
                 if fixing.is_preliminary {
                     self.record.quality = worse(self.record.quality, DataQuality::Indicative);
@@ -406,22 +413,20 @@ impl UnfittedCapture {
                 self.inputs.fixings.push(observation.clone());
                 continue;
             }
-            let unheld = UnheldFixing {
-                key: observed.key.clone(),
-                due_at: observed.requirement.expected_publication,
-                final_only: context.final_only,
-            };
             if !resolution.missing().is_empty() {
-                missing.push(unheld);
+                missing.push(awaited);
                 continue;
             }
-            if unheld.due_at <= context.known_at {
+            if awaited.due_at <= context.known_at {
                 self.record.quality = worse(self.record.quality, DataQuality::Indicative);
             }
-            projected.push(unheld);
+            projected.push(awaited);
         }
         if !missing.is_empty() {
             return Err(CurveInstanceError::MissingFixings(missing));
+        }
+        if !not_entitled.is_empty() {
+            return Err(CurveInstanceError::FixingsNotEntitled(not_entitled));
         }
         Ok(projected)
     }

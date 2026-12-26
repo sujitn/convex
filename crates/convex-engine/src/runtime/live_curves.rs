@@ -46,8 +46,8 @@ use tokio::sync::mpsc;
 
 use super::{or_never, RuntimeError, IO_BUDGET};
 use crate::curve_instances::{
-    build_curve_instances, CurveBuild, CurveInstanceError, CurveInstances, ObservationOrigin,
-    ResolvedObservations, UnheldFixing,
+    build_curve_instances, AwaitedFixing, CurveBuild, CurveInstanceError, CurveInstances,
+    ObservationOrigin, ResolvedObservations,
 };
 use crate::market_data_sets::{
     defined_curves_stamp, overrides_in_force, read_fixings, ChainSelection, GroupReferences,
@@ -145,9 +145,9 @@ struct Group {
     built: Option<Built>,
     /// When it is built next; never, where only a change can ask for it.
     due: Option<UtcTimestamp>,
-    /// The fixings that were due and not held when its last build was fitted, where one
-    /// held since asks for a build.
-    awaited_fixings: Vec<UnheldFixing>,
+    /// The fixings its last build had no revision to read: each was due, or the build was
+    /// refused for it. One held since asks for a build, where its trigger is a change.
+    awaited_fixings: Vec<AwaitedFixing>,
     /// A calibrated group the runtime cannot fit under this selection: no value it reads
     /// asks for a build, and only a selection read again does.
     is_unfittable: bool,
@@ -174,19 +174,23 @@ impl Group {
         stale_at: Option<UtcTimestamp>,
         build: Result<CurveBuild, SetCurvesError>,
     ) {
-        let (curves, unheld) = match build {
+        let (curves, awaited) = match build {
             Ok(build) => (Some(build.instances), build.projected_fixings),
             Err(error) => {
                 tracing::warn!("Live curve group {group_id} was not fitted: {error}");
-                let unheld = match error {
-                    SetCurvesError::Build(CurveInstanceError::MissingFixings(missing)) => missing,
+                let refused_for = match error {
+                    SetCurvesError::Build(
+                        CurveInstanceError::MissingFixings(fixings)
+                        | CurveInstanceError::FixingsNotEntitled(fixings),
+                    ) => fixings,
                     _ => Vec::new(),
                 };
-                (None, unheld)
+                (None, refused_for)
             }
         };
+        let is_refused = curves.is_none();
         self.built = Some(Built { at, curves });
-        let next_publication = unheld
+        let next_publication = awaited
             .iter()
             .map(|f| f.due_at)
             .filter(|due_at| *due_at > at);
@@ -199,7 +203,8 @@ impl Group {
         }
         self.awaited_fixings = match self.rebuild {
             UpdateFrequency::Immediate {} | UpdateFrequency::Throttled { .. } => {
-                unheld.into_iter().filter(|f| f.due_at <= at).collect()
+                let is_awaited = |f: &AwaitedFixing| is_refused || f.due_at <= at;
+                awaited.into_iter().filter(is_awaited).collect()
             }
             _ => Vec::new(),
         };
@@ -690,7 +695,7 @@ impl LiveCurves {
                     continue;
                 }
             };
-            let is_newly_held = |(awaited, held): (&UnheldFixing, &Option<PublishedFixing>)| {
+            let is_newly_held = |(awaited, held): (&AwaitedFixing, &Option<PublishedFixing>)| {
                 held.as_ref()
                     .is_some_and(|fixing| awaited.is_met_by(fixing))
             };
@@ -1512,8 +1517,8 @@ mod tests {
     const TERM_SOFR_DUE_AT: &str = "2026-12-07T11:05:00Z";
 
     /// Term SOFR observed on 7 December, published at 11:05 UTC that day.
-    fn term_sofr() -> UnheldFixing {
-        UnheldFixing {
+    fn term_sofr() -> AwaitedFixing {
+        AwaitedFixing {
             key: published(1, TERM_SOFR_DUE_AT, false).key,
             due_at: time(TERM_SOFR_DUE_AT),
             final_only: true,
@@ -1531,18 +1536,18 @@ mod tests {
     }
 
     /// `USD`, built on `rebuild`, with the fit read at `read_at` landed: `D.OIS`, projecting
-    /// `unheld`.
+    /// `projected`.
     fn landed_projecting(
         live: &mut LiveCurves,
         rebuild: UpdateFrequency,
         read_at: &str,
-        unheld: UnheldFixing,
+        projected: AwaitedFixing,
     ) {
         live.groups.insert(usd(), group(rebuild, &["D.OIS"]));
         live.fitting.insert(usd());
         let build = CurveBuild {
             instances: overnight_curve(),
-            projected_fixings: vec![unheld],
+            projected_fixings: vec![projected],
         };
         let read_at = time(read_at);
         live.note(landed_build(&usd(), 0, read_at, Ok(build)), read_at);
@@ -1746,28 +1751,48 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_fit_refused_for_a_missing_fixing_is_made_again_once_it_is_held() {
-        let (_dir, mut live) = live_curves(Date::from_ymd(2026, 12, 7).unwrap());
-        live.groups
-            .insert(usd(), group(UpdateFrequency::Immediate {}, &["D.OIS"]));
-        live.fitting.insert(usd());
-        let missing = CurveInstanceError::MissingFixings(vec![term_sofr()]);
-        assert_eq!(
-            missing.to_string(),
-            "no fixing is held of USD.TERM3M on 2026-12-07"
-        );
-        let read_at = time("2026-12-07T12:00:00Z");
-        live.note(
-            landed_build(&usd(), 0, read_at, Err(missing.into())),
-            read_at,
-        );
-        assert!(live.groups[&usd()].built.as_ref().unwrap().curves.is_none());
+    async fn a_fit_refused_for_a_fixing_is_made_again_once_one_it_may_read_is_held() {
+        let missing = || CurveInstanceError::MissingFixings(vec![term_sofr()]);
+        let not_entitled = || CurveInstanceError::FixingsNotEntitled(vec![term_sofr()]);
+        for (refusal, read_at, held_at) in [
+            (missing(), "2026-12-07T12:00:00Z", "2026-12-07T12:01:00Z"),
+            (
+                not_entitled(),
+                "2026-12-07T12:00:00Z",
+                "2026-12-07T12:01:00Z",
+            ),
+            // One posted before its hour refuses the fit then, and is replaced then too.
+            (
+                not_entitled(),
+                "2026-12-07T11:00:00Z",
+                "2026-12-07T11:01:00Z",
+            ),
+        ] {
+            let (read_at, held_at) = (time(read_at), time(held_at));
+            let (_dir, mut live) = live_curves(Date::from_ymd(2026, 12, 7).unwrap());
+            live.groups
+                .insert(usd(), group(UpdateFrequency::Immediate {}, &["D.OIS"]));
+            live.fitting.insert(usd());
+            live.note(
+                landed_build(&usd(), 0, read_at, Err(refusal.into())),
+                read_at,
+            );
+            assert!(live.groups[&usd()].built.as_ref().unwrap().curves.is_none());
 
-        let fixing = published(1, "2026-12-07T12:00:30Z", false);
-        live.fixings.publish(&[fixing]).await.unwrap();
-        let held_at = time("2026-12-07T12:01:00Z");
-        live.note_held_fixings(held_at).await;
-        assert_eq!(live.groups[&usd()].due, Some(held_at));
+            let revision = |version, entitled| PublishedFixing {
+                published_at: read_at,
+                recorded_at: read_at,
+                entitled,
+                ..published(version, TERM_SOFR_DUE_AT, false)
+            };
+            live.fixings.publish(&[revision(1, false)]).await.unwrap();
+            live.note_held_fixings(held_at).await;
+            assert_ne!(live.groups[&usd()].due, Some(held_at));
+
+            live.fixings.publish(&[revision(2, true)]).await.unwrap();
+            live.note_held_fixings(held_at).await;
+            assert_eq!(live.groups[&usd()].due, Some(held_at));
+        }
     }
 
     #[tokio::test]

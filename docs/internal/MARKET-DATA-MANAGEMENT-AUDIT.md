@@ -787,8 +787,9 @@ group's trigger. The capture is held in memory and not written to `CurveStore` (
   last good fit. Systems that keep a last good curve price on values the rules refused.
 - Real-time systems commonly pair a background refit with a fast Jacobian update between
   fits. That update is deferred: it would price on curves no capture replays.
-- A fit reads the published fixings its instruments observe by its date (since Phase 7). It is
-  made again when a rate it projected falls due, and within a minute of a late one being held.
+- A fit reads the published fixings its instruments observe by its date (since Phase 7). An
+  `immediate` or `throttled` group is fitted again when a rate it projected falls due, and
+  within a minute of a late one being held. Other groups read what is held at their next build.
   Under `ForecastUntilHeld` a late rate leaves the curves `Indicative` instead of failing them.
 - The fit is timed as `convex_curve_build_seconds{path="live_fit"}`, and each tick records
   its capture's age as `convex_live_capture_age_seconds`.

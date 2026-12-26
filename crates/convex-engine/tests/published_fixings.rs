@@ -8,7 +8,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use convex_core::contracts::{BusinessDate, DataQuality, ReferenceDataId, RequestId, Version};
 use convex_core::fixings::ProjectionReason;
 use convex_core::ids::Tenor;
-use convex_engine::curve_instances::{CurveBuild, CurveInstanceError, UnheldFixing};
+use convex_engine::curve_instances::{AwaitedFixing, CurveBuild, CurveInstanceError};
 use convex_engine::market_data_sets::{SetCurves, SetCurvesError};
 use convex_ports::curve_definition::CurveDefinition;
 use convex_ports::fixing::{FixingRepository, PublishedFixing};
@@ -109,8 +109,8 @@ fn is_projected_for(built: &CurveBuild, reason: ProjectionReason) -> bool {
     capture.expected.to_string().contains(&origin.to_string())
 }
 
-fn indices(unheld: &[UnheldFixing]) -> Vec<&str> {
-    unheld.iter().map(|f| f.key.index_id.as_str()).collect()
+fn indices(fixings: &[AwaitedFixing]) -> Vec<&str> {
+    fixings.iter().map(|f| f.key.index_id.as_str()).collect()
 }
 
 /// The curves of each reference case match independent ones, with each published rate held
@@ -266,11 +266,13 @@ fn a_preliminary_rate_is_read_only_where_the_policy_takes_one() {
 #[test]
 fn a_rate_the_holder_is_not_entitled_to_refuses_the_build() {
     let mut held = held_on(DATE);
-    held[1].entitled = false;
+    for fixing in &mut held {
+        fixing.entitled = false;
+    }
     let refused = build_group_at(&same_day_rates(), until_held(), AFTER, &held).unwrap_err();
     assert_eq!(
         refused.to_string(),
-        "the fixing of USD.TERM6M on 2026-10-07 is not entitled"
+        "no entitled fixing is held of USD.TERM3M on 2026-10-07, USD.TERM6M on 2026-10-07"
     );
 }
 
@@ -311,6 +313,44 @@ fn a_swap_whose_one_rate_is_held_fits_no_curve() {
     group[2].nodes[0] = calibrated_node(swap.as_str(), "3M");
     build_group_at(&rates, group.clone(), BEFORE, &[]).unwrap();
     build_group_at(&rates, group, AFTER, &held_on(DATE)).unwrap_err();
+}
+
+/// Two overnight swaps nine months into their year observe nearly 400 published rates between
+/// them, and the capture names each.
+#[test]
+fn seasoned_overnight_swaps_read_every_rate_since_they_started() {
+    let start = BusinessDate::parse("2026-01-07").unwrap();
+    let today = BusinessDate::parse(DATE).unwrap().date();
+    let mut rates = Rates::new();
+    with_estr(&mut rates, &[1, 2]);
+    let mut group = sofr_and_estr_group(&[1, 2]);
+    let mut held = Vec::new();
+    for (index_id, convention_id, curve) in [
+        ("USD.SOFR", "USD-SOFR-OIS", 0),
+        ("EUR.ESTR", "EUR-ESTR-OIS", 2),
+    ] {
+        let seasoned = rates.quote(
+            ObservableKind::Ois {
+                rate_index_id: ReferenceDataId::new(index_id).unwrap(),
+            },
+            Some(ObservableSchedule::Explicit {
+                start,
+                end: BusinessDate::parse("2027-01-07").unwrap(),
+            }),
+            Some(convention_id),
+            QuoteUnit::DecimalRate,
+            "0.036",
+        );
+        group[curve].nodes[0] = calibrated_node(seasoned.as_str(), "seasoned");
+        held.extend((0..start.date().days_between(&today)).map(|days| {
+            let observed = start.date().add_days(days);
+            let published = format!("{}T08:00:00Z", observed.add_days(1));
+            fixing(index_id, &observed.to_string(), "0.036", &published)
+        }));
+    }
+    let built = build_group_at(&rates, group, AFTER, &held).unwrap();
+    assert!(named_fixings(&built).len() > 256);
+    assert_eq!(quality(&built), DataQuality::Valid);
 }
 
 /// Group `USD` of `definitions`, built from a set frozen at `frozen_at` on `rates` as

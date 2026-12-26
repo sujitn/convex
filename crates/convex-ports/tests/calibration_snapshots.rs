@@ -136,6 +136,23 @@ fn original_bounds_and_identity_pins_apply_to_the_whole_calibration() {
         Err(TraitError::CapacityExceeded)
     ));
 }
+/// A capture names at most so many inputs, the published fixings it reads among them.
+#[test]
+fn a_capture_names_a_bounded_number_of_inputs() {
+    let input = |n: usize| InputVersion {
+        kind: SourceId::new("fixing").unwrap(),
+        id: SourceId::new(format!("USD.SOFR/{n}")).unwrap(),
+        version: fixture::version(1),
+    };
+    let mut capture = record();
+    capture.input_versions = (0..MAX_CALIBRATION_INPUTS).map(input).collect();
+    capture.validate().unwrap();
+    capture.input_versions.push(input(MAX_CALIBRATION_INPUTS));
+    assert!(matches!(
+        capture.validate(),
+        Err(TraitError::CapacityExceeded)
+    ));
+}
 #[test]
 fn schema_metadata_time_resource_and_unknown_field_failures_stay_explicit() {
     let original = record();

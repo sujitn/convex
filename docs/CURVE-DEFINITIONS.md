@@ -214,7 +214,7 @@ not cost the desk its curves.
 
 - **A preliminary fixing** is not held where `final_only` is true. Otherwise it is read, and
   the curves are no better than `Indicative`.
-- **A fixing that is not entitled** refuses the build.
+- **A fixing that is not entitled** refuses the build until an entitled revision is held.
 - **A curve starting on a weekend or a holiday** reads the rate of the last business day, which
   is an earlier date's.
 - **`swaps.fixing_policy`** states the same two settings as `history`, and is refused where it
@@ -459,6 +459,7 @@ naming what is missing. Nothing is approximated.
 | A basis swap whose resetting leg is outside the collateral currency | The library resets only the collateral currency's leg |
 | `fx_points` dated from another day than spot | The library prices FX forwards only from the curve's spot |
 | A calibrated group reading more than 32,768 fixings | The fit freezes each fixing's publication once, at most 32,768 in a group: about 130 years of one overnight index's daily fixings. SOFR and €STR curves to 50 years build; to 70 years they are refused with `ResourceLimit` |
+| A calibrated group whose capture names more than 1,280 inputs | Each published rate it reads counts as one, beside its definitions, conventions and calendars |
 | A swap of one period on the index its curve projects, once its rate is held | Its cash no longer depends on the curve, so it fits no node of it |
 | An overnight swap that observes a rate from before the curve starts, not yet due | The curve cannot project a date before its own |
 | A native curve over a calibrated one | A calibrated curve exists only in its capture, which no stored recipe reads |
@@ -563,7 +564,8 @@ A calibrated group is fitted off the runtime's loop, so a fit never holds up a t
   again, after a commit for example, is dropped, and the group fits again on what was read.
 - **When a rate it projects is published.** An `immediate` or `throttled` group is fitted
   again at the hour each [projected rate](#published-rates) falls due. While one is due and not
-  held, its fixing is looked for once a minute, and the group is fitted again only once it is.
+  held, or the group was refused for one, its fixing is looked for once a minute, and the group
+  is fitted again only once one it may read is held.
   A throttled group keeps its interval. A group on any other trigger reads what is held when
   it is next built. The earlier fit prices ticks until the new one lands. A correction to a
   fixing already read is read by the next build, and does not ask for one.
