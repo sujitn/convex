@@ -57,7 +57,7 @@ impl From<CurveReplayError> for TraitError {
 pub fn rebuild_curve_recipes(
     records: &[SnapshotCurveRecipe],
 ) -> Result<CurveBuildOutput, CurveReplayError> {
-    crate::calibration_replay::check_captured_capacity(records, None)?;
+    crate::calibration_replay::check_captured_capacity(records, &[])?;
     let mut ids = BTreeSet::new();
     let recipes = records
         .iter()
@@ -89,12 +89,12 @@ pub fn replay_snapshot_curves(
     for record in &snapshot.content().curves {
         crate::BuiltCurve::from_snapshot(record)?;
     }
-    if snapshot.content().calibration.is_none() {
+    if snapshot.content().calibrations.is_empty() {
         return rebuild_curve_recipes(&snapshot.content().curve_recipes);
     }
     crate::calibration_replay::rebuild_captured_curves(
         &snapshot.content().curve_recipes,
-        snapshot.content().calibration.as_ref(),
+        &snapshot.content().calibrations,
         snapshot.content().as_of,
         snapshot.content().known_at,
     )

@@ -83,8 +83,8 @@ the key. Both revisions and all payload content affect the snapshot identity, an
 results keep the numeric record and definition lineage. Conflicting definition
 revisions fail instead of being dropped.
 
-A snapshot holds `curves`, `curve_recipes` or both under schema 6, identified by
-section under `convex.snapshot.v6\0`
+A snapshot holds `curves`, `curve_recipes` or both under schema 7, identified by
+section under `convex.snapshot.v7\0`
 ([identity](../crates/convex-engine/SNAPSHOTS.md#identity-quality-and-bounds)). Content
 under any other schema fails. An empty `curve_recipes` is omitted. The configuration and
 runtime request formats accept the omitted optional field. New records change the content

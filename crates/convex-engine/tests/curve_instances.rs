@@ -307,7 +307,7 @@ fn queries(set: &CurveSet, recipe: &CurveRecipe) -> Vec<String> {
 /// canonical recipe, and the same answer to every query.
 fn assert_golden(recipes: &[Value]) {
     let instances = build(recipes);
-    assert!(instances.calibration.is_none());
+    assert!(instances.calibrations.is_empty());
     let original: Vec<CurveRecipe> = recipes
         .iter()
         .map(|recipe| serde_json::from_value(recipe.clone()).unwrap())
@@ -484,7 +484,7 @@ fn a_calibrated_curve_builds_the_inputs_its_capture_replays() {
     })
     .unwrap();
     assert!(instances.recipes.is_empty());
-    let capture = instances.calibration.unwrap();
+    let capture = only_capture(&instances);
     // The very inputs the fixture captures, built from a definition and two values.
     assert_eq!(
         capture.inputs,
@@ -507,10 +507,10 @@ fn a_calibrated_curve_builds_the_inputs_its_capture_replays() {
         ]
     );
     let at = capture.source_time;
-    convex_engine::calibration_replay::replay_calibration(&capture, at, at).unwrap();
+    convex_engine::calibration_replay::replay_calibration(capture, at, at).unwrap();
     let snapshot = convex_ports::snapshot::MarketSnapshot::new(calibration_support::content(
         fixture::content(),
-        capture,
+        capture.clone(),
     ))
     .unwrap();
     let built = convex_engine::curve_replay::replay_snapshot_curves(&snapshot).unwrap();
@@ -573,7 +573,7 @@ fn a_multi_curve_rates_group_calibrates_from_its_definitions() {
     })
     .unwrap();
     assert!(instances.recipes.is_empty());
-    let capture = instances.calibration.unwrap();
+    let capture = only_capture(&instances);
     let pinned: Vec<_> = capture
         .curves
         .iter()
@@ -597,7 +597,7 @@ fn a_multi_curve_rates_group_calibrates_from_its_definitions() {
     // The fitted overnight projection's definition is an input too.
     assert!(kinds.contains(&("curve_definition", "P.SOFR", 1)));
     let at = capture.source_time;
-    let replay = convex_engine::calibration_replay::replay_calibration(&capture, at, at).unwrap();
+    let replay = convex_engine::calibration_replay::replay_calibration(capture, at, at).unwrap();
     // Each helper reprices to its tolerance: the fit's diagnostics hold every residual.
     let fits = capture.expected["calibrations"].as_array().unwrap();
     assert_eq!(fits.len(), 3);
@@ -687,10 +687,8 @@ fn a_repo_curve_calibrates_from_repo_rates() {
         invalid(build_group(&rates, vec![repo.clone(), projection])),
         "an overnight projection is over a discount curve"
     );
-    let capture = build_group(&rates, vec![repo])
-        .unwrap()
-        .calibration
-        .unwrap();
+    let built = build_group(&rates, vec![repo]).unwrap();
+    let capture = only_capture(&built);
     assert_eq!(capture.quality, DataQuality::Delayed);
     let helpers = capture.inputs["calibration"]["cash"][0]["recipe"]["helpers"]
         .as_array()
@@ -1005,7 +1003,7 @@ fn swaps_are_collateralized_on_the_discount_curve_their_curve_depends_on() {
     definitions.extend(usd_group());
     let built = build_group(&rates, definitions).unwrap();
     assert_eq!(built.recipes.len(), 1);
-    let capture = built.calibration.unwrap();
+    let capture = only_capture(&built);
     let projection = capture.inputs["calibration"]["rates"]
         .as_array()
         .unwrap()
@@ -1157,7 +1155,7 @@ fn a_capture_is_as_late_and_as_poor_as_the_native_curves_it_embeds() {
     let group = vec![native.definition, projection, usd_group().remove(2)];
     let built = build_group(&rates, group).unwrap();
     assert!(built.recipes.is_empty());
-    let capture = built.calibration.unwrap();
+    let capture = only_capture(&built);
     assert_eq!(capture.source_time, time("2026-10-06T11:30:00Z"));
     assert_eq!(capture.quality, DataQuality::Delayed);
     let inputs: Vec<_> = capture
@@ -1174,7 +1172,8 @@ fn a_capture_is_as_late_and_as_poor_as_the_native_curves_it_embeds() {
 fn a_swap_sits_at_its_last_payment() {
     let pillars = |rates: &Rates, curve: CurveDefinition| {
         let group = vec![curve, usd_group().remove(1)];
-        let capture = build_group(rates, group).unwrap().calibration.unwrap();
+        let built = build_group(rates, group).unwrap();
+        let capture = only_capture(&built);
         capture.inputs["calibration"]["rates"][0]["recipe"]["pillars"].clone()
     };
     let mut rates = Rates::new();
@@ -1267,7 +1266,7 @@ fn a_money_market_curve_builds_from_a_deposit_and_an_fra() {
         rates.change(id, |convention| convention.spot_lag_business_days = 0);
     }
     let built = build_group(&rates, vec![money_market_curve()]).unwrap();
-    assert!(built.calibration.is_none());
+    assert!(built.calibrations.is_empty());
     let curves = convex_engine::curve_replay::rebuild_curve_recipes(&built.recipes).unwrap();
     let recipe: CurveRecipe = serde_json::from_value(built.recipes[0].recipe.clone()).unwrap();
     let quotes = &curves.curves.get(&recipe.key).unwrap().diagnostics().quotes;
@@ -1291,10 +1290,8 @@ fn each_fitted_discount_curve_projects_on_its_own_overnight_projection() {
     };
     projection.depends_on = vec![discount.curve_id.clone()];
     group.extend([discount, projection]);
-    let capture = build_group(&Rates::new(), group)
-        .unwrap()
-        .calibration
-        .unwrap();
+    let built = build_group(&Rates::new(), group).unwrap();
+    let capture = only_capture(&built);
     let projected: Vec<_> = capture.inputs["calibration"]["rates"]
         .as_array()
         .unwrap()
@@ -1315,10 +1312,8 @@ fn an_fra_captures_its_index_publication_rule_without_a_swap_on_its_index() {
     group.truncate(3);
     group[2].nodes.truncate(2);
     group[2].depends_on.clear();
-    let capture = build_group(&Rates::new(), group)
-        .unwrap()
-        .calibration
-        .unwrap();
+    let built = build_group(&Rates::new(), group).unwrap();
+    let capture = only_capture(&built);
     assert_eq!(capture.inputs["publications"], json!([]));
     let term = |rules: &Value| {
         rules
@@ -1454,7 +1449,8 @@ fn an_optional_node_without_its_side_is_left_out_whatever_the_quality() {
     let value = rates.values.get_mut(&node.market_data_key).unwrap();
     value.ask = value.mid.take();
     value.quality = DataQuality::Invalid;
-    let capture = build_group(&rates, group).unwrap().calibration.unwrap();
+    let built = build_group(&rates, group).unwrap();
+    let capture = only_capture(&built);
     let helpers = &capture.inputs["calibration"]["rates"][0]["recipe"]["helpers"];
     assert_eq!(helpers.as_array().unwrap().len(), 2);
 }
@@ -1768,9 +1764,8 @@ fn a_stored_sifma_table_builds_what_compiled_sifma_builds() {
             build_group(&stored, curves).unwrap(),
         );
         // A money-market curve is native, and has no capture.
-        if let (Some(table_capture), Some(window_capture)) =
-            (&mut stored.calibration, &compiled.calibration)
-        {
+        let captures = stored.calibrations.iter_mut().zip(&compiled.calibrations);
+        for (table_capture, window_capture) in captures {
             let windows = window_capture.inputs["calendars"].as_array().unwrap();
             let tables = table_capture.make_mut().inputs["calendars"]
                 .as_array_mut()
@@ -1825,7 +1820,8 @@ fn an_optional_node_without_a_value_reads_no_calendar() {
         .unwrap();
     node.required = false;
     rates.values.remove(&fra);
-    let capture = build_group(&rates, group).unwrap().calibration.unwrap();
+    let built = build_group(&rates, group).unwrap();
+    let capture = only_capture(&built);
     let calendars: Vec<&str> = capture
         .input_versions
         .iter()
@@ -1854,8 +1850,7 @@ fn a_build_reads_one_revision_of_each_calendar() {
 
 /// Each helper of a calibrated build and the pillar it reprices at.
 fn pillars(built: &CurveInstances) -> Vec<(String, String)> {
-    let capture = serde_json::to_value(&built.calibration).unwrap();
-    capture["expected"]["repricing"]
+    only_capture(built).expected["repricing"]
         .as_array()
         .unwrap()
         .iter()
@@ -1919,10 +1914,8 @@ fn a_thirty_year_sofr_and_estr_group_builds_and_replays() {
         "0.036",
     );
     with_estr(&mut rates, &LONG_GROUP_YEARS);
-    let capture = build_group(&rates, sofr_and_estr_group(&LONG_GROUP_YEARS))
-        .unwrap()
-        .calibration
-        .unwrap();
+    let built = build_group(&rates, sofr_and_estr_group(&LONG_GROUP_YEARS)).unwrap();
+    let capture = only_capture(&built);
     assert_eq!(capture.inputs["publications"], json!([]));
     let rules = &capture.inputs["publication_rules"];
     let indices: Vec<&str> = rules

@@ -4,7 +4,8 @@
 use crate::{
     fixing::FixingKey,
     snapshot::{
-        content_digest, QuoteRequirement, SnapshotBounds, SnapshotCurve, SnapshotCurveRecipe,
+        content_digest, QuoteRequirement, SharedCalibration, SnapshotBounds, SnapshotCurve,
+        SnapshotCurveRecipe,
     },
     storage::{BondPricingConfig, Page, Pagination},
     TraitError,
@@ -80,9 +81,10 @@ pub struct SnapshotAssembly {
     /// each snapshot's cutoff instead.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub curve_recipes: Vec<SnapshotCurveRecipe>,
-    /// Optional complete original product-calibration capture, one shared section.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub calibration: Option<crate::snapshot::SharedCalibration>,
+    /// Complete original product-calibration captures, each a shared section and each graph
+    /// once; may be omitted when empty.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub calibrations: Vec<SharedCalibration>,
     /// Maximum selected quote-field source skew.
     pub max_source_skew_ms: i64,
 }
@@ -317,9 +319,10 @@ impl ConfigurationDocument {
                 + self.assembly.curve_recipes.len()
                 + self
                     .assembly
-                    .calibration
-                    .as_ref()
-                    .map_or(0, |c| c.curves.len())
+                    .calibrations
+                    .iter()
+                    .map(|c| c.curves.len())
+                    .sum::<usize>()
                 > 64
             || self.assembly.required_curves.len() > 64
             || self.assembly.fixings.len() > 1024
@@ -380,9 +383,13 @@ impl ConfigurationDocument {
                 return Err(TraitError::InvalidInput("duplicate curve pin"));
             }
         }
-        if let Some(calibration) = &self.assembly.calibration {
-            calibration.validate()?;
-            for pin in &calibration.curves {
+        let mut graphs = BTreeSet::new();
+        for capture in &self.assembly.calibrations {
+            capture.validate()?;
+            if !graphs.insert(&capture.graph_id) {
+                return Err(TraitError::InvalidInput("duplicate calibration graph"));
+            }
+            for pin in &capture.curves {
                 if !curves.insert(&pin.curve_id) {
                     return Err(TraitError::InvalidInput("duplicate calibration curve pin"));
                 }
@@ -402,9 +409,10 @@ impl ConfigurationDocument {
                 .sum::<usize>()
             + self
                 .assembly
-                .calibration
-                .as_ref()
-                .map_or(0, |c| c.input_count())
+                .calibrations
+                .iter()
+                .map(|c| c.input_count())
+                .sum::<usize>()
             > crate::snapshot::MAX_SNAPSHOT_PILLARS
         {
             return Err(TraitError::CapacityExceeded);
@@ -535,7 +543,7 @@ pub fn configuration_diff(
         "assembly.curves",
         previous.assembly.curves != next.assembly.curves
             || previous.assembly.curve_recipes != next.assembly.curve_recipes
-            || previous.assembly.calibration != next.assembly.calibration
+            || previous.assembly.calibrations != next.assembly.calibrations
             || previous.assembly.required_curves != next.assembly.required_curves,
         RestartRequired,
     );

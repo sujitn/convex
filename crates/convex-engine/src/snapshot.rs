@@ -813,7 +813,7 @@ impl SnapshotAssembler {
             required_curves: crate::curve_resolution::snapshot_required_curves(request),
             curves: request.curves.clone(),
             curve_recipes: request.curve_recipes.clone(),
-            calibration: request.calibration.clone(),
+            calibrations: request.calibrations.clone(),
             max_source_skew_ms: request.max_source_skew_ms,
             benchmark_sets,
             dated_swap,
@@ -1378,7 +1378,7 @@ pub(crate) fn is_within_curve_bounds(request: &SnapshotAssembly) -> bool {
         request.required_curves.len(),
         &request.curves,
         &request.curve_recipes,
-        request.calibration.as_deref(),
+        &request.calibrations,
     ) && crate::curve_resolution::snapshot_required_curves(request).len() <= MAX_SNAPSHOT_CURVES
 }
 
@@ -1402,7 +1402,7 @@ fn validate_frame(
     settlement_date(request)?;
     crate::calibration_replay::rebuild_captured_curves(
         &request.curve_recipes,
-        request.calibration.as_ref(),
+        &request.calibrations,
         request.as_of,
         request.known_at,
     )
@@ -1928,15 +1928,7 @@ impl SnapshotValuator {
                         return BuiltCurve::from_recipe(record, records, selected.clone())
                             .map(Some);
                     }
-                    let capture = snapshot
-                        .content()
-                        .calibration
-                        .as_ref()
-                        .ok_or(TraitError::InvalidInput("missing complete calibration"))?;
-                    let pin = capture
-                        .curves
-                        .iter()
-                        .find(|p| p.curve_id.as_str() == id.as_str())
+                    let (capture, pin) = capture_of(&snapshot.content().calibrations, id.as_str())
                         .ok_or(TraitError::InvalidInput("missing calibration curve pin"))?;
                     return BuiltCurve::from_calibration(capture, pin, selected.clone()).map(Some);
                 }
@@ -2537,7 +2529,7 @@ fn required_fixings(
 ) -> Result<RequiredFixings, TraitError> {
     let curves = StoredCurves {
         recipes: &request.curve_recipes,
-        calibration: request.calibration.as_ref(),
+        calibrations: &request.calibrations,
     };
     let projection_start = curves.projection_start(swaps.configuration);
     // The observations of the coupons owed at the request's settlement, as the valuation
@@ -2703,23 +2695,23 @@ pub(crate) fn fixing_reads(
     }
 }
 
-/// The curve recipes and the calibration one snapshot holds, or its assembly will.
+/// The curve recipes and the calibrations one snapshot holds, or its assembly will.
 #[derive(Clone, Copy)]
 struct StoredCurves<'a> {
     recipes: &'a [convex_ports::snapshot::SnapshotCurveRecipe],
-    calibration: Option<&'a convex_ports::snapshot::SharedCalibration>,
+    calibrations: &'a [convex_ports::snapshot::SharedCalibration],
 }
 
 impl<'a> StoredCurves<'a> {
     fn of(content: &'a SnapshotContent) -> Self {
         Self {
             recipes: &content.curve_recipes,
-            calibration: content.calibration.as_ref(),
+            calibrations: &content.calibrations,
         }
     }
 
-    /// Where curve `curve_id` starts: the reference date of its recipe, or of the one the
-    /// calibration fits it to. Read alone, since assembly decodes no recipe.
+    /// Where curve `curve_id` starts: the reference date of its recipe, or of the one its
+    /// capture fits it to. Read alone, since assembly decodes no recipe.
     fn start_of(&self, curve_id: &str) -> Option<convex_core::Date> {
         let stored = self
             .recipes
@@ -2728,7 +2720,7 @@ impl<'a> StoredCurves<'a> {
             .map(|record| &record.recipe);
         let recipe = match stored {
             Some(recipe) => recipe,
-            None => captured_recipe(self.calibration?, curve_id)?,
+            None => captured_recipe(capture_of(self.calibrations, curve_id)?.0, curve_id)?,
         };
         serde::Deserialize::deserialize(recipe.get("reference_date")?).ok()
     }
@@ -3224,7 +3216,7 @@ pub(crate) fn consumed_versions(
     for curve in &snapshot.content().curve_recipes {
         push(CURVE_INPUT_KIND, curve.curve_id.as_str(), curve.version)?;
     }
-    if let Some(calibration) = &snapshot.content().calibration {
+    for calibration in &snapshot.content().calibrations {
         push(
             "calibration",
             calibration.graph_id.as_str(),

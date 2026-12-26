@@ -420,7 +420,7 @@ fn a_derived_snapshot_under_another_schema_is_refused() {
     let mut base = content();
     (base.as_of, base.known_at) = (at(start_ms() + 2_000, 0), at(start_ms() + 2_000, 0));
     let first = MarketSnapshot::new(base.clone()).unwrap();
-    for schema in [5, SNAPSHOT_SCHEMA + 1] {
+    for schema in [SNAPSHOT_SCHEMA - 1, SNAPSHOT_SCHEMA + 1] {
         let mut next = base.clone();
         next.schema_version = schema;
         // One rebuilt entry: the same requirement, a later observation.

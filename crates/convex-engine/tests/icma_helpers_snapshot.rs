@@ -68,14 +68,17 @@ async fn original_icma_helper_graph_and_five_pv_risk_survive_file_reopen() {
         reopened.canonical_bytes().unwrap(),
         snapshot.canonical_bytes().unwrap()
     );
-    assert_eq!(reopened.content().calibration.as_ref().unwrap(), &capture);
+    assert_eq!(
+        reopened.content().calibrations,
+        std::slice::from_ref(&capture)
+    );
     let replayed = replay_snapshot_curves(&reopened).unwrap();
     assert_eq!(replayed.curves.len(), 2);
     let parsed = decode_calibration_inputs(&inputs).unwrap();
     let mut action = case["request"]["operation"]["action"].clone();
     action["snapshot_id"] = json!(snapshot.id());
     let native = decode_calibration_action(&parsed, &action.to_string()).unwrap();
-    let result = replay_calibration_operation(&reopened, &native).unwrap();
+    let result = replay_calibration_operation(&reopened, &capture.graph_id, &native).unwrap();
     let mut actual = case.clone();
     actual["request"]["operation"]["action"] = action;
     controls::check(

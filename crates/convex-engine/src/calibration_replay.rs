@@ -6,14 +6,11 @@ use convex::library::{
     decode_calibration_inputs, CalibrationOperation, CalibrationReplay, LibraryError,
     LibraryErrorCode, LibraryInputs,
 };
-use convex_core::contracts::{SnapshotId, UtcTimestamp};
+use convex_core::contracts::{SnapshotId, SourceId, UtcTimestamp};
 use convex_curves::contracts::{CurveBuildOutput, CurveKey};
 use convex_ports::{
     calibration::SnapshotCalibration,
-    snapshot::{
-        MarketSnapshot, SharedCalibration, SnapshotCurveRecipe, MAX_SNAPSHOT_CURVES,
-        MAX_SNAPSHOT_PILLARS,
-    },
+    snapshot::{is_within_curve_bounds, MarketSnapshot, SharedCalibration, SnapshotCurveRecipe},
     TraitError,
 };
 use serde_json::Value;
@@ -330,15 +327,9 @@ pub fn replay_calibration(
 /// Refuse more curves or inputs than one snapshot holds.
 pub(crate) fn check_captured_capacity(
     records: &[SnapshotCurveRecipe],
-    calibration: Option<&SnapshotCalibration>,
+    calibrations: &[SharedCalibration],
 ) -> Result<(), TraitError> {
-    let curves = records.len() + calibration.map_or(0, |c| c.curves.len());
-    let inputs = records
-        .iter()
-        .map(SnapshotCurveRecipe::input_count)
-        .sum::<usize>()
-        + calibration.map_or(0, SnapshotCalibration::input_count);
-    if curves > MAX_SNAPSHOT_CURVES || inputs > MAX_SNAPSHOT_PILLARS {
+    if !is_within_curve_bounds(0, &[], records, calibrations) {
         return Err(TraitError::CapacityExceeded);
     }
     Ok(())
@@ -347,14 +338,14 @@ pub(crate) fn check_captured_capacity(
 /// cross-boundary dependency substitution. Each graph owns its full inputs.
 pub fn rebuild_captured_curves(
     records: &[SnapshotCurveRecipe],
-    calibration: Option<&SharedCalibration>,
+    calibrations: &[SharedCalibration],
     as_of: UtcTimestamp,
     known_at: UtcTimestamp,
 ) -> Result<CurveBuildOutput, CalibrationReplayError> {
-    check_captured_capacity(records, calibration.map(|c| &**c))?;
+    check_captured_capacity(records, calibrations)?;
     let mut direct = crate::curve_replay::rebuild_curve_recipes(records)?;
-    if let Some(record) = calibration {
-        let fitted = replay_calibration(record, as_of, known_at)?;
+    for capture in calibrations {
+        let fitted = replay_calibration(capture, as_of, known_at)?;
         let built = fitted.replay();
         for key in built.curves().keys() {
             if direct.curves.keys().any(|k| k.id == key.id) {
@@ -417,11 +408,12 @@ fn check_snapshot_id(action: &CalibrationOperation, id: &SnapshotId) -> Result<(
     }
     Ok(())
 }
-/// Execute one original full calibration/product/risk operation on a verified
-/// snapshot. Original curve/quote revisions, model/response and numerical guards
-/// remain authoritative. This function grants no execution authorization.
+/// Execute one original full calibration/product/risk operation on the capture of
+/// `graph_id` in a verified snapshot. Original curve/quote revisions, model/response and
+/// numerical guards remain authoritative. This function grants no execution authorization.
 pub fn replay_calibration_operation(
     snapshot: &MarketSnapshot,
+    graph_id: &SourceId,
     action: &CalibrationOperation,
 ) -> Result<Value, CalibrationReplayError> {
     snapshot.verify()?;
@@ -433,10 +425,11 @@ pub fn replay_calibration_operation(
     }
     crate::curve_replay::rebuild_curve_recipes(&content.curve_recipes)?;
     let record = content
-        .calibration
-        .as_ref()
+        .calibrations
+        .iter()
+        .find(|capture| capture.graph_id == *graph_id)
         .ok_or(TraitError::InvalidInput(
-            "snapshot has no complete product calibration",
+            "snapshot has no product calibration of this graph",
         ))?;
     check_snapshot_id(action, snapshot.id())?;
     InputScope::of(&serde_json::to_value(action)?)?.check(

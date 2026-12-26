@@ -16,6 +16,7 @@ use convex_ports::market_data_keys::*;
 use convex_ports::market_data_set::ResolvedObservation;
 use convex_ports::quote_event::QuoteUnit as PortsUnit;
 use convex_ports::reference_master::*;
+use convex_ports::snapshot::SharedCalibration;
 use serde_json::{json, Value};
 
 pub fn time(value: &str) -> UtcTimestamp {
@@ -700,7 +701,7 @@ pub fn build_group_at(
     let instances = &built.instances;
     convex_engine::calibration_replay::rebuild_captured_curves(
         &instances.recipes,
-        instances.calibration.as_ref(),
+        &instances.calibrations,
         at,
         at,
     )
@@ -1011,13 +1012,17 @@ pub fn eurusd_group() -> Vec<CurveDefinition> {
     group
 }
 
+/// The one capture a calibrated group's build holds.
+pub fn only_capture(built: &CurveInstances) -> &SharedCalibration {
+    let [capture] = built.calibrations.as_slice() else {
+        panic!("a calibrated group is captured once");
+    };
+    capture
+}
+
 /// The library inputs a group's capture holds.
 pub fn captured_inputs(built: &CurveInstances) -> LibraryInputs {
-    let capture = built
-        .calibration
-        .as_ref()
-        .expect("a calibrated group is captured");
-    serde_json::from_value(capture.inputs.clone()).unwrap()
+    serde_json::from_value(only_capture(built).inputs.clone()).unwrap()
 }
 
 /// The captured recipe of `curve_id`.
@@ -1034,8 +1039,7 @@ pub fn captured_recipe(built: &CurveInstances, curve_id: &str) -> RateCurveRecip
 
 /// The fit of `curve_id` in the capture's diagnostics.
 pub fn fitted(built: &CurveInstances, curve_id: &str) -> Value {
-    let capture = built.calibration.as_ref().unwrap();
-    capture.expected["calibrations"]
+    only_capture(built).expected["calibrations"]
         .as_array()
         .unwrap()
         .iter()

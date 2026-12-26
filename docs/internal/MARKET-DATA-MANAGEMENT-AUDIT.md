@@ -21,7 +21,7 @@ These findings change the plan in the brief:
    - `CurveSource::Helpers` is refused with "use the pure analytics composition layer"
      (`crates/convex-curves/src/contracts/build.rs:1093-1096`).
    - OIS, swap, rate-future, basis, CDS, repo and bond-node curves exist only as a
-     calibration capture (`SnapshotAssembly.calibration`), which `CalibrationReplay`
+     calibration capture (`SnapshotAssembly.calibrations`), which `CalibrationReplay`
      replays (`crates/convex/src/library/replay.rs:10-50`).
    - A Live document reads curves from the store only when it carries no capture
      (`crates/convex-engine/src/curve_resolution.rs:140-145`).
@@ -821,8 +821,9 @@ holiday tables and names calendars by id.
   each, and its overrides and calendars together are at most 253.
 - Snapshot schema 6 writes each calendar once, by id and version, and each bond names its
   calendars by pin. Schemas 1–5 were later removed: a snapshot under any other schema is
-  refused, and restore rebuilds a checkpoint's snapshot to its id or not at all. A Live
-  snapshot's identity bound rises to 130 MiB: 4,096 notes with two calendars each of their
+  refused, and restore rebuilds a checkpoint's snapshot to its id or not at all. Schema 7
+  later replaced the one calibration capture with a list. A Live
+  snapshot's identity bound rises to 130 MiB, and to 146 MiB with schema 7: 4,096 notes with two calendars each of their
   own write 128.1 MiB, and one table of 4,096 holidays that every note reads is written
   once.
 

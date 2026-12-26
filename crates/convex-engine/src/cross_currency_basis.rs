@@ -25,7 +25,7 @@ use convex_core::{Currency, Date};
 use convex_curves::contracts::{CurveKey, CurveRole, CurveSet};
 use convex_ports::level_pricing::ResolvedCrossCurrencyBasis;
 use convex_ports::reference_master::{LegConvention, LegNotional, RateIndexDefinition};
-use convex_ports::snapshot::{SnapshotContent, SnapshotFixing};
+use convex_ports::snapshot::{capture_of, SnapshotContent, SnapshotFixing};
 use convex_ports::storage::{BondPricingConfig, CrossCurrencyBasisConfig};
 use rust_decimal::Decimal;
 
@@ -128,17 +128,13 @@ fn inputs_hash(content: &SnapshotContent, curve_id: &str) -> Result<String, Fail
         .curve_recipes
         .iter()
         .find(|record| record.curve_id.as_str() == curve_id);
-    let hash = match (record, &content.calibration) {
-        (Some(record), _) => recipe_inputs_hash(record, &content.curve_recipes),
-        (None, Some(capture)) => match capture
-            .curves
-            .iter()
-            .find(|pin| pin.curve_id.as_str() == curve_id)
-        {
-            Some(pin) => calibration_inputs_hash(capture, pin),
-            None => return Err(missing_curve(curve_id)),
-        },
-        (None, None) => return Err(missing_curve(curve_id)),
+    let hash = match record {
+        Some(record) => recipe_inputs_hash(record, &content.curve_recipes),
+        None => {
+            let (capture, pin) = capture_of(&content.calibrations, curve_id)
+                .ok_or_else(|| missing_curve(curve_id))?;
+            calibration_inputs_hash(capture, pin)
+        }
     };
     hash.map_err(|error| invalid(error.to_string()))
 }

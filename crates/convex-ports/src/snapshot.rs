@@ -12,7 +12,7 @@ use std::collections::BTreeSet;
 use std::io::Write as _;
 use std::sync::{Arc, OnceLock};
 
-use crate::calibration::SnapshotCalibration;
+use crate::calibration::{CalibrationCurvePin, SnapshotCalibration};
 use crate::fixing::{FixingKey, PublishedFixing};
 use crate::level_pricing::{
     BenchmarkSecurity, PricingMethod, ResolvedBenchmarkSet, ResolvedCrossCurrencyBasis,
@@ -45,20 +45,20 @@ pub const MAX_LIVE_SNAPSHOT_INSTRUMENTS: usize = 4096;
 /// The JSON a Live snapshot's identity hashes. 4,096 instruments with every text at the
 /// bound its validator sets, each with a pricing rule, and 64 benchmark sets at theirs,
 /// write 128.1 MiB with a small frame, each note with two calendars of its own, which
-/// leaves 1.9 MiB for the rest of the frame; a frame at its own bounds is not counted.
-/// Past it, every tick fails with `CapacityExceeded`. Live snapshots are never stored,
-/// and the JSON streams into the hash.
-pub const MAX_LIVE_IDENTITY_BYTES: usize = 130 * 1024 * 1024;
+/// leaves 1.9 MiB for the rest of the frame, and its captures the 16 MiB a stored
+/// snapshot has; a frame at its own bounds is not counted. Past it, every tick fails with
+/// `CapacityExceeded`. Live snapshots are never stored, and the JSON streams into the hash.
+pub const MAX_LIVE_IDENTITY_BYTES: usize = 146 * 1024 * 1024;
 /// Maximum explicitly required fixings in one information set.
 pub const MAX_SNAPSHOT_FIXINGS: usize = 1024;
 /// Maximum supplied curves in one information set.
 pub const MAX_SNAPSHOT_CURVES: usize = 64;
 /// Maximum total curve pillars, not a separate allowance for each curve.
 pub const MAX_SNAPSHOT_PILLARS: usize = 4096;
-/// The schema every snapshot is written and read under: identified by section, with the
+/// The schema every snapshot is written and read under: identified by section, with each
 /// calibration capture hashed by its digest and each calendar the references read written
 /// once. Content under any other schema is refused.
-pub const SNAPSHOT_SCHEMA: u32 = 6;
+pub const SNAPSHOT_SCHEMA: u32 = 7;
 
 /// What a snapshot may hold.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -88,10 +88,10 @@ impl SnapshotBounds {
     }
 }
 
-/// The domains of a snapshot's identity and of each kind of section digest it hashes. The
-/// quote and calibration domains keep the schema numbers they were first written under;
-/// their bytes are part of every id.
-const IDENTITY_DOMAIN: &[u8] = b"convex.snapshot.v6\0";
+/// The domains of a snapshot's identity and of each kind of section digest it hashes. Each
+/// section's domain keeps the schema number it was first written under; its bytes are part
+/// of every id.
+const IDENTITY_DOMAIN: &[u8] = b"convex.snapshot.v7\0";
 const REFERENCES_DOMAIN: &[u8] = b"convex.snapshot.v6.references\0";
 const QUOTE_DOMAIN: &[u8] = b"convex.snapshot.v4.quote\0";
 const CALIBRATION_DOMAIN: &[u8] = b"convex.snapshot.v5.calibration\0";
@@ -485,7 +485,7 @@ impl<'de> Deserialize<'de> for SharedQuote {
     }
 }
 
-/// The calibration capture of a snapshot: one shared, immutable section. A Live
+/// One calibration capture of a snapshot: a shared, immutable section. A Live
 /// runtime's ticks share their group's capture until it is fitted again, so a tick copies
 /// a pointer, not the capture. The section keeps, each computed once, the result of the
 /// checks that read the capture alone, its digest and what the engine built from
@@ -623,6 +623,30 @@ impl<'de> Deserialize<'de> for SharedCalibration {
     }
 }
 
+/// The capture among `calibrations` that holds curve `curve_id`, and its pin of the curve. A
+/// snapshot holds each curve once, so at most one of its captures does.
+pub fn capture_of<'a>(
+    calibrations: &'a [SharedCalibration],
+    curve_id: &str,
+) -> Option<(&'a SharedCalibration, &'a CalibrationCurvePin)> {
+    calibrations.iter().find_map(|capture| {
+        let pin = capture
+            .curves
+            .iter()
+            .find(|pin| pin.curve_id.as_str() == curve_id)?;
+        Some((capture, pin))
+    })
+}
+
+/// Put `calibrations`, and each capture among them, in the order a snapshot holds them: by
+/// graph ID.
+pub fn normalize_calibrations(calibrations: &mut [SharedCalibration]) {
+    for capture in calibrations.iter_mut() {
+        capture.normalize();
+    }
+    calibrations.sort_by(|a, b| a.graph_id.cmp(&b.graph_id));
+}
+
 /// Missing historic fixings remain explicit in the manifest.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -665,9 +689,10 @@ pub struct SnapshotContent {
     /// Complete native recipes; omitted when there are none.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub curve_recipes: Vec<SnapshotCurveRecipe>,
-    /// Complete original product calibration; one shared section.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub calibration: Option<SharedCalibration>,
+    /// Complete original product calibrations, each a shared section and each graph once,
+    /// sorted by graph ID; omitted when there are none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub calibrations: Vec<SharedCalibration>,
     /// Maximum skew among required quote source-field timestamps, 0..=86,400,000 ms.
     pub max_source_skew_ms: i64,
     /// Each benchmark set the references' pricing rules name and that is in force at the
@@ -1497,10 +1522,7 @@ impl MarketSnapshot {
         (
             content.curves.iter().find(|c| &c.curve_id == id),
             self.curve_recipe(id.as_str()),
-            content
-                .calibration
-                .as_ref()
-                .filter(|c| c.curves.iter().any(|p| &p.curve_id == id)),
+            capture_of(&content.calibrations, id.as_str()).map(|(capture, _)| capture),
         )
     }
     /// Quality of this snapshot's inputs in `inputs` alone, at the snapshot's own time.
@@ -1537,7 +1559,7 @@ impl MarketSnapshot {
     /// The instruments whose quote entries are not shared with `previous`'s, in snapshot
     /// order and each named once. `None` unless everything else a valuation reads is
     /// the same in both: the frame ([`MarketSnapshot::same_frame`]), a shared reference
-    /// section, equal fixings, required curves, curve records, recipes and calibration,
+    /// section, equal fixings, required curves, curve records, recipes and calibrations,
     /// and the same quote keys in the same order. An instrument it does not list then has
     /// the same frame here as in `previous` and the same quotes of its own; it has the
     /// same inputs by [`MarketSnapshot::same_inputs`]'s rule unless it reads a listed
@@ -1551,7 +1573,7 @@ impl MarketSnapshot {
             || now.required_curves != then.required_curves
             || now.curves != then.curves
             || now.curve_recipes != then.curve_recipes
-            || now.calibration != then.calibration
+            || now.calibrations != then.calibrations
         {
             return None;
         }
@@ -1650,7 +1672,7 @@ impl MarketSnapshot {
         Ok(())
     }
 }
-/// SHA-256 under `convex.snapshot.v6\0` over, in order,
+/// SHA-256 under `convex.snapshot.v7\0` over, in order,
 /// 1. the reference section's digest, 32 bytes: SHA-256 under
 ///    `convex.snapshot.v6.references\0` over the section's JSON, each calendar the records
 ///    read once, sorted by id and version, then the records with their calendars named by
@@ -1659,9 +1681,9 @@ impl MarketSnapshot {
 /// 3. each quote's digest in snapshot order, 32 bytes: SHA-256 under
 ///    `convex.snapshot.v4.quote\0` over the quote's canonical JSON, computed once per
 ///    entry;
-/// 4. one byte, 0 without a calibration capture and 1 with one, then the capture's digest,
-///    32 bytes: SHA-256 under `convex.snapshot.v5.calibration\0` over its canonical JSON,
-///    computed once per section ([`SharedCalibration::digest`]);
+/// 4. the number of calibration captures, 8 bytes big-endian, then each capture's digest in
+///    graph ID order, 32 bytes: SHA-256 under `convex.snapshot.v5.calibration\0` over its
+///    canonical JSON, computed once per section ([`SharedCalibration::digest`]);
 /// 5. the frame's canonical JSON ([`ContentFrame`]).
 ///
 /// Every part before the frame has a fixed or stated length, and the frame runs to the
@@ -1673,8 +1695,8 @@ fn identity_and_digests(
     bounds: SnapshotBounds,
 ) -> Result<(SnapshotId, QuoteDigests), TraitError> {
     let mut written = content.references.digest()?.len;
-    if let Some(calibration) = &content.calibration {
-        written = written.saturating_add(calibration.section_digest()?.len);
+    for capture in &content.calibrations {
+        written = written.saturating_add(capture.section_digest()?.len);
     }
     let digests = QuoteDigests::of(&content.quotes, &mut written, bounds)?;
     Ok((hash_sections(content, &digests, bounds)?, digests))
@@ -1692,34 +1714,32 @@ fn hash_sections(
             "quote digests do not match the quotes",
         ));
     }
-    let calibration = content
-        .calibration
-        .as_ref()
+    let captures = content
+        .calibrations
+        .iter()
         .map(SharedCalibration::section_digest)
-        .transpose()?;
+        .collect::<Result<Vec<_>, _>>()?;
     let limit = bounds.identity_bytes();
-    let mut written = references
-        .len
-        .saturating_add(digests.len)
-        .saturating_add(calibration.map_or(0, |digest| digest.len));
+    let mut written = captures.iter().fold(
+        references.len.saturating_add(digests.len),
+        |sum, capture| sum.saturating_add(capture.len),
+    );
     if written > limit {
         return Err(TraitError::CapacityExceeded);
     }
+    let count = |held: usize| {
+        u64::try_from(held)
+            .map(u64::to_be_bytes)
+            .map_err(|_| TraitError::CapacityExceeded)
+    };
     let mut hash = Sha256::new();
     hash.update(IDENTITY_DOMAIN);
     hash.update(references.digest);
-    hash.update(
-        u64::try_from(content.quotes.len())
-            .map_err(|_| TraitError::CapacityExceeded)?
-            .to_be_bytes(),
-    );
+    hash.update(count(content.quotes.len())?);
     hash.update(&digests.bytes);
-    match calibration {
-        Some(digest) => {
-            hash.update([1]);
-            hash.update(digest.digest);
-        }
-        None => hash.update([0]),
+    hash.update(count(captures.len())?);
+    for capture in captures {
+        hash.update(capture.digest);
     }
     snapshot_id(hash_json(
         hash,
@@ -1855,7 +1875,7 @@ impl std::io::Write for BoundedDigest {
 }
 
 /// [`SnapshotContent`]'s frame as identity writes it: every field but the references, the
-/// quotes and the calibration capture, which are hashed by their digests. The fields, their
+/// quotes and the calibration captures, which are hashed by their digests. The fields, their
 /// order and their skip rules mirror `SnapshotContent`.
 #[derive(Serialize)]
 struct ContentFrame<'a> {
@@ -1987,27 +2007,30 @@ fn normalize(content: &mut SnapshotContent, bounds: SnapshotBounds) -> Result<()
 }
 
 /// Whether one snapshot holds a curve section of `required_curves` curves required, with
-/// `curves`, `curve_recipes` and `calibration`: their curves, and their points and inputs.
+/// `curves`, `curve_recipes` and `calibrations`: their curves, and their points and inputs.
+/// Each capture holds a curve, so the bound on curves bounds the captures too.
 pub fn is_within_curve_bounds(
     required_curves: usize,
     curves: &[SnapshotCurve],
     curve_recipes: &[SnapshotCurveRecipe],
-    calibration: Option<&SnapshotCalibration>,
+    calibrations: &[SharedCalibration],
 ) -> bool {
-    let held = curves.len() + curve_recipes.len() + calibration.map_or(0, |c| c.curves.len());
+    let held = curves.len()
+        + curve_recipes.len()
+        + calibrations.iter().map(|c| c.curves.len()).sum::<usize>();
     let pillars = curves.iter().map(|c| c.points.len()).sum::<usize>()
         + curve_recipes
             .iter()
             .map(SnapshotCurveRecipe::input_count)
             .sum::<usize>()
-        + calibration.map_or(0, SnapshotCalibration::input_count);
+        + calibrations.iter().map(|c| c.input_count()).sum::<usize>();
     required_curves <= MAX_SNAPSHOT_CURVES
         && held <= MAX_SNAPSHOT_CURVES
         && pillars <= MAX_SNAPSHOT_PILLARS
 }
 
 /// [`normalize`] for what does not grow with the instruments: the bounds and order of the
-/// fixings, curves, recipes and calibration.
+/// fixings, curves, recipes and calibrations.
 fn normalize_inputs(content: &mut SnapshotContent) -> Result<(), TraitError> {
     if content.fixings.len() > MAX_SNAPSHOT_FIXINGS
         || content.benchmark_sets.len() > MAX_SNAPSHOT_BENCHMARK_SETS
@@ -2015,7 +2038,7 @@ fn normalize_inputs(content: &mut SnapshotContent) -> Result<(), TraitError> {
             content.required_curves.len(),
             &content.curves,
             &content.curve_recipes,
-            content.calibration.as_deref(),
+            &content.calibrations,
         )
     {
         return Err(TraitError::CapacityExceeded);
@@ -2029,9 +2052,7 @@ fn normalize_inputs(content: &mut SnapshotContent) -> Result<(), TraitError> {
         sets.sort_by(|a, b| a.benchmark_set_id.cmp(&b.benchmark_set_id));
         content.benchmark_sets = sets.into();
     }
-    if let Some(calibration) = &mut content.calibration {
-        calibration.normalize();
-    }
+    normalize_calibrations(&mut content.calibrations);
     content.required_curves.sort();
     content.curves.sort_by(|a, b| a.curve_id.cmp(&b.curve_id));
     content
@@ -2212,7 +2233,7 @@ fn validate_configuration(content: &SnapshotContent, match_quotes: bool) -> Resu
     if content.schema_version != SNAPSHOT_SCHEMA {
         return Err(TraitError::InvalidInput("unsupported snapshot schema"));
     }
-    if (content.references.is_empty() && content.calibration.is_none())
+    if (content.references.is_empty() && content.calibrations.is_empty())
         || !(0..=86_400_000).contains(&content.max_source_skew_ms)
         || content.configuration.version == 0
         || !content.configuration.active
@@ -2262,7 +2283,7 @@ fn validate_configuration(content: &SnapshotContent, match_quotes: bool) -> Resu
         .map_err(TraitError::InvalidInput)
 }
 
-/// The checks of the fixings, required curves, curve records, recipes and calibration.
+/// The checks of the fixings, required curves, curve records, recipes and calibrations.
 fn validate_inputs(content: &SnapshotContent) -> Result<(), TraitError> {
     let mut fixing_keys = BTreeSet::new();
     for selected in &content.fixings {
@@ -2314,12 +2335,19 @@ fn validate_inputs(content: &SnapshotContent) -> Result<(), TraitError> {
             ));
         }
     }
-    if let Some(calibration) = &content.calibration {
-        calibration.check()?;
-        if calibration.source_time > content.as_of || calibration.recorded_at > content.known_at {
+    if content
+        .calibrations
+        .windows(2)
+        .any(|w| w[0].graph_id == w[1].graph_id)
+    {
+        return Err(TraitError::InvalidInput("duplicate calibration graph"));
+    }
+    for capture in &content.calibrations {
+        capture.check()?;
+        if capture.source_time > content.as_of || capture.recorded_at > content.known_at {
             return Err(TraitError::InvalidInput("later-known calibration"));
         }
-        for pin in &calibration.curves {
+        for pin in &capture.curves {
             if !curve_ids.insert(&pin.curve_id) || !content.required_curves.contains(&pin.curve_id)
             {
                 return Err(TraitError::InvalidInput(
@@ -2619,11 +2647,8 @@ fn derive_quality(
                     .map(|c| (c.source_time, c.recorded_at, c.max_age_ms, c.quality))
             })
             .or_else(|| {
-                content
-                    .calibration
-                    .as_ref()
-                    .filter(|c| c.curves.iter().any(|p| &p.curve_id == id))
-                    .map(|c| (c.source_time, c.recorded_at, c.max_age_ms, c.quality))
+                capture_of(&content.calibrations, id.as_str())
+                    .map(|(c, _)| (c.source_time, c.recorded_at, c.max_age_ms, c.quality))
             });
         match retained {
             None => {

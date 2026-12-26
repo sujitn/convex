@@ -111,12 +111,10 @@ impl Actor {
         updates: broadcast::Sender<Arc<PublishedValuation>>,
     ) -> Result<Self, RuntimeError> {
         let digest = services.plan.digest()?;
-        // Each snapshot holds a capture in canonical order. Put the plan's in that order
-        // once, after its digest, so every tick shares one section and the fit it holds.
+        // Each snapshot holds its captures in canonical order. Put the plan's in that order
+        // once, after its digest, so every tick shares their sections and the fits they hold.
         let mut services = services;
-        if let Some(calibration) = &mut services.plan.assembly.calibration {
-            calibration.normalize();
-        }
+        convex_ports::snapshot::normalize_calibrations(&mut services.plan.assembly.calibrations);
         let input_matches = matches!(
             (&services.input, services.plan.mode),
             (RuntimeInput::Captured, RuntimeMode::Captured)

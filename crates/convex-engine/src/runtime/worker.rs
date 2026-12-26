@@ -12,7 +12,9 @@ use convex_core::contracts::*;
 use convex_ports::{
     configuration::InstrumentPin,
     runtime::{PublishedValuation, RuntimeCheckpoint},
-    snapshot::{InputSet, MarketSnapshot, QualityWindow, SnapshotQuality, SnapshotReferences},
+    snapshot::{
+        capture_of, InputSet, MarketSnapshot, QualityWindow, SnapshotQuality, SnapshotReferences,
+    },
 };
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
@@ -1017,7 +1019,7 @@ fn live_expiry(
 }
 
 /// When one instrument's inputs stop being fresh: its quote fields, the overrides on its
-/// quote keys, and the curves or calibration it reads.
+/// quote keys, and the curves or captures it reads.
 pub(super) fn expiry(
     snapshot: &MarketSnapshot,
     inputs: &InputSet<'_>,
@@ -1046,12 +1048,8 @@ pub(super) fn expiry(
             deadlines.push(after(curve.source_time, curve.max_age_ms)?);
         } else if let Some(curve) = content.curve_recipes.iter().find(|c| &c.curve_id == id) {
             deadlines.push(after(curve.source_time, curve.max_age_ms)?);
-        } else if let Some(calibration) = content
-            .calibration
-            .as_ref()
-            .filter(|c| c.curves.iter().any(|p| &p.curve_id == id))
-        {
-            deadlines.push(after(calibration.source_time, calibration.max_age_ms)?);
+        } else if let Some((capture, _)) = capture_of(&content.calibrations, id.as_str()) {
+            deadlines.push(after(capture.source_time, capture.max_age_ms)?);
         }
     }
     for quote in inputs.quotes() {
@@ -1492,7 +1490,7 @@ mod tests {
                 required_curves: content.required_curves.clone(),
                 curves: Vec::new(),
                 curve_recipes: content.curve_recipes.clone(),
-                calibration: None,
+                calibrations: vec![],
                 max_source_skew_ms: 1_000,
             },
             seed_events: Vec::new(),

@@ -1700,14 +1700,14 @@ the changes that matter when you upgrade.
 - **Breaking:** `capture_calibration` returns a `SharedCalibration` holding its fit, and
   `replay_calibration` takes one and returns the shared `FittedCalibration`, whose
   `replay()` is the curves. A capture's section fits it once and holds the fit.
-  `CurveInstances::calibration`, `rebuild_captured_curves` and
-  `BuiltCurve::from_calibration` take the shared capture too.
+  `CurveInstances::calibrations` and `rebuild_captured_curves` take a list of them.
+- **Breaking:** `replay_calibration_operation` takes the `graph_id` of the capture it runs on.
 - **A snapshot may price on a capture fitted earlier on its UTC date.** A product or risk
   operation still replays one only at its own instant.
 - **Breaking:** a Replay or Captured restart rebuilds its committed checkpoint's snapshot to
   its id or refuses the checkpoint; a Live restart still starts from no quotes.
   `SnapshotAssembler::restore` no longer retries earlier schemas.
-- **`snapshot_required_curves`** adds each curve the assembly's capture pins, as it adds
+- **`snapshot_required_curves`** adds each curve the assembly's captures pin, as it adds
   each recipe's; a snapshot still requires every curve it holds.
 - **`telemetry::LIVE_CAPTURE_AGE_SECONDS`**, `CurvePath::LiveFit` and `telemetry::record`.
 - **`PricingEngineBuilder::with_observation_source`** gives a Live runtime the observations
@@ -2092,17 +2092,22 @@ the changes that matter when you upgrade.
 - **Breaking:** `MarketSnapshot::inputs` and `same_inputs` take the fixings a valuation
   reads, as they take its curves. An instrument's input set no longer holds every fixing
   on a floating note's index and fixing source.
-- **Breaking:** snapshot schema 6 is the only schema: content or a stored snapshot under
-  schemas 1–5 is refused, and `MarketSnapshot::with_schema` is removed. A snapshot hashes
-  a calibration capture as its own section, by digest, and writes each calendar its
-  references read once. `SnapshotContent::calibration`
-  and `SnapshotAssembly::calibration` are a `SharedCalibration`, a shared capture that
-  computes its digest and checks once and holds what was built from it. See
+- **Breaking:** snapshot schema 7 is the only schema: content or a stored snapshot under
+  schemas 1–6 is refused, and `MarketSnapshot::with_schema` is removed. A snapshot hashes
+  each calibration capture as its own section, by digest, and writes each calendar its
+  references read once. See
   [identity](crates/convex-engine/SNAPSHOTS.md#identity-quality-and-bounds).
+- **Breaking: a snapshot holds a list of calibration captures,** one for each graph.
+  `SnapshotContent::calibrations` and `SnapshotAssembly::calibrations`, and a configuration
+  document's `calibrations`, replace `calibration`. Each is a `SharedCalibration`, a shared
+  capture that computes its digest and checks once and holds what was built from it. The
+  captures share the snapshot's bounds on curves and inputs, and a Live snapshot's identity
+  may hash 146 MiB, 16 MiB of it for them. `snapshot::capture_of` finds the one that holds a
+  curve.
 - **`SharedCalibration::normalize`** puts a shared capture in canonical order, copying it
   only when it is out of order, so it keeps what was built from it.
 - **`snapshot::is_within_curve_bounds`** says whether a snapshot holds a curve section:
-  its curves required, and its curves, records and capture with their points and inputs.
+  its curves required, and its curves, records and captures with their points and inputs.
   Snapshot normalization and the engine's assembly check the same bounds through it.
 - **Breaking:** `UpdateFrequency` is tagged by `kind` and refuses unknown fields:
   `throttled` and `interval` take `interval_ms` (1 to 86,400,000), `end_of_day` takes

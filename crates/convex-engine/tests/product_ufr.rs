@@ -72,14 +72,14 @@ async fn complete_product_parameters_and_full_diagnostics_survive_file_reopen_an
             let mut wire = native::risk_action(&case);
             wire["snapshot_id"] = json!(reopened.id());
             let action = decode_calibration_action(&parsed, &wire.to_string()).unwrap();
-            let risk = replay_calibration_operation(&reopened, &action).unwrap();
+            let risk = replay_calibration_operation(&reopened, &record.graph_id, &action).unwrap();
             assert!(risk.is_object());
             wire["key"]["coordinate"]["quote_version"] = json!(99);
             let wrong = decode_calibration_action(&parsed, &wire.to_string()).unwrap();
-            assert!(replay_calibration_operation(&reopened, &wrong).is_err());
+            assert!(replay_calibration_operation(&reopened, &record.graph_id, &wrong).is_err());
             assert_eq!(
                 risk,
-                replay_calibration_operation(&reopened, &action).unwrap()
+                replay_calibration_operation(&reopened, &record.graph_id, &action).unwrap()
             );
         }
     }
@@ -105,7 +105,7 @@ async fn actual_runtime_uses_exact_product_ufr_capture_and_recovery() {
         .iter()
         .map(|pin| pin.curve_id.clone())
         .collect();
-    setup.plan.assembly.calibration = Some(capture);
+    setup.plan.assembly.calibrations = vec![capture];
     for event in &mut setup.plan.seed_events {
         event.source_time_ms = time.datetime().timestamp_millis();
         event.receive_time_ms = event.source_time_ms;
@@ -147,8 +147,7 @@ async fn actual_runtime_uses_exact_product_ufr_capture_and_recovery() {
         .unwrap()
         .unwrap();
     assert_eq!(
-        snapshot.content().calibration.as_ref().unwrap().expected["calibrations"][0]["solver"]
-            ["kind"],
+        snapshot.content().calibrations[0].expected["calibrations"][0]["solver"]["kind"],
         "ufr"
     );
     engine.shutdown().await.unwrap();

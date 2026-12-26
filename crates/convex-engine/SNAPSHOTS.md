@@ -53,29 +53,29 @@ one nanosecond beyond it is stale. Reading a cache never renews its age.
 ## Identity, quality and bounds
 
 Snapshot identity is `sha256:<64 lowercase hexadecimal digits>`. Every snapshot is
-schema 6 (`SNAPSHOT_SCHEMA`), whatever its curves, and content under any other schema is
-refused. Its identity is sectioned: SHA-256 under `convex.snapshot.v6\0` over, in order,
+schema 7 (`SNAPSHOT_SCHEMA`), whatever its curves, and content under any other schema is
+refused. Its identity is sectioned: SHA-256 under `convex.snapshot.v7\0` over, in order,
 1. the reference section's digest: SHA-256 under `convex.snapshot.v6.references\0`
    over the section's canonical JSON;
 2. the number of quotes, 8 bytes big-endian;
 3. each quote's digest, in snapshot order: SHA-256 under `convex.snapshot.v4.quote\0`
    over the quote's canonical JSON;
-4. one byte, 1 with a calibration capture and 0 without, then with one the capture's
-   digest: SHA-256 under `convex.snapshot.v5.calibration\0` over its canonical JSON;
+4. the number of calibration captures, 8 bytes big-endian, then each capture's digest, in
+   graph ID order: SHA-256 under `convex.snapshot.v5.calibration\0` over its canonical
+   JSON;
 5. the canonical JSON of the frame: every other content field, in its order and under
    its skip rules.
 
-The quote and calibration domains keep the schema numbers they were first written
-under. Each digest is its raw 32 bytes. The frame runs to the end, so one byte string
+The sections' domains keep the schema numbers they were first written under. Each digest is its raw 32 bytes. The frame runs to the end, so one byte string
 names one content. The JSON hashed for the sections stays within the snapshot's bound
-together: 16 MiB, or 130 MiB for a Live runtime's snapshot, which is never stored.
+together: 16 MiB, or 146 MiB for a Live runtime's snapshot, which is never stored.
 
 The references are an object: `calendars`, every calendar record a bond reads, once each,
 sorted by id and version, then `bonds`, each bond's resolved reference in its order with
 its calendar, and a floating note's index calendar, named by pin (`{"id", "version"}`). A
 snapshot lists only the calendars its bonds name, and a section of bonds with their
 calendars in full is refused. A table of 4,096 holidays that 4,096 notes read is written
-once. The calibration capture is a shared, immutable section like the references: a Live
+once. Each calibration capture is a shared, immutable section like the references: a Live
 runtime's capture can hold megabytes of inputs, and every tick that prices on it shares
 it, so its digest and its fit are computed once.
 
@@ -106,26 +106,26 @@ This verifies integrity; it does not authenticate a provider or licensing decisi
 Because unchanged entries are shared, a Live tick finds the instruments whose quotes
 changed by comparing pointers (`MarketSnapshot::changed_quotes`, D81). It does so only
 while nothing else a valuation reads changed: the same frame and shared references,
-and equal fixings, curves, calibration and quote keys. Otherwise `changed_quotes` names
+and equal fixings, curves, calibrations and quote keys. Otherwise `changed_quotes` names
 none and every instrument is judged. `judge` returns an input set's quality together
 with the window of snapshot times it holds in. So an instrument whose entries are
 shared is judged again once that window ends, or at a snapshot time before the
 window's start (a clock regression). A floating rate note is judged again too once its
 carry ends: the fixing it carries moves with the cutoff alone.
 
-Each snapshot is bounded to 16 MiB, 256 instruments/selected quote keys, 1,024
-fixings, 64 total original/complete curves and **4,096 total original pillars,
-observations, helpers or segments**. A Live runtime's snapshots, which are never
-stored, hold up to 4,096 instruments and selected quote keys, and their identity hashes
-up to 130 MiB (`SnapshotBounds::Live`, D101, D109): 4,096 instruments with every text at
-its validator's bound, each with a pricing rule, and 64 benchmark sets of 32 securities
-write 128.1 MiB with a small frame, each note with two calendars of its own. A frame
-at its own bounds (64 curves, 256 overrides, 1,024 fixings) is not counted; past the
-bound, every tick fails with `CapacityExceeded`. A snapshot holds each benchmark set its references' rules name once,
-at most 64, and each reference a compact pin of its rule (version, recording time,
-method and set id). Each quote has at most 12
-fields. Quote and curve age budgets are explicit, between 1 ms and one day;
-source skew is between 0 ms and one day. Product owners must choose their actual
+Each snapshot is bounded to 16 MiB, 256 instruments/selected quote keys, 1,024 fixings, 64
+total original/complete curves and **4,096 total original pillars, observations, helpers
+or segments**. A Live runtime's snapshots, which are never stored, hold up to 4,096
+instruments and selected quote keys, and their identity hashes up to 146 MiB
+(`SnapshotBounds::Live`, D101, D109): 4,096 instruments with every text at its validator's
+bound, each with a pricing rule, and 64 benchmark sets of 32 securities write 128.1 MiB
+with a small frame, each note with two calendars of its own. The rest leaves the captures
+the 16 MiB a stored snapshot has. A frame at its own bounds (64 curves, 256 overrides,
+1,024 fixings) is not counted; past the bound, every tick fails with `CapacityExceeded`. A
+snapshot holds each benchmark set its references' rules name once, at most 64, and each
+reference a compact pin of its rule (version, recording time, method and set id). Each
+quote has at most 12 fields. Quote and curve age budgets are explicit, between 1 ms and
+one day; source skew is between 0 ms and one day. Product owners must choose their actual
 budgets; these bounds do not certify a trading latency target.
 
 `SnapshotQuality` separates required-input completeness from conservative data

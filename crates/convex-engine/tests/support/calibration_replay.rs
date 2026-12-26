@@ -73,6 +73,6 @@ pub fn content(mut content: SnapshotContent, capture: SharedCalibration) -> Snap
     content.curves.clear();
     content.curve_recipes.clear();
     content.required_curves = capture.curves.iter().map(|p| p.curve_id.clone()).collect();
-    content.calibration = Some(capture);
+    content.calibrations = vec![capture];
     content
 }

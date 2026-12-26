@@ -170,7 +170,7 @@ pub fn content() -> SnapshotContent {
         required_curves: vec![curve().curve_id],
         curves: vec![curve()],
         curve_recipes: vec![],
-        calibration: None,
+        calibrations: vec![],
         max_source_skew_ms: 1000,
         benchmark_sets: Default::default(),
         dated_swap: None,
@@ -181,9 +181,9 @@ pub fn snapshot() -> MarketSnapshot {
     MarketSnapshot::new(content()).unwrap()
 }
 /// The id, written from the content's plain serialization: the digest of the references,
-/// the quote count, each quote's digest and the calibration capture's, then the frame,
-/// which is the whole serialization with its `references`, `quotes` and `calibration`
-/// members cut out.
+/// the quote count, each quote's digest, the count of calibration captures and each one's
+/// digest, then the frame, which is the whole serialization with its `references`, `quotes`
+/// and `calibrations` members cut out.
 pub fn assert_identity(snapshot: &MarketSnapshot) {
     let content = snapshot.content();
     let digest = |domain: &[u8], bytes: &[u8]| -> Vec<u8> {
@@ -203,14 +203,14 @@ pub fn assert_identity(snapshot: &MarketSnapshot) {
     let mut frame = String::from_utf8(serde_json::to_vec(content).unwrap()).unwrap();
     let quotes = serde_json::to_vec(&content.quotes).unwrap();
     let mut sections = vec![("references", references), ("quotes", quotes)];
-    match &content.calibration {
-        Some(calibration) => {
-            let capture = serde_json::to_vec(calibration).unwrap();
-            hashed.push(1);
-            hashed.extend(digest(b"convex.snapshot.v5.calibration\0", &capture));
-            sections.push(("calibration", capture));
-        }
-        None => hashed.push(0),
+    hashed.extend((content.calibrations.len() as u64).to_be_bytes());
+    for capture in &content.calibrations {
+        let capture = serde_json::to_vec(capture).unwrap();
+        hashed.extend(digest(b"convex.snapshot.v5.calibration\0", &capture));
+    }
+    if !content.calibrations.is_empty() {
+        let captures = serde_json::to_vec(&content.calibrations).unwrap();
+        sections.push(("calibrations", captures));
     }
     for (name, json) in sections {
         let member = format!(",\"{name}\":{}", String::from_utf8(json).unwrap());
@@ -222,7 +222,7 @@ pub fn assert_identity(snapshot: &MarketSnapshot) {
         snapshot.id().as_str(),
         format!(
             "sha256:{}",
-            content_digest(b"convex.snapshot.v6\0", &hashed)
+            content_digest(b"convex.snapshot.v7\0", &hashed)
         )
     );
 }

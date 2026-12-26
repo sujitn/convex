@@ -437,7 +437,7 @@ pub async fn assemble_from_repository(
                 RuntimeMode::Live => vec![],
                 RuntimeMode::Replay | RuntimeMode::Captured => resolved.records().to_vec(),
             },
-            calibration: None,
+            calibrations: vec![],
             max_source_skew_ms: selection.max_source_skew_ms,
         },
         pricing,

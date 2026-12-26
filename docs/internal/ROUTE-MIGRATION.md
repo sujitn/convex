@@ -197,7 +197,7 @@ The original native MonotoneConvex owner now uses complete nonnegative Hagan–W
 ## Complete curve recipe snapshot replay
 
 `SnapshotAssembly.curve_recipes` now carries full versioned native CurveRecipe
-payloads and explicit provenance into snapshots (schema 6, the one schema assembly writes). All original date,
+payloads and explicit provenance into snapshots (schema 7, the one schema assembly writes). All original date,
 unit, role, time basis, model/LLP, helper/settings, method/tail and exact dependency
 versions survive capture and reconstruction. A zero record's unsupported FlatForward
 policy is rejected.

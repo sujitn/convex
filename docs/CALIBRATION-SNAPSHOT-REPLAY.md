@@ -5,7 +5,7 @@ fitted curves and every diagnostic. Replay rebuilds the curves from the inputs
 and checks that the result matches what was stored. This document covers that
 capture format and the replay workflow.
 
-`SnapshotAssembly.calibration` holds the capture. `convex::library::CalibrationReplay`
+`SnapshotAssembly.calibrations` holds the captures, one for each graph. `convex::library::CalibrationReplay`
 reuses the existing Rust resource resolution, the validating product builders
 and the quote-risk operations. `convex_engine::calibration_replay` validates a
 capture when it is taken, compares replay output against the stored output, and
@@ -56,21 +56,22 @@ capture.
 
 ## Schema
 
-A snapshot holds zero records, direct recipes, a product-calibration capture, or any of
-them together, under schema 6. Its identity hashes the capture by its digest, under
-`convex.snapshot.v5.calibration\0`
+A snapshot holds zero records, direct recipes, product-calibration captures, or any of
+them together, under schema 7. `calibrations` lists the captures by `graph_id`, each graph
+once, and a curve is held by one of them. The identity hashes each capture by its digest,
+under `convex.snapshot.v5.calibration\0`
 ([identity](../crates/convex-engine/SNAPSHOTS.md#identity-quality-and-bounds)). Content
-under any other schema fails, and `calibration` is omitted when there is none.
+under any other schema fails, and `calibrations` is omitted when there is none.
 
 A new capture creates a new content-addressed snapshot with the full graph.
 Stored snapshots are never overwritten, relabelled or completed from current
 providers. Separate direct-recipe graphs can coexist only with disjoint
-identities. They cannot supply inputs that the embedded calibration graph
-omitted. Its dependencies stay inside its own inputs, and zero records cannot
-supply missing calibration dependencies.
+identities, and so can two captures. None can supply inputs that a captured
+graph omitted. A graph's dependencies stay inside its own inputs, and zero records
+cannot supply missing calibration dependencies.
 
-A standalone product and risk snapshot, one with a calibration, can omit unrelated bond
-references and market marks. A snapshot without one needs its references. The
+A standalone product and risk snapshot, one with a capture, can omit unrelated bond
+references and market marks. A snapshot without a capture needs its references. The
 fixed-bullet pricing use case in the runtime still needs its instrument references and
 quotes. A risk graph built from node values you supply keeps its complete curves and
 product action even when no product fit is needed.
@@ -110,8 +111,8 @@ Rust `Build`, full product `Price`, the quote, node and recovery `Scenario`,
 `ProductScenario`, `ProductRisk` and bucket reconciliation all reuse the
 calibration action. Exact quote keys and units, frozen versus rebuilt
 response, five-PV and half-step stability, and product and model restrictions
-still apply. Risk, scenario and bucket actions must name this exact snapshot
-ID, and their product time and cutoffs get the same capture-time checks.
+still apply. An action runs on one capture, named by its `graph_id`. Risk, scenario and
+bucket actions must name this exact snapshot ID, and their product time and cutoffs get the same capture-time checks.
 
 If an action fails, the inputs and last good results are unchanged. Data
 quality and provenance are returned with the result. The calculation does not
@@ -126,7 +127,7 @@ and callers must supply conservative source metadata.
 ## Limits
 
 - Snapshots keep the shared 16 MiB limit, 64 curves in total, and 4,096 input
-  nodes, helpers, observations and segments.
+  nodes, helpers, observations and segments, every capture counted.
 - Inputs keep the library's 2 MiB and 32,768 JSON values, 64 levels, 4,096
   entries and 8,192-byte text bounds.
 - Output diagnostics allow 262,144 JSON values within the snapshot byte limit.
@@ -150,12 +151,12 @@ cargo test --locked -p convex --all-features --test calibration_replay -p convex
 python3 tests/scripts/calibration_replay_inputs.py --check
 ```
 
-The demo prints the snapshot ID and its `risk_action`. Save that action as a
-JSON file, then run it against the reopened snapshot:
+The demo prints the snapshot ID, its `risk_action` and, in `risk`, the capture's
+`graph_id`. Save that action as a JSON file, then run it against the reopened snapshot:
 
 ```sh
 cargo run --locked -p convex-engine --example snapshot_replay -- verify DIRECTORY SNAPSHOT_ID
-cargo run --locked -p convex-engine --example snapshot_replay -- calibration DIRECTORY SNAPSHOT_ID ACTION_JSON
+cargo run --locked -p convex-engine --example snapshot_replay -- calibration DIRECTORY SNAPSHOT_ID GRAPH_ID ACTION_JSON
 cargo run --locked -p convex-engine --example snapshot_replay -- query-curves DIRECTORY SNAPSHOT_ID QUERIES_JSON
 ```
 

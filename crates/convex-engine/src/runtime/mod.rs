@@ -79,7 +79,7 @@ impl RuntimePlan {
     pub fn validate(&self) -> Result<(), RuntimeError> {
         crate::calibration_replay::rebuild_captured_curves(
             &self.assembly.curve_recipes,
-            self.assembly.calibration.as_ref(),
+            &self.assembly.calibrations,
             self.assembly.as_of,
             self.assembly.known_at,
         )

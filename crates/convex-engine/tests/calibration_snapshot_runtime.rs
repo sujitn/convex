@@ -12,7 +12,7 @@ use std::sync::Arc;
 async fn full_original_product_graph_is_used_by_actual_runtime_and_restart() {
     let mut setup = setup().await;
     setup.plan.assembly.curves.clear();
-    setup.plan.assembly.calibration = Some(replay::runtime_capture());
+    setup.plan.assembly.calibrations = vec![replay::runtime_capture()];
     let engine = make_engine(
         &setup,
         archive(&setup),
@@ -33,7 +33,7 @@ async fn full_original_product_graph_is_used_by_actual_runtime_and_restart() {
         .unwrap();
     assert!(snapshot.content().curve_recipes.is_empty() && snapshot.content().curves.is_empty());
     assert_eq!(
-        snapshot.content().calibration.as_ref().unwrap().inputs,
+        snapshot.content().calibrations[0].inputs,
         replay::native::runtime_inputs()
     );
     let names = |lineage: &[InputVersion], kind: &str, id: &str, version: u64| {
@@ -50,7 +50,7 @@ async fn full_original_product_graph_is_used_by_actual_runtime_and_restart() {
     ));
     assert!(names(lineage, "curve", "USD-FIXTURE", 7));
     // The result names the capture; the capture names what it was built from.
-    let capture = snapshot.content().calibration.as_ref().unwrap();
+    let capture = &snapshot.content().calibrations[0];
     assert!(names(
         &capture.input_versions,
         "calendar",
@@ -77,7 +77,7 @@ async fn real_configuration_stage_activation_and_snapshot_selection_retain_compl
     let service = configuration::cases(&setup);
     let mut staged = configuration::fixture::staged(1);
     staged.document.assembly.curves.clear();
-    staged.document.assembly.calibration = Some(replay::runtime_capture());
+    staged.document.assembly.calibrations = vec![replay::runtime_capture()];
     service
         .stage(&staged, &configuration::fixtures(&setup))
         .await
@@ -109,13 +109,7 @@ async fn real_configuration_stage_activation_and_snapshot_selection_retain_compl
         .unwrap();
     service.verify_snapshot_selection(&snapshot).await.unwrap();
     let mut invalid = staged.document.clone();
-    invalid
-        .assembly
-        .calibration
-        .as_mut()
-        .unwrap()
-        .make_mut()
-        .expected["repricing"] = serde_json::json!([]);
+    invalid.assembly.calibrations[0].make_mut().expected["repricing"] = serde_json::json!([]);
     assert!(
         !service
             .validate(&invalid, &configuration::fixtures(&setup))
@@ -124,7 +118,7 @@ async fn real_configuration_stage_activation_and_snapshot_selection_retain_compl
             .valid
     );
     let mut changed = snapshot.content().clone();
-    changed.calibration.as_mut().unwrap().make_mut().version = Version::new(12).unwrap();
+    changed.calibrations[0].make_mut().version = Version::new(12).unwrap();
     assert!(service
         .verify_snapshot_selection(&convex_ports::snapshot::MarketSnapshot::new(changed).unwrap())
         .await

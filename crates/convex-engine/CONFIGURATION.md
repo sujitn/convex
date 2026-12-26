@@ -188,7 +188,7 @@ At the cutoff, compile:
   separate runtime with its own checkpoint, and clients resynchronise on the new id.
 
 A Live document that pins no curve data (`curves`, `curve_recipes` and
-`calibration` are all empty) reads each required curve from the curve store at
+`calibrations` are all empty) reads each required curve from the curve store at
 every snapshot's cutoff: the highest revision recorded by then, with the dependency
 closure its recipe names. This is the store and the rule that request-time pricing
 uses, so the stream and `GET /quotes/:id` consume the same revision.

@@ -1373,10 +1373,8 @@ async fn book_close_entitled_cash_and_rolled_prices() {
 #[tokio::test]
 async fn a_bond_funded_into_eur_valued_on_a_captured_group() {
     let rates = curves::eurusd_rates();
-    let capture = rates::build_group_on(&rates, rates::eurusd_group(), "2026-10-02")
-        .unwrap()
-        .calibration
-        .unwrap();
+    let built = rates::build_group_on(&rates, rates::eurusd_group(), "2026-10-02").unwrap();
+    let capture = rates::only_capture(&built).clone();
     let mut setup = baseline_setup().await;
     cross_currency_bond::fund_bond_into_eur(&mut setup, &rates, capture).await;
     setup.plan.measures = measures(
@@ -1469,7 +1467,7 @@ mod curves {
         let at = time("2026-10-07T12:00:00Z");
         convex_engine::calibration_replay::rebuild_captured_curves(
             &built.recipes,
-            built.calibration.as_ref(),
+            &built.calibrations,
             at,
             at,
         )
@@ -1523,7 +1521,7 @@ mod curves {
         let at = stamp.recorded_at;
         let built = convex_engine::calibration_replay::rebuild_captured_curves(
             &instances.recipes,
-            instances.calibration.as_ref(),
+            &instances.calibrations,
             at,
             at,
         )

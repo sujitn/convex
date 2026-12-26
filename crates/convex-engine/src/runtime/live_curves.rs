@@ -37,7 +37,7 @@ use convex_ports::market_data_set::{MarketDataSetId, OverrideVersion};
 use convex_ports::market_override::OverrideTarget;
 use convex_ports::reference_master::{MasterDefinition, MasterKey, ReferenceLookup};
 use convex_ports::reference_repository::{ReferenceError, ReferenceRepository};
-use convex_ports::snapshot::{SharedCalibration, SnapshotCurveRecipe};
+use convex_ports::snapshot::{capture_of, SharedCalibration, SnapshotCurveRecipe};
 use convex_ports::storage::CurveStore;
 use convex_ports::TraitError;
 use tokio::sync::broadcast::error::{RecvError, TryRecvError};
@@ -223,7 +223,7 @@ impl Group {
                 || built
                     .curves
                     .as_ref()
-                    .is_none_or(|instances| instances.calibration.is_none())
+                    .is_none_or(|instances| instances.calibrations.is_empty())
         })
     }
 
@@ -834,21 +834,23 @@ impl LiveCurves {
             match self.source(id) {
                 CurveSource::Stored => stored.push(id.clone()),
                 CurveSource::Missing => {}
-                CurveSource::Built(curves) => match curves.calibration.as_ref() {
-                    Some(capture) if capture.curves.iter().any(|pin| pin.curve_id == *id) => {
+                CurveSource::Built(curves) => match capture_of(&curves.calibrations, id.as_str()) {
+                    Some((capture, _)) => {
                         if !std::mem::replace(&mut is_capture_checked, true)
                             && is_readable(capture, as_of, known_at)
                         {
                             observe_capture_age(capture, as_of);
-                            tick.calibration = Some(capture.clone());
+                            tick.calibrations.push(capture.clone());
                         }
                     }
-                    _ => add_with_dependencies(&mut tick.recipes, id, |id| match self.source(id) {
-                        CurveSource::Built(curves) => {
-                            curves.recipes.iter().find(|record| record.curve_id == *id)
-                        }
-                        CurveSource::Stored | CurveSource::Missing => None,
-                    }),
+                    None => {
+                        add_with_dependencies(&mut tick.recipes, id, |id| match self.source(id) {
+                            CurveSource::Built(curves) => {
+                                curves.recipes.iter().find(|record| record.curve_id == *id)
+                            }
+                            CurveSource::Stored | CurveSource::Missing => None,
+                        })
+                    }
                 },
             }
         }
@@ -872,7 +874,7 @@ impl LiveCurves {
 #[derive(Default)]
 pub(super) struct TickCurves {
     recipes: Vec<SnapshotCurveRecipe>,
-    calibration: Option<SharedCalibration>,
+    calibrations: Vec<SharedCalibration>,
 }
 
 impl TickCurves {
@@ -881,13 +883,13 @@ impl TickCurves {
     /// whole, so only the bonds priced on its curves fail.
     pub(super) fn assemble(self, request: &mut SnapshotAssembly) {
         request.curve_recipes = self.recipes;
-        request.calibration = self.calibration;
-        if request.calibration.is_some() && !crate::snapshot::is_within_curve_bounds(request) {
+        request.calibrations = self.calibrations;
+        if !request.calibrations.is_empty() && !crate::snapshot::is_within_curve_bounds(request) {
             tracing::warn!(
                 "A Live tick left out its capture: with it, the snapshot holds more curves or \
                  inputs than one may"
             );
-            request.calibration = None;
+            request.calibrations.clear();
         }
     }
 }
@@ -1128,7 +1130,7 @@ mod tests {
             at: time("2026-12-07T10:00:00Z"),
             curves: recipes.map(|recipes| CurveInstances {
                 recipes,
-                calibration: None,
+                calibrations: vec![],
             }),
         }
     }
@@ -1469,7 +1471,7 @@ mod tests {
     fn overnight_curve() -> CurveInstances {
         CurveInstances {
             recipes: vec![record("D.OIS", 2, &[])],
-            calibration: None,
+            calibrations: vec![],
         }
     }
 
@@ -1477,7 +1479,7 @@ mod tests {
     fn captured(capture: &SharedCalibration) -> CurveInstances {
         CurveInstances {
             recipes: Vec::new(),
-            calibration: Some(capture.clone()),
+            calibrations: vec![capture.clone()],
         }
     }
 
@@ -1684,7 +1686,7 @@ mod tests {
         let committed_at = time("2026-10-01T00:00:00Z");
         live.reference.commit(&command, committed_at).await.unwrap();
         let read = |curves: &CurveInstances| {
-            let quality = curves.calibration.as_ref().unwrap().quality;
+            let quality = curves.calibrations[0].quality;
             let fixings = captured_inputs(curves).fixings.len();
             (quality, fixings, zero_rates(curves, "P.3M"))
         };
@@ -2023,14 +2025,14 @@ mod tests {
         // A tick reading USD's curve first reads it as stored, and AAA's from its capture.
         let required = ids(&["USD-FIXTURE", "EUR-FIXTURE"]);
         let tick = live.read(&required, at, at).await.unwrap();
-        assert!(tick.calibration.unwrap().ptr_eq(&aaa_capture));
+        assert!(tick.calibrations[0].ptr_eq(&aaa_capture));
         assert!(live.groups[&usd()].built.is_none());
 
         // USD's fit landing for the earlier selection changes neither.
         let stale = landed_fit(&usd(), usd_epoch, read_at, captured(&usd_capture));
         live.note(stale, at);
         let tick = live.read(&required, at, at).await.unwrap();
-        assert!(tick.calibration.unwrap().ptr_eq(&aaa_capture));
+        assert!(tick.calibrations[0].ptr_eq(&aaa_capture));
         assert!(live.groups[&usd()].built.is_none());
         assert!(live.fitting.is_empty());
     }
@@ -2076,20 +2078,20 @@ mod tests {
                 recipes: (0..natives)
                     .map(|index| record(&format!("N{index}"), 1, &[]))
                     .collect(),
-                calibration: Some(capture.clone()),
+                calibrations: vec![capture.clone()],
             };
             tick.assemble(&mut request);
             request
         };
-        assert!(assembled(max - 1, 0).calibration.is_some());
+        assert!(!assembled(max - 1, 0).calibrations.is_empty());
         // With one native curve more, the capture's curve is one more than a snapshot holds.
         let full = assembled(max, 0);
         assert_eq!(full.curve_recipes.len(), max);
-        assert!(full.calibration.is_none());
+        assert!(full.calibrations.is_empty());
         // Required curves count as well: with `max` of them, the capture's curve is one more
         // than a snapshot holds.
-        assert!(assembled(0, max - 1).calibration.is_some());
-        assert!(assembled(0, max).calibration.is_none());
+        assert!(!assembled(0, max - 1).calibrations.is_empty());
+        assert!(assembled(0, max).calibrations.is_empty());
     }
 
     #[tokio::test]
@@ -2103,7 +2105,7 @@ mod tests {
         let later = time("2026-10-02T15:30:00Z");
         let tick = live.read(&required, later, later).await.unwrap();
         assert!(tick.recipes.is_empty());
-        let held = tick.calibration.unwrap();
+        let held = &tick.calibrations[0];
         // Every tick shares the section, and the fit made when it was sealed.
         assert!(held.ptr_eq(&capture));
         assert!(held
@@ -2112,7 +2114,7 @@ mod tests {
 
         for at in ["2026-10-02T14:59:59Z", "2026-10-03T00:00:00Z"] {
             let tick = live.read(&required, time(at), time(at)).await.unwrap();
-            assert!(tick.calibration.is_none(), "{at}");
+            assert!(tick.calibrations.is_empty(), "{at}");
         }
     }
 
