@@ -1405,6 +1405,9 @@ jobs:
       - name: Check independent inflation curve reference
         run: python3 tests/scripts/inflation_curve_reference.py check
 
+      - name: Check independent curve swap period reference
+        run: python3 tests/scripts/curve_swap_periods_reference.py check
+
       - name: Check independent current and simple yield reference
         run: python3 tests/scripts/yas_yield_reference.py check
 

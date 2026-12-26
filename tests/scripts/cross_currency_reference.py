@@ -201,6 +201,26 @@ def add_business_days(day, count, currencies):
     return day
 
 
+def is_month_end(day):
+    return (day + timedelta(1)).month != day.month
+
+
+def month_end(day):
+    return add_months(day.replace(day=1), 1) - timedelta(1)
+
+
+def roll_back(start, end, months, currencies, keeps_month_end=False):
+    """Adjusted accrual dates from `start` to `end`, whole periods back from `end`, each to its
+    month's last day where the swap keeps to month ends."""
+    dates, step = [end], 1
+    while (day := add_months(end, -months * step)) > start:
+        dates.append(month_end(day) if keeps_month_end else day)
+        step += 1
+    dates.append(start)
+    adjusted = [modified_following(day, currencies) for day in reversed(dates)]
+    return list(zip(adjusted, adjusted[1:]))
+
+
 def year_fraction(day_count, start, end):
     days = D((end - start).days)
     return days / {'ACT/360': D(360), 'ACT/365F': D(365)}[day_count]

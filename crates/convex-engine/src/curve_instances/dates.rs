@@ -16,9 +16,16 @@ use convex_ports::reference_master::{
 };
 
 use crate::calendars::ResolvedCalendar;
-use crate::convention_swap::InstrumentDates;
+use crate::convention_swap::UnadjustedDates;
 
 use super::{tolerance, CurveInstanceError, InstanceRequest, Member, ResolvedNode};
+
+/// An instrument's start and end, on the days it starts and ends.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct InstrumentDates {
+    pub start: Date,
+    pub end: Date,
+}
 
 /// The observable's convention settings, at its pinned version.
 fn convention_settings<'a>(
@@ -159,30 +166,33 @@ pub(super) fn calendar_error(_: ConvexError) -> CurveInstanceError {
     CurveInstanceError::Invalid("an instrument date falls outside its calendar")
 }
 
-/// `date` plus `tenor`, rolled to month end when `end_of_month` holds and `date` is one,
-/// then adjusted on `calendar`.
-fn add_tenor(
-    date: Date,
+/// `tenor` from `start`, before its end is adjusted. From a month's last day, a leg with the
+/// end-of-month rule ends on one and keeps its periods to them. From any other day a month-end
+/// end is a coincidence: keeping to month ends would leave a first period of a few days.
+fn tenor_dates(
+    start: Date,
     tenor: &Tenor,
     leg: &LegConvention,
-    calendar: &dyn Calendar,
-) -> Result<Date, CurveInstanceError> {
-    let unadjusted = match tenor {
-        Tenor::Days(days) => date.checked_add_days(i64::from(*days)),
-        Tenor::Weeks(weeks) => date.checked_add_days(7 * i64::from(*weeks)),
-        Tenor::Months(months) => date.add_months(*months as i32),
-        Tenor::Years(years) => date.add_years(*years as i32),
+) -> Result<UnadjustedDates, CurveInstanceError> {
+    let keeps_month_end = start.is_end_of_month();
+    let end = match tenor {
+        Tenor::Days(days) => start.checked_add_days(i64::from(*days)),
+        Tenor::Weeks(weeks) => start.checked_add_days(7 * i64::from(*weeks)),
+        Tenor::Months(months) => start.add_months(*months as i32),
+        Tenor::Years(years) => start.add_years(*years as i32),
     }
     .map_err(calendar_error)?;
-    let rolled = match tenor {
-        Tenor::Months(_) | Tenor::Years(_) if leg.end_of_month && date.is_end_of_month() => {
-            unadjusted.end_of_month()
+    let end = match tenor {
+        Tenor::Months(_) | Tenor::Years(_) if leg.end_of_month && keeps_month_end => {
+            end.end_of_month()
         }
-        _ => unadjusted,
+        _ => end,
     };
-    calendar
-        .adjust(rolled, leg.business_day_convention)
-        .map_err(calendar_error)
+    Ok(UnadjustedDates {
+        start,
+        end,
+        keeps_month_end,
+    })
 }
 
 /// A rates convention's spot date: its spot lag from the reference date, on its first
@@ -208,13 +218,21 @@ pub(super) fn spot_on(
     add_business_days(reference_date, spot_lag as i32, calendar).map_err(calendar_error)
 }
 
-/// The instrument's start and end, from the reference date, the convention's spot lag on
-/// its first leg's calendar, and the observable's schedule.
-pub(super) fn instrument_dates(
+/// An instrument's dates as its schedule gives them, and its end on the day it falls.
+struct ScheduledDates {
+    unadjusted: UnadjustedDates,
+    /// A tenor's end, adjusted on the convention's first leg; an explicit end as given.
+    end: Date,
+}
+
+/// The instrument's dates from the reference date, the convention's spot lag on its first
+/// leg's calendar, and the observable's schedule. An end its calendar does not cover, or
+/// adjusted back to the start, is refused.
+fn scheduled_dates(
     observable: &ObservableDefinition,
     convention: &RatesConvention,
     request: InstanceRequest<'_>,
-) -> Result<InstrumentDates, CurveInstanceError> {
+) -> Result<ScheduledDates, CurveInstanceError> {
     let leg = first_leg(convention)?;
     let calendar = resolved_calendar(&leg.calendar_id, request)?;
     let spot = || {
@@ -224,23 +242,22 @@ pub(super) fn instrument_dates(
             &calendar,
         )
     };
+    let after = |start: Date, tenor: &Tenor| {
+        let unadjusted = tenor_dates(start, tenor, leg)?;
+        Ok::<_, CurveInstanceError>(ScheduledDates {
+            unadjusted,
+            end: calendar
+                .adjust(unadjusted.end, leg.business_day_convention)
+                .map_err(calendar_error)?,
+        })
+    };
     let dates = match &observable.schedule {
-        Some(ObservableSchedule::Spot { tenor }) => {
-            let start = spot()?;
-            InstrumentDates {
-                start,
-                end: add_tenor(start, tenor, leg, &calendar)?,
-            }
-        }
+        Some(ObservableSchedule::Spot { tenor }) => after(spot()?, tenor)?,
         Some(ObservableSchedule::ForwardStart { start, tenor }) => {
-            let start = add_tenor(spot()?, start, leg, &calendar)?;
-            InstrumentDates {
-                start,
-                end: add_tenor(start, tenor, leg, &calendar)?,
-            }
+            after(after(spot()?, start)?.end, tenor)?
         }
-        Some(ObservableSchedule::Explicit { start, end }) => InstrumentDates {
-            start: start.date(),
+        Some(ObservableSchedule::Explicit { start, end }) => ScheduledDates {
+            unadjusted: UnadjustedDates::between(start.date(), end.date()),
             end: end.date(),
         },
         Some(ObservableSchedule::MeetingDated { .. }) => {
@@ -257,12 +274,35 @@ pub(super) fn instrument_dates(
             ))
         }
     };
-    if dates.end <= dates.start {
+    if dates.end <= dates.unadjusted.start {
         return Err(CurveInstanceError::Invalid(
             "an instrument ends after it starts",
         ));
     }
     Ok(dates)
+}
+
+/// A deposit's, an FRA's or a repo loan's start and end, on the days they fall.
+pub(super) fn instrument_dates(
+    observable: &ObservableDefinition,
+    convention: &RatesConvention,
+    request: InstanceRequest<'_>,
+) -> Result<InstrumentDates, CurveInstanceError> {
+    let dates = scheduled_dates(observable, convention, request)?;
+    Ok(InstrumentDates {
+        start: dates.unadjusted.start,
+        end: dates.end,
+    })
+}
+
+/// A swap's dates. A tenor's end is not adjusted, so that the periods rolled back from it
+/// reach the start whole; each leg adjusts its own dates.
+pub(super) fn swap_dates(
+    observable: &ObservableDefinition,
+    convention: &RatesConvention,
+    request: InstanceRequest<'_>,
+) -> Result<UnadjustedDates, CurveInstanceError> {
+    Ok(scheduled_dates(observable, convention, request)?.unadjusted)
 }
 
 /// An FX convention's spot, from which a curve's forwards are dated on both its calendars.
