@@ -239,7 +239,7 @@ impl RequestValuer {
                 .map_err(invalid)?,
             curves: vec![],
             curve_recipes: curves.records().to_vec(),
-            calibration: None,
+            calibrations: vec![],
             max_source_skew_ms: self.max_source_skew_ms,
         };
         let events: Vec<_> = mark

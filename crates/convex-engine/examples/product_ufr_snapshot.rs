@@ -23,6 +23,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .ok_or("unknown supplied fictional case")?;
     let time = support::timestamp("2026-10-07T12:00:00Z");
     let record = capture_calibration(support::unsealed(case["inputs"].clone(), time), time, time)?;
+    let graph_id = record.graph_id.clone();
     let snapshot =
         MarketSnapshot::new(support::content(configuration::snapshot::content(), record))?;
     let repository = FileSnapshotRepository::new(directory)?;
@@ -43,7 +44,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     let inputs = decode_calibration_inputs(&case["inputs"])?;
     let operation = decode_calibration_action(&inputs, &action.to_string())?;
-    let result = replay_calibration_operation(&reopened, &operation)?;
+    let result = replay_calibration_operation(&reopened, &graph_id, &operation)?;
     println!(
         "{}",
         json!({"case_id":id,"snapshot_id":snapshot.id(),"schema_version":snapshot.content().schema_version,

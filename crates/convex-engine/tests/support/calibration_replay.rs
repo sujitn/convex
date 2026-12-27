@@ -61,6 +61,15 @@ pub fn sealed(inputs: Value, as_of: UtcTimestamp) -> SharedCalibration {
 pub fn runtime_capture() -> SharedCalibration {
     sealed(native::runtime_inputs(), timestamp("2026-10-02T15:00:00Z"))
 }
+/// [`runtime_capture`] as graph `graph_id`, its curve named `curve_id`.
+pub fn deposit_capture(graph_id: &str, curve_id: &str) -> SharedCalibration {
+    let inputs = native::runtime_inputs().to_string();
+    let inputs = serde_json::from_str(&inputs.replace("USD-FIXTURE", curve_id)).unwrap();
+    let at = timestamp("2026-10-02T15:00:00Z");
+    let mut capture = unsealed(inputs, at);
+    capture.graph_id = SourceId::new(graph_id).unwrap();
+    capture_calibration(capture, at, at).unwrap()
+}
 pub fn content(mut content: SnapshotContent, capture: SharedCalibration) -> SnapshotContent {
     // This standalone graph consumes no R0 bond reference or market mark.
     content.references.make_mut().clear();
@@ -73,6 +82,6 @@ pub fn content(mut content: SnapshotContent, capture: SharedCalibration) -> Snap
     content.curves.clear();
     content.curve_recipes.clear();
     content.required_curves = capture.curves.iter().map(|p| p.curve_id.clone()).collect();
-    content.calibration = Some(capture);
+    content.calibrations = vec![capture];
     content
 }

@@ -21,7 +21,7 @@ These findings change the plan in the brief:
    - `CurveSource::Helpers` is refused with "use the pure analytics composition layer"
      (`crates/convex-curves/src/contracts/build.rs:1093-1096`).
    - OIS, swap, rate-future, basis, CDS, repo and bond-node curves exist only as a
-     calibration capture (`SnapshotAssembly.calibration`), which `CalibrationReplay`
+     calibration capture (`SnapshotAssembly.calibrations`), which `CalibrationReplay`
      replays (`crates/convex/src/library/replay.rs:10-50`).
    - A Live document reads curves from the store only when it carries no capture
      (`crates/convex-engine/src/curve_resolution.rs:140-145`).
@@ -778,10 +778,10 @@ group's trigger. The capture is held in memory and not written to `CurveStore` (
   selection read since is dropped, and its group fits again.
 - A snapshot prices on a capture fitted earlier on its UTC date. A product or risk operation
   still replays one only at its own instant, so replay stays exact.
-- A runtime fits one calibrated group, the first by group ID; the others fail with that
-  reason. One snapshot holds one capture until Phase 7 lets it hold several.
+- A runtime fits every calibrated group that defines one of its configured curves, each
+  with its own capture (since Phase 7; before, the first by group ID alone).
 - A runtime fits until it outlives its settlement date, as its native groups build on the
-  date read until then. Once it outlives that date, its calibrated group fails with that
+  date read until then. Once it outlives that date, its calibrated groups fail with that
   reason and its native groups build on the settlement date.
 - A failed fit leaves the group without curves, as a failed native build does, not on its
   last good fit. Systems that keep a last good curve price on values the rules refused.
@@ -821,10 +821,11 @@ holiday tables and names calendars by id.
   each, and its overrides and calendars together are at most 253.
 - Snapshot schema 6 writes each calendar once, by id and version, and each bond names its
   calendars by pin. Schemas 1–5 were later removed: a snapshot under any other schema is
-  refused, and restore rebuilds a checkpoint's snapshot to its id or not at all. A Live
-  snapshot's identity bound rises to 130 MiB: 4,096 notes with two calendars each of their
-  own write 128.1 MiB, and one table of 4,096 holidays that every note reads is written
-  once.
+  refused, and restore rebuilds a checkpoint's snapshot to its id or not at all. Schema 7
+  later replaced the one calibration capture with a list. A Live snapshot's identity bound
+  rises to 130 MiB, and to 146 MiB with schema 7: 4,096 notes with two calendars each of
+  their own write 128.1 MiB, and one table of 4,096 holidays that every note reads is
+  written once.
 
 **The MCP tools, where they differ from the proposal.** Phase 6's fifth PR builds them (§5.3).
 

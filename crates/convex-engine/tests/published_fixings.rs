@@ -81,13 +81,12 @@ fn published_at(mut fixings: Vec<PublishedFixing>, at: &str) -> Vec<PublishedFix
 }
 
 fn quality(built: &CurveBuild) -> DataQuality {
-    built.instances.calibration.as_ref().unwrap().quality
+    only_capture(&built.instances).quality
 }
 
 /// Each fixing the capture names, and its revision.
 fn named_fixings(built: &CurveBuild) -> Vec<(String, u64)> {
-    let capture = built.instances.calibration.as_ref().unwrap();
-    let inputs = capture.input_versions.iter();
+    let inputs = only_capture(&built.instances).input_versions.iter();
     inputs
         .filter(|input| input.kind.as_str() == "fixing")
         .map(|input| (input.id.to_string(), input.version.get()))
@@ -104,7 +103,7 @@ fn zeros(built: &CurveBuild) -> Vec<f64> {
 
 /// Whether the capture's diagnostics give `reason` for a projected rate.
 fn is_projected_for(built: &CurveBuild, reason: ProjectionReason) -> bool {
-    let capture = built.instances.calibration.as_ref().unwrap();
+    let capture = only_capture(&built.instances);
     let origin = json!({"Projected": reason});
     capture.expected.to_string().contains(&origin.to_string())
 }

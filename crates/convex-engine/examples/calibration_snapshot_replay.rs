@@ -21,7 +21,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     if args == ["--emit-configuration"] {
         let mut document = configuration_fixture::document(1);
         document.assembly.curves.clear();
-        document.assembly.calibration = Some(support::runtime_capture());
+        document.assembly.calibrations = vec![support::runtime_capture()];
         document.validate()?;
         println!("{}", serde_json::to_string(&document)?);
         return Ok(());
@@ -51,6 +51,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut draft = support::unsealed(inputs, as_of);
     draft.recorded_at = cutoff;
     let record = capture_calibration(draft, as_of, cutoff)?;
+    let graph_id = record.graph_id.clone();
     let snapshot = MarketSnapshot::new(support::content(
         configuration_fixture::snapshot::content(),
         record,
@@ -66,7 +67,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut action = case["request"]["operation"]["action"].clone();
     action["snapshot_id"] = serde_json::json!(snapshot.id());
     let risk = decode_calibration_action(&parsed, &action.to_string())?;
-    let result = replay_calibration_operation(&reopened, &risk)?;
+    let result = replay_calibration_operation(&reopened, &graph_id, &risk)?;
     println!(
         "{}",
         serde_json::to_string(

@@ -461,7 +461,7 @@ async fn a_curve_group_builds_the_same_from_one_frozen_version() {
     assert!(nodes
         .iter()
         .all(|node| node["pillar"].is_object() && node["quote"]["value"].is_number()));
-    assert!(built["calibration"].is_null(), "{built}");
+    assert_eq!(built["calibrations"], json!([]), "{built}");
     assert!(built.to_string().contains("0.041"), "{built}");
     // The five-year node's definition gains a spread. The frozen version is built as it was,
     // and a set frozen from now on reads the new definition.
@@ -502,7 +502,7 @@ async fn a_eur_curve_under_usd_collateral_builds_from_a_frozen_set() {
     let close = desk.freeze("close", json!({"set_id": OVERRIDE_SET})).await;
     let (status, built) = desk.group_curves(&pin(&close), "EURUSD").await;
     assert_eq!(status, StatusCode::OK, "{built}");
-    let recipe = built["calibration"]["inputs"]["calibration"]["rates"]
+    let recipe = built["calibrations"][0]["inputs"]["calibration"]["rates"]
         .as_array()
         .unwrap()
         .iter()
@@ -513,7 +513,7 @@ async fn a_eur_curve_under_usd_collateral_builds_from_a_frozen_set() {
         recipe["fx_spot"],
         json!({"base": "EUR", "quote": "USD", "rate": 1.1})
     );
-    let fit = built["calibration"]["expected"]["calibrations"]
+    let fit = built["calibrations"][0]["expected"]["calibrations"]
         .as_array()
         .unwrap()
         .iter()
@@ -647,7 +647,7 @@ async fn a_frozen_sets_curve_reads_the_fixings_held_when_it_was_frozen() {
     let (status, projected) = desk.group_curves(&pin(&close), "USD-TERM").await;
     assert_eq!(status, StatusCode::OK, "{projected}");
     let quality_and_fixings = |built: &Value| {
-        let capture = &built["calibration"];
+        let capture = &built["calibrations"][0];
         let inputs = capture["input_versions"].as_array().unwrap();
         let fixings = inputs.iter().filter(|input| input["kind"] == "fixing");
         let named: Vec<_> = fixings.map(|input| input["id"].clone()).collect();

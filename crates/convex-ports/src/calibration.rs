@@ -133,6 +133,12 @@ impl SnapshotCalibration {
                 .map(Vec::len)
                 .sum::<usize>()
     }
+    /// Its pin of curve `curve_id`, if it holds the curve.
+    pub fn curve_pin(&self, curve_id: &str) -> Option<&CalibrationCurvePin> {
+        self.curves
+            .iter()
+            .find(|pin| pin.curve_id.as_str() == curve_id)
+    }
     /// Whether the metadata is in canonical order, as [`SnapshotCalibration::normalize`]
     /// leaves it.
     pub(crate) fn is_normalized(&self) -> bool {

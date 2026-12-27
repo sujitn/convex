@@ -147,7 +147,7 @@ pub fn reads_stored_curves(mode: RuntimeMode, assembly: &SnapshotAssembly) -> bo
     mode == RuntimeMode::Live
         && assembly.curves.is_empty()
         && assembly.curve_recipes.is_empty()
-        && assembly.calibration.is_none()
+        && assembly.calibrations.is_empty()
 }
 
 /// The stored records a Live snapshot consumes for its `required` curves at
@@ -177,7 +177,7 @@ pub async fn live_curve_records(
 }
 
 /// The curves a snapshot of `assembly` requires: the curves the assembly requires, then
-/// each stored curve its records add as a dependency and each curve its capture fits with
+/// each stored curve its records add as a dependency and each curve its captures fit with
 /// them. A snapshot holds a curve only where it requires it. The assembly keeps its
 /// configured curves, so each later read still finds a dependency at the revision its
 /// dependant names.
@@ -187,7 +187,7 @@ pub fn snapshot_required_curves(
     let mut required = assembly.required_curves.clone();
     let records = assembly.curve_recipes.iter().map(|record| &record.curve_id);
     let pins = assembly
-        .calibration
+        .calibrations
         .iter()
         .flat_map(|capture| capture.curves.iter().map(|pin| &pin.curve_id));
     for curve_id in records.chain(pins) {

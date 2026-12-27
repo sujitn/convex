@@ -11,7 +11,7 @@ use convex_ports::{
     fixing::FixingRepository,
     quote_event::QuoteEvent,
     reference_repository::ReferenceRepository,
-    snapshot::{content_digest, SnapshotRepository},
+    snapshot::{capture_of, content_digest, same_calibrations, SnapshotRepository},
     storage::{ConfigStore, CurveStore, Page, Pagination},
     TraitError,
 };
@@ -527,14 +527,14 @@ impl ConfigurationUseCases {
         let stored = reads_stored_curves(document.runtime.mode, &document.assembly);
         if crate::calibration_replay::rebuild_captured_curves(
             &document.assembly.curve_recipes,
-            document.assembly.calibration.as_ref(),
+            &document.assembly.calibrations,
             document.assembly.as_of,
             document.assembly.known_at,
         )
         .is_err()
         {
-            if document.assembly.calibration.is_some() {
-                issue(report, "assembly.calibration", "INVALID_CALIBRATION_CAPTURE", "Complete original calibration must rebuild and match all captured outputs/diagnostics");
+            if !document.assembly.calibrations.is_empty() {
+                issue(report, "assembly.calibrations", "INVALID_CALIBRATION_CAPTURE", "Complete original calibration must rebuild and match all captured outputs/diagnostics");
             } else {
                 issue(report, "assembly.curve_recipes", "INVALID_CURVE_RECIPE", "Complete native curve graph must reconstruct without missing versions or unsupported terms");
             }
@@ -560,11 +560,7 @@ impl ConfigurationUseCases {
                     .curve_recipes
                     .iter()
                     .any(|c| c.curve_id.as_str() == id)
-                || document
-                    .assembly
-                    .calibration
-                    .as_ref()
-                    .is_some_and(|c| c.curves.iter().any(|p| p.curve_id.as_str() == id)))
+                || capture_of(&document.assembly.calibrations, id).is_some())
                 || !document
                     .assembly
                     .required_curves
@@ -770,9 +766,6 @@ impl ConfigurationUseCases {
                 .input_versions
                 .sort_by(|a, b| (&a.kind, &a.id).cmp(&(&b.kind, &b.id)));
         }
-        if let Some(calibration) = &mut expected.calibration {
-            calibration.normalize();
-        }
         expected.required_curves = snapshot_required_curves(&expected);
         expected.required_curves.sort();
         expected.fixings.sort();
@@ -786,7 +779,7 @@ impl ConfigurationUseCases {
                     .collect::<Vec<_>>()
             || expected.curves != content.curves
             || expected.curve_recipes != content.curve_recipes
-            || expected.calibration != content.calibration
+            || expected.calibrations != content.calibrations
             || expected.required_curves != content.required_curves
             || expected.max_source_skew_ms != content.max_source_skew_ms
             || expected.instruments.len() != content.references.len()
@@ -844,7 +837,7 @@ impl ConfigurationUseCases {
             || old.fixings != new.fixings
             || old.curves != new.curves
             || old.curve_recipes != new.curve_recipes
-            || old.calibration != new.calibration
+            || !same_calibrations(&old.calibrations, &new.calibrations)
             || old.required_curves != new.required_curves
             || old.configuration.id != new.configuration.id
             || old

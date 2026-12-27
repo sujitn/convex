@@ -188,7 +188,7 @@ At the cutoff, compile:
   separate runtime with its own checkpoint, and clients resynchronise on the new id.
 
 A Live document that pins no curve data (`curves`, `curve_recipes` and
-`calibration` are all empty) reads each required curve from the curve store at
+`calibrations` are all empty) reads each required curve from the curve store at
 every snapshot's cutoff: the highest revision recorded by then, with the dependency
 closure its recipe names. This is the store and the rule that request-time pricing
 uses, so the stream and `GET /quotes/:id` consume the same revision.
@@ -265,7 +265,7 @@ intentional restart footprint change, not for every hot activation.
 |---|---|
 | Description, priority, option model, quote age limits, source skew, approved freshness overrides | Hot; current reference/pricing spec/provider/process footprint must match. |
 | Backend, publisher, worker budget, providers or credentials | Restart. |
-| Runtime namespace/mode, settlement, build, measures, numerical policy, pricing spec/filter/curve roles, required curves, reference/curve/fixing pins, selected quote sources/fields | Restart with compatible explicit plan and process. A new revision of a curve a Live document only names is market data, not a change. |
+| Runtime namespace/mode, settlement, build, measures, numerical policy, pricing spec/filter/curve roles, required curves, reference/curve/fixing pins, selected quote sources/fields | Restart with compatible explicit plan and process. A new revision of a curve a Live document only names is market data, not a change. Nor is listing the same `calibrations` in another order. |
 
 `PricingEngine::activate_configuration` separates durable commit from runtime
 acceptance. A running runtime applies only a `hot` activation. A

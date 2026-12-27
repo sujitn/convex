@@ -129,7 +129,7 @@ instruments it values. Each context derives its cache key once, when it is made.
 When only quotes changed, a tick does not compare every instrument (D81). It judges
 just the instruments whose quote entries were rebuilt and those whose quality could
 have turned since they were last judged. "Only quotes" means the same frame, the same
-shared references, and equal fixings, curves, calibration and quote keys. Quality
+shared references, and equal fixings, curves, calibrations and quote keys. Quality
 reads the time only to compare an age with its limit (a quote field's source and
 receive times, a curve's source and record times) or a time still ahead of the
 snapshot's. Each comparison turns at most once as time moves on. So each
@@ -260,7 +260,7 @@ delivery continuity was lost, carries none.
 | Results and output batch | one record per instrument each; a stored checkpoint holds 256 (Captured and Replay store every result, Live none) |
 | Results stream | 8,192 records (two per instrument) |
 | Valuation cache | one snapshot's contexts, one per plan instrument |
-| Live snapshot | 4,096 instruments, identity JSON 130 MiB; never stored (`SNAPSHOTS.md`) |
+| Live snapshot | 4,096 instruments, identity JSON 146 MiB; never stored (`SNAPSHOTS.md`) |
 | Results page | 256 records unless asked, at most 1,024 |
 | Local checkpoint namespaces | 64 |
 | Local result archive | 256 MiB, 100,000 delivery keys, 512 KiB per record |

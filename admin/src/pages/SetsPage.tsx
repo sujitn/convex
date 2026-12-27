@@ -169,15 +169,15 @@ function GroupCurves({ groupId, isInForce, query }: { groupId: string; isInForce
           </div>
         )
       })}
-      {built.data?.calibration && (
-        <div className="flex flex-col gap-1">
+      {built.data?.calibrations.map((capture) => (
+        <div key={capture.graph_id} className="flex flex-col gap-1">
           <p className="text-sm">
-            Calibrated capture · {built.data.calibration.quality} · curves{' '}
-            {built.data.calibration.curves.map((pin) => `${pin.curve_id} v${pin.version}`).join(', ')}
+            Calibrated capture · {capture.quality} · curves{' '}
+            {capture.curves.map((pin) => `${pin.curve_id} v${pin.version}`).join(', ')}
           </p>
-          <JsonBlock value={built.data.calibration.expected} />
+          <JsonBlock value={capture.expected} />
         </div>
-      )}
+      ))}
     </div>
   )
 }

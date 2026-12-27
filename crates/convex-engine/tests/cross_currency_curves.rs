@@ -153,10 +153,7 @@ fn a_eur_curve_under_usd_collateral_is_fitted_from_fx_forwards_and_basis_swaps()
         .collect();
     assert_eq!(repriced, ["6M", "1Y", "2Y", "5Y"]);
     // The capture names both FX calendars among its inputs.
-    let calendars: Vec<_> = built
-        .calibration
-        .as_ref()
-        .unwrap()
+    let calendars: Vec<_> = only_capture(&built)
         .input_versions
         .iter()
         .filter(|input| input.kind.as_str() == "calendar")
@@ -587,10 +584,8 @@ async fn a_eur_bond_is_not_discounted_on_a_curve_under_usd_collateral() {
     use convex_ports::snapshot::{MarketSnapshot, SnapshotRepository};
     let mut rates = Rates::new();
     with_eurusd(&mut rates);
-    let capture = build_group_on(&rates, eurusd_group(), "2026-10-02")
-        .unwrap()
-        .calibration
-        .unwrap();
+    let built = build_group_on(&rates, eurusd_group(), "2026-10-02").unwrap();
+    let capture = only_capture(&built).clone();
     let setup = runtime::setup().await;
     let engine = runtime::make_engine(
         &setup,
@@ -631,7 +626,7 @@ async fn a_eur_bond_is_not_discounted_on_a_curve_under_usd_collateral() {
             .iter()
             .map(|pin| pin.curve_id.clone())
             .collect();
-        content.calibration = Some(capture.clone());
+        content.calibrations = vec![capture.clone()];
         let snapshot = MarketSnapshot::new(content).unwrap();
         let context = ValuationContext::new(ValuationContextSpec {
             snapshot_id: snapshot.id().clone(),
@@ -675,10 +670,8 @@ async fn a_usd_bonds_funding_leg_basis_is_the_quote_its_curve_is_fitted_to() {
     use convex_ports::snapshot::MarketSnapshot;
     let mut rates = Rates::new();
     with_eurusd(&mut rates);
-    let capture = build_group_on(&rates, eurusd_group(), "2026-10-02")
-        .unwrap()
-        .calibration
-        .unwrap();
+    let built = build_group_on(&rates, eurusd_group(), "2026-10-02").unwrap();
+    let capture = only_capture(&built).clone();
     let held = |key: MasterKey| MasterRecord {
         schema_version: SchemaVersion::V2,
         version: Version::FIRST,
@@ -719,7 +712,7 @@ async fn a_usd_bonds_funding_leg_basis_is_the_quote_its_curve_is_fitted_to() {
             .iter()
             .map(|pin| pin.curve_id.clone())
             .collect();
-        content.calibration = Some(capture.clone());
+        content.calibrations = vec![capture.clone()];
         let snapshot = MarketSnapshot::new(content).unwrap();
         // Two days open in New York and on TARGET after Friday 2 October.
         let settlement = BusinessDate::parse("2026-10-06").unwrap();
@@ -795,10 +788,8 @@ async fn valued_awaiting_a_fixing_of(index_id: &str) -> ResultEnvelope {
     use convex_ports::fixing::FixingRepository;
     let mut rates = Rates::new();
     with_eurusd(&mut rates);
-    let capture = build_group_on(&rates, eurusd_group(), "2026-10-02")
-        .unwrap()
-        .calibration
-        .unwrap();
+    let built = build_group_on(&rates, eurusd_group(), "2026-10-02").unwrap();
+    let capture = only_capture(&built).clone();
     let key = MasterKey::RateIndex(ReferenceDataId::new(index_id).unwrap());
     let Some(MasterDefinition::RateIndex(index)) = rates.references.get_mut(&(key, Version::FIRST))
     else {

@@ -285,14 +285,14 @@ impl<'a> InstanceRequest<'a> {
     }
 }
 
-/// What one build wrote: each curve once, as a recipe or in the capture.
+/// What one build wrote: each curve once, as a recipe or in a capture.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct CurveInstances {
     /// Native curves, as curve store records, dependencies first.
     pub recipes: Vec<SnapshotCurveRecipe>,
     /// The calibrated curves' capture, if the group has any, with the native curves
     /// connected to them. Its section holds the fit the build made.
-    pub calibration: Option<SharedCalibration>,
+    pub calibrations: Vec<SharedCalibration>,
 }
 
 /// A fixing observed by the curves' reference date with no revision a build may read: none is
@@ -342,18 +342,18 @@ impl PreparedCurves {
     /// due and not held is projected or refuses the build, by the definitions' history
     /// policy.
     pub fn build(self, fixings: &[PublishedFixing]) -> Result<CurveBuild, CurveInstanceError> {
-        let (calibration, projected_fixings) = match self.calibration {
+        let (calibrations, projected_fixings) = match self.calibration {
             Some(unfitted) => {
                 let (capture, projected) = unfitted.fit(fixings)?;
-                (Some(capture), projected)
+                (vec![capture], projected)
             }
-            None => (None, Vec::new()),
+            None => (Vec::new(), Vec::new()),
         };
-        crate::calibration_replay::check_captured_capacity(&self.recipes, calibration.as_deref())?;
+        crate::calibration_replay::check_captured_capacity(&self.recipes, &calibrations)?;
         Ok(CurveBuild {
             instances: CurveInstances {
                 recipes: self.recipes,
-                calibration,
+                calibrations,
             },
             projected_fixings,
         })

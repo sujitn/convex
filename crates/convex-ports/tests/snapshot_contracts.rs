@@ -491,7 +491,7 @@ fn identity_is_the_sectioned_layout() {
 fn other_schemas_are_refused() {
     let wire = fixture::snapshot().canonical_bytes().unwrap();
     let value: serde_json::Value = serde_json::from_slice(&wire).unwrap();
-    for schema in [5, SNAPSHOT_SCHEMA + 1] {
+    for schema in [SNAPSHOT_SCHEMA - 1, SNAPSHOT_SCHEMA + 1] {
         let mut content = fixture::content();
         content.schema_version = schema;
         assert!(matches!(

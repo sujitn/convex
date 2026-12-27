@@ -5,7 +5,7 @@ mod original_rates;
 #[path = "support/calibration_replay.rs"]
 mod support;
 use convex::library::*;
-use convex_core::Date;
+use convex_core::{contracts::SourceId, Date};
 use convex_curves::contracts::*;
 use convex_engine::{
     calibration_replay::*, curve_replay::replay_snapshot_curves, CalculationGraph,
@@ -27,7 +27,10 @@ fn a_capture_rebuilds_full_helpers_against_independent_dated_deposits() {
     };
     let curve = built.curves.get(&key).unwrap();
     assert!(matches!(curve.recipe().source, CurveSource::Helpers(_)));
-    assert_eq!(reopened.content().calibration.as_ref().unwrap(), &capture);
+    assert_eq!(
+        reopened.content().calibrations,
+        std::slice::from_ref(&capture)
+    );
     fixture::assert_identity(&snapshot);
     let controls: Value = serde_json::from_str(include_str!(
         "../../../tests/fixtures/library/calibration-replay-reference.json"
@@ -189,6 +192,7 @@ fn complete_original_risk_requests_replay_without_current_resources() {
         let mut draft = unsealed(inputs, date);
         draft.recorded_at = cutoff;
         let result = capture_calibration(draft, date, cutoff).and_then(|capture| {
+            let graph_id = capture.graph_id.clone();
             let snapshot = MarketSnapshot::new(content(fixture::content(), capture))?;
             let mut action = case["request"]["operation"]["action"].clone();
             if action.get("snapshot_id").is_some() {
@@ -205,14 +209,14 @@ fn complete_original_risk_requests_replay_without_current_resources() {
                 wrong_id["snapshot_id"] = "original.fixture.wrong-snapshot".into();
                 let wrong = decode_calibration_action(&parsed, &wrong_id.to_string())?;
                 assert!(matches!(
-                    replay_calibration_operation(&snapshot, &wrong),
+                    replay_calibration_operation(&snapshot, &graph_id, &wrong),
                     Err(CalibrationReplayError::Record(TraitError::Conflict(
                         "risk operation claims a different snapshot"
                     )))
                 ));
             }
             let expected = CalibrationReplay::build(&parsed)?.evaluate(&action)?;
-            let result = replay_calibration_operation(&snapshot, &action)?;
+            let result = replay_calibration_operation(&snapshot, &graph_id, &action)?;
             assert_eq!(result["result"], expected, "{}", case["id"]);
             Ok(())
         });
@@ -338,15 +342,16 @@ async fn actual_file_reopen_and_failed_operation_leave_original_graph_unchanged(
     drop(store);
     let store = convex_ext_file::FileSnapshotRepository::new(dir.path().join("snapshots")).unwrap();
     let reopened = store.get(snapshot.id()).await.unwrap().unwrap();
-    let before = replay_calibration_operation(&reopened, &CalibrationOperation::Build {}).unwrap();
+    let build = |snapshot: &MarketSnapshot| {
+        let graph_id = &snapshot.content().calibrations[0].graph_id;
+        replay_calibration_operation(snapshot, graph_id, &CalibrationOperation::Build {})
+    };
+    let before = build(&reopened).unwrap();
     let mut bad = reopened.content().clone();
-    bad.calibration.as_mut().unwrap().make_mut().expected["build_order"] = json!([]);
+    bad.calibrations[0].make_mut().expected["build_order"] = json!([]);
     let bad = MarketSnapshot::new(bad).unwrap();
     assert!(replay_snapshot_curves(&bad).is_err());
-    assert_eq!(
-        replay_calibration_operation(&reopened, &CalibrationOperation::Build {}).unwrap(),
-        before
-    );
+    assert_eq!(build(&reopened).unwrap(), before);
     assert_eq!(store.get(snapshot.id()).await.unwrap().unwrap(), snapshot);
     let mut invalid = snapshot.content().clone();
     let mut unrelated = fixture::curve();
@@ -355,7 +360,45 @@ async fn actual_file_reopen_and_failed_operation_leave_original_graph_unchanged(
     invalid.required_curves.push(unrelated.curve_id.clone());
     invalid.curves.push(unrelated);
     let invalid = MarketSnapshot::new(invalid).unwrap();
-    assert!(replay_calibration_operation(&invalid, &CalibrationOperation::Build {}).is_err());
+    assert!(build(&invalid).is_err());
+}
+/// A snapshot rebuilds the curves of every capture it holds, and an operation runs on the
+/// capture of the graph it names. It is refused for a graph the snapshot does not hold, and
+/// while any capture, its own or another, is not what its inputs fit.
+#[test]
+fn an_operation_runs_on_the_capture_of_the_graph_it_names() {
+    let graphs = [("EUR", "EUR-FIXTURE"), ("USD", "USD-FIXTURE")];
+    let captures = graphs.map(|(graph_id, curve_id)| deposit_capture(graph_id, curve_id));
+    let mut both = content(fixture::content(), captures[0].clone());
+    both.calibrations.push(captures[1].clone());
+    let second = captures[1].curves.iter().map(|pin| pin.curve_id.clone());
+    both.required_curves.extend(second);
+    let snapshot = MarketSnapshot::new(both).unwrap();
+    let rebuilt = replay_snapshot_curves(&snapshot).unwrap();
+    let rebuilt: Vec<_> = rebuilt.curves.keys().map(|key| key.id.as_str()).collect();
+    assert_eq!(rebuilt, ["EUR-FIXTURE", "USD-FIXTURE"]);
+
+    let build = |snapshot: &MarketSnapshot, graph_id: &str| {
+        let graph_id = SourceId::new(graph_id).unwrap();
+        replay_calibration_operation(snapshot, &graph_id, &CalibrationOperation::Build {})
+    };
+    for (graph_id, curve_id) in graphs {
+        let built = build(&snapshot, graph_id).unwrap();
+        assert_eq!(built["graph_id"], graph_id);
+        assert_eq!(built["curves"][0]["curve_id"], curve_id);
+    }
+    assert!(matches!(
+        build(&snapshot, "GBP"),
+        Err(CalibrationReplayError::Record(TraitError::InvalidInput(
+            "snapshot has no product calibration of this graph"
+        )))
+    ));
+    let mut tampered = snapshot.content().clone();
+    tampered.calibrations[1].make_mut().expected["build_order"] = json!([]);
+    let tampered = MarketSnapshot::new(tampered).unwrap();
+    for (graph_id, _) in graphs {
+        assert!(build(&tampered, graph_id).is_err(), "{graph_id}");
+    }
 }
 #[test]
 fn later_known_history_wrong_economic_date_and_quality_deadlines_stay_explicit() {
@@ -398,12 +441,16 @@ fn a_snapshot_reads_a_capture_fitted_earlier_that_day_and_risk_keeps_the_fit_ins
     later_content.as_of = later;
     later_content.known_at = later;
     let snapshot = MarketSnapshot::new(later_content).unwrap();
-    let held = snapshot.content().calibration.as_ref().unwrap();
+    let held = &snapshot.content().calibrations[0];
     assert!(held.ptr_eq(&capture));
     assert!(held.built::<FittedCalibration>().is_some());
     replay_snapshot_curves(&snapshot).unwrap();
     assert!(matches!(
-        replay_calibration_operation(&snapshot, &CalibrationOperation::Build {}),
+        replay_calibration_operation(
+            &snapshot,
+            &capture.graph_id,
+            &CalibrationOperation::Build {}
+        ),
         Err(CalibrationReplayError::Record(TraitError::InvalidInput(
             "original rate calibration instant differs from snapshot"
         )))

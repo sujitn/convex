@@ -4,30 +4,12 @@ use convex_core::contracts::*;
 use convex_ports::{calibration::*, snapshot::*, TraitError};
 use serde_json::json;
 fn record() -> SnapshotCalibration {
-    SnapshotCalibration {
-        schema_version: 1,
-        graph_id: SourceId::new("graph").unwrap(),
-        version: fixture::version(11),
-        source_time: fixture::time("2026-10-02T15:00:00Z"),
-        recorded_at: fixture::time("2026-10-02T15:00:00Z"),
-        source: SourceId::new("original").unwrap(),
-        model_id: ModelId::new("model").unwrap(),
-        input_versions: vec![],
-        quality: DataQuality::Valid,
-        max_age_ms: 10_000,
-        curves: vec![CalibrationCurvePin {
-            curve_id: CurveId::new("USD-FIXTURE").unwrap(),
-            definition_version: "original.v1".into(),
-            version: fixture::version(7),
-        }],
-        inputs: json!({"curves":[],"calibration":{"rates":[],"credit":[],"cash":[]}}),
-        expected: json!({}),
-    }
+    fixture::calibration("graph", &["USD-FIXTURE"])
 }
 fn content(capture: SnapshotCalibration) -> SnapshotContent {
     let mut content = fixture::content();
     content.curves.clear();
-    content.calibration = Some(capture.into());
+    content.calibrations = vec![capture.into()];
     content
 }
 /// A snapshot holds a calibration capture hashed by its digest, and its wire form
@@ -51,8 +33,114 @@ fn a_captured_snapshot_keeps_its_id() {
             .unwrap()
             .id()
             .as_str(),
-        "sha256:8e5a62fa4c35e473608150c6bf946ae35e9531b42fcffb7099e1ed8e40dfcf71"
+        "sha256:2a3da617bbb97b5f631357adf58775153c2f2e4e6d2986bd95494f6328f56a12"
     );
+}
+
+/// Content that holds `captures`, in the order given, and requires each curve they pin.
+fn content_of(captures: Vec<SnapshotCalibration>) -> SnapshotContent {
+    let mut content = fixture::content();
+    content.curves.clear();
+    let pinned = captures.iter().flat_map(|capture| &capture.curves);
+    let required: std::collections::BTreeSet<_> = pinned.map(|pin| pin.curve_id.clone()).collect();
+    content.required_curves = required.into_iter().collect();
+    content.calibrations = captures.into_iter().map(Into::into).collect();
+    content
+}
+
+/// A snapshot holds one capture for each graph, in graph ID order however they are given,
+/// and hashes how many there are and each one's digest.
+#[test]
+fn a_snapshot_holds_a_capture_for_each_graph_in_graph_id_order() {
+    let usd = || fixture::calibration("USD", &["USD-FIXTURE"]);
+    let eur = || fixture::calibration("EUR", &["EUR-FIXTURE"]);
+    let snapshot = MarketSnapshot::new(content_of(vec![usd(), eur()])).unwrap();
+    let held = &snapshot.content().calibrations;
+    let graphs: Vec<_> = held.iter().map(|c| c.graph_id.as_str()).collect();
+    assert_eq!(graphs, ["EUR", "USD"]);
+    fixture::assert_identity(&snapshot);
+    let ordered = MarketSnapshot::new(content_of(vec![eur(), usd()])).unwrap();
+    assert_eq!(ordered.id(), snapshot.id());
+    let wire = snapshot.canonical_bytes().unwrap();
+    let read: MarketSnapshot = serde_json::from_slice(&wire).unwrap();
+    assert_eq!(read, snapshot);
+    // Each curve is judged on the capture that holds it.
+    let mut stale = eur();
+    stale.quality = DataQuality::Stale;
+    let snapshot = MarketSnapshot::new(content_of(vec![usd(), stale])).unwrap();
+    assert_eq!(snapshot.curve_quality("EUR-FIXTURE"), DataQuality::Stale);
+    assert_eq!(snapshot.curve_quality("USD-FIXTURE"), DataQuality::Valid);
+}
+
+/// A graph is captured once, and a curve is held by one capture.
+#[test]
+fn a_snapshot_refuses_two_captures_of_one_graph_or_one_curve() {
+    let refused = |second: SnapshotCalibration| {
+        let captures = vec![fixture::calibration("USD", &["USD-FIXTURE"]), second];
+        match MarketSnapshot::new(content_of(captures)) {
+            Err(TraitError::InvalidInput(reason)) => reason,
+            other => panic!("{other:?}"),
+        }
+    };
+    assert_eq!(
+        refused(fixture::calibration("USD", &["EUR-FIXTURE"])),
+        "duplicate calibration graph"
+    );
+    assert_eq!(
+        refused(fixture::calibration("EUR", &["USD-FIXTURE"])),
+        "duplicate/unrequested calibration curve"
+    );
+}
+
+/// The captures share the snapshot's bounds on curves and on inputs, and hash at most
+/// [`MAX_SNAPSHOT_BYTES`] together whatever snapshot holds them.
+#[test]
+fn a_snapshots_bounds_count_every_capture() {
+    let curves = |count: usize| -> Vec<SnapshotCalibration> {
+        (0..count)
+            .map(|n| fixture::calibration(&format!("G{n}"), &[&format!("C{n}")]))
+            .collect()
+    };
+    assert!(MarketSnapshot::new(content_of(curves(MAX_SNAPSHOT_CURVES))).is_ok());
+    assert!(matches!(
+        MarketSnapshot::new(content_of(curves(MAX_SNAPSHOT_CURVES + 1))),
+        Err(TraitError::CapacityExceeded)
+    ));
+    let with_inputs = |graph_id: &str, count: usize| {
+        let mut capture = fixture::calibration(graph_id, &[graph_id]);
+        capture.inputs["curves"] = json!([{"source": {"Nodes": vec![json!({}); count]}}]);
+        capture
+    };
+    let half = MAX_SNAPSHOT_PILLARS / 2;
+    let captures = |last: usize| vec![with_inputs("A", half), with_inputs("B", last)];
+    assert!(MarketSnapshot::new(content_of(captures(half))).is_ok());
+    assert!(matches!(
+        MarketSnapshot::new(content_of(captures(half + 1))),
+        Err(TraitError::CapacityExceeded)
+    ));
+
+    let hashed = |capture: &SnapshotCalibration| serde_json::to_vec(capture).unwrap().len();
+    let sized = |graph_id: &str, bytes: usize| {
+        let mut capture = fixture::calibration(graph_id, &[graph_id]);
+        // Lines of 8 KiB, the most a capture's text may hold, then one that makes up `bytes`.
+        let padded = |last: usize| {
+            let mut lines = vec!["x".repeat(8_189); bytes / 8_192 - 1];
+            lines.push("x".repeat(last));
+            json!({ "padding": lines })
+        };
+        capture.expected = padded(0);
+        capture.expected = padded(bytes - hashed(&capture));
+        assert_eq!(hashed(&capture), bytes);
+        capture
+    };
+    let half = MAX_SNAPSHOT_BYTES / 2;
+    // A Live snapshot, whose own bound on what it hashes is far above the captures'.
+    let live = |last: usize| {
+        let captures = vec![sized("A", half), sized("B", last)];
+        MarketSnapshot::bounded(content_of(captures), SnapshotBounds::Live)
+    };
+    assert!(live(half).is_ok());
+    assert!(matches!(live(half + 1), Err(TraitError::CapacityExceeded)));
 }
 
 /// A snapshot shares its capture's section, so the digest and what was built from it
@@ -60,10 +148,10 @@ fn a_captured_snapshot_keeps_its_id() {
 #[test]
 fn a_shared_capture_keeps_its_digest_and_built_value_until_it_changes() {
     let c = content(record());
-    let section = c.calibration.clone().unwrap();
+    let section = c.calibrations[0].clone();
     assert_eq!(*section.keep_built(std::sync::Arc::new(7_u8)), 7);
     let snapshot = MarketSnapshot::new(c).unwrap();
-    let held = snapshot.content().calibration.as_ref().unwrap();
+    let held = &snapshot.content().calibrations[0];
     assert!(held.ptr_eq(&section));
     assert_eq!(held.built::<u8>().as_deref(), Some(&7));
     // Another type is not what was kept.

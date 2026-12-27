@@ -61,5 +61,5 @@ pub async fn fund_bond_into_eur(setup: &mut Setup, rates: &Rates, capture: Share
         .iter()
         .map(|pin| pin.curve_id.clone())
         .collect();
-    plan.assembly.calibration = Some(capture);
+    plan.assembly.calibrations = vec![capture];
 }

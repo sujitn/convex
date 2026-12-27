@@ -20,17 +20,17 @@ def check(binary, native_binary):
     mutations = []
     for field in schema['$defs']['calibration']['required']:
         changed = copy.deepcopy(document)
-        changed['assembly']['calibration'].pop(field)
+        changed['assembly']['calibrations'][0].pop(field)
         mutations.append(changed)
     for field, value in [('schema_version', 2), ('version', 0), ('curves', []),
                          ('quality', 'Certified'), ('recorded_at', 'not-a-time'),
                          ('max_age_ms', 86400001), ('unknown_capture', True)]:
         changed = copy.deepcopy(document)
-        changed['assembly']['calibration'][field] = value
+        changed['assembly']['calibrations'][0][field] = value
         mutations.append(changed)
     for field in ['curve_id', 'definition_version', 'version']:
         changed = copy.deepcopy(document)
-        changed['assembly']['calibration']['curves'][0].pop(field)
+        changed['assembly']['calibrations'][0]['curves'][0].pop(field)
         mutations.append(changed)
     for i, changed in enumerate(mutations):
         assert not validator.is_valid(changed), f'Operator schema admitted capture mutation {i}'
@@ -39,7 +39,7 @@ def check(binary, native_binary):
     assert native_schema['type'] == 'object' and {'inputs', 'operation'} <= native_schema['properties'].keys()
     Draft202012Validator.check_schema(native_schema)
     native = Draft202012Validator(native_schema, format_checker=formats())
-    inputs = document['assembly']['calibration']['inputs']
+    inputs = document['assembly']['calibrations'][0]['inputs']
     request = {'schema_version': 1, 'inputs': inputs, 'operation': {'kind': 'curves'}}
     native.validate(request)
     malformed = []
