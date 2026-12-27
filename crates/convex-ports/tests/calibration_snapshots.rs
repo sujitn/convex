@@ -4,25 +4,7 @@ use convex_core::contracts::*;
 use convex_ports::{calibration::*, snapshot::*, TraitError};
 use serde_json::json;
 fn record() -> SnapshotCalibration {
-    SnapshotCalibration {
-        schema_version: 1,
-        graph_id: SourceId::new("graph").unwrap(),
-        version: fixture::version(11),
-        source_time: fixture::time("2026-10-02T15:00:00Z"),
-        recorded_at: fixture::time("2026-10-02T15:00:00Z"),
-        source: SourceId::new("original").unwrap(),
-        model_id: ModelId::new("model").unwrap(),
-        input_versions: vec![],
-        quality: DataQuality::Valid,
-        max_age_ms: 10_000,
-        curves: vec![CalibrationCurvePin {
-            curve_id: CurveId::new("USD-FIXTURE").unwrap(),
-            definition_version: "original.v1".into(),
-            version: fixture::version(7),
-        }],
-        inputs: json!({"curves":[],"calibration":{"rates":[],"credit":[],"cash":[]}}),
-        expected: json!({}),
-    }
+    fixture::calibration("graph", &["USD-FIXTURE"])
 }
 fn content(capture: SnapshotCalibration) -> SnapshotContent {
     let mut content = fixture::content();
@@ -55,14 +37,6 @@ fn a_captured_snapshot_keeps_its_id() {
     );
 }
 
-/// A capture of graph `graph_id` that holds curve `curve_id` alone.
-fn record_of(graph_id: &str, curve_id: &str) -> SnapshotCalibration {
-    let mut capture = record();
-    capture.graph_id = SourceId::new(graph_id).unwrap();
-    capture.curves[0].curve_id = CurveId::new(curve_id).unwrap();
-    capture
-}
-
 /// Content that holds `captures`, in the order given, and requires each curve they pin.
 fn content_of(captures: Vec<SnapshotCalibration>) -> SnapshotContent {
     let mut content = fixture::content();
@@ -78,8 +52,8 @@ fn content_of(captures: Vec<SnapshotCalibration>) -> SnapshotContent {
 /// and hashes how many there are and each one's digest.
 #[test]
 fn a_snapshot_holds_a_capture_for_each_graph_in_graph_id_order() {
-    let usd = || record_of("USD", "USD-FIXTURE");
-    let eur = || record_of("EUR", "EUR-FIXTURE");
+    let usd = || fixture::calibration("USD", &["USD-FIXTURE"]);
+    let eur = || fixture::calibration("EUR", &["EUR-FIXTURE"]);
     let snapshot = MarketSnapshot::new(content_of(vec![usd(), eur()])).unwrap();
     let held = &snapshot.content().calibrations;
     let graphs: Vec<_> = held.iter().map(|c| c.graph_id.as_str()).collect();
@@ -102,18 +76,18 @@ fn a_snapshot_holds_a_capture_for_each_graph_in_graph_id_order() {
 #[test]
 fn a_snapshot_refuses_two_captures_of_one_graph_or_one_curve() {
     let refused = |second: SnapshotCalibration| {
-        let captures = vec![record_of("USD", "USD-FIXTURE"), second];
+        let captures = vec![fixture::calibration("USD", &["USD-FIXTURE"]), second];
         match MarketSnapshot::new(content_of(captures)) {
             Err(TraitError::InvalidInput(reason)) => reason,
             other => panic!("{other:?}"),
         }
     };
     assert_eq!(
-        refused(record_of("USD", "EUR-FIXTURE")),
+        refused(fixture::calibration("USD", &["EUR-FIXTURE"])),
         "duplicate calibration graph"
     );
     assert_eq!(
-        refused(record_of("EUR", "USD-FIXTURE")),
+        refused(fixture::calibration("EUR", &["USD-FIXTURE"])),
         "duplicate/unrequested calibration curve"
     );
 }
@@ -124,7 +98,7 @@ fn a_snapshot_refuses_two_captures_of_one_graph_or_one_curve() {
 fn a_snapshots_bounds_count_every_capture() {
     let curves = |count: usize| -> Vec<SnapshotCalibration> {
         (0..count)
-            .map(|n| record_of(&format!("G{n}"), &format!("C{n}")))
+            .map(|n| fixture::calibration(&format!("G{n}"), &[&format!("C{n}")]))
             .collect()
     };
     assert!(MarketSnapshot::new(content_of(curves(MAX_SNAPSHOT_CURVES))).is_ok());
@@ -133,7 +107,7 @@ fn a_snapshots_bounds_count_every_capture() {
         Err(TraitError::CapacityExceeded)
     ));
     let with_inputs = |graph_id: &str, count: usize| {
-        let mut capture = record_of(graph_id, graph_id);
+        let mut capture = fixture::calibration(graph_id, &[graph_id]);
         capture.inputs["curves"] = json!([{"source": {"Nodes": vec![json!({}); count]}}]);
         capture
     };
@@ -147,7 +121,7 @@ fn a_snapshots_bounds_count_every_capture() {
 
     let hashed = |capture: &SnapshotCalibration| serde_json::to_vec(capture).unwrap().len();
     let sized = |graph_id: &str, bytes: usize| -> SharedCalibration {
-        let mut capture = record_of(graph_id, graph_id);
+        let mut capture = fixture::calibration(graph_id, &[graph_id]);
         capture.expected = json!("");
         capture.expected = json!("x".repeat(bytes - hashed(&capture)));
         capture.into()

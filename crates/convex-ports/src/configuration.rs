@@ -4,8 +4,8 @@
 use crate::{
     fixing::FixingKey,
     snapshot::{
-        content_digest, QuoteRequirement, SharedCalibration, SnapshotBounds, SnapshotCurve,
-        SnapshotCurveRecipe,
+        content_digest, normalize_calibrations, same_calibrations, QuoteRequirement,
+        SharedCalibration, SnapshotBounds, SnapshotCurve, SnapshotCurveRecipe,
     },
     storage::{BondPricingConfig, Page, Pagination},
     TraitError,
@@ -449,6 +449,8 @@ impl ConfigurationDocument {
         Ok(value)
     }
     /// Base policies followed by eligible approved overrides. Expired values are never applied.
+    /// Calibration captures are in the order a snapshot holds them, so every snapshot made of
+    /// one assembly shares their sections and the fits they hold.
     pub fn effective_assembly(
         &self,
         as_of: UtcTimestamp,
@@ -461,6 +463,7 @@ impl ConfigurationDocument {
         assembly.known_at = known_at;
         assembly.generation = generation;
         assembly.settlement_date = Some(self.runtime.settlement_date);
+        normalize_calibrations(&mut assembly.calibrations);
         for override_ in &self.overrides {
             if override_.applies_at(as_of, known_at) {
                 for quote in &mut assembly.quotes {
@@ -493,7 +496,8 @@ pub struct SettingChange {
     /// Required activation mode.
     pub reload: ReloadClass,
 }
-/// Compute the closed initial reload contract, ignoring only immutable revision metadata.
+/// Compute the closed initial reload contract, ignoring only immutable revision metadata and
+/// the order in which calibration captures are listed.
 pub fn configuration_diff(
     previous: &ConfigurationDocument,
     next: &ConfigurationDocument,
@@ -529,7 +533,7 @@ pub fn configuration_diff(
         "assembly.curves",
         previous.assembly.curves != next.assembly.curves
             || previous.assembly.curve_recipes != next.assembly.curve_recipes
-            || previous.assembly.calibrations != next.assembly.calibrations
+            || !same_calibrations(&previous.assembly.calibrations, &next.assembly.calibrations)
             || previous.assembly.required_curves != next.assembly.required_curves,
         RestartRequired,
     );

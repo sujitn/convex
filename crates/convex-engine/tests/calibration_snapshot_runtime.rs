@@ -5,7 +5,7 @@ mod replay;
 use configuration::runtime::*;
 use convex_core::contracts::*;
 use convex_engine::{snapshot::SnapshotAssembler, RuntimeInput};
-use convex_ports::snapshot::SnapshotRepository;
+use convex_ports::snapshot::{SharedCalibration, SnapshotRepository};
 use std::sync::Arc;
 
 #[tokio::test]
@@ -123,4 +123,50 @@ async fn real_configuration_stage_activation_and_snapshot_selection_retain_compl
         .verify_snapshot_selection(&convex_ports::snapshot::MarketSnapshot::new(changed).unwrap())
         .await
         .is_err());
+}
+/// A configuration may list its captures in any order: it starts the runtime planned from
+/// it, and listing them in another order applies hot.
+#[tokio::test]
+async fn a_configuration_starts_its_runtime_whatever_order_it_lists_its_captures_in() {
+    let mut setup = setup().await;
+    let service = configuration::cases(&setup);
+    let fixtures = configuration::fixtures(&setup);
+    let eur = replay::deposit_capture("EUR", "EUR-FIXTURE");
+    let usd = replay::deposit_capture("USD", "USD-FIXTURE");
+    let listed = |version, captures: [&SharedCalibration; 2]| {
+        let mut staged = configuration::fixture::staged(version);
+        let assembly = &mut staged.document.assembly;
+        assembly.curves.clear();
+        assembly.required_curves = ["EUR-FIXTURE", "USD-FIXTURE"]
+            .map(|curve_id| CurveId::new(curve_id).unwrap())
+            .to_vec();
+        assembly.calibrations = captures.map(Clone::clone).to_vec();
+        staged
+    };
+    let first = listed(1, [&usd, &eur]);
+    service.stage(&first, &fixtures).await.unwrap();
+    service
+        .activate(&configuration::fixture::activate(1, 0, "listed"), &fixtures)
+        .await
+        .unwrap();
+    let seed_events = setup.plan.seed_events.clone();
+    setup.plan = convex_engine::configuration::plan(&first.document, seed_events);
+    let engine = configuration::engine(&setup, service.clone());
+    engine.start().await.unwrap();
+    assert!(engine.runtime_health().ready);
+
+    let second = listed(2, [&eur, &usd]);
+    service.stage(&second, &fixtures).await.unwrap();
+    let mut updates = engine.subscribe_results();
+    let relisted = configuration::fixture::activate(2, 1, "relisted");
+    let outcome = engine
+        .activate_configuration(&relisted, &fixtures)
+        .await
+        .unwrap();
+    assert!(!outcome.restart_required);
+    let update = tokio::time::timeout(std::time::Duration::from_secs(5), updates.recv());
+    let result = &update.await.unwrap().unwrap().result;
+    assert_eq!(result.status(), ResultStatus::Complete);
+    assert_eq!(result.provenance().configuration_version.get(), 2);
+    engine.shutdown().await.unwrap();
 }

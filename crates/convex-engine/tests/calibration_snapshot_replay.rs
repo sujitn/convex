@@ -362,15 +362,6 @@ async fn actual_file_reopen_and_failed_operation_leave_original_graph_unchanged(
     let invalid = MarketSnapshot::new(invalid).unwrap();
     assert!(build(&invalid).is_err());
 }
-/// [`runtime_capture`] as graph `graph_id`, its curve named `curve_id`.
-fn deposit_capture(graph_id: &str, curve_id: &str) -> SharedCalibration {
-    let inputs = native::runtime_inputs().to_string();
-    let inputs = serde_json::from_str(&inputs.replace("USD-FIXTURE", curve_id)).unwrap();
-    let at = timestamp("2026-10-02T15:00:00Z");
-    let mut capture = unsealed(inputs, at);
-    capture.graph_id = SourceId::new(graph_id).unwrap();
-    capture_calibration(capture, at, at).unwrap()
-}
 /// A snapshot rebuilds the curves of every capture it holds, and an operation runs on the
 /// capture of the graph it names. It is refused for a graph the snapshot does not hold, and
 /// while any capture, its own or another, is not what its inputs fit.

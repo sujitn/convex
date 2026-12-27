@@ -644,6 +644,17 @@ pub fn normalize_calibrations(calibrations: &mut [SharedCalibration]) {
     calibrations.sort_by(|a, b| a.graph_id.cmp(&b.graph_id));
 }
 
+/// Whether `left` and `right` hold the same captures, in whatever order each lists them and
+/// their curves and input versions.
+pub fn same_calibrations(left: &[SharedCalibration], right: &[SharedCalibration]) -> bool {
+    let normalized = |calibrations: &[SharedCalibration]| {
+        let mut calibrations = calibrations.to_vec();
+        normalize_calibrations(&mut calibrations);
+        calibrations
+    };
+    normalized(left) == normalized(right)
+}
+
 /// Missing historic fixings remain explicit in the manifest.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

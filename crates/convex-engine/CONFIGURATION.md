@@ -265,7 +265,7 @@ intentional restart footprint change, not for every hot activation.
 |---|---|
 | Description, priority, option model, quote age limits, source skew, approved freshness overrides | Hot; current reference/pricing spec/provider/process footprint must match. |
 | Backend, publisher, worker budget, providers or credentials | Restart. |
-| Runtime namespace/mode, settlement, build, measures, numerical policy, pricing spec/filter/curve roles, required curves, reference/curve/fixing pins, selected quote sources/fields | Restart with compatible explicit plan and process. A new revision of a curve a Live document only names is market data, not a change. |
+| Runtime namespace/mode, settlement, build, measures, numerical policy, pricing spec/filter/curve roles, required curves, reference/curve/fixing pins, selected quote sources/fields | Restart with compatible explicit plan and process. A new revision of a curve a Live document only names is market data, not a change. Nor is listing the same `calibrations` in another order. |
 
 `PricingEngine::activate_configuration` separates durable commit from runtime
 acceptance. A running runtime applies only a `hot` activation. A

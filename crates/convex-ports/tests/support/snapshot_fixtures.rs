@@ -3,8 +3,8 @@
 
 use convex_core::contracts::*;
 use convex_ports::{
-    fixing::*, quote_event::*, reference_data::BondReferenceData, reference_master::*,
-    reference_repository::ReferenceRecord, snapshot::*, storage::*,
+    calibration::*, fixing::*, quote_event::*, reference_data::BondReferenceData,
+    reference_master::*, reference_repository::ReferenceRecord, snapshot::*, storage::*,
 };
 use std::collections::BTreeMap;
 
@@ -179,6 +179,34 @@ pub fn content() -> SnapshotContent {
 }
 pub fn snapshot() -> MarketSnapshot {
     MarketSnapshot::new(content()).unwrap()
+}
+/// A capture of graph `graph_id` that pins `curve_ids`, in the order given, and fits none.
+pub fn calibration(graph_id: &str, curve_ids: &[&str]) -> SnapshotCalibration {
+    SnapshotCalibration {
+        schema_version: 1,
+        graph_id: SourceId::new(graph_id).unwrap(),
+        version: version(11),
+        source_time: time("2026-10-02T15:00:00Z"),
+        recorded_at: time("2026-10-02T15:00:00Z"),
+        source: SourceId::new("original").unwrap(),
+        model_id: ModelId::new("model").unwrap(),
+        input_versions: vec![],
+        quality: DataQuality::Valid,
+        max_age_ms: 10_000,
+        curves: curve_ids
+            .iter()
+            .map(|curve_id| CalibrationCurvePin {
+                curve_id: CurveId::new(*curve_id).unwrap(),
+                definition_version: "original.v1".into(),
+                version: version(7),
+            })
+            .collect(),
+        inputs: serde_json::json!({
+            "curves": [],
+            "calibration": {"rates": [], "credit": [], "cash": []}
+        }),
+        expected: serde_json::json!({}),
+    }
 }
 /// The id, written from the content's plain serialization: the digest of the references,
 /// the quote count, each quote's digest, the count of calibration captures and each one's

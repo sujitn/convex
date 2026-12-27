@@ -2102,11 +2102,12 @@ the changes that matter when you upgrade.
   [identity](crates/convex-engine/SNAPSHOTS.md#identity-quality-and-bounds).
 - **Breaking: a snapshot holds a list of calibration captures,** one for each graph.
   `SnapshotContent::calibrations` and `SnapshotAssembly::calibrations`, and a configuration
-  document's `calibrations`, replace `calibration`. Each is a `SharedCalibration`, a shared
-  capture that computes its digest and checks once and holds what was built from it. The
-  captures share the snapshot's bounds on curves and inputs, and hash at most 16 MiB
-  together, which raises what a Live snapshot's identity may hash to 146 MiB. `snapshot::capture_of` finds the one that holds a
-  curve.
+  document's `calibrations`, replace `calibration`. A document may list them in any order,
+  and another order is no change. Each is a `SharedCalibration`, a shared capture that
+  computes its digest and checks once and holds what was built from it. The captures share
+  the snapshot's bounds on curves and inputs, and hash at most 16 MiB together, which raises
+  what a Live snapshot's identity may hash to 146 MiB. `snapshot::capture_of` finds the one
+  that holds a curve.
 - **`SharedCalibration::normalize`** puts a shared capture in canonical order, copying it
   only when it is out of order, so it keeps what was built from it.
 - **`snapshot::is_within_curve_bounds`** says whether a snapshot holds a curve section:

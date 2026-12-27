@@ -3,6 +3,7 @@
 mod fixture;
 
 use convex_ports::configuration::{configuration_diff, ReloadClass, SettingChange};
+use convex_ports::snapshot::SharedCalibration;
 use convex_ports::storage::OptionModelAssumption;
 use fixture::document;
 
@@ -43,6 +44,47 @@ fn a_changed_option_model_is_named_and_applies_hot() {
     }
     assert_eq!(configuration_diff(&configured(None), &base), named);
     assert!(configuration_diff(&base, &base).is_empty());
+}
+
+/// Captures listed in another order, or a capture's curves in another order, are no change,
+/// and give one assembly, in the order a snapshot holds them; a changed, added or removed
+/// capture needs a restart.
+#[test]
+fn only_a_changed_capture_is_named_and_needs_a_restart() {
+    let capture = |graph_id: &str, curve_ids: &[&str]| -> SharedCalibration {
+        fixture::snapshot::calibration(graph_id, curve_ids).into()
+    };
+    let listed = |captures: &[&SharedCalibration]| {
+        let mut document = document(1);
+        document.assembly.calibrations = captures.iter().copied().cloned().collect();
+        document
+    };
+    let eur = capture("EUR", &["EUR-FIXTURE"]);
+    let usd = capture("USD", &["USD-DISCOUNT", "USD-PROJECTION"]);
+    let base = listed(&[&eur, &usd]);
+    let mut relisted = usd.clone();
+    relisted.make_mut().curves.reverse();
+    let reordered = listed(&[&relisted, &eur]);
+    assert_ne!(relisted, usd);
+    assert!(configuration_diff(&base, &reordered).is_empty());
+    let at = fixture::snapshot::time("2026-10-02T15:00:00Z");
+    let effective = reordered.effective_assembly(at, at, fixture::snapshot::version(1));
+    assert_eq!(effective.unwrap().calibrations, base.assembly.calibrations);
+
+    let named = [SettingChange {
+        field: "assembly.curves".into(),
+        reload: ReloadClass::RestartRequired,
+    }];
+    let mut revised = eur.clone();
+    revised.make_mut().version = fixture::snapshot::version(12);
+    let gbp = capture("GBP", &["GBP-FIXTURE"]);
+    for changed in [
+        listed(&[&revised, &usd]),
+        listed(&[&usd]),
+        listed(&[&eur, &gbp, &usd]),
+    ] {
+        assert_eq!(configuration_diff(&base, &changed), named);
+    }
 }
 
 /// The published schema admits exactly the option model's settings, under the pricing

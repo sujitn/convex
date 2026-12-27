@@ -11,7 +11,7 @@ use convex_ports::{
     fixing::FixingRepository,
     quote_event::QuoteEvent,
     reference_repository::ReferenceRepository,
-    snapshot::{capture_of, content_digest, normalize_calibrations, SnapshotRepository},
+    snapshot::{capture_of, content_digest, same_calibrations, SnapshotRepository},
     storage::{ConfigStore, CurveStore, Page, Pagination},
     TraitError,
 };
@@ -766,7 +766,6 @@ impl ConfigurationUseCases {
                 .input_versions
                 .sort_by(|a, b| (&a.kind, &a.id).cmp(&(&b.kind, &b.id)));
         }
-        normalize_calibrations(&mut expected.calibrations);
         expected.required_curves = snapshot_required_curves(&expected);
         expected.required_curves.sort();
         expected.fixings.sort();
@@ -838,7 +837,7 @@ impl ConfigurationUseCases {
             || old.fixings != new.fixings
             || old.curves != new.curves
             || old.curve_recipes != new.curve_recipes
-            || old.calibrations != new.calibrations
+            || !same_calibrations(&old.calibrations, &new.calibrations)
             || old.required_curves != new.required_curves
             || old.configuration.id != new.configuration.id
             || old
