@@ -28,8 +28,21 @@ pub struct CalibrationCurvePin {
     /// Caller-supplied positive immutable capture revision for this curve.
     pub version: Version,
 }
+/// A curve a capture was fitted on that another graph, or a stored recipe, builds.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UpstreamCurve {
+    /// The curve.
+    pub curve_id: CurveId,
+    /// The native definition revision it was read at, which its own build labelled it with.
+    pub definition_version: String,
+    /// What it was built from: the hash of its capture and pin, or of its recipe and every
+    /// recipe that one is built on.
+    pub inputs_hash: String,
+}
 /// One entire original product graph; independent supplied dependencies are
-/// inside `inputs`, with one exact pin per resulting curve, including views.
+/// inside `inputs`, with one exact pin per resulting curve, including views. Curves other
+/// graphs build are named in `upstream_curves`, and the graph is rebuilt only with them.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SnapshotCalibration {
@@ -55,6 +68,10 @@ pub struct SnapshotCalibration {
     pub max_age_ms: i64,
     /// Explicit native/capture pins for every supplied, fitted and view curve.
     pub curves: Vec<CalibrationCurvePin>,
+    /// Each curve of another graph or a stored recipe that its own curves read; not written
+    /// when there is none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub upstream_curves: Vec<UpstreamCurve>,
     /// Full original strict `LibraryInputs`, including its complete calibration.
     pub inputs: Value,
     /// Original actual native fitted curves, full helper valuations and all
@@ -87,6 +104,18 @@ impl SnapshotCalibration {
             crate::quote_event::validate_text(&pin.definition_version, 128)?;
             if !ids.insert(&pin.curve_id) {
                 return Err(TraitError::InvalidInput("duplicate calibration curve pin"));
+            }
+        }
+        if self.upstream_curves.len() > MAX_SNAPSHOT_CURVES {
+            return Err(TraitError::CapacityExceeded);
+        }
+        for upstream in &self.upstream_curves {
+            crate::quote_event::validate_text(&upstream.definition_version, 128)?;
+            crate::quote_event::validate_text(&upstream.inputs_hash, 128)?;
+            if !ids.insert(&upstream.curve_id) {
+                return Err(TraitError::InvalidInput(
+                    "a capture names each upstream curve once, and none of its own",
+                ));
             }
         }
         let mut inputs = BTreeSet::new();
@@ -142,11 +171,15 @@ impl SnapshotCalibration {
     /// Whether the metadata is in canonical order, as [`SnapshotCalibration::normalize`]
     /// leaves it.
     pub(crate) fn is_normalized(&self) -> bool {
-        self.curves.is_sorted_by_key(pin_order) && self.input_versions.is_sorted_by_key(input_order)
+        self.curves.is_sorted_by_key(pin_order)
+            && self.upstream_curves.is_sorted_by_key(upstream_order)
+            && self.input_versions.is_sorted_by_key(input_order)
     }
     /// Canonical metadata order; original native input arrays remain untouched.
     pub fn normalize(&mut self) {
         self.curves.sort_by(|a, b| pin_order(a).cmp(pin_order(b)));
+        self.upstream_curves
+            .sort_by(|a, b| upstream_order(a).cmp(upstream_order(b)));
         self.input_versions
             .sort_by(|a, b| input_order(a).cmp(&input_order(b)));
     }
@@ -154,6 +187,11 @@ impl SnapshotCalibration {
 /// A capture's curve pins are held by curve ID.
 fn pin_order(pin: &CalibrationCurvePin) -> &CurveId {
     &pin.curve_id
+}
+
+/// A capture's upstream curves are held by curve ID.
+fn upstream_order(upstream: &UpstreamCurve) -> &CurveId {
+    &upstream.curve_id
 }
 
 /// A capture's input versions are held by kind, then ID.

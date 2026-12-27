@@ -3,17 +3,18 @@
 //! group's capture holds.
 #![allow(dead_code)] // Suites use different subsets of these fixtures.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use convex::library::LibraryInputs;
 use convex::rate_calibration::RateCurveRecipe;
 use convex_core::contracts::*;
 use convex_core::Date;
+use convex_engine::calibration_replay::{rebuild_captured_curves, CapturedCurves};
 use convex_engine::curve_instances::*;
 use convex_ports::curve_definition::*;
 use convex_ports::fixing::{FixingKey, PublishedFixing};
 use convex_ports::market_data_keys::*;
-use convex_ports::market_data_set::ResolvedObservation;
+use convex_ports::market_data_set::{DatedMarketDataSet, MarketDataSetImage, ResolvedObservation};
 use convex_ports::quote_event::QuoteUnit as PortsUnit;
 use convex_ports::reference_master::*;
 use convex_ports::snapshot::SharedCalibration;
@@ -665,48 +666,93 @@ pub fn build_group_at(
     at: &str,
     held: &[PublishedFixing],
 ) -> Result<CurveBuild, CurveInstanceError> {
-    let definitions: Vec<DefinitionVersion> = definitions
-        .into_iter()
-        .map(|definition| DefinitionVersion {
-            version: Version::new(1).unwrap(),
-            definition,
-        })
-        .collect();
-    let at = time(at);
-    let mut values = rates.values.clone();
-    for observation in values.values_mut() {
-        observation.source_time = observation.source_time.min(at);
+    let build = GroupBuild {
+        group_id: None,
+        label: "1",
+        at,
+        held,
+    };
+    build.on(rates, definitions, &CurveInstances::default())
+}
+
+/// How one group is built: under which ID, if any, labelling its curves how, at which
+/// instant, and with which fixings held.
+#[derive(Clone, Copy)]
+pub struct GroupBuild<'a> {
+    pub group_id: Option<&'a str>,
+    pub label: &'a str,
+    pub at: &'a str,
+    pub held: &'a [PublishedFixing],
+}
+
+impl GroupBuild<'_> {
+    /// Build `definitions` on the curves of `upstream`, which other groups built.
+    pub fn on(
+        self,
+        rates: &Rates,
+        definitions: Vec<CurveDefinition>,
+        upstream: &CurveInstances,
+    ) -> Result<CurveBuild, CurveInstanceError> {
+        let group = self.group_id.map(|id| CurveGroupDefinition {
+            group_id: ReferenceDataId::new(id).unwrap(),
+            curves: definitions
+                .iter()
+                .map(|definition| definition.curve_id.clone())
+                .collect(),
+            depends_on: vec![],
+            rebuild: Default::default(),
+            effective: effective(),
+            provenance: provenance(),
+        });
+        let definitions: Vec<DefinitionVersion> = definitions
+            .into_iter()
+            .map(|definition| DefinitionVersion {
+                version: Version::new(1).unwrap(),
+                definition,
+            })
+            .collect();
+        let at = time(self.at);
+        let mut values = rates.values.clone();
+        for observation in values.values_mut() {
+            observation.source_time = observation.source_time.min(at);
+        }
+        let observations = ResolvedObservations {
+            origin: ObservationOrigin::Supplied,
+            values,
+        };
+        let stamp = InstanceStamp {
+            recorded_at: at,
+            ..stamp(self.label)
+        };
+        let captured = CapturedCurves::rebuild(&upstream.recipes, &upstream.calibrations, at, at)
+            .unwrap_or_else(|error| panic!("the upstream curves replay: {error:?}"));
+        let built = prepare_curve_instances(InstanceRequest {
+            group: group.as_ref().map(|group| (group, Version::FIRST)),
+            definitions: &definitions,
+            observables: &rates.observables,
+            observations: &observations,
+            overrides: &BTreeMap::new(),
+            references: &rates.references,
+            upstream: &captured,
+            reference_date: Date::from(at.datetime().date_naive()),
+            as_of: at,
+            stamp: &stamp,
+        })?
+        .build(self.held)?;
+        // Whatever builds, a snapshot rebuilds.
+        let linked = joined(&[upstream, &built.instances]);
+        rebuild_captured_curves(&linked.recipes, &linked.calibrations, at, at)
+            .unwrap_or_else(|error| panic!("a build replays: {error:?}"));
+        Ok(built)
     }
-    let observations = ResolvedObservations {
-        origin: ObservationOrigin::Supplied,
-        values,
-    };
-    let stamp = InstanceStamp {
-        recorded_at: at,
-        ..stamp("1")
-    };
-    let built = prepare_curve_instances(InstanceRequest {
-        group: None,
-        definitions: &definitions,
-        observables: &rates.observables,
-        observations: &observations,
-        overrides: &BTreeMap::new(),
-        references: &rates.references,
-        reference_date: Date::from(at.datetime().date_naive()),
-        as_of: at,
-        stamp: &stamp,
-    })?
-    .build(held)?;
-    // Whatever builds, a snapshot rebuilds.
-    let instances = &built.instances;
-    convex_engine::calibration_replay::rebuild_captured_curves(
-        &instances.recipes,
-        &instances.calibrations,
-        at,
-        at,
-    )
-    .unwrap_or_else(|error| panic!("a build replays: {error:?}"));
-    Ok(built)
+}
+
+/// The curves of several builds together.
+pub fn joined(builds: &[&CurveInstances]) -> CurveInstances {
+    CurveInstances {
+        recipes: builds.iter().flat_map(|b| b.recipes.clone()).collect(),
+        calibrations: builds.iter().flat_map(|b| b.calibrations.clone()).collect(),
+    }
 }
 
 /// The first revision of `index_id`'s fixing observed on `date`, at `rate`, published and
@@ -743,36 +789,91 @@ pub fn with_unpublished_policy(
     definitions
 }
 
-/// Each of `rates`' resources and observables, `definitions` as curve group `USD`, and Live
-/// set `DESK` reading it from `rates-feed`, as first versions.
+/// A curve group's ID, its curves and the groups it depends on.
+pub type GroupOfCurves = (&'static str, Vec<CurveDefinition>, &'static [&'static str]);
+
+/// [`linked_first_versions`] of `definitions` as the one group `USD`.
 pub fn first_versions(rates: &Rates, definitions: Vec<CurveDefinition>) -> Vec<MasterChange> {
-    let effective = serde_json::to_value(effective()).unwrap();
-    let provenance = serde_json::to_value(provenance()).unwrap();
-    let defined = |kind: &str, mut definition: Value| -> MasterDefinition {
-        definition["effective"] = effective.clone();
-        definition["provenance"] = provenance.clone();
-        serde_json::from_value(json!({"kind": kind, "definition": definition})).unwrap()
-    };
-    let curve_ids: Vec<_> = definitions.iter().map(|d| d.curve_id.clone()).collect();
-    let group = json!({"group_id": "USD", "curves": curve_ids,
+    linked_first_versions(rates, vec![("USD", definitions, &[])])
+}
+
+/// The `kind` of record `definition` holds, in force as every fixture is.
+fn defined(kind: &str, mut definition: Value) -> MasterDefinition {
+    definition["effective"] = json!(effective());
+    definition["provenance"] = json!(provenance());
+    serde_json::from_value(json!({"kind": kind, "definition": definition})).unwrap()
+}
+
+/// Curve group `group_id` of `curves` on the groups `depends_on`.
+pub fn curve_group(group_id: &str, curves: &[&str], depends_on: &[&str]) -> MasterDefinition {
+    let group = json!({"group_id": group_id, "curves": curves, "depends_on": depends_on,
         "rebuild": {"kind": "immediate"}});
+    defined("curve_group", group)
+}
+
+/// Live set `DESK` reading the groups `group_ids` from `rates-feed`.
+pub fn desk_set(group_ids: &[&str]) -> MasterDefinition {
     let fallback = json!({"sources": ["rates-feed"], "when_exhausted": "leave_missing"});
+    let selected = (group_ids.iter())
+        .map(|id| json!({"curve_group_id": id, "fallback": fallback}))
+        .collect::<Vec<_>>();
     let set = json!({"set_id": "DESK", "purpose": "live", "cutoff_utc_seconds": 0,
-        "observations": [{"curve_group_id": "USD", "fallback": fallback}]});
+        "observations": selected});
+    defined("market_data_set", set)
+}
+
+/// Each of `rates`' resources and observables, `groups` with their curves, and Live set
+/// `DESK` reading them from `rates-feed`, as first versions.
+pub fn linked_first_versions(rates: &Rates, groups: Vec<GroupOfCurves>) -> Vec<MasterChange> {
+    let mut definitions = Vec::new();
+    let mut group_records = Vec::new();
+    let mut group_ids = Vec::new();
+    for (group_id, curves, depends_on) in groups {
+        let curve_ids: Vec<_> = curves.iter().map(|d| d.curve_id.as_str()).collect();
+        group_records.push(curve_group(group_id, &curve_ids, depends_on));
+        group_ids.push(group_id);
+        definitions.extend(curves);
+    }
     let observables = rates.observables.values().cloned().map(Box::new);
     let definitions = definitions.into_iter().map(Box::new);
     (rates.references.values().cloned())
         .chain(observables.map(MasterDefinition::Observable))
         .chain(definitions.map(MasterDefinition::CurveDefinition))
-        .chain([
-            defined("curve_group", group),
-            defined("market_data_set", set),
-        ])
+        .chain(group_records)
+        .chain([desk_set(&group_ids)])
         .map(|definition| MasterChange {
             expected_version: None,
             definition,
         })
         .collect()
+}
+
+/// Set `DESK` frozen at `frozen_at` with `rates`' values as at `as_of`, and those values.
+pub fn frozen_desk_set(
+    rates: &Rates,
+    as_of: &str,
+    frozen_at: &str,
+) -> (DatedMarketDataSet, MarketDataSetImage) {
+    let set = DatedMarketDataSet {
+        set_id: ReferenceDataId::new("DESK").unwrap(),
+        business_date: BusinessDate::parse(&as_of[..10]).unwrap(),
+        image_id: serde_json::from_value(json!("0".repeat(64))).unwrap(),
+        copied_from: None,
+        frozen_by: None,
+        frozen_at: time(frozen_at),
+        signed_off_by: None,
+        corrects: None,
+        effective: serde_json::from_value(json!({"from": as_of, "until": null})).unwrap(),
+        provenance: provenance(),
+    };
+    let image = MarketDataSetImage {
+        levels: BTreeMap::new(),
+        observations: rates.values.clone(),
+        missing: BTreeSet::new(),
+        groups_not_in_force: BTreeSet::new(),
+        overrides: Vec::new(),
+    };
+    (set, image)
 }
 
 /// The 3M projection as a native curve of its deposit and its FRA.
@@ -1010,6 +1111,18 @@ pub fn eurusd_group() -> Vec<CurveDefinition> {
     let mut group = sofr_and_estr_group(&[1, 2, 5]);
     group.push(eur_under_usd());
     group
+}
+
+/// The curves of [`eurusd_group`] as three groups: `USD`, `EUR`, and `EURUSD` on both.
+pub fn eurusd_groups() -> [GroupOfCurves; 3] {
+    let mut usd = eurusd_group();
+    let mut eur = usd.split_off(2);
+    let under_usd = eur.split_off(2);
+    [
+        ("USD", usd, &[]),
+        ("EUR", eur, &[]),
+        ("EURUSD", under_usd, &["USD", "EUR"]),
+    ]
 }
 
 /// The one capture a calibrated group's build holds.

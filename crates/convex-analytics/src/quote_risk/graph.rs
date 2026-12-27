@@ -168,7 +168,16 @@ fn preflight(input: &QuoteRiskGraphInput<'_>) -> QuoteRiskResult<Vec<(u8, usize)
             })
             .min_by_key(|(_, c)| &c.key.id)
             .map(|(id, _)| *id)
-            .ok_or_else(|| invalid("graph", "missing exact dependency/version or cycle"))?;
+            .ok_or_else(|| {
+                let mut read = pending.values().flat_map(|c| &c.dependencies);
+                match read.find(|k| !available.contains(k) && !outputs.contains_key(k)) {
+                    Some(k) => QuoteRiskError::Invalid {
+                        field: "graph".into(),
+                        reason: format!("missing dependency {} version {}", k.id, k.version),
+                    },
+                    None => invalid("graph", "the recipes depend on each other in a cycle"),
+                }
+            })?;
         let c = pending
             .remove(&id)
             .ok_or_else(|| invalid("graph", "missing pending recipe"))?;

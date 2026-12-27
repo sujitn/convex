@@ -15,6 +15,12 @@ pub struct CalibrationReplay {
 impl CalibrationReplay {
     /// Rebuild original full products and every source quote with native guards.
     pub fn build(inputs: &LibraryInputs) -> LibraryResult<Self> {
+        Self::build_on(inputs, &CurveSet::new())
+    }
+    /// [`Self::build`] of inputs whose recipes also read curves of `upstream`, which other
+    /// graphs fitted. Each is read at the exact version its key names. The curves and the
+    /// diagnostics leave the upstream ones out.
+    pub fn build_on(inputs: &LibraryInputs, upstream: &CurveSet) -> LibraryResult<Self> {
         let calibration = inputs
             .calibration
             .as_ref()
@@ -29,7 +35,7 @@ impl CalibrationReplay {
                 "at least one complete product recipe or independently supplied native curve required",
             ));
         }
-        let resources = ResolvedInputs::resources(inputs)?;
+        let resources = ResolvedInputs::resources_on(inputs, upstream)?;
         curves::with_graph(calibration, &resources, |graph| {
             let mut diagnostics = curves::graph_value(graph.baseline(), &resources)?;
             diagnostics["calibrations"] = value(
@@ -42,7 +48,7 @@ impl CalibrationReplay {
             )?;
             Ok(Self {
                 inputs: inputs.clone(),
-                curves: graph.baseline().curves.clone(),
+                curves: resources.own(&graph.baseline().curves),
                 diagnostics,
             })
         })
@@ -51,7 +57,8 @@ impl CalibrationReplay {
     pub fn inputs(&self) -> &LibraryInputs {
         &self.inputs
     }
-    /// Exact native fitted and independently supplied curves; no sampled alias.
+    /// Exact native fitted and independently supplied curves; no sampled alias. The curves
+    /// other graphs fitted are not among them.
     pub fn curves(&self) -> &CurveSet {
         &self.curves
     }
@@ -60,7 +67,9 @@ impl CalibrationReplay {
         &self.diagnostics
     }
     /// Rebuild the same original graph under the declared native risk policy.
-    /// Failures never expose a partial scenario or modify the captured baseline.
+    /// Failures never expose a partial scenario or modify the captured baseline. A graph
+    /// built on other graphs' curves is refused, naming one as missing: their quotes are
+    /// not among its inputs, so its risk would leave them out.
     pub fn evaluate(&self, action: &CalibrationOperation) -> LibraryResult<Value> {
         let resources = ResolvedInputs::resources(&self.inputs)?;
         let input = self

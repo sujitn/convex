@@ -215,11 +215,42 @@ pub(crate) fn ois_curves(
     ]
 }
 
-/// Calendars USNY and TARGET, SOFR and €STR with their OIS, the EURUSD FX and basis swap
-/// conventions and observables, each key bound to `source`, and group `group_id`: the USD
-/// OIS curve `usd_discount_id`, both overnight projections, the €STR OIS curve and
-/// [`EUR_UNDER_USD`].
+/// [`eur_under_usd_curves`] as group `group_id`.
 pub fn eur_under_usd_resources(source: &str, group_id: &str, usd_discount_id: &str) -> Vec<Value> {
+    let mut changes = eur_under_usd_curves(source, usd_discount_id);
+    let curves = [usd_discount_id, "P.SOFR", "D.ESTR", "P.ESTR", EUR_UNDER_USD];
+    changes.push(change(
+        None,
+        "curve_group",
+        json!({"group_id": group_id, "curves": curves}),
+    ));
+    changes
+}
+
+/// The groups of [`linked_eur_under_usd_resources`].
+pub const LINKED_GROUPS: [&str; 3] = ["USD", "EUR", "EURUSD"];
+
+/// [`eur_under_usd_curves`] as [`LINKED_GROUPS`]: the USD curves, the €STR curves, and
+/// [`EUR_UNDER_USD`] in a group that depends on both.
+pub fn linked_eur_under_usd_resources(source: &str, usd_discount_id: &str) -> Vec<Value> {
+    let mut changes = eur_under_usd_curves(source, usd_discount_id);
+    let [usd, eur, under_usd] = LINKED_GROUPS;
+    changes.extend(
+        [
+            json!({"group_id": usd, "curves": [usd_discount_id, "P.SOFR"]}),
+            json!({"group_id": eur, "curves": ["D.ESTR", "P.ESTR"]}),
+            json!({"group_id": under_usd, "curves": [EUR_UNDER_USD], "depends_on": [usd, eur]}),
+        ]
+        .map(|group| change(None, "curve_group", group)),
+    );
+    changes
+}
+
+/// Calendars USNY and TARGET, SOFR and €STR with their OIS, the EURUSD FX and basis swap
+/// conventions and observables, each key bound to `source`, the USD OIS curve
+/// `usd_discount_id`, both overnight projections, the €STR OIS curve and
+/// [`EUR_UNDER_USD`].
+fn eur_under_usd_curves(source: &str, usd_discount_id: &str) -> Vec<Value> {
     let mut changes = Vec::new();
     for (calendar_id, code) in [("USNY", "sifma"), ("TARGET", "target2")] {
         changes.push(change(
@@ -320,13 +351,6 @@ pub fn eur_under_usd_resources(source: &str, group_id: &str, usd_discount_id: &s
             ),
             "nodes": nodes, "depends_on": [usd_discount_id, "P.SOFR", "P.ESTR"],
         }),
-    ));
-    changes.push(change(
-        None,
-        "curve_group",
-        json!({"group_id": group_id, "curves": [
-            usd_discount_id, "P.SOFR", "D.ESTR", "P.ESTR", EUR_UNDER_USD,
-        ]}),
     ));
     changes
 }

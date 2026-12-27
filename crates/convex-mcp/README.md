@@ -82,7 +82,7 @@ CONVEX_SERVER_TOKEN=... convex-mcp-server --server-url https://convex.example
 
 | Tool | Purpose |
 |------|---------|
-| `curve_definition` | One curve definition by `curve_id`, or one curve group by `curve_group_id`, current or at a version. |
+| `curve_definition` | One curve definition by `curve_id`, or one curve group by `curve_group_id`, with the groups it is built on, current or at a version. |
 | `market_data_set` | A set's definition; or, for a business date, its frozen set's counts by kind, quality and source, what is missing, and the values of up to 64 market data keys and 64 bonds asked for. |
 | `active_overrides` | A set's overrides in force and open proposals, optionally of one curve, bond or market data key. |
 | `propose_override` | Propose an override of an observation, curve node, curve shift or bond level, with a note. |

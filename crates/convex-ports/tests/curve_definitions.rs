@@ -2,6 +2,7 @@
 //! their wire form.
 use convex_core::contracts::*;
 use convex_ports::curve_definition::*;
+use convex_ports::linked_curve_groups::*;
 use convex_ports::market_data_keys::{
     MarketDataKey, ObservableKind, ObservableSchedule, ObservationSide,
 };
@@ -298,6 +299,7 @@ fn a_group_names_one_to_sixty_four_curves_once() {
         curves: (0..count)
             .map(|n| CurveId::new(format!("C{n}")).unwrap())
             .collect(),
+        depends_on: vec![],
         rebuild: Default::default(),
         effective: EffectiveInterval {
             from: time("2026-01-01T00:00:00Z"),
@@ -315,6 +317,101 @@ fn a_group_names_one_to_sixty_four_curves_once() {
     let mut twice = group(2);
     twice.curves[1] = twice.curves[0].clone();
     assert!(twice.validate().is_err());
+}
+
+/// A chain of `count` groups, each of 16 curves of `nodes` nodes and an origin, whose first
+/// reads the one before it.
+fn chain_of_groups(
+    count: usize,
+    nodes: usize,
+) -> Vec<(CurveGroupDefinition, Vec<CurveDefinition>)> {
+    let curve_id = |group: usize, n: usize| CurveId::new(format!("C{group}.{n}")).unwrap();
+    let group_id = |group: usize| ReferenceDataId::new(format!("G{group}")).unwrap();
+    let curve = discount_curve();
+    let of = |group: usize| {
+        let curves: Vec<CurveDefinition> = (0..16)
+            .map(|n| CurveDefinition {
+                curve_id: curve_id(group, n),
+                nodes: vec![curve.nodes[0].clone(); nodes],
+                depends_on: (n == 0 && group > 0)
+                    .then(|| curve_id(group - 1, 0))
+                    .into_iter()
+                    .collect(),
+                ..curve.clone()
+            })
+            .collect();
+        let group = CurveGroupDefinition {
+            group_id: group_id(group),
+            curves: curves.iter().map(|curve| curve.curve_id.clone()).collect(),
+            depends_on: group.checked_sub(1).map(group_id).into_iter().collect(),
+            rebuild: Default::default(),
+            effective: curve.effective,
+            provenance: curve.provenance.clone(),
+        };
+        (group, curves)
+    };
+    (0..count).map(of).collect()
+}
+
+/// A group is built with those beneath it, so together they hold what one snapshot may: 64
+/// curves, and 4,096 nodes with each curve's origin.
+#[test]
+fn a_group_and_those_beneath_it_hold_what_a_snapshot_may() {
+    let checked = |count: usize, nodes: usize| {
+        let groups = chain_of_groups(count, nodes);
+        let defined = |id: &ReferenceDataId| {
+            let (group, curves) = groups.iter().find(|(group, _)| group.group_id == *id)?;
+            Some(DefinedCurveGroup {
+                group,
+                curves: curves.iter().collect(),
+            })
+        };
+        let (last, _) = groups.last().unwrap();
+        order_linked_groups(&last.group_id, defined).map(|ordered| ordered.len())
+    };
+    assert_eq!(checked(4, 63), Ok(4));
+    assert_eq!(checked(4, 64), Err(LinkedGroupError::TooLarge));
+    assert_eq!(checked(5, 1), Err(LinkedGroupError::TooLarge));
+}
+
+/// Groups are ordered each after those it depends on, however they are linked, and a group
+/// written on none leaves the field out.
+#[test]
+fn linked_groups_are_ordered_after_those_they_depend_on() {
+    let id = |id: &str| ReferenceDataId::new(id).unwrap();
+    let ids = |ids: &[&str]| ids.iter().map(|name| id(name)).collect::<Vec<_>>();
+    let ordered = |root: &str, links: &[(&str, &[&str])]| {
+        let links: Vec<_> = links.iter().map(|(of, on)| (id(of), ids(on))).collect();
+        let depends_on = |of: &ReferenceDataId| {
+            let link = links.iter().find(|(id, _)| id == of);
+            link.map(|(_, on)| on.as_slice())
+        };
+        let root = id(root);
+        let ordered = dependency_ordered_groups(&root, depends_on)?;
+        Ok(ordered
+            .into_iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>())
+    };
+    let shared: [(&str, &[&str]); 4] =
+        [("D", &["B", "C"]), ("C", &["A"]), ("B", &["A"]), ("A", &[])];
+    assert_eq!(ordered("D", &shared).unwrap(), ["A", "B", "C", "D"]);
+    assert_eq!(ordered("B", &shared).unwrap(), ["A", "B"]);
+    assert_eq!(
+        ordered("B", &[("B", &["A"])]),
+        Err(LinkedGroupError::Undefined(id("A")))
+    );
+    assert_eq!(
+        ordered("C", &[("C", &["B"]), ("B", &["A"]), ("A", &["B"])]),
+        Err(LinkedGroupError::Cycle(id("B")))
+    );
+    let [(alone, _), (linked, _)] = chain_of_groups(2, 1).try_into().unwrap();
+    let depends_on = |group: &CurveGroupDefinition| {
+        let wire = serde_json::to_value(group).unwrap();
+        wire.get("depends_on").cloned()
+    };
+    assert_eq!(depends_on(&alone), None);
+    assert_eq!(depends_on(&linked), Some(json!(["G0"])));
 }
 
 /// A group's rebuild is read typed: an interval in milliseconds, a time of day in seconds

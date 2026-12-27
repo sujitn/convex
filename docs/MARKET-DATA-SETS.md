@@ -77,7 +77,7 @@ With no `market_data_set_id`, or one naming a `live` set, a close pins no set.
 | `POST /api/v1/market/sets/freeze` | Freeze a set now |
 | `POST /api/v1/market/sets/sign-off` | Sign off one date's set |
 | `GET /api/v1/market/sets?set_id=&business_date=` | One date's record and values |
-| `GET /api/v1/market/sets/curves?set_id=&business_date=&curve_group_id=` | A curve group built from them |
+| `GET /api/v1/market/sets/curves?set_id=&business_date=&curve_group_id=` | A curve group, and those it is built on, built from them |
 | `GET /api/v1/market/sets/index-levels?set_id=&business_date=&curve_group_id=&curve_id=` | An inflation curve's index levels by month |
 
 Each `GET` reads the current version, or the one `version=` names.
@@ -101,6 +101,13 @@ version always gives the same curves. They are not stored, and Live prices do no
 a Live runtime builds the set's groups from the observations, on each group's rebuild
 trigger: only an `immediate` or `throttled` group builds when an observation changes. See
 [Live curves](CURVE-DEFINITIONS.md#live-curves).
+
+A group [built on other groups](CURVE-DEFINITIONS.md#groups-built-on-other-groups) is built with
+every group beneath it, at the set's one instant. The reply holds all their curves, with one
+entry of `calibrations` for each calibrated group, those a group is built on before it. A set
+that selects a group selects every group beneath it too. A commit refuses a set that lacks one.
+Where a group came to depend on another after the set was committed, its curves are refused with
+`CURVE_GROUP_NOT_SELECTED` until the set selects that group.
 
 **Published rates** a curve's swaps observe are read as they were known when the set was frozen,
 and are not values of the set. A rate due by then and not held is projected or refuses the
@@ -155,7 +162,8 @@ signed off by anyone with the role and identity the policy names.
 | `VERSION_CONFLICT` | 409 | `If-Match` is not the current version |
 | `SET_SIGNED_OFF` | 409 | Already signed off |
 | `CURVE_GROUP_NOT_IN_FORCE` | 422 | The group, or something it reads, was not in force at the freeze |
-| `SET_CURVES_NOT_BUILT` | 422 | A required value is missing, or the curves do not fit |
+| `CURVE_GROUP_NOT_SELECTED` | 422 | The group depends on one, named in the message, that the set did not select when it was frozen |
+| `SET_CURVES_NOT_BUILT` | 422 | A required value is missing, the curves do not fit, or a group no longer links to those it is built on |
 | `NOT_AN_INFLATION_CURVE` | 422 | The curve group builds no inflation curve of the id named |
 | `UNAVAILABLE` | 503 | A curve group or rule changed each of the three times the chains were read, or the published rates a group observes could not be read |
 

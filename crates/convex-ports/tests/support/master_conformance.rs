@@ -2001,17 +2001,7 @@ pub async fn fx_and_cross_currency_observables_link_to_their_conventions(
         from: time("2026-01-01T00:00:00Z"),
         until: None,
     };
-    let refused = |key: &'static str, changes: Vec<MasterChange>, reason: &'static str| {
-        let repository = repository.clone();
-        async move {
-            let outcome = repository.commit(&command(key, vec![], changes), at).await;
-            assert_eq!(
-                outcome.map(|_| ()),
-                Err(ReferenceError::InvalidInput(reason)),
-                "{key}"
-            );
-        }
-    };
+    let refused = |key, changes, reason| check_refused(&repository, at, key, changes, reason);
     let mut all = rates_resources(effective);
     all.truncate(3);
     all.extend(eurusd_resources(effective));
@@ -2325,12 +2315,52 @@ fn define(expected: Option<u64>, definition: CurveDefinition) -> MasterChange {
     }
 }
 
+/// Curve `id`, equal to `base` as a discount curve.
+fn discount_view(id: &str, base: &str) -> CurveDefinition {
+    let mut view = zero_curve(id, &[], &[base]);
+    view.form = CurveForm::DiscountEquivalent {
+        base: CurveId::new(base).unwrap(),
+    };
+    view
+}
+
+/// Commit `changes` to `repository` at `at` under `key`, and check that they are refused for
+/// `reason`.
+async fn check_refused(
+    repository: &Arc<dyn ReferenceRepository>,
+    at: UtcTimestamp,
+    key: &str,
+    changes: Vec<MasterChange>,
+    reason: &'static str,
+) {
+    let outcome = repository.commit(&command(key, vec![], changes), at).await;
+    assert_eq!(
+        outcome.map(|_| ()),
+        Err(ReferenceError::InvalidInput(reason)),
+        "{key}"
+    );
+}
+
 fn group(id: &str, curves: &[&str]) -> MasterChange {
+    linked_group(None, id, curves, &[])
+}
+
+/// Group `id` of `curves`, on the curves of the groups `depends_on`.
+fn linked_group(
+    expected: Option<u64>,
+    id: &str,
+    curves: &[&str],
+    depends_on: &[&str],
+) -> MasterChange {
     MasterChange {
-        expected_version: None,
+        expected_version: expected.map(version),
         definition: MasterDefinition::CurveGroup(Box::new(CurveGroupDefinition {
             group_id: ReferenceDataId::new(id).unwrap(),
             curves: curves.iter().map(|id| CurveId::new(*id).unwrap()).collect(),
+            depends_on: depends_on
+                .iter()
+                .map(|id| ReferenceDataId::new(*id).unwrap())
+                .collect(),
             rebuild: Default::default(),
             effective: EffectiveInterval {
                 from: time("2026-01-01T00:00:00Z"),
@@ -2351,16 +2381,7 @@ pub async fn curve_definitions_link_to_keys_and_dependencies(
     repository: Arc<dyn ReferenceRepository>,
 ) {
     let at = time("2026-12-01T00:00:00Z");
-    let refused = |key: &'static str, changes: Vec<MasterChange>, reason: &'static str| {
-        let repository = repository.clone();
-        async move {
-            let outcome = repository.commit(&command(key, vec![], changes), at).await;
-            assert!(
-                matches!(outcome, Err(ReferenceError::InvalidInput(r)) if r == reason),
-                "{key}: {outcome:?}"
-            );
-        }
-    };
+    let refused = |key, changes, reason| check_refused(&repository, at, key, changes, reason);
     let effective = EffectiveInterval {
         from: time("2026-01-01T00:00:00Z"),
         until: None,
@@ -2425,13 +2446,6 @@ pub async fn curve_definitions_link_to_keys_and_dependencies(
     spread.form = CurveForm::ZeroSpread {
         base: CurveId::new("D.OIS").unwrap(),
     };
-    let view = |id: &str, base: &str| {
-        let mut view = zero_curve(id, &[], &[base]);
-        view.form = CurveForm::DiscountEquivalent {
-            base: CurveId::new(base).unwrap(),
-        };
-        view
-    };
     // A dependency must be defined, in this command or before it.
     refused(
         "undefined-dependency",
@@ -2443,7 +2457,7 @@ pub async fn curve_definitions_link_to_keys_and_dependencies(
     refused(
         "cycle-in-command",
         vec![
-            define(None, view("D.OIS", "S.ACME")),
+            define(None, discount_view("D.OIS", "S.ACME")),
             define(None, spread.clone()),
         ],
         "a curve's dependencies never lead back to it",
@@ -2463,7 +2477,7 @@ pub async fn curve_definitions_link_to_keys_and_dependencies(
     // A later version that closes a cycle through a stored definition is refused.
     refused(
         "cycle-through-stored",
-        vec![define(Some(1), view("D.OIS", "S.ACME"))],
+        vec![define(Some(1), discount_view("D.OIS", "S.ACME"))],
         "a curve's dependencies never lead back to it",
     )
     .await;
@@ -2520,7 +2534,7 @@ pub async fn curve_definitions_link_to_keys_and_dependencies(
     refused(
         "outside-dependency",
         vec![group("USD", &["S.ACME"])],
-        "a group's curves depend only on its members",
+        "a group's curves depend only on its members and the curves of groups it names",
     )
     .await;
     // One capture fits every calibrated curve of a group, and holds 128 instruments.
@@ -2568,6 +2582,141 @@ pub async fn curve_definitions_link_to_keys_and_dependencies(
         .unwrap()
         .unwrap();
     assert!(matches!(read.definition, MasterDefinition::CurveGroup(ref g) if g.curves.len() == 2));
+}
+
+/// A group commits on other groups only where each is defined, none leads back to it, its
+/// curves read each one it names and no curve of any other, and no two of them define one
+/// curve. A market data set commits only with every group its groups depend on.
+pub async fn curve_groups_link_to_the_groups_they_depend_on(
+    repository: Arc<dyn ReferenceRepository>,
+) {
+    let at = time("2026-12-01T00:00:00Z");
+    let refused = |key, changes, reason| check_refused(&repository, at, key, changes, reason);
+    let nodes = ["curve_value:D.OIS/zero_rate:t50"];
+    let mut fitted = zero_curve("D.FIT", &["ois:USD.SOFR:5Y"], &[]);
+    fitted.form = CurveForm::Calibrated;
+    fitted.nodes[0].side = ObservationSide::Bid;
+    fitted.nodes[0].date_rule = NodeDateRule::EndDate;
+    fitted.nodes[0].tolerance = Some(ExactDecimal::parse("0.0000001").unwrap());
+    let mut curves = vec![curve_value("D.OIS", CurveValueMeasure::ZeroRate, "50")];
+    curves.extend(rates_resources(EffectiveInterval {
+        from: time("2026-01-01T00:00:00Z"),
+        until: None,
+    }));
+    curves.extend([
+        define(None, zero_curve("D.OIS", &nodes, &[])),
+        define(None, zero_curve("D.GOV", &nodes, &[])),
+        define(None, fitted),
+        define(None, discount_view("D.CSA", "D.OIS")),
+        define(None, discount_view("D.ACME", "D.CSA")),
+        define(None, discount_view("D.FAR", "D.OIS")),
+        define(None, discount_view("D.VIEW", "D.FIT")),
+        group("OIS", &["D.OIS"]),
+        group("FIT", &["D.FIT"]),
+        linked_group(None, "CSA", &["D.CSA"], &["OIS"]),
+    ]);
+    repository
+        .commit(&command("curves", vec![], curves), at)
+        .await
+        .unwrap();
+
+    let once = "a curve group depends on fewer than 64 other groups, each named once";
+    for (key, depends_on) in [("itself", ["ACME", "CSA"]), ("twice", ["CSA", "CSA"])] {
+        let group = linked_group(None, "ACME", &["D.ACME"], &depends_on);
+        refused(key, vec![group], once).await;
+    }
+    for (key, curve_id, depends_on, reason) in [
+        (
+            "undefined",
+            "D.ACME",
+            &["CSA", "NONE"][..],
+            "a curve group depends on defined groups",
+        ),
+        // OIS is beneath CSA, and a group that reads it names it all the same.
+        (
+            "not-named",
+            "D.FAR",
+            &["CSA"],
+            "a group's curves depend only on its members and the curves of groups it names",
+        ),
+        (
+            "not-read",
+            "D.ACME",
+            &["CSA", "OIS"],
+            "a curve group depends only on groups whose curves its own read",
+        ),
+        (
+            "captured",
+            "D.VIEW",
+            &["FIT"],
+            "a native curve depends on no curve another group's calibration capture holds",
+        ),
+    ] {
+        let group = linked_group(None, "ABOVE", &[curve_id], depends_on);
+        refused(key, vec![group], reason).await;
+    }
+    refused(
+        "defined-twice",
+        vec![linked_group(None, "ACME", &["D.ACME", "D.OIS"], &["CSA"])],
+        "linked curve groups define each curve once",
+    )
+    .await;
+    // Two that depend on each other, in one command and through a stored group.
+    let cycle = "a curve group's dependencies never lead back to it";
+    let looped = |id: &str| vec![linked_group(None, id, &["D.ACME"], &["CSA"])];
+    let mut command_cycle = looped("LOOP");
+    command_cycle.push(linked_group(Some(1), "CSA", &["D.CSA"], &["OIS", "LOOP"]));
+    refused("cycle-in-command", command_cycle, cycle).await;
+    repository
+        .commit(&command("acme", vec![], looped("ACME")), at)
+        .await
+        .unwrap();
+    refused(
+        "cycle-through-stored",
+        vec![linked_group(Some(1), "OIS", &["D.OIS"], &["ACME"])],
+        cycle,
+    )
+    .await;
+
+    let select = |group_ids: &[&str]| {
+        let mut change = desk_close_set(None, SetPurpose::DeskClose);
+        let MasterDefinition::MarketDataSet(set) = &mut change.definition else {
+            unreachable!("a set's definition");
+        };
+        set.observations = group_ids
+            .iter()
+            .map(|id| {
+                serde_json::from_value(serde_json::json!({"curve_group_id": id, "fallback":
+                    {"sources": ["rates-feed"], "when_exhausted": "leave_missing"}}))
+                .unwrap()
+            })
+            .collect();
+        vec![change]
+    };
+    refused(
+        "set-without-ois",
+        select(&["ACME", "CSA"]),
+        "a market data set selects every group its curve groups depend on",
+    )
+    .await;
+    repository
+        .commit(&command("set", vec![], select(&["ACME", "CSA", "OIS"])), at)
+        .await
+        .unwrap();
+
+    // A curve changes without its groups being checked again, so CSA now reads one that no
+    // group it names defines. A group on CSA is refused for that, and not for its own curves.
+    let revised = define(Some(1), discount_view("D.CSA", "D.GOV"));
+    repository
+        .commit(&command("csa-on-gov", vec![], vec![revised]), at)
+        .await
+        .unwrap();
+    refused(
+        "beneath",
+        vec![linked_group(None, "ABOVE", &["D.ACME"], &["CSA"])],
+        "a curve group depends only on groups that can themselves be built",
+    )
+    .await;
 }
 
 /// A definition of 1,024 nodes, each on its own key, commits.

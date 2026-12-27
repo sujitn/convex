@@ -130,6 +130,8 @@ pub(super) struct ResolvedInputs<'a> {
     input: &'a LibraryInputs,
     calendars: CalendarTables<'a>,
     pub curves: CurveSet,
+    /// Those of `curves` another graph fitted, which no output describes again.
+    upstream: CurveSet,
     pub calibration: Option<Value>,
     pub history: FixingSeries,
     pub publications: convex_analytics::workflow::PublicationSchedule,
@@ -137,6 +139,10 @@ pub(super) struct ResolvedInputs<'a> {
 impl<'a> ResolvedInputs<'a> {
     pub(super) fn original(&self) -> &LibraryInputs {
         self.input
+    }
+    /// The curves of `built` that no other graph fitted.
+    pub(super) fn own(&self, built: &CurveSet) -> CurveSet {
+        built.without(&self.upstream)
     }
     pub fn new(input: &'a LibraryInputs) -> LibraryResult<Self> {
         let mut resolved = Self::resources(input)?;
@@ -149,6 +155,14 @@ impl<'a> ResolvedInputs<'a> {
     }
     /// Original supplied resources, excluding the fitted graph's output identities.
     pub(super) fn resources(input: &'a LibraryInputs) -> LibraryResult<Self> {
+        Self::resources_on(input, &CurveSet::new())
+    }
+    /// [`Self::resources`] of inputs that also read the curves of `upstream`, which other
+    /// graphs fitted.
+    pub(super) fn resources_on(
+        input: &'a LibraryInputs,
+        upstream: &CurveSet,
+    ) -> LibraryResult<Self> {
         if input.calendars.len() > 256 || input.curves.len() > 256 {
             return Err(LibraryError::limit("at most 256 calendars/curves"));
         }
@@ -178,9 +192,9 @@ impl<'a> ResolvedInputs<'a> {
         }
         // Every native recipe remains whole; no tenor-only helper substitution.
         let curves = if input.curves.is_empty() {
-            CurveSet::new()
+            upstream.clone()
         } else {
-            build_curve_set(&input.curves, &CurveSet::new())?.curves
+            build_curve_set(&input.curves, upstream)?.curves
         };
         let history = FixingSeries::new(input.fixings.clone())?;
         let mut publications =
@@ -202,6 +216,7 @@ impl<'a> ResolvedInputs<'a> {
             input,
             calendars,
             curves,
+            upstream: upstream.clone(),
             calibration: None,
             history,
             publications,

@@ -125,6 +125,14 @@ async fn curve_definitions_link_to_keys_and_dependencies() {
 }
 
 #[tokio::test]
+async fn curve_groups_link_to_the_groups_they_depend_on() {
+    conformance::curve_groups_link_to_the_groups_they_depend_on(Arc::new(
+        MemoryReferenceRepository::default(),
+    ))
+    .await;
+}
+
+#[tokio::test]
 async fn the_largest_curve_definition_commits() {
     conformance::the_largest_curve_definition_commits(Arc::new(
         MemoryReferenceRepository::default(),

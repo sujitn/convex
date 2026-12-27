@@ -18,8 +18,11 @@ use convex_core::contracts::{
 };
 use convex_core::Date;
 use convex_ports::config::UpdateFrequency;
-use convex_ports::curve_definition::{CurveForm, CurveGroupDefinition};
+use convex_ports::curve_definition::{CurveForm, CurveGroupDefinition, MAX_GROUP_CURVES};
 use convex_ports::fixing::{FixingKey, FixingRepository, PublishedFixing};
+use convex_ports::linked_curve_groups::{
+    dependency_ordered_groups, order_linked_groups, DefinedCurveGroup, LinkedGroupError,
+};
 use convex_ports::market_data_keys::{
     MarketDataKey, ObservableDefinition, ObservationKey, ObservationSide,
 };
@@ -42,9 +45,11 @@ use convex_ports::reference_repository::{
 use convex_ports::runtime::PublishedValuation;
 use convex_ports::TraitError;
 
+use crate::calibration_replay::CapturedCurves;
 use crate::curve_instances::{
-    level_keys, prepare_curve_instances, CurveBuild, CurveInstanceError, DefinitionVersion,
-    InstanceRequest, InstanceStamp, ObservationOrigin, PreparedCurves, ResolvedObservations,
+    level_keys, prepare_curve_instances, CurveBuild, CurveInstanceError, CurveInstances,
+    DefinitionVersion, InstanceRequest, InstanceStamp, ObservationOrigin, PreparedCurves,
+    ResolvedObservations,
 };
 use crate::runtime::IO_BUDGET;
 use crate::snapshot::as_of_date;
@@ -190,27 +195,25 @@ impl GroupInForce {
             .any(|curve| curve.definition.form == CurveForm::Calibrated)
     }
 
-    /// The build of its curves from `observations` at `as_of`, starting on
-    /// `reference_date`, with `overrides` applied.
-    pub(crate) fn request<'a>(
-        &'a self,
-        references: &'a GroupReferences,
-        observations: &'a ResolvedObservations,
-        overrides: &'a BTreeMap<OverrideTarget, OverrideVersion>,
-        reference_date: Date,
-        as_of: UtcTimestamp,
-        stamp: &'a InstanceStamp,
-    ) -> InstanceRequest<'a> {
-        InstanceRequest {
-            group: Some((&self.group, self.version)),
-            definitions: &self.definitions,
-            observables: &self.observables,
-            observations,
-            overrides,
-            references,
-            reference_date,
-            as_of,
-            stamp,
+    /// The group.
+    pub fn group_id(&self) -> &ReferenceDataId {
+        &self.group.group_id
+    }
+
+    /// The groups whose curves its own read.
+    pub fn depends_on(&self) -> &[ReferenceDataId] {
+        &self.group.depends_on
+    }
+
+    /// The group with its curves' definitions, as the checks between linked groups read it.
+    pub(crate) fn defined(&self) -> DefinedCurveGroup<'_> {
+        DefinedCurveGroup {
+            group: &self.group,
+            curves: self
+                .definitions
+                .iter()
+                .map(|curve| &curve.definition)
+                .collect(),
         }
     }
 
@@ -275,7 +278,7 @@ impl GroupInForce {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ChainSelection {
     /// The selected curve groups in force.
-    pub groups: BTreeMap<ReferenceDataId, GroupInForce>,
+    pub groups: BTreeMap<ReferenceDataId, Arc<GroupInForce>>,
     /// The selected curve groups not in force.
     pub groups_not_in_force: BTreeSet<ReferenceDataId>,
     /// Each observed key's fallback chain.
@@ -313,7 +316,7 @@ impl ChainSelection {
                     conflicting.insert(key.clone());
                 }
             }
-            groups.insert(group_id.clone(), group);
+            groups.insert(group_id.clone(), Arc::new(group));
         }
         chains.retain(|key, _| !conflicting.contains(key));
         // A rule for an observable or a source no chain reads ages no value read.
@@ -623,12 +626,28 @@ pub fn control_image(
     }
 }
 
-/// Why a frozen set's curves were not built.
+/// Why a curve group's curves were not built.
 #[derive(Debug, thiserror::Error)]
 pub enum SetCurvesError {
     /// The group, or something it reads, was not in force when the set was frozen.
-    #[error("the curve group was not in force when the set was frozen")]
-    NotInForce,
+    #[error("curve group {0}, or something it reads, was not in force when the set was frozen")]
+    NotInForce(ReferenceDataId),
+    /// The set does not select a group that the group depends on.
+    #[error(
+        "the market data set does not select curve group {depends_on}, which {group_id} depends on"
+    )]
+    NotSelected {
+        /// The group.
+        group_id: ReferenceDataId,
+        /// The group it depends on.
+        depends_on: ReferenceDataId,
+    },
+    /// The group cannot be built on those it depends on.
+    #[error(transparent)]
+    Linked(#[from] LinkedGroupError),
+    /// A group it depends on was not built.
+    #[error("curve group {0}, which it depends on, was not built")]
+    UpstreamNotBuilt(ReferenceDataId),
     /// The reference repository refused a read.
     #[error(transparent)]
     Reference(#[from] ReferenceError),
@@ -643,20 +662,37 @@ pub enum SetCurvesError {
     Stopped,
 }
 
-/// One curve group, ready to build from one read of a set's values: a frozen version, or
+/// One curve group of a build of linked groups.
+#[derive(Debug)]
+pub(crate) struct LinkedGroup {
+    pub(crate) group: Arc<GroupInForce>,
+    /// What its observables pin.
+    pub(crate) references: Arc<GroupReferences>,
+    /// Its last build, for a group that is not built again: the groups that depend on it are
+    /// built on this. `None` for a group to build.
+    pub(crate) kept: Option<CurveInstances>,
+}
+
+/// Linked curve groups, ready to build from one read of a set's values: a frozen version, or
 /// a Live runtime's read.
 #[derive(Debug)]
 pub struct SetCurves {
-    group: GroupInForce,
-    references: GroupReferences,
+    /// Each group after those it depends on.
+    groups: Vec<LinkedGroup>,
     observations: ResolvedObservations,
     overrides: BTreeMap<OverrideTarget, OverrideVersion>,
+    /// The date the curves start on.
+    reference_date: Date,
     as_of: UtcTimestamp,
     stamp: InstanceStamp,
 }
 
+/// Each group a build of linked groups built, after those it depends on, and what came of it.
+pub(crate) type GroupBuilds = Vec<(ReferenceDataId, Result<CurveBuild, SetCurvesError>)>;
+
 impl SetCurves {
-    /// Read what `group_id` builds from `image`, the values of `version` of `set`.
+    /// Read what `group_id` and every group beneath it build from `image`, the values of
+    /// `version` of `set`.
     pub async fn read(
         reference: &dyn ReferenceRepository,
         set: &DatedMarketDataSet,
@@ -669,12 +705,50 @@ impl SetCurves {
             as_of,
             known_at: set.frozen_at,
         };
-        let group = GroupInForce::read(reference, group_id, lookup)
-            .await?
-            .ok_or(SetCurvesError::NotInForce)?;
-        let references = group
-            .references(reference, lookup, as_of_date(as_of))
-            .await?;
+        let mut in_force: BTreeMap<ReferenceDataId, GroupInForce> = BTreeMap::new();
+        let mut pending = vec![group_id.clone()];
+        while let Some(id) = pending.pop() {
+            if in_force.contains_key(&id) {
+                continue;
+            }
+            if in_force.len() >= MAX_GROUP_CURVES {
+                return Err(LinkedGroupError::TooLarge.into());
+            }
+            let group = GroupInForce::read(reference, &id, lookup)
+                .await?
+                .ok_or_else(|| SetCurvesError::NotInForce(id.clone()))?;
+            for depends_on in group.depends_on() {
+                pending.push(depends_on.clone());
+            }
+            in_force.insert(id, group);
+        }
+        let defined = |id: &ReferenceDataId| in_force.get(id).map(GroupInForce::defined);
+        let ordered: Vec<ReferenceDataId> = order_linked_groups(group_id, defined)?
+            .into_iter()
+            .cloned()
+            .collect();
+        if ordered.len() > 1 {
+            let selected = selected_groups(reference, set).await?;
+            for group in in_force.values() {
+                let mut depends_on = group.depends_on().iter();
+                if let Some(id) = depends_on.find(|id| !selected.contains(id)) {
+                    return Err(SetCurvesError::NotSelected {
+                        group_id: group.group_id().clone(),
+                        depends_on: id.clone(),
+                    });
+                }
+            }
+        }
+        let reference_date = as_of_date(as_of);
+        let mut groups = Vec::with_capacity(ordered.len());
+        for group in ordered.iter().filter_map(|id| in_force.remove(id)) {
+            let references = group.references(reference, lookup, reference_date).await?;
+            groups.push(LinkedGroup {
+                group: Arc::new(group),
+                references: Arc::new(references),
+                kept: None,
+            });
+        }
         let overrides = image
             .overrides
             .into_iter()
@@ -684,78 +758,224 @@ impl SetCurves {
         let label = format!("{}/{business_date}/{}", set.set_id, version.get());
         let stamp = defined_curves_stamp(&set.set_id, label, version, set.frozen_at)
             .ok_or(ReferenceError::Unavailable)?;
-        Ok(Self {
-            group,
-            references,
-            observations: ResolvedObservations {
-                origin: ObservationOrigin::Set {
-                    set_id: set.set_id.clone(),
-                    business_date: set.business_date,
-                    version,
-                },
-                values: image.observations,
+        let observations = ResolvedObservations {
+            origin: ObservationOrigin::Set {
+                set_id: set.set_id.clone(),
+                business_date: set.business_date,
+                version,
             },
+            values: image.observations,
+        };
+        Ok(Self::new(
+            groups,
+            observations,
             overrides,
+            reference_date,
             as_of,
             stamp,
-        })
+        ))
     }
 
-    /// `group` to build from `observations`, read at `as_of`, with `overrides` applied.
+    /// `groups`, each after those it depends on, to build from `observations`, read at
+    /// `as_of`, with `overrides` applied, their curves starting on `reference_date`.
     pub(crate) fn new(
-        group: GroupInForce,
-        references: GroupReferences,
+        groups: Vec<LinkedGroup>,
         observations: ResolvedObservations,
         overrides: BTreeMap<OverrideTarget, OverrideVersion>,
+        reference_date: Date,
         as_of: UtcTimestamp,
         stamp: InstanceStamp,
     ) -> Self {
         Self {
-            group,
-            references,
+            groups,
             observations,
             overrides,
+            reference_date,
             as_of,
             stamp,
         }
     }
 
-    /// Build the curves, starting on the date they are read at: prepare them, read once
-    /// from `fixings` what their instruments observe, as known when the curves are
-    /// recorded, and fit them. With no store, only curves whose instruments observe no
-    /// fixing build. Preparing and fitting are blocking work, on the blocking pool.
+    /// Build the curves of every group, dependencies first, on what `fixings` holds of the
+    /// rates their instruments observe, or refuse them all for the first that cannot be built.
+    /// With no store, only curves whose instruments observe no fixing build.
     pub async fn build(
         self,
         fixings: Option<&dyn FixingRepository>,
     ) -> Result<CurveBuild, SetCurvesError> {
-        let known_at = self.stamp.recorded_at;
-        let prepared = on_blocking_pool(move || self.prepare()).await?;
-        let keys = prepared.fixing_keys();
-        let held = match fixings {
-            _ if keys.is_empty() => Ok(Vec::new()),
-            Some(fixings) => read_fixings(fixings, &keys, known_at).await,
-            None => Err(TraitError::SourceNotAvailable(
-                "no fixing store is configured".to_owned(),
-            )),
+        let mut instances = CurveInstances::default();
+        let mut projected_fixings = Vec::new();
+        for (_, build) in self.build_each(fixings).await? {
+            let build = build?;
+            instances.extend(build.instances);
+            for fixing in build.projected_fixings {
+                if !projected_fixings.contains(&fixing) {
+                    projected_fixings.push(fixing);
+                }
+            }
         }
-        .map_err(SetCurvesError::FixingsUnavailable)?;
-        on_blocking_pool(move || {
-            let held: Vec<PublishedFixing> = held.into_iter().flatten().collect();
-            prepared.build(&held)
+        crate::calibration_replay::check_captured_capacity(
+            &instances.recipes,
+            &instances.calibrations,
+        )
+        .map_err(CurveInstanceError::from)?;
+        Ok(CurveBuild {
+            instances,
+            projected_fixings,
         })
-        .await
     }
 
-    fn prepare(&self) -> Result<PreparedCurves, CurveInstanceError> {
-        prepare_curve_instances(self.group.request(
-            &self.references,
-            &self.observations,
-            &self.overrides,
-            as_of_date(self.as_of),
-            self.as_of,
-            &self.stamp,
-        ))
+    /// Build each group to build, after those it depends on: prepare its curves, read once
+    /// from `fixings` what their instruments observe, as known when the curves are
+    /// recorded, and fit them. With no store, only curves whose instruments observe no
+    /// fixing build. A group that cannot be built takes those that depend on it with it;
+    /// fixings that cannot be read stop the whole build. Preparing and fitting are blocking
+    /// work, on the blocking pool.
+    pub(crate) async fn build_each(
+        self,
+        fixings: Option<&dyn FixingRepository>,
+    ) -> Result<GroupBuilds, SetCurvesError> {
+        let known_at = self.stamp.recorded_at;
+        let curves = Arc::new(self);
+        let mut builds = GroupBuilds::new();
+        for (index, linked) in curves.groups.iter().enumerate() {
+            if linked.kept.is_some() {
+                continue;
+            }
+            let prepared = match curves_beneath(&curves.groups, index, &builds) {
+                Ok(beneath) => {
+                    let curves = Arc::clone(&curves);
+                    on_blocking_pool(move || curves.prepare(index, beneath)).await
+                }
+                Err(error) => Err(error),
+            };
+            let build = match prepared {
+                Ok(prepared) => {
+                    let keys = prepared.fixing_keys();
+                    let held = match fixings {
+                        _ if keys.is_empty() => Ok(Vec::new()),
+                        Some(fixings) => read_fixings(fixings, &keys, known_at).await,
+                        None => Err(TraitError::SourceNotAvailable(
+                            "no fixing store is configured".to_owned(),
+                        )),
+                    }
+                    .map_err(SetCurvesError::FixingsUnavailable)?;
+                    let build = move || {
+                        let held: Vec<PublishedFixing> = held.into_iter().flatten().collect();
+                        prepared.build(&held)
+                    };
+                    on_blocking_pool(build).await
+                }
+                Err(error) => Err(error),
+            };
+            builds.push((linked.group.group_id().clone(), build));
+        }
+        Ok(builds)
     }
+
+    /// [`Self::build_each`] of native groups, which observe no fixing, on this thread.
+    pub(crate) fn build_native(&self) -> GroupBuilds {
+        let mut builds = GroupBuilds::new();
+        for (index, linked) in self.groups.iter().enumerate() {
+            if linked.kept.is_some() {
+                continue;
+            }
+            let build = curves_beneath(&self.groups, index, &builds)
+                .and_then(|beneath| Ok(self.prepare(index, beneath)?.build(&[])?));
+            builds.push((linked.group.group_id().clone(), build));
+        }
+        builds
+    }
+
+    /// Prepare the group at `index` on `beneath`, the curves of every group beneath it.
+    fn prepare(
+        &self,
+        index: usize,
+        beneath: CurveInstances,
+    ) -> Result<PreparedCurves, CurveInstanceError> {
+        let linked = &self.groups[index];
+        let upstream = CapturedCurves::rebuild(
+            &beneath.recipes,
+            &beneath.calibrations,
+            self.as_of,
+            self.stamp.recorded_at,
+        )
+        .map_err(|error| CurveInstanceError::Calibration(Box::new(error)))?;
+        prepare_curve_instances(InstanceRequest {
+            group: Some((&linked.group.group, linked.group.version)),
+            definitions: &linked.group.definitions,
+            observables: &linked.group.observables,
+            observations: &self.observations,
+            overrides: &self.overrides,
+            references: &linked.references,
+            upstream: &upstream,
+            reference_date: self.reference_date,
+            as_of: self.as_of,
+            stamp: &self.stamp,
+        })
+    }
+}
+
+/// The curve groups `set` selected when its observations were frozen: those of its own
+/// definition, or, for a control set, of the desk close it copies.
+async fn selected_groups(
+    reference: &dyn ReferenceRepository,
+    set: &DatedMarketDataSet,
+) -> Result<BTreeSet<ReferenceDataId>, ReferenceError> {
+    let copied = match &set.copied_from {
+        Some(pin) => {
+            let key = pin.master_key();
+            let copied = reference.get_master_version(&key, pin.version).await?;
+            copied.map(|record| record.definition)
+        }
+        None => None,
+    };
+    let frozen = match &copied {
+        Some(MasterDefinition::DatedMarketDataSet(copied)) => copied,
+        _ => set,
+    };
+    let lookup = ReferenceLookup {
+        as_of: frozen.as_of(),
+        known_at: frozen.frozen_at,
+    };
+    let key = MasterKey::MarketDataSet(frozen.set_id.clone());
+    let record = reference.get_master_at(&key, lookup).await?;
+    Ok(match record.map(|record| record.definition) {
+        Some(MasterDefinition::MarketDataSet(definition)) => {
+            definition.curve_group_ids().into_iter().cloned().collect()
+        }
+        _ => BTreeSet::new(),
+    })
+}
+
+/// The curves of every group beneath the one at `index` of `groups`, dependencies first, each
+/// kept or among `builds`, where the group may be built on them.
+fn curves_beneath(
+    groups: &[LinkedGroup],
+    index: usize,
+    builds: &GroupBuilds,
+) -> Result<CurveInstances, SetCurvesError> {
+    let find = |id: &ReferenceDataId| groups.iter().find(|linked| linked.group.group_id() == id);
+    let depends_on = |id: &ReferenceDataId| find(id).map(|linked| linked.group.depends_on());
+    let group_id = groups[index].group.group_id();
+    let ordered = dependency_ordered_groups(group_id, depends_on).map_err(|error| match error {
+        LinkedGroupError::Undefined(id) => SetCurvesError::UpstreamNotBuilt(id),
+        error => error.into(),
+    })?;
+    let mut curves = CurveInstances::default();
+    for linked in ordered.into_iter().filter_map(find) {
+        let id = linked.group.group_id();
+        if id == group_id {
+            continue;
+        }
+        let build = builds.iter().find(|(built, _)| built == id);
+        curves.extend(match (&linked.kept, build) {
+            (Some(kept), _) => kept.clone(),
+            (None, Some((_, Ok(build)))) => build.instances.clone(),
+            (None, _) => return Err(SetCurvesError::UpstreamNotBuilt(id.clone())),
+        });
+    }
+    Ok(curves)
 }
 
 /// The fixing of each of `keys` known at `known_at`, read from `fixings` within

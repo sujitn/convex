@@ -69,6 +69,91 @@ fn strict_original_input_and_product_action_admission_remains_lossless() {
     assert!(fixture::pure(&incomplete).is_err());
 }
 
+/// A graph fitted on curves another graph fitted has the fits one graph of both has. It
+/// describes its own curves alone, and is refused without the others, as its risk is, naming
+/// the curve that is missing.
+#[test]
+fn a_graph_fitted_on_another_graphs_curves_has_the_fits_of_one_graph() {
+    let mut split = 0;
+    for case in fixture::original_cases() {
+        let Ok(input) = decode_calibration_inputs(&fixture::original_inputs(&case["request"]))
+        else {
+            continue;
+        };
+        let calibration = input.calibration.as_ref().unwrap();
+        let is_rates_alone = calibration.credit.is_empty() && calibration.cash.is_empty();
+        let keys: Vec<_> = calibration
+            .rates
+            .iter()
+            .flat_map(|rate| {
+                let projection = rate.recipe.overnight_projection.as_ref();
+                [Some(&rate.recipe.curve.key), projection.map(|p| &p.key)]
+            })
+            .flatten()
+            .collect();
+        let is_downstream = |rate: &RateCalibrationInput| {
+            let dependencies = &rate.recipe.curve.dependencies;
+            dependencies.iter().any(|key| keys.contains(&key))
+        };
+        let (downstream, upstream): (Vec<_>, Vec<_>) =
+            calibration.rates.iter().cloned().partition(is_downstream);
+        let Ok(joint) = CalibrationReplay::build(&input) else {
+            continue;
+        };
+        if !is_rates_alone || downstream.is_empty() {
+            continue;
+        }
+        let of = |rates: Vec<RateCalibrationInput>| {
+            let mut inputs = input.clone();
+            inputs.calibration.as_mut().unwrap().rates = rates;
+            inputs
+        };
+        let below = CalibrationReplay::build(&of(upstream)).unwrap();
+        // Curves both graphs are supplied are the first graph's here.
+        let mut above_inputs = of(downstream);
+        above_inputs.curves.clear();
+        let above = CalibrationReplay::build_on(&above_inputs, below.curves()).unwrap();
+        let id = &case["id"];
+        let fits = |replay: &CalibrationReplay| {
+            replay.diagnostics()["calibrations"]
+                .as_array()
+                .unwrap()
+                .clone()
+        };
+        let mut fitted = fits(&below);
+        fitted.extend(fits(&above));
+        let joint_fits = fits(&joint);
+        assert_eq!(fitted.len(), joint_fits.len(), "{id}");
+        assert!(fitted.iter().all(|fit| joint_fits.contains(fit)), "{id}");
+        // The second graph's outputs name its own curves, and nothing twice.
+        let ids = |replay: &CalibrationReplay| -> BTreeSet<String> {
+            replay.curves().keys().map(|key| key.id.clone()).collect()
+        };
+        assert!(ids(&below).is_disjoint(&ids(&above)), "{id}");
+        assert_eq!(&ids(&below) | &ids(&above), ids(&joint), "{id}");
+        let order = above.diagnostics()["build_order"].as_array().unwrap();
+        let order = order
+            .iter()
+            .map(|key| key["id"].as_str().unwrap().to_owned());
+        assert_eq!(order.collect::<BTreeSet<_>>(), ids(&above), "{id}");
+        let described = above.diagnostics()["result"].to_string();
+        for upstream in ids(&below) {
+            assert!(
+                !described.contains(&format!("\"key\":{{\"id\":\"{upstream}\"")),
+                "{id}"
+            );
+        }
+        let missing = CalibrationReplay::build(&above_inputs).unwrap_err();
+        let risk = above.evaluate(&CalibrationOperation::Build {}).unwrap_err();
+        assert_eq!(risk, missing, "{id}");
+        let names =
+            |curve_id: &String| missing.message.contains(&format!("dependency {curve_id} "));
+        assert!(ids(&below).iter().any(names), "{id}: {missing:?}");
+        split += 1;
+    }
+    assert!(split > 0);
+}
+
 /// Remove each object's `publications` and `publication_rules`, keeping both, the rules as
 /// `[]` when left out, by the object's path.
 fn take_publications(value: &mut Value, path: &str, taken: &mut BTreeMap<String, (Value, Value)>) {

@@ -74,8 +74,18 @@ function tally(names: string[]): Tally[] {
     .sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0))
 }
 
-/** What `GET /api/v1/market/sets/curves` returns: native recipes, and each capture of a calibrated group. */
+/**
+ * What `GET /api/v1/market/sets/curves` returns for a group and those beneath it: native recipes, and the
+ * capture of each calibrated group by its ID (`graph_id`).
+ */
 export interface SetCurvesReply {
   recipes: { curve_id: string; quality: string; recipe: { source: Json } }[]
-  calibrations: { graph_id: string; curves: { curve_id: string; version: number }[]; quality: string; expected: unknown }[]
+  calibrations: {
+    graph_id: string
+    curves: { curve_id: string; version: number }[]
+    /** The curves of other groups it was fitted on; left out where there are none. */
+    upstream_curves?: { curve_id: string }[]
+    quality: string
+    expected: unknown
+  }[]
 }

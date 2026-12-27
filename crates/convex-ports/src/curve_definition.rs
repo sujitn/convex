@@ -16,6 +16,7 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::config::UpdateFrequency;
+use crate::linked_curve_groups::{order_linked_groups, DefinedCurveGroup, LinkedGroupError};
 use crate::market_data_keys::{
     CurveValueMeasure, MarketDataKey, ObservableDefinition, ObservableKind, ObservationSide,
 };
@@ -342,7 +343,7 @@ impl CurveDefinition {
     }
 
     /// The nodes its recipe holds: its own, and an origin.
-    fn recipe_node_count(&self) -> usize {
+    pub(crate) fn recipe_node_count(&self) -> usize {
         self.nodes.len() + usize::from(self.origin.is_some())
     }
 
@@ -431,8 +432,8 @@ impl NodeDefinition {
     }
 }
 
-/// Curves defined and built together, in dependency order. Every member's dependencies
-/// are members too.
+/// Curves defined and built together, in dependency order. Every member's dependencies are
+/// members too, or curves of a group this one depends on.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CurveGroupDefinition {
@@ -440,6 +441,10 @@ pub struct CurveGroupDefinition {
     pub group_id: ReferenceDataId,
     /// Its curves, 1 to 64, each named once.
     pub curves: Vec<CurveId>,
+    /// The other groups whose curves its own read, each named once. Such a group is built
+    /// first, and this one again whenever it is.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub depends_on: Vec<ReferenceDataId>,
     /// When the Live runtime builds its curves again: by default, on each change of a value
     /// they read.
     #[serde(default)]
@@ -451,14 +456,24 @@ pub struct CurveGroupDefinition {
 }
 
 impl CurveGroupDefinition {
-    /// Validate the group on its own: 1 to 64 curves, each named once, and its rebuild's
-    /// bounds.
+    /// Validate the group on its own: 1 to 64 curves, each named once, the other groups it
+    /// depends on, each named once, and its rebuild's bounds.
     pub fn validate(&self) -> Result<(), ReferenceError> {
         if self.curves.is_empty() || self.curves.len() > MAX_GROUP_CURVES {
             return Err(invalid("a curve group holds 1 to 64 curves"));
         }
         if self.curves.iter().collect::<BTreeSet<_>>().len() != self.curves.len() {
             return Err(invalid("a curve group names each curve once"));
+        }
+        // Each group beneath holds a curve, and they hold at most 64 with this one's.
+        let depends_on: BTreeSet<_> = self.depends_on.iter().collect();
+        if depends_on.len() != self.depends_on.len()
+            || depends_on.contains(&self.group_id)
+            || depends_on.len() >= MAX_GROUP_CURVES
+        {
+            return Err(invalid(
+                "a curve group depends on fewer than 64 other groups, each named once",
+            ));
         }
         self.rebuild
             .validate()
@@ -576,6 +591,53 @@ where
         })
     }
 
+    /// The curve group `id`, if it is defined.
+    pub(crate) fn curve_group(
+        &mut self,
+        id: &ReferenceDataId,
+    ) -> Result<Option<&CurveGroupDefinition>, ReferenceError> {
+        Ok(match self.get(MasterKey::CurveGroup(id.clone()))? {
+            Some(MasterDefinition::CurveGroup(group)) => Some(group),
+            _ => None,
+        })
+    }
+
+    /// `group` and every defined group beneath it, by ID, each with its curves' definitions;
+    /// refused past the groups that could hold what one snapshot can.
+    fn linked_groups(
+        &mut self,
+        group: &CurveGroupDefinition,
+    ) -> Result<
+        BTreeMap<ReferenceDataId, (CurveGroupDefinition, Vec<CurveDefinition>)>,
+        ReferenceError,
+    > {
+        let mut linked = BTreeMap::new();
+        let mut pending = vec![group.group_id.clone()];
+        while let Some(id) = pending.pop() {
+            if linked.contains_key(&id) {
+                continue;
+            }
+            if linked.len() >= MAX_GROUP_CURVES {
+                return Err(LinkedGroupError::TooLarge.into());
+            }
+            let Some(group) = self.curve_group(&id)?.cloned() else {
+                continue;
+            };
+            let mut curves = Vec::with_capacity(group.curves.len());
+            for id in &group.curves {
+                let curve = self.curve(id)?;
+                curves.push(
+                    curve
+                        .ok_or(invalid("a curve group holds defined curves"))?
+                        .clone(),
+                );
+            }
+            pending.extend(group.depends_on.iter().cloned());
+            linked.insert(id, (group, curves));
+        }
+        Ok(linked)
+    }
+
     /// What the market data set `id` is for, if it is defined.
     pub(crate) fn set_purpose(
         &mut self,
@@ -593,8 +655,9 @@ where
 ///   or inflation indices are in the curve's currency, but for a cross-currency basis.
 /// - Each dependency's definition exists, and following definitions from the curve never
 ///   returns to it within one group's size.
-/// - Each group's curves exist, depend only on members, and hold at most 4,096 nodes, the
-///   calibrated ones at most 128.
+/// - Each group's curves exist, and the calibrated ones hold at most 128 nodes.
+/// - Each group and those beneath it may be built on one another
+///   ([`order_linked_groups`]).
 pub(crate) fn validate_curve_links(
     commit: &ReferenceCommit,
     current: impl FnMut(&MasterKey) -> Result<Option<MasterRecord>, ReferenceError>,
@@ -650,27 +713,24 @@ pub(crate) fn validate_curve_links(
                 }
             }
             MasterDefinition::CurveGroup(group) => {
-                let (mut nodes, mut instruments) = (0, 0);
-                for id in &group.curves {
-                    let curve = resources
-                        .curve(id)?
-                        .ok_or(invalid("a curve group holds defined curves"))?;
-                    if curve.depends_on.iter().any(|id| !group.curves.contains(id)) {
-                        return Err(invalid("a group's curves depend only on its members"));
-                    }
-                    nodes += curve.recipe_node_count();
-                    if curve.form == CurveForm::Calibrated {
-                        instruments += curve.nodes.len();
-                    }
-                }
+                let linked = resources.linked_groups(group)?;
+                let defined = |id: &ReferenceDataId| {
+                    let (group, curves) = linked.get(id)?;
+                    Some(DefinedCurveGroup {
+                        group,
+                        curves: curves.iter().collect(),
+                    })
+                };
+                order_linked_groups(&group.group_id, defined)?;
                 // One capture holds every calibrated curve of the group.
-                if instruments > MAX_CALIBRATED_NODES {
+                let own = linked.get(&group.group_id).into_iter();
+                let calibrated = own
+                    .flat_map(|(_, curves)| curves)
+                    .filter(|curve| curve.form == CurveForm::Calibrated);
+                if calibrated.map(|curve| curve.nodes.len()).sum::<usize>() > MAX_CALIBRATED_NODES {
                     return Err(invalid(
                         "a group's calibrated curves hold at most 128 nodes between them",
                     ));
-                }
-                if nodes > MAX_GROUP_NODES {
-                    return Err(invalid("a curve group holds at most 4,096 nodes"));
                 }
             }
             _ => {}

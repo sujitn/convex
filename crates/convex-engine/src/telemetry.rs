@@ -74,7 +74,8 @@ pub enum CurvePath {
     Graph,
     /// A single snapshot valuation that missed the cache, such as a supplied context.
     Valuation,
-    /// A Live runtime's calibrated group, fitted off the actor loop.
+    /// A Live runtime's calibrated group, fitted off the actor loop with the groups linked to
+    /// it that are built with it.
     LiveFit,
 }
 impl CurvePath {

@@ -163,12 +163,16 @@ impl Running {
 
     /// Commit `changes` in one reference transaction under the idempotency `key`.
     pub async fn commit(&self, key: &str, changes: Vec<Value>) {
+        let (status, body) = self.try_commit(key, changes).await;
+        assert_eq!(status, reqwest::StatusCode::OK, "{body}");
+    }
+
+    /// What the server answers to [`Self::commit`].
+    pub async fn try_commit(&self, key: &str, changes: Vec<Value>) -> (reqwest::StatusCode, Value) {
         let transaction = json!({"idempotency_key": key, "changes": [], "master_changes": changes});
         let path = "/api/v1/reference/transactions";
-        let (status, body) = self
-            .send_with(reqwest::Method::POST, path, key, None, Some(&transaction))
-            .await;
-        assert_eq!(status, reqwest::StatusCode::OK, "{body}");
+        self.send_with(reqwest::Method::POST, path, key, None, Some(&transaction))
+            .await
     }
 
     /// Post `source`'s image of each key at its decimal rate, observed `age_ms` ago, as
@@ -191,6 +195,20 @@ impl Running {
         age_ms: i64,
         values: &[(&str, &str, &str)],
     ) {
+        let quality = "live";
+        self.observe_at_quality(source, sequence, age_ms, quality, values)
+            .await;
+    }
+
+    /// [`Self::observe_in_units`], as its source marks `quality`.
+    pub async fn observe_at_quality(
+        &self,
+        source: &str,
+        sequence: u64,
+        age_ms: i64,
+        quality: &str,
+        values: &[(&str, &str, &str)],
+    ) {
         let source_time_ms = chrono::Utc::now().timestamp_millis() - age_ms;
         let events: Vec<Value> = values
             .iter()
@@ -200,7 +218,7 @@ impl Running {
                     "key": {"market_data_key": key, "source": source},
                     "binding_version": 1, "session": format!("{source}/A"), "sequence": sequence,
                     "source_time_ms": source_time_ms,
-                    "receive_time_ms": 0, "quality": "live", "entitled": true,
+                    "receive_time_ms": 0, "quality": quality, "entitled": true,
                     "entitlement_tags": [], "evidence_reference": null,
                     "event": {"kind": "image", "fields": [{"field": "mid", "update":
                         {"action": "set", "value": {"value": value, "unit": unit}}}]},

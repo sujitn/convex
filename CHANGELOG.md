@@ -181,6 +181,9 @@ the changes that matter when you upgrade.
 
 ### convex
 
+- **`CalibrationReplay::build_on`** builds a calibration on curves already built, which its
+  result does not hold. A calibration that reads a curve its inputs lack is refused by that
+  curve's ID and version, where the error named none.
 - **An index's fixings can be timed by its publication rule.** `LibraryInputs` takes
   `publication_rules`: an index, the pin of one of the bundle's holiday tables, a lag in
   business days and a UTC time of day. Every observation of the index is then published the
@@ -300,6 +303,8 @@ the changes that matter when you upgrade.
 
 ### convex-curves
 
+- **`CurveSet::with_curves`, `closure_of` and `without`** join two sets, take the curves some
+  are built from, and leave out those of another set. `by_id` finds a curve at any version.
 - **An inflation curve holds an index's level by month,** from its published levels and
   zero-coupon inflation swaps (`CurveSource::ZeroCouponInflationSwaps`, role `CurveRole::Inflation`).
   After the last published month, levels follow a log-linear trend times twelve seasonal
@@ -967,6 +972,11 @@ the changes that matter when you upgrade.
 
 ### convex-server
 
+- **`GET /api/v1/market/sets/curves` builds the groups a group is built on too,** at the set's
+  one instant, and returns all their curves. A set that did not select one of them when it was
+  frozen is refused with `CURVE_GROUP_NOT_SELECTED`, naming it. The admin's Sets page shows each
+  capture and the curves it was fitted on. See
+  [frozen market data sets](docs/MARKET-DATA-SETS.md#routes).
 - **`GET /api/v1/market/sets/index-levels`** gives an inflation curve of a frozen set by month:
   each level, published or projected. See
   [frozen market data sets](docs/MARKET-DATA-SETS.md#routes). `inflation_index` and
@@ -974,7 +984,8 @@ the changes that matter when you upgrade.
   the admin lists them.
 - **A EUR curve under USD collateral is built from a frozen set and Live,** fitted from the
   EURUSD spot, FX forwards and €STR/SOFR basis swaps beside the USD and €STR OIS curves in
-  one calibrated group. A tick of the spot alone fits the group again. See
+  one calibrated group, or in a group of its own over theirs. A tick of the spot alone fits
+  its group again. See
   [curve definitions](docs/CURVE-DEFINITIONS.md#curves-under-another-currencys-collateral).
 - **A bond can be quoted by a yield-yield asset swap spread** (`asset_swap_yield_yield`)
   against the pricing configuration's [dated swap](crates/convex-server/README.md#the-dated-swap),
@@ -1071,6 +1082,11 @@ the changes that matter when you upgrade.
   dates observed by the valuation date for the coupons owed at its settlement, and the
   one it carries. A fixing that only another note on the same index observes, missing,
   no longer makes it `Invalid`, and no longer values it again in Live when it changes.
+- **A Live runtime builds curve groups on other groups' curves.** Linked groups are built in
+  one job, each after those it is built on, and land together. A value builds its own group and
+  those built on it, and leaves the rest alone, so an FX tick fits the EUR curve under USD
+  collateral and not the USD and EUR curves. A group that fails takes those built on it with it.
+  See [Groups built on other groups](docs/CURVE-DEFINITIONS.md#groups-built-on-other-groups).
 - **A Live runtime fits calibrated curve groups.** It fits each group off its loop, once
   for each build, and its ticks price on the last fit while the next one runs. Each group
   has its own capture, so a tick in one leaves the others and their bonds alone. A runtime
@@ -1704,7 +1720,16 @@ the changes that matter when you upgrade.
   `replay()` is the curves. A capture's section fits it once and holds the fit.
   `CurveInstances::calibrations` and `rebuild_captured_curves` take a list of them.
 - **Breaking:** `replay_calibration_operation` takes the `graph_id` of the capture it runs
-  on, and rebuilds every curve of the snapshot first.
+  on, and rebuilds every curve of the snapshot first. It refuses a capture fitted on another
+  graph's curves.
+- **A calibration capture may be fitted on other captures' curves.** `CapturedCurves` rebuilds
+  the curves of a snapshot's recipes and captures, each capture on the curves it was fitted on,
+  and refuses one that is absent or another build. `rebuild_captured_curves` and snapshot
+  replay read it.
+- **Breaking:** `InstanceRequest` gains `upstream`, the `CapturedCurves` a group is built on.
+  `SetCurves` builds a group with every group beneath it, `SetCurvesError` gains `NotSelected`,
+  `Linked` and `UpstreamNotBuilt`, and its `NotInForce` names the group.
+  `ChainSelection::groups` holds each group in an `Arc`.
 - **A snapshot may price on a capture fitted earlier on its UTC date.** A product or risk
   operation still replays one only at its own instant.
 - **Breaking:** a Replay or Captured restart rebuilds its committed checkpoint's snapshot to
@@ -2108,6 +2133,14 @@ the changes that matter when you upgrade.
   the snapshot's bounds on curves and inputs, and hash at most 16 MiB together, which raises
   what a Live snapshot's identity may hash to 146 MiB. `snapshot::capture_of` finds the one
   that holds a curve.
+- **A curve group may be built on other groups' curves.** `CurveGroupDefinition::depends_on`
+  names them, and is omitted when empty. `linked_curve_groups` checks the rules between them, at
+  commit and at build: each is defined, read and named, none leads back, no curve is defined
+  twice, and together they fit one snapshot. A market data set selects every group its groups
+  depend on.
+- **`SnapshotCalibration::upstream_curves`** names each curve of another capture or recipe that
+  a capture was fitted on, by ID, definition version and `inputs_hash` (`UpstreamCurve`). A
+  bond is judged on every capture beneath the curves it reads.
 - **`SharedCalibration::normalize`** puts a shared capture in canonical order, copying it
   only when it is out of order, so it keeps what was built from it.
 - **`snapshot::is_within_curve_bounds`** says whether a snapshot holds a curve section:

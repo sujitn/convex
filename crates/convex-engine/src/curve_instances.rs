@@ -38,6 +38,7 @@ use convex_ports::curve_definition::{
     OriginPillar,
 };
 use convex_ports::fixing::{FixingKey, PublishedFixing};
+use convex_ports::linked_curve_groups::captured_curves;
 use convex_ports::market_data_keys::{
     MarketDataKey, ObservableDefinition, ObservableSchedule, ObservationSide,
 };
@@ -52,6 +53,7 @@ use convex_ports::snapshot::{SharedCalibration, SnapshotCurveRecipe};
 use convex_ports::TraitError;
 use serde::Serialize;
 
+use crate::calibration_replay::CapturedCurves;
 use inflation::InflationReferences;
 
 /// Overrides and calendars one curve reads together: its record names 256 inputs, of which
@@ -222,6 +224,8 @@ pub struct InstanceRequest<'a> {
     /// conventions and rate indices as pinned, and one version of each calendar, inflation
     /// index and index level, the one in effect at the build's cutoff.
     pub references: &'a BTreeMap<(MasterKey, Version), MasterDefinition>,
+    /// The curves other groups built that these may read.
+    pub upstream: &'a CapturedCurves<'a>,
     /// The curves' reference date.
     pub reference_date: Date,
     /// The instant the curves are built for, on the reference date; no value read is later.
@@ -271,6 +275,15 @@ impl<'a> InstanceRequest<'a> {
         })
     }
 
+    /// The library key of a curve one of the build's reads: the one its own group's build
+    /// wrote, or this build's.
+    fn key(&self, curve: &CurveId) -> CurveKey {
+        match self.upstream.curve(curve) {
+            Some(built) => built.recipe().key.clone(),
+            None => key(curve, self.stamp),
+        }
+    }
+
     /// The resource `pin` names, of kind `key`.
     pub(crate) fn resource(
         &self,
@@ -285,14 +298,23 @@ impl<'a> InstanceRequest<'a> {
     }
 }
 
-/// What one build wrote: each curve once, as a recipe or in a capture.
-#[derive(Debug, Clone, PartialEq, Serialize)]
+/// What a build of one group, or of linked groups, wrote: each curve once, as a recipe or in
+/// a capture.
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
 pub struct CurveInstances {
     /// Native curves, as curve store records, dependencies first.
     pub recipes: Vec<SnapshotCurveRecipe>,
-    /// The calibrated curves' capture, if the group has any, with the native curves
-    /// connected to them. Its section holds the fit the build made.
+    /// The capture of each group with calibrated curves, with the native curves connected to
+    /// them, each after those it was fitted on. Its section holds the fit the build made.
     pub calibrations: Vec<SharedCalibration>,
+}
+
+impl CurveInstances {
+    /// Add the curves of `other`, a group built after these.
+    pub(crate) fn extend(&mut self, other: Self) {
+        self.recipes.extend(other.recipes);
+        self.calibrations.extend(other.calibrations);
+    }
 }
 
 /// A fixing observed by the curves' reference date with no revision a build may read: none is
@@ -398,7 +420,11 @@ pub fn prepare_curve_instances(
         if fitted.contains(&definition.curve_id) {
             continue;
         }
-        if definition.depends_on.iter().any(|id| fitted.contains(id)) {
+        let is_captured = |id: &CurveId| {
+            fitted.contains(id)
+                || request.upstream.curve(id).is_some() && request.upstream.recipe(id).is_none()
+        };
+        if definition.depends_on.iter().any(is_captured) {
             return Err(CurveInstanceError::Unsupported {
                 kind: "native curve over a calibrated curve",
                 reason:
@@ -423,12 +449,11 @@ pub fn prepare_curve_instances(
             nodes
                 .iter()
                 .map(|node| (node.source_time, node.quality))
-                .chain(
-                    definition
-                        .depends_on
-                        .iter()
-                        .filter_map(|id| read.get(id).copied()),
-                )
+                .chain(definition.depends_on.iter().filter_map(|id| {
+                    let upstream = request.upstream.recipe(id);
+                    let upstream = upstream.map(|record| (record.source_time, record.quality));
+                    read.get(id).copied().or(upstream)
+                }))
                 .chain(inflation.iter().filter_map(InflationReferences::latest)),
         )
         .ok_or(CurveInstanceError::Invalid(NO_VALUE))?;
@@ -461,7 +486,9 @@ pub fn prepare_curve_instances(
     }
     // The library builds the native graph whole, or refuses it.
     if !recipes.is_empty() {
-        crate::curve_replay::rebuild_curve_recipes(&recipes).map_err(|error| match error {
+        let upstream = request.upstream.curves();
+        let rebuilt = crate::curve_replay::rebuild_curve_recipes_on(&recipes, upstream);
+        rebuilt.map_err(|error| match error {
             crate::curve_replay::CurveReplayError::Native(error) => {
                 CurveInstanceError::Native(error)
             }
@@ -476,7 +503,7 @@ pub fn prepare_curve_instances(
             }
         })?;
     }
-    let captured = captured_curves(&members);
+    let captured = captured_curves(members.iter().map(Member::definition));
     let (natives, recipes): (Vec<_>, Vec<_>) = recipes
         .into_iter()
         .partition(|record| captured.contains(&record.curve_id));
@@ -516,26 +543,6 @@ fn fitted_curves<'m>(members: &'m [Member<'_>]) -> BTreeSet<&'m CurveId> {
     fitted
 }
 
-/// The curves the capture holds: the calibrated ones, and every curve connected to one by
-/// dependencies, since a stored recipe cannot read a captured curve.
-fn captured_curves<'m>(members: &'m [Member<'_>]) -> BTreeSet<&'m CurveId> {
-    let mut captured = calibrated_curves(members);
-    loop {
-        let found = captured.len();
-        for definition in members.iter().map(Member::definition) {
-            if captured.contains(&definition.curve_id)
-                || definition.depends_on.iter().any(|id| captured.contains(id))
-            {
-                captured.insert(&definition.curve_id);
-                captured.extend(&definition.depends_on);
-            }
-        }
-        if captured.len() == found {
-            return captured;
-        }
-    }
-}
-
 /// The library key a build writes for `curve`.
 fn key(curve: &CurveId, stamp: &InstanceStamp) -> CurveKey {
     CurveKey {
@@ -565,7 +572,7 @@ fn library_recipe(
         dependencies: definition
             .depends_on
             .iter()
-            .map(|id| key(id, request.stamp))
+            .map(|id| request.key(id))
             .collect(),
         calibration: member.construction.calibration.clone(),
         source,
@@ -573,8 +580,8 @@ fn library_recipe(
 }
 
 /// The request's curves, each decoded once, in dependency order: each after every curve
-/// it depends on. A dependency must be one of the request's curves, and a group must hold
-/// them all.
+/// it depends on. A dependency must be one of the request's curves or an upstream one, and
+/// never both; and a group must hold all the request's.
 fn build_order(request: InstanceRequest<'_>) -> Result<Vec<Member<'_>>, CurveInstanceError> {
     let by_id: BTreeMap<&CurveId, &DefinitionVersion> = request
         .definitions
@@ -584,6 +591,11 @@ fn build_order(request: InstanceRequest<'_>) -> Result<Vec<Member<'_>>, CurveIns
     if by_id.len() != request.definitions.len() {
         return Err(CurveInstanceError::Invalid(
             "a build defines each curve once",
+        ));
+    }
+    if by_id.keys().any(|id| request.upstream.curve(id).is_some()) {
+        return Err(CurveInstanceError::Invalid(
+            "a build defines no curve another group built",
         ));
     }
     if let Some((group, _)) = request.group {
@@ -601,6 +613,7 @@ fn build_order(request: InstanceRequest<'_>) -> Result<Vec<Member<'_>>, CurveIns
     let mut visiting: BTreeSet<&CurveId> = BTreeSet::new();
     fn visit<'a>(
         definition: &'a DefinitionVersion,
+        upstream: &CapturedCurves<'_>,
         by_id: &BTreeMap<&CurveId, &'a DefinitionVersion>,
         placed: &mut BTreeSet<&'a CurveId>,
         visiting: &mut BTreeSet<&'a CurveId>,
@@ -616,10 +629,13 @@ fn build_order(request: InstanceRequest<'_>) -> Result<Vec<Member<'_>>, CurveIns
             ));
         }
         for dependency in &definition.definition.depends_on {
+            if upstream.curve(dependency).is_some() {
+                continue;
+            }
             let dependency = by_id.get(dependency).ok_or(CurveInstanceError::Invalid(
-                "a curve depends only on curves built with it",
+                "a curve depends only on curves built with it, or by a group its own depends on",
             ))?;
-            visit(dependency, by_id, placed, visiting, order)?;
+            visit(dependency, upstream, by_id, placed, visiting, order)?;
         }
         visiting.remove(id);
         placed.insert(id);
@@ -627,7 +643,14 @@ fn build_order(request: InstanceRequest<'_>) -> Result<Vec<Member<'_>>, CurveIns
         Ok(())
     }
     for definition in request.definitions {
-        visit(definition, &by_id, &mut placed, &mut visiting, &mut order)?;
+        visit(
+            definition,
+            request.upstream,
+            &by_id,
+            &mut placed,
+            &mut visiting,
+            &mut order,
+        )?;
     }
     order
         .into_iter()
@@ -907,7 +930,7 @@ fn native_source<'a>(
     request: InstanceRequest<'_>,
 ) -> Result<(CurveSource, Vec<ResolvedNode<'a>>), CurveInstanceError> {
     let definition = member.definition();
-    let base = |id: &CurveId| key(id, request.stamp);
+    let base = |id: &CurveId| request.key(id);
     if definition.form == CurveForm::MoneyMarket {
         let mut helpers = Vec::with_capacity(nodes.len());
         for node in &mut nodes {

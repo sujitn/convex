@@ -435,6 +435,54 @@ impl CurveSet {
             .insert(curve.recipe.key.id.clone(), Arc::new(curve));
         Ok(next)
     }
+    /// This set with every curve of `other`, each curve's dependencies held by either.
+    /// Duplicate IDs, capacity violations and missing exact dependencies fail atomically.
+    pub fn with_curves(&self, other: &Self) -> Result<Self> {
+        if self.len() + other.len() > MAX_CURVES {
+            return Err(Error::BoundExceeded("curve set"));
+        }
+        let mut next = self.clone();
+        for (id, curve) in &other.curves {
+            if next.curves.insert(id.clone(), Arc::clone(curve)).is_some() {
+                return Err(Error::invalid(
+                    "curve.id",
+                    "duplicate immutable curve identity",
+                ));
+            }
+        }
+        for key in other.curves.values().flat_map(|c| &c.recipe.dependencies) {
+            next.get(key)?;
+        }
+        Ok(next)
+    }
+    /// The curves `keys` name, each with every curve it is built on. One this set does not
+    /// hold at its exact version is refused.
+    pub fn closure_of<'k>(&self, keys: impl IntoIterator<Item = &'k CurveKey>) -> Result<Self> {
+        let mut closure = Self::new();
+        let mut pending: Vec<&CurveKey> = keys.into_iter().collect();
+        while let Some(key) = pending.pop() {
+            let curve = self.get(key)?;
+            if closure
+                .curves
+                .insert(key.id.clone(), Arc::clone(curve))
+                .is_none()
+            {
+                pending.extend(&curve.recipe.dependencies);
+            }
+        }
+        Ok(closure)
+    }
+    /// The curve with ID `id`, whatever its version.
+    pub fn by_id(&self, id: &str) -> Option<&Arc<BuiltCurve>> {
+        self.curves.get(id)
+    }
+    /// The curves of this set that `supplied` does not hold. One built on a supplied curve
+    /// keeps its values, but is added to another set only where that curve is held too.
+    pub fn without(&self, supplied: &Self) -> Self {
+        let mut own = self.clone();
+        own.curves.retain(|id, _| !supplied.curves.contains_key(id));
+        own
+    }
 }
 
 /// Complete output: a curve set is returned only if every recipe builds and every

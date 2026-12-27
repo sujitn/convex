@@ -1504,6 +1504,7 @@ mod curves {
         };
         let stamp = stamp("deposits.v1");
         let instances = build_curve_instances(InstanceRequest {
+            upstream: &convex_engine::calibration_replay::CapturedCurves::none(),
             group: None,
             definitions: &[DefinitionVersion {
                 version: Version::new(3).unwrap(),

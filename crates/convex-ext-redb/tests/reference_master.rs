@@ -271,6 +271,12 @@ async fn curve_definitions_link_to_keys_and_dependencies() {
 }
 
 #[tokio::test]
+async fn curve_groups_link_to_the_groups_they_depend_on() {
+    let (_dir, repo) = repository();
+    conformance::curve_groups_link_to_the_groups_they_depend_on(repo).await;
+}
+
+#[tokio::test]
 async fn the_largest_curve_definition_commits() {
     let (_dir, repo) = repository();
     conformance::the_largest_curve_definition_commits(repo).await;

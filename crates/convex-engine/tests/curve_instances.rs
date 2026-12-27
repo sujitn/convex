@@ -16,6 +16,7 @@ use std::collections::BTreeMap;
 use convex_core::contracts::*;
 use convex_core::Date;
 use convex_curves::contracts::*;
+use convex_engine::calibration_replay::CapturedCurves;
 use convex_engine::curve_instances::*;
 use convex_ports::curve_definition::*;
 use convex_ports::market_data_keys::*;
@@ -245,6 +246,7 @@ fn build(recipes: &[Value]) -> CurveInstances {
     let first: CurveRecipe = serde_json::from_value(recipes[0].clone()).unwrap();
     let stamp = stamp(&first.key.version);
     build_curve_instances(InstanceRequest {
+        upstream: &CapturedCurves::none(),
         group: None,
         definitions: &definitions,
         observables: &observables,
@@ -469,6 +471,7 @@ fn a_calibrated_curve_builds_the_inputs_its_capture_replays() {
     };
     let stamp = stamp("deposits.v1");
     let instances = build_curve_instances(InstanceRequest {
+        upstream: &CapturedCurves::none(),
         group: None,
         definitions: &[DefinitionVersion {
             version: Version::new(3).unwrap(),
@@ -544,6 +547,7 @@ fn a_multi_curve_rates_group_calibrates_from_its_definitions() {
             .iter()
             .map(|definition| definition.definition.curve_id.clone())
             .collect(),
+        depends_on: vec![],
         rebuild: Default::default(),
         effective: effective(),
         provenance: provenance(),
@@ -561,6 +565,7 @@ fn a_multi_curve_rates_group_calibrates_from_its_definitions() {
         ..stamp("2026-10-07.close")
     };
     let instances = build_curve_instances(InstanceRequest {
+        upstream: &CapturedCurves::none(),
         group: Some((&group, Version::new(2).unwrap())),
         definitions: &definitions,
         observables: &rates.observables,
@@ -757,6 +762,7 @@ fn optional_nodes_clashes_spreads_and_qualities_shape_a_native_curve() {
     let build = |definition: &CurveDefinition,
                  values: &BTreeMap<MarketDataKey, ResolvedObservation>| {
         build_curve_instances(InstanceRequest {
+            upstream: &CapturedCurves::none(),
             group: None,
             definitions: &[DefinitionVersion {
                 version: Version::new(1).unwrap(),
@@ -1049,6 +1055,7 @@ fn a_build_refuses_a_malformed_group_and_an_unadmitted_definition() {
     let group = CurveGroupDefinition {
         group_id: ReferenceDataId::new("TWICE").unwrap(),
         curves: vec![one.definition.curve_id.clone(); 2],
+        depends_on: vec![],
         rebuild: Default::default(),
         effective: effective(),
         provenance: provenance(),
@@ -1059,6 +1066,7 @@ fn a_build_refuses_a_malformed_group_and_an_unadmitted_definition() {
             definition,
         });
     let built = build_curve_instances(InstanceRequest {
+        upstream: &CapturedCurves::none(),
         group: Some((&group, Version::new(1).unwrap())),
         definitions: &definitions,
         observables: &observables,
@@ -1577,6 +1585,7 @@ fn overrides_in_force_replace_values_and_shift_zero_rates() {
             .map(|(target, value, unit)| in_force(target.clone(), value, *unit))
             .collect();
         build_curve_instances(InstanceRequest {
+            upstream: &CapturedCurves::none(),
             group: None,
             definitions,
             observables: &curve.observables,
@@ -1686,6 +1695,7 @@ fn a_curve_reads_as_many_overrides_as_its_record_names() {
     let group = CurveGroupDefinition {
         group_id: ReferenceDataId::new("USD").unwrap(),
         curves: vec![curve_id.clone()],
+        depends_on: vec![],
         rebuild: Default::default(),
         effective: effective(),
         provenance: provenance(),
@@ -1714,6 +1724,7 @@ fn a_curve_reads_as_many_overrides_as_its_record_names() {
             })
             .collect();
         build_curve_instances(InstanceRequest {
+            upstream: &CapturedCurves::none(),
             group: Some((&group, Version::new(2).unwrap())),
             definitions: &definitions,
             observables: &curve.observables,

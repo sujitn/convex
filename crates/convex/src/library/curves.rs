@@ -323,7 +323,7 @@ pub(super) fn graph_value(
         .iter()
         .partition(|p| ruled.contains(&p.index_id));
     let read: BTreeSet<&IndexId> = timed.into_iter().map(|p| &p.index_id).collect();
-    let mut output = serde_json::json!({"result":describe_curves(&graph.curves)?,"build_order":graph.build_order,
+    let mut output = serde_json::json!({"result":describe_curves(&resources.own(&graph.curves))?,"build_order":graph.build_order,
         "repricing":graph.repricing,"price_evaluations":graph.price_evaluations,"publications":decided});
     if !read.is_empty() {
         let rules_read: Vec<_> = rules
@@ -475,9 +475,11 @@ fn fit_context(context: &CalibrationContext) -> r::RateCalibrationContext {
 }
 /// Every fixing the helpers of `inputs`' rate calibration observe by its valuation date,
 /// each once with its publication time, in index and date order: the revisions to supply in
-/// [`LibraryInputs::fixings`] before the calibration is built.
+/// [`LibraryInputs::fixings`] before the calibration is built. `upstream` holds the curves
+/// other graphs fitted that the inputs read, as [`CalibrationReplay::build_on`] takes them.
 pub fn observed_calibration_fixings(
     inputs: &LibraryInputs,
+    upstream: &CurveSet,
 ) -> LibraryResult<Vec<FixingRequirement>> {
     let Some(calibration) = &inputs.calibration else {
         return Ok(vec![]);
@@ -485,7 +487,7 @@ pub fn observed_calibration_fixings(
     let Some(context) = &calibration.rate_context else {
         return Ok(vec![]);
     };
-    let resources = ResolvedInputs::resources(inputs)?;
+    let resources = ResolvedInputs::resources_on(inputs, upstream)?;
     with_rate_builds(&calibration.rates, &resources, |builds| {
         Ok(r::observed_fixings(
             builds,
