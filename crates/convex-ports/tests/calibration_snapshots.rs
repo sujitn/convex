@@ -120,16 +120,27 @@ fn a_snapshots_bounds_count_every_capture() {
     ));
 
     let hashed = |capture: &SnapshotCalibration| serde_json::to_vec(capture).unwrap().len();
-    let sized = |graph_id: &str, bytes: usize| -> SharedCalibration {
+    let sized = |graph_id: &str, bytes: usize| {
         let mut capture = fixture::calibration(graph_id, &[graph_id]);
-        capture.expected = json!("");
-        capture.expected = json!("x".repeat(bytes - hashed(&capture)));
-        capture.into()
+        // Lines of 8 KiB, the most a capture's text may hold, then one that makes up `bytes`.
+        let padded = |last: usize| {
+            let mut lines = vec!["x".repeat(8_189); bytes / 8_192 - 1];
+            lines.push("x".repeat(last));
+            json!({ "padding": lines })
+        };
+        capture.expected = padded(0);
+        capture.expected = padded(bytes - hashed(&capture));
+        assert_eq!(hashed(&capture), bytes);
+        capture
     };
     let half = MAX_SNAPSHOT_BYTES / 2;
-    let is_held = |last| is_within_curve_bounds(0, &[], &[], &[sized("A", half), sized("B", last)]);
-    assert!(is_held(half));
-    assert!(!is_held(half + 1));
+    // A Live snapshot, whose own bound on what it hashes is far above the captures'.
+    let live = |last: usize| {
+        let captures = vec![sized("A", half), sized("B", last)];
+        MarketSnapshot::bounded(content_of(captures), SnapshotBounds::Live)
+    };
+    assert!(live(half).is_ok());
+    assert!(matches!(live(half + 1), Err(TraitError::CapacityExceeded)));
 }
 
 /// A snapshot shares its capture's section, so the digest and what was built from it
