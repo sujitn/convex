@@ -2887,13 +2887,18 @@ mod tests {
     }
 
     /// Once its settlement date has passed a runtime fits no calibrated group, nor builds a
-    /// native one that depends on it.
+    /// native one that depends on it, even where a native group beneath it is built.
     #[tokio::test]
     async fn a_runtime_past_its_settlement_builds_nothing_on_a_calibrated_group() {
         let (_dir, mut live) = live_curves(Date::from_ymd(2026, 12, 6).unwrap());
         let now = time("2026-12-07T11:00:00Z");
         let groups = vec![
-            in_force_of_forms("USD", &[("D.OIS", "calibrated"), ("D.BASE", "nodes")], &[]),
+            in_force("CSA", "nodes", &["D.CSA"], &[]),
+            in_force_of_forms(
+                "USD",
+                &[("D.OIS", "calibrated"), ("D.BASE", "nodes")],
+                &[("CSA", "D.CSA")],
+            ),
             in_force("GOV", "nodes", &["D.GOV"], &[("USD", "D.BASE")]),
         ];
         assert!(live.select(Some(selection_of(groups)), now));
@@ -2901,7 +2906,10 @@ mod tests {
         live.observations = Arc::new(read_values(now, BTreeMap::new()));
         assert_eq!(live.build_due(now).await.unwrap(), Some(now));
         assert!(live.in_job.is_empty());
-        assert!(live.groups.values().all(|group| group.is_idle));
+        let idle = live.groups.iter().filter(|(_, group)| group.is_idle);
+        let idle: Vec<_> = idle.map(|(group_id, _)| group_id.as_str()).collect();
+        assert_eq!(idle, ["GOV", "USD"]);
+        assert!(live.groups.values().all(|group| group.built.is_some()));
     }
 
     /// A request for `required_count` curves, holding none.

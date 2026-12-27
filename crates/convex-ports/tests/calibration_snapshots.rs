@@ -37,12 +37,17 @@ fn a_captured_snapshot_keeps_its_id() {
     );
 }
 
-/// Content that holds `captures`, in the order given, and requires each curve they pin.
+/// Content that holds `captures`, in the order given, and requires each curve they pin or
+/// were fitted on.
 fn content_of(captures: Vec<SnapshotCalibration>) -> SnapshotContent {
     let mut content = fixture::content();
     content.curves.clear();
     let pinned = captures.iter().flat_map(|capture| &capture.curves);
-    let required: std::collections::BTreeSet<_> = pinned.map(|pin| pin.curve_id.clone()).collect();
+    let upstream = captures.iter().flat_map(|capture| &capture.upstream_curves);
+    let required: std::collections::BTreeSet<_> = pinned
+        .map(|pin| pin.curve_id.clone())
+        .chain(upstream.map(|curve| curve.curve_id.clone()))
+        .collect();
     content.required_curves = required.into_iter().collect();
     content.calibrations = captures.into_iter().map(Into::into).collect();
     content
@@ -120,7 +125,15 @@ fn a_curve_is_judged_on_every_capture_beneath_its_own() {
     let mut absent = chain(&|_| {});
     let is_usd = |capture: &SharedCalibration| capture.graph_id.as_str() == "USD";
     absent.calibrations.retain(|capture| !is_usd(capture));
-    assert_eq!(qualities(absent), [Invalid; 3]);
+    assert_eq!(qualities(absent.clone()), [Invalid; 3]);
+    // So one that is not required is refused, and never read as valid.
+    absent.required_curves.retain(|id| id.as_str() != "D.USD");
+    assert!(matches!(
+        MarketSnapshot::new(absent),
+        Err(TraitError::InvalidInput(
+            "unrequested curve a calibration was fitted on"
+        ))
+    ));
 }
 
 /// A bond's inputs are the captures beneath its curve's too: a new capture beneath changes

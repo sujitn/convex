@@ -2385,6 +2385,13 @@ fn validate_inputs(content: &SnapshotContent) -> Result<(), TraitError> {
                 ));
             }
         }
+        // Required, one this snapshot does not hold is judged missing.
+        let mut upstream = capture.upstream_curves.iter();
+        if !upstream.all(|curve| content.required_curves.contains(&curve.curve_id)) {
+            return Err(TraitError::InvalidInput(
+                "unrequested curve a calibration was fitted on",
+            ));
+        }
     }
 
     Ok(())

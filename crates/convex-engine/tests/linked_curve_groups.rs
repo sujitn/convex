@@ -192,6 +192,28 @@ fn government_and_ois(rates: &mut Rates) -> [CurveDefinition; 2] {
     [government, ois]
 }
 
+/// A curve is built on none that read a value after its own instant, native or calibrated.
+#[test]
+fn a_curve_is_not_built_on_one_that_read_a_later_value() {
+    let mut rates = Rates::new();
+    let [government, ois] = government_and_ois(&mut rates);
+    let mut fitted = usd_group().swap_remove(2);
+    fitted.depends_on = vec![CurveId::new("D.GOV").unwrap()];
+    for value in rates.values.values_mut() {
+        value.source_time = time(NOON);
+    }
+    let government = build(&rates, "GOV", vec![government], ("g", NOON), &[]).unwrap();
+    for above in [ois, fitted] {
+        let refused = build(&rates, "ABOVE", vec![above], ("a", MORNING), &[&government]);
+        assert!(matches!(
+            refused,
+            Err(CurveInstanceError::Invalid(
+                "a build reads no value later than its instant"
+            ))
+        ));
+    }
+}
+
 /// A native curve on a native one, and a calibrated curve on that: three groups deep, the
 /// capture names only the curve it reads, whose hash covers the one beneath.
 #[test]

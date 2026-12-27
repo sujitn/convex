@@ -231,6 +231,13 @@ impl<'a> CapturedCurves<'a> {
         Ok(captured)
     }
 
+    /// The time of the latest value any of them was built from; `None` where there are none.
+    pub(crate) fn source_time(&self) -> Option<UtcTimestamp> {
+        let recipes = self.recipes.iter().map(|record| record.source_time);
+        let captures = self.calibrations.iter().map(|capture| capture.source_time);
+        recipes.chain(captures).max()
+    }
+
     /// The built curves.
     pub fn curves(&self) -> &CurveSet {
         &self.built.curves

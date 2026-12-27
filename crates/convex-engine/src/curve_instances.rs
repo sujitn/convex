@@ -411,6 +411,9 @@ pub fn build_curve_instances(
 pub fn prepare_curve_instances(
     request: InstanceRequest<'_>,
 ) -> Result<PreparedCurves, CurveInstanceError> {
+    if request.upstream.source_time() > Some(request.as_of) {
+        return Err(CurveInstanceError::Invalid(LATER_VALUE));
+    }
     let members = build_order(request)?;
     let fitted = fitted_curves(&members);
     let mut recipes = Vec::new();
@@ -807,9 +810,7 @@ fn resolve_nodes<'a>(
             ));
         }
         if value.source_time > request.as_of {
-            return Err(CurveInstanceError::Invalid(
-                "a build reads no value later than its instant",
-            ));
+            return Err(CurveInstanceError::Invalid(LATER_VALUE));
         }
         if value.quality == DataQuality::Invalid {
             return Err(CurveInstanceError::Invalid(
@@ -850,6 +851,10 @@ fn resolve_nodes<'a>(
     }
     Ok(nodes)
 }
+
+/// Why a curve whose value, or another curve's it is built on, was observed after the build's
+/// instant is not built.
+const LATER_VALUE: &str = "a build reads no value later than its instant";
 
 /// Why a curve that reads no value of its own or of another curve's is not built.
 const NO_VALUE: &str = "a curve reads at least one value, itself or through its dependencies";

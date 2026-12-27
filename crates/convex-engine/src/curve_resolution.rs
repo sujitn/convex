@@ -177,20 +177,20 @@ pub async fn live_curve_records(
 }
 
 /// The curves a snapshot of `assembly` requires: the curves the assembly requires, then
-/// each stored curve its records add as a dependency and each curve its captures fit with
-/// them. A snapshot holds a curve only where it requires it. The assembly keeps its
-/// configured curves, so each later read still finds a dependency at the revision its
-/// dependant names.
+/// each stored curve its records add as a dependency, each curve its captures fit with
+/// them and each curve those were fitted on. A snapshot holds a curve only where it
+/// requires it. The assembly keeps its configured curves, so each later read still finds a
+/// dependency at the revision its dependant names.
 pub fn snapshot_required_curves(
     assembly: &SnapshotAssembly,
 ) -> Vec<convex_core::contracts::CurveId> {
     let mut required = assembly.required_curves.clone();
     let records = assembly.curve_recipes.iter().map(|record| &record.curve_id);
-    let pins = assembly
-        .calibrations
-        .iter()
-        .flat_map(|capture| capture.curves.iter().map(|pin| &pin.curve_id));
-    for curve_id in records.chain(pins) {
+    let captured = assembly.calibrations.iter().flat_map(|capture| {
+        let pins = capture.curves.iter().map(|pin| &pin.curve_id);
+        pins.chain(capture.upstream_curves.iter().map(|curve| &curve.curve_id))
+    });
+    for curve_id in records.chain(captured) {
         if !required.contains(curve_id) {
             required.push(curve_id.clone());
         }
