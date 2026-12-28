@@ -96,7 +96,6 @@ pub fn term_rate_resources(source: &str, group_id: &str, discount_id: &str) -> V
     for change in &mut changes {
         if let Some(fit) = change.pointer_mut("/definition/definition/construction/fit") {
             fit["history"]["unpublished"] = json!("ForecastUntilHeld");
-            fit["swaps"]["fixing_policy"]["unpublished"] = json!("ForecastUntilHeld");
         }
     }
     changes.push(change(

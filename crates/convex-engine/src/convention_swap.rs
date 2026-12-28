@@ -2,10 +2,10 @@
 //! coupon terms, and its floating leg's index terms.
 //!
 //! Calibration builds its swap helpers with it, and a pricing configuration's dated swap
-//! and cross-currency basis swap their swaps to each bond's maturity. The caller reads the convention's calendars and rate
-//! index; nothing here reads a master. The terms no rates convention holds (notional,
-//! direction, rounding, fixing eligibility, collateral agreement, term reset rules) are the
-//! caller's [`SwapHelperTerms`].
+//! and cross-currency basis swap their swaps to each bond's maturity. The caller reads the
+//! convention's calendars and rate index; nothing here reads a master. The caller also gives
+//! what no rates convention holds: [`SwapHelperTerms`] (notional, direction, rounding,
+//! collateral agreement, term reset rules) and each floating leg's [`FixingPolicy`].
 
 use convex::rates::cross_currency::{CrossCurrencyLegTerms, LegNotional as LibraryLegNotional};
 use convex::rates::{
@@ -41,8 +41,6 @@ pub struct SwapHelperTerms {
     pub rounding: CashRounding,
     /// Treatment of a negative coupon.
     pub negative_coupons: NegativeCouponPolicy,
-    /// Floating-leg fixing eligibility.
-    pub fixing_policy: FixingPolicy,
     /// The collateral agreement every swap is under.
     pub collateral_agreement: ReferencePin,
     /// Reset rules for each term rate index a swap pays.
@@ -217,11 +215,13 @@ pub(crate) struct FloatingIndex<'a> {
 }
 
 /// A floating leg's terms over `terms`, its coupon terms: compounded overnight, or reset on
-/// a term index under its declared reset rules, paying `spread`.
+/// a term index under its rules in `term_resets`, paying `spread`, on the fixings
+/// `fixing_policy` lets it read.
 pub(crate) fn floating_terms(
     terms: LegTerms,
     index: FloatingIndex<'_>,
-    swaps: &SwapHelperTerms,
+    term_resets: &[TermResetSettings],
+    fixing_policy: FixingPolicy,
     spread: Decimal,
 ) -> Result<FloatingLegTerms, SwapTermsError> {
     let FloatingIndex {
@@ -245,11 +245,10 @@ pub(crate) fn floating_terms(
             },
             profiles,
             projection_curve,
-            fixing_policy: swaps.fixing_policy,
+            fixing_policy,
         }),
         RateIndexKind::Term => {
-            let resets = swaps
-                .term_resets
+            let resets = term_resets
                 .iter()
                 .find(|resets| resets.rate_index_id == index.rate_index_id)
                 .ok_or(SwapTermsError::Invalid(
@@ -287,7 +286,7 @@ pub(crate) fn floating_terms(
                 leg: terms,
                 profiles,
                 projection_curve,
-                fixing_policy: swaps.fixing_policy,
+                fixing_policy,
             })
         }
     })

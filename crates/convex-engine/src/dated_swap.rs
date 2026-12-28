@@ -29,8 +29,9 @@ use rust_decimal::Decimal;
 
 use crate::calendars::ResolvedCalendars;
 use crate::configured_swap::{
-    cashflow_context, curve_key, helper_terms, invalid, observation_context, swap_failure,
-    terms_failure, LastBuilt, ObservedRate, SwapCache, SwapCalendarSet, SwapDates, SwapFixings,
+    cashflow_context, curve_key, floating_terms, helper_terms, invalid, observation_context,
+    swap_failure, terms_failure, LastBuilt, ObservedRate, SwapCache, SwapCalendarSet, SwapDates,
+    SwapFixings,
 };
 use crate::convention_swap::{
     self, profile, FloatingIndex, SwapHelperTerms, TermResetSettings, UnadjustedDates,
@@ -202,7 +203,7 @@ impl DatedSwap {
         };
         let fixed = leg(&self.fixed)?;
         let index_calendar = self.calendars.get(&self.rate_index.calendar_id)?;
-        let floating = convention_swap::floating_terms(
+        let floating = floating_terms(
             leg(&self.floating)?,
             FloatingIndex {
                 index: &self.rate_index,
@@ -210,7 +211,6 @@ impl DatedSwap {
                 projection_curve: projection,
             },
             &self.terms,
-            Decimal::ZERO,
         )
         .map_err(|error| terms_failure(DATED_SWAP, error))?;
         let terms = SwapTerms {
@@ -283,10 +283,9 @@ impl DatedSwap {
                 any_version(&self.projection_curve),
             )?;
             let observed = contract
-                .observed_requests(
-                    observation_context(&self.terms, valuation_date)?,
-                    |index, date| self.fixings.publication(index, date),
-                )
+                .observed_requests(observation_context(valuation_date)?, |index, date| {
+                    self.fixings.publication(index, date)
+                })
                 .map_err(|error| swap_failure(DATED_SWAP, error))?;
             Ok(SwapFixings::new(
                 self.fixings.clone(),
@@ -330,7 +329,7 @@ impl DatedSwap {
                     curves: market.curves,
                     fixings: &fixings,
                 },
-                cashflow_context(&self.terms, market.valuation_date, market.known_at),
+                cashflow_context(market.valuation_date, market.known_at),
                 |index, date| self.fixings.publication(index, date),
             )
             .map_err(|error| swap_failure(DATED_SWAP, error))?;

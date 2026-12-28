@@ -252,7 +252,6 @@ fn a_preliminary_rate_is_read_only_where_the_policy_takes_one() {
     for definition in &mut takes_preliminary {
         if let Some(fit) = definition.construction.get_mut("fit") {
             fit["history"]["final_only"] = json!(false);
-            fit["swaps"]["fixing_policy"]["final_only"] = json!(false);
         }
     }
     let read = build_group_at(&rates, takes_preliminary, AFTER, &held).unwrap();
@@ -272,23 +271,6 @@ fn a_rate_the_holder_is_not_entitled_to_refuses_the_build() {
         refused.to_string(),
         "no entitled fixing is held of USD.TERM3M on 2026-10-07, USD.TERM6M on 2026-10-07"
     );
-}
-
-/// A swap helper reads the fixings its curve's fit does, so its policy is the fit's.
-#[test]
-fn a_swaps_fixing_policy_is_its_curves() {
-    let refused = |field: &str, value: serde_json::Value| {
-        let mut group = until_held();
-        group[2].construction["fit"]["swaps"]["fixing_policy"][field] = value;
-        build_group_at(&same_day_rates(), group, BEFORE, &[])
-            .unwrap_err()
-            .to_string()
-    };
-    let expected = "a swap helper's fixing policy is its curve's history policy";
-    let unpublished = refused("unpublished", json!("Forecast"));
-    assert!(unpublished.contains(expected), "{unpublished}");
-    let final_only = refused("final_only", json!(false));
-    assert!(final_only.contains(expected), "{final_only}");
 }
 
 /// A swap of one period pays its held rate whatever its curve is, so it fits no node of it.

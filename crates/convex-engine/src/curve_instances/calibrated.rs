@@ -3,7 +3,7 @@
 //!
 //! Each node is a full instrument. Its dates come from its observable's schedule and
 //! rates convention, and the terms no convention holds (notional, direction, rounding,
-//! fixing eligibility, collateral agreement, term reset rules) are the definition's
+//! which fixings may be read, collateral agreement, term reset rules) are the definition's
 //! declared fit settings. Nothing is inferred from a currency or an index name.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -98,7 +98,7 @@ pub struct RateFit {
     /// The terms of every swap and basis swap node.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub swaps: Option<SwapHelperTerms>,
-    /// Which fixings the fit may read.
+    /// Which fixings the fit and its swaps may read.
     pub history: HistoryPolicy,
     /// The fit's numerical controls.
     pub controls: FitNumericalControls,
@@ -140,10 +140,28 @@ pub struct HistoryPolicy {
     pub on_payment: PaymentDateEntitlement,
 }
 
+impl HistoryPolicy {
+    /// Which fixings a swap of the fit may read: those the fit may.
+    fn fixing_policy(self) -> FixingPolicy {
+        FixingPolicy {
+            unpublished: self.unpublished,
+            final_only: self.final_only,
+        }
+    }
+}
+
+impl RateFit {
+    /// The terms the curve's swap nodes share.
+    fn swap_terms(&self) -> Result<&SwapHelperTerms, CurveInstanceError> {
+        self.swaps.as_ref().ok_or(CurveInstanceError::Invalid(
+            "a curve with a swap node declares its swap terms",
+        ))
+    }
+}
+
 impl FitSettings {
     /// Admit the settings against their curve's construction: a piecewise fit, and only
-    /// one, has its bracket; a swap's notional is above 0, and its fixing policy the curve's
-    /// own; and the family fits the role.
+    /// one, has its bracket; a swap's notional is above 0; and the family fits the role.
     pub(super) fn admit(&self, construction: &Construction) -> Result<(), ReferenceError> {
         let role = &construction.role;
         let bracketed = match self {
@@ -155,22 +173,11 @@ impl FitSettings {
             return Err(invalid("a piecewise fit, and only one, has a bracket"));
         }
         if let Self::Rates(RateFit {
-            swaps: Some(swaps),
-            history,
-            ..
+            swaps: Some(swaps), ..
         }) = self
         {
             if swaps.notional.decimal() <= Decimal::ZERO {
                 return Err(invalid("a swap helper's notional is above 0"));
-            }
-            let read_by_the_fit = FixingPolicy {
-                unpublished: history.unpublished,
-                final_only: history.final_only,
-            };
-            if swaps.fixing_policy != read_by_the_fit {
-                return Err(invalid(
-                    "a swap helper's fixing policy is its curve's history policy",
-                ));
             }
         }
         let fits = match self {
@@ -676,9 +683,7 @@ fn swap_setup<'a>(
     currency: convex_core::Currency,
     request: InstanceRequest<'a>,
 ) -> Result<SwapSetup<'a>, CurveInstanceError> {
-    let swaps = fit.swaps.as_ref().ok_or(CurveInstanceError::Invalid(
-        "a curve with a swap node declares its swap terms",
-    ))?;
+    let swaps = fit.swap_terms()?;
     let discount = discount.clone().ok_or(CurveInstanceError::Invalid(
         "a swap is collateralized on a discount curve its curve is, or depends on",
     ))?;
@@ -920,7 +925,7 @@ fn rate_recipe(
                     floating: floating_terms(
                         floating,
                         swap_dates,
-                        setup.swaps,
+                        fit,
                         Decimal::ZERO,
                         calendars,
                         request,
@@ -946,7 +951,7 @@ fn rate_recipe(
                     floating_terms(
                         convention,
                         swap_dates,
-                        setup.swaps,
+                        fit,
                         if quoted == quoted_leg {
                             spread
                         } else {
@@ -981,9 +986,7 @@ fn rate_recipe(
             }
             ObservableKind::CrossCurrencyBasis { rate_index_id, .. } => {
                 let curves = foreign_curves()?;
-                let swaps = fit.swaps.as_ref().ok_or(CurveInstanceError::Invalid(
-                    "a curve with a swap node declares its swap terms",
-                ))?;
+                let swaps = fit.swap_terms()?;
                 let convention = dates::convention(observable, request)?;
                 let swap_dates = dates::swap_dates(observable, convention, request)?;
                 // A spot schedule starts at spot by construction.
@@ -1011,7 +1014,7 @@ fn rate_recipe(
                     let floating = floating_terms(
                         convention,
                         swap_dates,
-                        swaps,
+                        fit,
                         if side == quoted_leg {
                             spread
                         } else {
@@ -1197,11 +1200,11 @@ fn leg_terms(
 }
 
 /// A floating leg's terms: compounded overnight, or reset on a term index under its
-/// declared reset rules, paying `spread`.
+/// declared reset rules, paying `spread`, on the fixings `fit` may read.
 fn floating_terms(
     leg: &LegConvention,
     swap_dates: UnadjustedDates,
-    swaps: &SwapHelperTerms,
+    fit: &RateFit,
     spread: Decimal,
     calendars: &mut Calendars,
     request: InstanceRequest<'_>,
@@ -1214,6 +1217,7 @@ fn floating_terms(
     };
     let index = dates::rate_index(rate_index, request)?;
     let index_calendar = calendars.observe(index, request)?;
+    let swaps = fit.swap_terms()?;
     let terms = leg_terms(leg, swap_dates, swaps, calendars, request)?;
     let projection_curve = project(index)?;
     Ok(convention_swap::floating_terms(
@@ -1223,7 +1227,8 @@ fn floating_terms(
             calendar: index_calendar,
             projection_curve,
         },
-        swaps,
+        &swaps.term_resets,
+        fit.history.fixing_policy(),
         spread,
     )?)
 }

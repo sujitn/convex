@@ -548,7 +548,6 @@ pub fn rate_fit() -> Value {
         "overlap_policy": "Reject",
         "swaps": {"notional": "1000000", "side": "PayFixed", "rounding": "Unrounded",
             "negative_coupons": "Allow",
-            "fixing_policy": {"unpublished": "Forecast", "final_only": true},
             "collateral_agreement": {"id": "CSA-USD", "version": 1},
             "term_resets": resets},
         "history": {"unpublished": "Forecast", "final_only": true, "on_payment": "Include"},
@@ -783,7 +782,6 @@ pub fn with_unpublished_policy(
     for definition in &mut definitions {
         if let Some(fit) = definition.construction.get_mut("fit") {
             fit["history"]["unpublished"] = policy.into();
-            fit["swaps"]["fixing_policy"]["unpublished"] = policy.into();
         }
     }
     definitions
