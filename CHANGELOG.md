@@ -1699,8 +1699,9 @@ the changes that matter when you upgrade.
     with QuantLib 1.40. A capture that reads no fixing keeps its bytes.
   - A capture names up to 1,280 inputs, from 256, so swaps that started months ago can read each
     daily rate since.
-  - A swap helper's `fixing_policy` that differs from its fit's `history` is refused at commit.
-    A build with such a swap was refused before.
+  - **Breaking:** a curve definition's `fit.swaps` no longer has a `fixing_policy`, and one that
+    states it is refused. It had to equal the fit's `history`, which now says which fixings the
+    swaps read. Curves do not change. Seed a store that holds such a definition again.
 - **Breaking:** `SetCurves::build` is async, takes the `FixingRepository` it reads from, and
   returns a `CurveBuild`: the curves, and the fixings they project. With no repository, only
   a group whose instruments observe no fixing builds. `prepare_curve_instances`

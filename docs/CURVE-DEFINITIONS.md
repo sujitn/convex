@@ -153,7 +153,6 @@ family:
   "overlap_policy": "Reject",
   "swaps": {"notional": "1000000", "side": "PayFixed", "rounding": "Unrounded",
     "negative_coupons": "Allow",
-    "fixing_policy": {"unpublished": "Forecast", "final_only": true},
     "collateral_agreement": {"id": "CSA-USD", "version": 1},
     "term_resets": [{"rate_index_id": "USD.TERM3M", "tenor_months": 3,
       "rate_period": "ResetInterval", "reset_adjustment": "ModifiedFollowing",
@@ -217,8 +216,6 @@ not cost the desk its curves.
 - **A fixing that is not entitled** refuses the build until an entitled revision is held.
 - **A curve starting on a weekend or a holiday** reads the rate of the last business day, which
   is an earlier date's.
-- **`swaps.fixing_policy`** states the same two settings as `history`, and is refused where it
-  differs.
 
 A build writes each curve once:
 

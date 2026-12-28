@@ -350,7 +350,6 @@ fn calibrated_group(
         "overlap_policy": "Reject",
         "swaps": {"notional": "1000000", "side": "PayFixed", "rounding": "Unrounded",
             "negative_coupons": "Allow",
-            "fixing_policy": {"unpublished": "Forecast", "final_only": true},
             "collateral_agreement": {"id": "CSA-USD", "version": 1}},
         "history": {"unpublished": "Forecast", "final_only": true, "on_payment": "Include"},
         "controls": {"jacobian_step": 1e-6, "minimum_singular_ratio": 1e-10,

@@ -9,8 +9,8 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use convex::rates::{
-    CalendarBinding, CashflowContext, FixingPolicy, LegCalendarPins, LegCalendars,
-    ProjectionRequest, ReferencePin, SwapError, SwapSide,
+    CalendarBinding, CashflowContext, FixingPolicy, FloatingLegTerms, LegCalendarPins,
+    LegCalendars, LegTerms, ProjectionRequest, ReferencePin, SwapError, SwapSide,
 };
 use convex_core::cashflows::{
     CashRounding, CashflowError, NegativeCouponPolicy, PaymentDateEntitlement,
@@ -29,7 +29,9 @@ use convex_ports::storage::BondPricingConfig;
 use rust_decimal::Decimal;
 
 use crate::calendars::{ResolvedCalendar, ResolvedCalendars};
-use crate::convention_swap::{SwapHelperTerms, SwapTermsError, TermResetSettings};
+use crate::convention_swap::{
+    self, FloatingIndex, SwapHelperTerms, SwapTermsError, TermResetSettings,
+};
 use crate::cross_currency_basis::{CrossCurrencyBases, CrossCurrencyBasis};
 use crate::dated_swap::{DatedSwap, DatedSwaps};
 use crate::index_fixings::{is_awaiting_publication, FixingCarry, IndexFixings};
@@ -122,9 +124,16 @@ impl SwapCalendarSet {
     }
 }
 
+/// Which fixings a configured swap reads: final ones only, an observation awaiting
+/// publication forecast. Its legs and the context it is valued in hold the same policy.
+const FIXING_POLICY: FixingPolicy = FixingPolicy {
+    unpublished: UnpublishedFixingPolicy::Forecast,
+    final_only: true,
+};
+
 /// The terms no rates convention holds, as a configured swap fixes them: notional 100,
-/// unrounded cash and negative coupons allowed, as a par quote needs; `collateral_agreement`
-/// and `term_resets`; fixings final only, an observation awaiting publication forecast.
+/// unrounded cash and negative coupons allowed, as a par quote needs, with the given
+/// `collateral_agreement` and `term_resets`.
 pub(crate) fn helper_terms(
     collateral_agreement: &reference_master::ReferencePin,
     term_resets: Vec<TermResetSettings>,
@@ -134,10 +143,6 @@ pub(crate) fn helper_terms(
         side: SwapSide::PayFixed,
         rounding: CashRounding::Unrounded,
         negative_coupons: NegativeCouponPolicy::Allow,
-        fixing_policy: FixingPolicy {
-            unpublished: UnpublishedFixingPolicy::Forecast,
-            final_only: true,
-        },
         collateral_agreement: ReferencePin {
             id: collateral_agreement.id.clone(),
             version: collateral_agreement.version,
@@ -146,36 +151,38 @@ pub(crate) fn helper_terms(
     }
 }
 
-/// The context a swap on `terms` is valued in on `valuation_date` at `known_at`.
-pub(crate) fn cashflow_context(
+/// A configured swap's floating leg over `leg`, its coupon terms, on `index` at no spread.
+pub(crate) fn floating_terms(
+    leg: LegTerms,
+    index: FloatingIndex<'_>,
     terms: &SwapHelperTerms,
-    valuation_date: Date,
-    known_at: UtcTimestamp,
-) -> CashflowContext {
+) -> Result<FloatingLegTerms, SwapTermsError> {
+    convention_swap::floating_terms(leg, index, &terms.term_resets, FIXING_POLICY, Decimal::ZERO)
+}
+
+/// The context a configured swap is valued in on `valuation_date` at `known_at`.
+pub(crate) fn cashflow_context(valuation_date: Date, known_at: UtcTimestamp) -> CashflowContext {
     CashflowContext {
         fixings: FixingContext {
             valuation_date,
             known_at,
-            unpublished: terms.fixing_policy.unpublished,
-            final_only: terms.fixing_policy.final_only,
+            unpublished: FIXING_POLICY.unpublished,
+            final_only: FIXING_POLICY.final_only,
         },
         on_payment: PaymentDateEntitlement::Include,
     }
 }
 
-/// The context a swap on `terms` finds its observations by `valuation_date` in. The cutoff
+/// The context a configured swap finds its observations by `valuation_date` in. The cutoff
 /// decides no observation's date or publication, so the date's midnight stands for any.
-pub(crate) fn observation_context(
-    terms: &SwapHelperTerms,
-    valuation_date: Date,
-) -> Result<CashflowContext, Failure> {
+pub(crate) fn observation_context(valuation_date: Date) -> Result<CashflowContext, Failure> {
     let midnight = valuation_date
         .as_naive_date()
         .and_hms_opt(0, 0, 0)
         .map(|at| at.and_utc())
         .and_then(|at| UtcTimestamp::from_datetime(at).ok())
         .ok_or_else(|| invalid("the valuation date is outside the timestamp range"))?;
-    Ok(cashflow_context(terms, valuation_date, midnight))
+    Ok(cashflow_context(valuation_date, midnight))
 }
 
 /// The configured swap built last, kept with the configuration and the records it was built

@@ -27,12 +27,12 @@ use convex_ports::level_pricing::ResolvedCrossCurrencyBasis;
 use convex_ports::reference_master::{LegConvention, LegNotional, RateIndexDefinition};
 use convex_ports::snapshot::{SnapshotContent, SnapshotFixing};
 use convex_ports::storage::{BondPricingConfig, CrossCurrencyBasisConfig};
-use rust_decimal::Decimal;
 
 use crate::calendars::{ResolvedCalendar, ResolvedCalendars};
 use crate::configured_swap::{
-    cashflow_context, curve_key, helper_terms, invalid, observation_context, swap_failure,
-    terms_failure, LastBuilt, ObservedRate, SwapCache, SwapCalendarSet, SwapDates, SwapFixings,
+    cashflow_context, curve_key, floating_terms, helper_terms, invalid, observation_context,
+    swap_failure, terms_failure, LastBuilt, ObservedRate, SwapCache, SwapCalendarSet, SwapDates,
+    SwapFixings,
 };
 use crate::convention_swap::{self, FloatingIndex, SwapHelperTerms, UnadjustedDates};
 use crate::curve_builder::curve_inputs_hash;
@@ -325,7 +325,7 @@ impl CrossCurrencyBasis {
                     calendar: leg.index_calendar.pin().clone(),
                     projection_curve,
                 };
-                convention_swap::floating_terms(terms, index, &self.terms, Decimal::ZERO)
+                floating_terms(terms, index, &self.terms)
             })
             .and_then(|floating| {
                 convention_swap::cross_currency_leg(
@@ -421,10 +421,9 @@ impl CrossCurrencyBasis {
                 [LegNotional::Constant; 2],
             )?;
             let requests = contract
-                .observed_requests(
-                    observation_context(&self.terms, valuation_date)?,
-                    |index, date| self.publication(index, date),
-                )
+                .observed_requests(observation_context(valuation_date)?, |index, date| {
+                    self.publication(index, date)
+                })
                 .map_err(|error| swap_failure(BASIS_SWAP, error))?;
             let (bond, funding) = requests
                 .into_iter()
@@ -495,7 +494,7 @@ impl CrossCurrencyBasis {
                     curves: market.curves,
                     fixings: &fixings,
                 },
-                cashflow_context(&self.terms, market.valuation_date, market.known_at),
+                cashflow_context(market.valuation_date, market.known_at),
                 |index, date| self.publication(index, date),
             )
             .and_then(|valuation| valuation.par_spread(self.funding.rate_index.currency))
