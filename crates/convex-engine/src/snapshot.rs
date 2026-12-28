@@ -473,7 +473,6 @@ impl SnapshotAssembler {
         request: &SnapshotAssembly,
         events: &[QuoteEvent],
     ) -> Result<MarketSnapshot, TraitError> {
-        validate_request(request, events, SnapshotBounds::Standard)?;
         let configuration = self.configuration(request).await?;
         self.resolve_with_configuration(request, events, configuration, SnapshotBounds::Standard)
             .await
@@ -633,7 +632,8 @@ impl SnapshotAssembler {
     /// cutoff, for reuse by later snapshots of the same selection. Only a Live
     /// runtime pins, so the request is within the Live bounds.
     pub(crate) async fn pin(&self, request: &SnapshotAssembly) -> Result<PinnedInputs, TraitError> {
-        validate_request(request, &[], SnapshotBounds::Live)?;
+        validate_frame(request, &[], SnapshotBounds::Live)?;
+        validate_instruments(request)?;
         let configuration = self.configuration(request).await?;
         let references = self.references(request, &configuration).await?;
         let calendars = calendar_versions(&references);
@@ -721,7 +721,9 @@ impl SnapshotAssembler {
     /// again, and only the quote entries that may have changed are looked at.
     ///
     /// The snapshot is derived from the last one these inputs resolved, which is what
-    /// `MarketSnapshot::new` would return for it.
+    /// `MarketSnapshot::new` would return for it. Its curves are not built here: the caller
+    /// builds them to value on, by [`crate::curve_replay::BuiltSnapshot::build`], which
+    /// fails if one cannot be built.
     pub(crate) async fn resolve_ingested(
         &self,
         request: &SnapshotAssembly,
@@ -1351,12 +1353,8 @@ fn validate_request(
     bounds: SnapshotBounds,
 ) -> Result<(), TraitError> {
     validate_frame(request, events, bounds)?;
-    let mut ids = BTreeSet::new();
-    for pin in &request.instruments {
-        if !ids.insert(&pin.instrument_id) {
-            return Err(TraitError::InvalidInput("duplicate requested reference"));
-        }
-    }
+    validate_curves(request)?;
+    validate_instruments(request)?;
     let mut prior_receive = None;
     for event in events {
         event.validate()?;
@@ -1382,9 +1380,7 @@ pub(crate) fn is_within_curve_bounds(request: &SnapshotAssembly) -> bool {
     ) && crate::curve_resolution::snapshot_required_curves(request).len() <= MAX_SNAPSHOT_CURVES
 }
 
-/// What [`validate_request`] checks except that the instruments are distinct and the
-/// events valid and in order: the request's bounds, within `bounds`, and its curves at
-/// its cutoffs.
+/// Whether `request` with `events` is within `bounds` and names its settlement.
 fn validate_frame(
     request: &SnapshotAssembly,
     events: &[QuoteEvent],
@@ -1400,6 +1396,22 @@ fn validate_frame(
         return Err(TraitError::CapacityExceeded);
     }
     settlement_date(request)?;
+    Ok(())
+}
+
+/// Whether `request` names each instrument once.
+fn validate_instruments(request: &SnapshotAssembly) -> Result<(), TraitError> {
+    let mut ids = BTreeSet::new();
+    for pin in &request.instruments {
+        if !ids.insert(&pin.instrument_id) {
+            return Err(TraitError::InvalidInput("duplicate requested reference"));
+        }
+    }
+    Ok(())
+}
+
+/// Whether `request`'s curves build at its cutoffs.
+fn validate_curves(request: &SnapshotAssembly) -> Result<(), TraitError> {
     crate::calibration_replay::rebuild_captured_curves(
         &request.curve_recipes,
         &request.calibrations,
@@ -3353,11 +3365,11 @@ fn snapshot_mid_value(
     }
 }
 
-// The ports suites' snapshot fixtures, as the worker's tests load them.
+// The ports suites' configuration fixtures, with the snapshot ones they are made of.
 #[cfg(test)]
 #[allow(clippy::duplicate_mod)]
-#[path = "../../convex-ports/tests/support/snapshot_fixtures.rs"]
-mod snapshot_fixture;
+#[path = "../../convex-ports/tests/support/configuration_fixtures.rs"]
+mod configuration_fixture;
 
 #[cfg(test)]
 mod tests {
@@ -3412,6 +3424,45 @@ mod tests {
         let pinned = calendar_versions(&resolved);
         assert_eq!(pinned.len(), 2);
         assert_eq!(pinned[&ReferenceDataId::new("target2").unwrap()].get(), 4);
+    }
+
+    /// Resolving a Live tick's snapshot builds no curve, since the tick builds them to value
+    /// on. So a snapshot whose curves cannot be built is resolved, and refused where they are
+    /// built, while a request that is assembled is refused before anything is published.
+    #[tokio::test]
+    async fn a_live_snapshot_is_resolved_without_building_its_curves() {
+        use super::configuration_fixture::{document, snapshot as fixture};
+        use convex_ports::reference_repository::{ReferenceChange, ReferenceCommand};
+        let dir = tempfile::tempdir().unwrap();
+        let stores = convex_ext_redb::open_redb_storage(dir.path().join("inputs.redb")).unwrap();
+        let (bonds, configs) = (stores.storage.bonds, stores.storage.configs);
+        let document = document(1);
+        let bond = fixture::bond();
+        let command = ReferenceCommand {
+            idempotency_key: RequestId::new("seed").unwrap(),
+            master_changes: fixture::reference_terms::resources(&bond),
+            changes: vec![ReferenceChange::Create {
+                bond: Box::new(bond),
+            }],
+        };
+        let recorded = fixture::time("2025-01-01T00:00:00Z");
+        bonds.commit(&command, recorded).await.unwrap();
+        configs.save(&document.pricing).await.unwrap();
+        let assembler = SnapshotAssembler::new(bonds, configs, stores.fixings, stores.snapshots);
+        let mut request = document.assembly;
+        request.settlement_date = Some(document.runtime.settlement_date);
+        let mut pinned = assembler.pin(&request).await.unwrap();
+        assembler.assemble(&request, &[]).await.unwrap();
+        // The engine builds no flat-forward zero curve from a snapshot's record.
+        request.curves[0].extrapolation = ZeroExtrapolation::FlatForward;
+        let mut quotes = IngestedQuotes::new(SnapshotBounds::Live).unwrap();
+        let snapshot = assembler
+            .resolve_ingested(&request, 1, &mut pinned, &mut quotes)
+            .await
+            .unwrap();
+        assert_eq!(snapshot.content().curves, request.curves);
+        assert!(crate::curve_replay::BuiltSnapshot::build(snapshot).is_err());
+        assert!(assembler.assemble(&request, &[]).await.is_err());
     }
 
     fn key(instrument: &str) -> QuoteKey {
@@ -3609,7 +3660,7 @@ mod tests {
         let mut full = IngestedQuotes::with_policy(policy).unwrap();
         let instruments = ["BOND-C", "BOND-A", "BOND-E", "BOND-B", "BOND-D"];
         let mut requirements: Vec<_> = instruments.iter().map(|i| requirement(i)).collect();
-        let mut frame = super::snapshot_fixture::content();
+        let mut frame = super::configuration_fixture::snapshot::content();
         (frame.required_curves, frame.curves) = (Vec::new(), Vec::new());
         let reference = frame.references[0].clone();
         frame.references = SnapshotReferences::new(

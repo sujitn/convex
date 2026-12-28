@@ -44,8 +44,9 @@ values the bonds quoted to it: each pin's dependents are indexed when its activa
 pins the rules. The snapshot keeps its own
 snapshot-wide quality for its identity, configuration fixture checks and the hedge
 execution gate. Each snapshot is verified once, when it is made (D67),
-its curves are built once, at graph activation, and every bond's valuation reads that
-build. Graph mutation, mutable
+its curves are built once to value on, at graph activation, and every bond's valuation
+reads that build. Captured and Replay also build them before they store the snapshot, so
+none is stored whose curves cannot be built. Graph mutation, mutable
 curve-builder reads and current reference/configuration lookups do not occur in
 CPU workers. The runtime also supports [validated configuration activation](CONFIGURATION.md):
 quote freshness/skew and approved scoped exceptions can change within the same
@@ -151,7 +152,9 @@ Quotes, fixings and stored curve revisions are read at every snapshot's cutoff. 
 configuration: the runtime keeps the selection it accepted until the engine's
 activation refresh or a restart applies another. An activation committed without
 the engine therefore waits for one of those. Captured and Replay read the active
-selection at each event.
+selection at each event. While it is the one the runtime accepted, it is not checked
+again. A selection's calibration captures are the plan's, or it needs a restart, so a
+runtime values each selection on the captures its plan pins, and fits none again.
 
 A Live plan that pins no curve data reads its required curves from the engine's
 curve store each time it builds a snapshot, at that snapshot's cutoff. A re-marked

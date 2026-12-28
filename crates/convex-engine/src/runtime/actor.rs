@@ -421,16 +421,17 @@ impl Actor {
         Ok(actor)
     }
     /// The snapshot request at the checkpoint's cutoffs, for the plan's settlement: a
-    /// selection's capture names its runtime's, which the plan's must equal.
+    /// selection's capture names its runtime's, which the plan's must equal. So must its
+    /// calibration captures, and the request takes the plan's, which keep their fits.
     fn request(&self) -> Result<SnapshotAssembly, RuntimeError> {
         if let Some(selected) = &self.selected {
-            return selected
-                .capture(
-                    self.checkpoint.as_of,
-                    self.checkpoint.known_at,
-                    self.checkpoint.generation,
-                )
-                .map_err(Into::into);
+            let mut request = selected.capture(
+                self.checkpoint.as_of,
+                self.checkpoint.known_at,
+                self.checkpoint.generation,
+            )?;
+            request.calibrations = self.services.plan.assembly.calibrations.clone();
+            return Ok(request);
         }
         let mut request = self.services.plan.assembly.clone();
         request.generation = self.checkpoint.generation;
@@ -1356,6 +1357,9 @@ impl Actor {
             }
         }
     }
+    /// The selection to value under now: the active one, or the accepted one while the
+    /// active one waits for a restart. The accepted one is returned as held and not checked
+    /// again, since an activation's content never changes.
     async fn current_configuration(
         &mut self,
     ) -> Result<Option<convex_ports::configuration::ActiveConfiguration>, RuntimeError> {
@@ -1366,7 +1370,11 @@ impl Actor {
             .active(&self.services.plan.assembly.configuration.id)
             .await
             .map_err(|_| RuntimeError::Storage)?;
+        let accepted = self.selected.as_ref();
         if let Some(selected) = &selected {
+            if accepted.is_some_and(|accepted| accepted.activation == selected.activation) {
+                return Ok(accepted.cloned());
+            }
             if cases
                 .compatible_runtime(
                     &self.services.plan,
@@ -1379,18 +1387,9 @@ impl Actor {
                 // A restart-required activation commits while the runtime runs and applies
                 // at the next start; until then the runtime keeps the selection it accepted,
                 // or none when it started unselected, and readiness targets that selection.
-                // The accepted content is already held in memory; storage is read only if
-                // the held selection is not the checkpoint's.
-                let accepted = match (&self.checkpoint.configuration_activation, &self.selected) {
-                    (None, _) => None,
-                    (Some(activation), Some(held)) if held.activation == *activation => {
-                        Some(held.clone())
-                    }
-                    (Some(_), _) => Some(self.accepted_configuration().await?),
-                };
                 self.health.write().desired_activation_revision =
-                    accepted.as_ref().map(|a| a.activation.revision);
-                return Ok(accepted);
+                    accepted.map(|a| a.activation.revision);
+                return Ok(accepted.cloned());
             }
             if self
                 .checkpoint
@@ -1404,42 +1403,6 @@ impl Actor {
             return Err(RuntimeError::RecoveryConflict);
         }
         Ok(selected)
-    }
-    /// The exact content of the activation this runtime accepted, when it still fits the
-    /// running process and plan.
-    async fn accepted_configuration(
-        &mut self,
-    ) -> Result<convex_ports::configuration::ActiveConfiguration, RuntimeError> {
-        let refused = RuntimeError::Configuration(
-            "selected configuration requires restart with a compatible process/plan",
-        );
-        let (Some(cases), Some(activation)) = (
-            &self.configurations,
-            &self.checkpoint.configuration_activation,
-        ) else {
-            return Err(refused);
-        };
-        let staged = cases
-            .get_version(
-                &activation.command.id,
-                activation.command.configuration_version,
-            )
-            .await
-            .map_err(|_| RuntimeError::Storage)?
-            .ok_or(refused.clone())?;
-        let accepted = convex_ports::configuration::ActiveConfiguration {
-            activation: activation.clone(),
-            staged,
-        };
-        cases
-            .compatible_runtime(
-                &self.services.plan,
-                &self.baseline_pricing,
-                self.concurrency,
-                &accepted,
-            )
-            .map_err(|_| refused)?;
-        Ok(accepted)
     }
     async fn refresh_configuration(
         &mut self,
