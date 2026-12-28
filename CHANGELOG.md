@@ -1082,6 +1082,10 @@ the changes that matter when you upgrade.
   dates observed by the valuation date for the coupons owed at its settlement, and the
   one it carries. A fixing that only another note on the same index observes, missing,
   no longer makes it `Invalid`, and no longer values it again in Live when it changes.
+- **A runtime builds and fits fewer curves for each quote.** A Live tick no longer builds its
+  curves to check its snapshot before it builds them to value on. A Captured or Replay runtime
+  on a stored configuration fitted its calibration captures again at every event, and now
+  values on the fits its plan holds. Results do not change.
 - **A Live runtime builds curve groups on other groups' curves.** Linked groups are built in
   one job, each after those it is built on, and land together. A value builds its own group and
   those built on it, and leaves the rest alone, so an FX tick fits the EUR curve under USD

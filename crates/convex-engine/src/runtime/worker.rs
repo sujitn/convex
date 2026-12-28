@@ -15,6 +15,7 @@ use convex_ports::{
     snapshot::{
         capture_of, InputSet, MarketSnapshot, QualityWindow, SnapshotQuality, SnapshotReferences,
     },
+    TraitError,
 };
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
@@ -122,7 +123,7 @@ pub(super) fn activate(
             )
         })
         .collect();
-    let built = Arc::new(BuiltSnapshot::build(snapshot).map_err(|_| RuntimeError::Worker)?);
+    let built = Arc::new(BuiltSnapshot::build(snapshot).map_err(TraitError::from)?);
     graph
         .activate_built(nodes, &built)
         .map_err(|_| RuntimeError::Worker)?;
@@ -145,7 +146,7 @@ pub(super) fn rebind(
                 .into(),
         })
         .collect();
-    let built = Arc::new(BuiltSnapshot::build(snapshot).map_err(|_| RuntimeError::Worker)?);
+    let built = Arc::new(BuiltSnapshot::build(snapshot).map_err(TraitError::from)?);
     graph
         .rebind_built(&built, &revalue)
         .map_err(|_| RuntimeError::Worker)?;
@@ -750,8 +751,8 @@ pub(super) fn value(
                 calculated,
                 quality.quality,
                 match error {
-                    convex_ports::TraitError::Unsupported(_) => ErrorCode::UnsupportedConvention,
-                    convex_ports::TraitError::Conflict(_) => ErrorCode::VersionConflict,
+                    TraitError::Unsupported(_) => ErrorCode::UnsupportedConvention,
+                    TraitError::Conflict(_) => ErrorCode::VersionConflict,
                     _ => ErrorCode::InvalidInput,
                 },
                 UNAVAILABLE,

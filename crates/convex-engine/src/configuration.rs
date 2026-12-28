@@ -264,7 +264,7 @@ impl ConfigurationUseCases {
         {
             issue(&mut report, "runtime", "UNSUPPORTED_MODEL", "Configuration requires an explicit supported fixed-bullet mid model and numerical policy");
         }
-        self.check_curves(document, &mut report);
+        self.check_curves(&plan, &document.pricing, &mut report);
         if !report.issues.is_empty() {
             return Ok(report);
         }
@@ -521,51 +521,42 @@ impl ConfigurationUseCases {
             }
         }
     }
-    fn check_curves(&self, document: &ConfigurationDocument, report: &mut ConfigurationValidation) {
+    fn check_curves(
+        &self,
+        plan: &RuntimePlan,
+        pricing: &convex_ports::storage::BondPricingConfig,
+        report: &mut ConfigurationValidation,
+    ) {
+        let assembly = &plan.assembly;
         // A Live document that pins nothing reads each required curve at every cutoff;
         // its fixtures prove the curves resolve.
-        let stored = reads_stored_curves(document.runtime.mode, &document.assembly);
+        let stored = reads_stored_curves(plan.mode, assembly);
         if crate::calibration_replay::rebuild_captured_curves(
-            &document.assembly.curve_recipes,
-            &document.assembly.calibrations,
-            document.assembly.as_of,
-            document.assembly.known_at,
+            &assembly.curve_recipes,
+            &assembly.calibrations,
+            assembly.as_of,
+            assembly.known_at,
         )
         .is_err()
         {
-            if !document.assembly.calibrations.is_empty() {
+            if !assembly.calibrations.is_empty() {
                 issue(report, "assembly.calibrations", "INVALID_CALIBRATION_CAPTURE", "Complete original calibration must rebuild and match all captured outputs/diagnostics");
             } else {
                 issue(report, "assembly.curve_recipes", "INVALID_CURVE_RECIPE", "Complete native curve graph must reconstruct without missing versions or unsupported terms");
             }
         }
-        let configured = document.pricing.curve_ids();
+        let configured = pricing.curve_ids();
         let mut required: Vec<_> = configured.iter().map(|id| id.as_str()).collect();
-        required.extend(
-            document
-                .assembly
-                .required_curves
-                .iter()
-                .map(|id| id.as_str()),
-        );
+        required.extend(assembly.required_curves.iter().map(|id| id.as_str()));
         for id in required {
             if !(stored
-                || document
-                    .assembly
-                    .curves
-                    .iter()
-                    .any(|c| c.curve_id.as_str() == id)
-                || document
-                    .assembly
+                || assembly.curves.iter().any(|c| c.curve_id.as_str() == id)
+                || assembly
                     .curve_recipes
                     .iter()
                     .any(|c| c.curve_id.as_str() == id)
-                || capture_of(&document.assembly.calibrations, id).is_some())
-                || !document
-                    .assembly
-                    .required_curves
-                    .iter()
-                    .any(|c| c.as_str() == id)
+                || capture_of(&assembly.calibrations, id).is_some())
+                || !assembly.required_curves.iter().any(|c| c.as_str() == id)
             {
                 issue(
                     report,
@@ -819,7 +810,7 @@ impl ConfigurationUseCases {
         selected: &ActiveConfiguration,
     ) -> Result<(), ConfigurationError> {
         selected.validate()?;
-        let candidate = plan(&selected.staged.document, vec![]);
+        let mut candidate = plan(&selected.staged.document, vec![]);
         let old = &configured.assembly;
         let new = &candidate.assembly;
         let pricing = &selected.staged.document.pricing;
@@ -863,7 +854,9 @@ impl ConfigurationUseCases {
             fixtures: vec![],
         };
         self.check_capabilities(&selected.staged.document, &mut report);
-        self.check_curves(&selected.staged.document, &mut report);
+        // The plan's captures are the candidate's, compared above, and keep their fits.
+        candidate.assembly.calibrations = old.calibrations.clone();
+        self.check_curves(&candidate, pricing, &mut report);
         if candidate.validate().is_err()
             || !matches!(
                 pricing.pricing_spec,

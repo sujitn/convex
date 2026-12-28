@@ -50,13 +50,21 @@ pub fn fixtures(setup: &Setup) -> Vec<ConfigurationFixture> {
     }]
 }
 pub fn engine(setup: &Setup, cases: Arc<ConfigurationUseCases>) -> Arc<PricingEngine> {
+    engine_on(setup, cases, setup.snapshots.clone())
+}
+/// [`engine`], with the runtime publishing its snapshots to `snapshots`.
+pub fn engine_on(
+    setup: &Setup,
+    cases: Arc<ConfigurationUseCases>,
+    snapshots: Arc<dyn convex_ports::snapshot::SnapshotRepository>,
+) -> Arc<PricingEngine> {
     Arc::new(
         PricingEngineBuilder::new()
             .with_storage(setup.storage.clone())
             .with_configuration_use_cases(cases)
             .with_runtime(RuntimeServices {
                 plan: setup.plan.clone(),
-                snapshots: setup.snapshots.clone(),
+                snapshots,
                 fixings: Arc::new(JsonFixingRepository::empty()),
                 store: setup.store.clone(),
                 publisher: runtime::archive(setup),
