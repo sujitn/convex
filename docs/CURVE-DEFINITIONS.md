@@ -719,7 +719,7 @@ fixings, and `convex_live_capture_age_seconds` records how old each tick's captu
   - Live, a value builds its group and those built on it alone. A group that fails, is
     contested or leaves force takes those built on it with it. A job started before midnight
     is not mixed with the new date's.
-  - A EUR bond's cross-currency spread is priced Live on the three groups
+  - The cross-currency spread of a USD bond funded into EUR is priced Live on the three groups
     (`crates/convex-server/tests/live_curves.rs`). A spot tick leaves the USD and EUR captures'
     versions alone, and an indicative spot leaves the bond's other measures `Valid`.
 - **Largest definitions.** Every form of supplied values builds at its most nodes.

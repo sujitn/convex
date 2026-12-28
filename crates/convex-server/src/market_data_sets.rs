@@ -536,7 +536,7 @@ pub(crate) async fn get_set_curves(
             "name one business date of one market data set, and a curve group",
         ));
     };
-    match build_set_curves(&state, admission, core, query, Ok).await {
+    match build_set_curves(&state, admission, core, query, |_, curves| Ok(curves)).await {
         Ok((version, curves)) => with_reference_version(Json(curves).into_response(), version),
         Err(response) => response,
     }
@@ -575,7 +575,13 @@ pub(crate) async fn get_set_index_levels(
         curve_group_id: query.curve_group_id,
         version: query.version,
     };
-    let index_levels = move |curves: CurveInstances| curves.inflation_curve_levels(&curve_id);
+    let index_levels = move |group_curves: &[CurveId], curves: CurveInstances| {
+        if group_curves.contains(&curve_id) {
+            curves.inflation_curve_levels(&curve_id)
+        } else {
+            Ok(None)
+        }
+    };
     match build_set_curves(&state, admission, core, set_curves, index_levels).await {
         Ok((version, Some(levels))) => {
             with_reference_version(Json(levels).into_response(), version)
@@ -589,13 +595,14 @@ pub(crate) async fn get_set_index_levels(
     }
 }
 
-/// `read` of the curves `query`'s group builds from its frozen set, and the set's version.
+/// `read` of the group `query` names, built from its frozen set with the groups beneath it,
+/// and the set's version. `read` takes the IDs of the group's own curves, and every curve built.
 async fn build_set_curves<T: Send + 'static>(
     state: &AppState,
     admission: Arc<Admission>,
     core: CoreWorkflowExtension,
     query: SetCurvesQuery,
-    read: impl FnOnce(CurveInstances) -> Result<T, CurveInstanceError> + Send + 'static,
+    read: impl FnOnce(&[CurveId], CurveInstances) -> Result<T, CurveInstanceError> + Send + 'static,
 ) -> Result<(Version, T), Response> {
     let permit = state
         .analytics_slots
@@ -618,13 +625,14 @@ async fn build_set_curves<T: Send + 'static>(
     )
     .await
     .map_err(curves_error)?;
+    let group_curves = curves.group_curve_ids(&query.curve_group_id).to_vec();
     let built = tokio::spawn(async move {
         // Both belong to the calculation, not to the request awaiting it.
         let _permit = permit;
         let _admission = admission;
         let fixings = core.as_ref().map(|core| core.fixings.as_ref());
         let built = curves.build(fixings).await?;
-        on_blocking_pool(move || read(built.instances)).await
+        on_blocking_pool(move || read(&group_curves, built.instances)).await
     })
     .await
     .map_err(|_| reference_error(ReferenceError::Unavailable))?

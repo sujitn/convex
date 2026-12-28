@@ -586,7 +586,8 @@ async fn a_linked_group_builds_from_a_frozen_set_with_the_groups_beneath_it() {
 
 /// An inflation curve read from a frozen set holds its index's levels as published when the
 /// set was frozen, and projects the later months its swap fixes. A level corrected since is
-/// read by the next set frozen, and not by this one.
+/// read by the next set frozen, and not by this one. It is read by the group that defines it,
+/// and not by one built on that group.
 #[tokio::test]
 async fn a_frozen_sets_inflation_curve_reads_its_levels_by_month() {
     use convex_core::{ids::YearMonth, types::Date};
@@ -613,14 +614,15 @@ async fn a_frozen_sets_inflation_curve_reads_its_levels_by_month() {
         .observe("rates-feed", 2, 1_000, &[(CPI_5Y, "0.025")])
         .await;
     let close = desk.freeze("close", json!({"set_id": OVERRIDE_SET})).await;
-    let index_levels = |close: &Value, curve_id: &str| {
+    let levels_of = |close: &Value, group_id: &str, curve_id: &str| {
         let path = format!(
-            "/api/v1/market/sets/index-levels?{}&curve_group_id={CPI_GROUP}&curve_id={curve_id}",
+            "/api/v1/market/sets/index-levels?{}&curve_group_id={group_id}&curve_id={curve_id}",
             query(&pin(close))
         );
         let desk = &desk;
         async move { desk.server.send(Method::GET, &path, None).await }
     };
+    let index_levels = |close: &Value, curve_id: &str| levels_of(close, CPI_GROUP, curve_id);
     let (status, curve) = index_levels(&close, CPI_CURVE).await;
     assert_eq!(status, StatusCode::OK, "{curve}");
     assert_eq!(curve["index_id"], "US.CPI");
@@ -674,6 +676,48 @@ async fn a_frozen_sets_inflation_curve_reads_its_levels_by_month() {
     check(&curve, 331.5, 0.026);
 
     let (status, body) = index_levels(&close, "D.GOV").await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    assert_eq!(body["code"], "NOT_AN_INFLATION_CURVE");
+
+    // The government group defines the curve too, and another group is built on it.
+    let beneath = json!({"group_id": "USD-GOV", "curves": ["D.GOV", CPI_CURVE]});
+    let mut view = set_resources()
+        .into_iter()
+        .find(|change| change["definition"]["kind"] == "curve_definition")
+        .unwrap();
+    let definition = &mut view["definition"]["definition"];
+    definition["curve_id"] = json!("D.VIEW");
+    definition["form"] = json!({"kind": "discount_equivalent", "base": "D.GOV"});
+    definition["construction"]["representation"] = json!("DiscountFactors");
+    definition["nodes"] = json!([]);
+    definition["depends_on"] = json!(["D.GOV"]);
+    let above = json!({"group_id": "ABOVE", "curves": ["D.VIEW"], "depends_on": ["USD-GOV"]});
+    let resources = vec![
+        change(Some(1), "curve_group", beneath),
+        view,
+        change(None, "curve_group", above),
+        desk_set(
+            3,
+            json!([
+                {"curve_group_id": "USD-GOV", "fallback": chain(&["rates-feed"])},
+                {"curve_group_id": "ABOVE", "fallback": chain(&["rates-feed"])},
+            ]),
+        ),
+    ];
+    desk.server.commit("a-group-on-it", resources).await;
+    desk.server
+        .observe("rates-feed", 4, 1_000, &[(CPI_5Y, "0.027")])
+        .await;
+    let linked = desk.freeze("linked", json!({"set_id": OVERRIDE_SET})).await;
+    let (status, built) = desk.group_curves(&pin(&linked), "ABOVE").await;
+    assert_eq!(status, StatusCode::OK, "{built}");
+    let recipes = built["recipes"].as_array().unwrap().iter();
+    let curve_ids: Vec<_> = recipes.map(|record| record["curve_id"].clone()).collect();
+    assert!(curve_ids.contains(&json!(CPI_CURVE)), "{curve_ids:?}");
+    let (status, curve) = levels_of(&linked, "USD-GOV", CPI_CURVE).await;
+    assert_eq!(status, StatusCode::OK, "{curve}");
+    check(&curve, 331.5, 0.027);
+    let (status, body) = levels_of(&linked, "ABOVE", CPI_CURVE).await;
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
     assert_eq!(body["code"], "NOT_AN_INFLATION_CURVE");
     desk.server.stop().await;
