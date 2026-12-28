@@ -185,15 +185,20 @@ def floating_leg(discount, projection, periods, published=None):
         projection.growth(start, end) * discount.discount(end) for start, end in rest)
 
 
+def fit_overnight_swap(curve, years, rate):
+    """Add the node of an overnight swap at `rate`, whose coupons accrue over each of `years`."""
+    start, end = years[0][0], years[-1][1]
+    curve.fit(end, lambda: curve.discount(start) - curve.discount(end)
+              - D(rate) * annuity(curve, years, act_360))
+
+
 def fit_overnight(market, swaps):
     """The overnight curve of `swaps`, and their periods."""
     curve, rows = Curve(market.reference), []
     for tenor, rate in swaps.items():
         swap = market.swap(tenor)
         years = market.periods(swap, 12)
-        start, end = years[0][0], years[-1][1]
-        curve.fit(end, lambda: curve.discount(start) - curve.discount(end)
-                  - D(rate) * annuity(curve, years, act_360))
+        fit_overnight_swap(curve, years, rate)
         rows.append(swap_row(tenor, swap, years))
     return curve, rows
 
