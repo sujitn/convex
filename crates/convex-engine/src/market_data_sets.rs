@@ -796,6 +796,14 @@ impl SetCurves {
         }
     }
 
+    /// The curves `group_id` defines, without those of the groups beneath it; none where it is
+    /// not one of the groups.
+    pub fn group_curve_ids(&self, group_id: &ReferenceDataId) -> &[CurveId] {
+        let mut groups = self.groups.iter().map(|linked| &linked.group);
+        let group = groups.find(|group| group.group_id() == group_id);
+        group.map_or(&[], |group| group.curve_ids())
+    }
+
     /// Build the curves of every group, dependencies first, on what `fixings` holds of the
     /// rates their instruments observe, or refuse them all for the first that cannot be built.
     /// With no store, only curves whose instruments observe no fixing build.
