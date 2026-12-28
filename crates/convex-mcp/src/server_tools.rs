@@ -308,8 +308,8 @@ pub struct CurveDefinitionParams {
     /// The curve whose definition to read. Name this or `curve_group_id`, not both.
     #[serde(default)]
     pub curve_id: Option<String>,
-    /// The curve group whose definition to read: the curves it builds together and when it
-    /// rebuilds them. Name this or `curve_id`, not both.
+    /// The curve group whose definition to read: the curves it builds together, the groups
+    /// they are built on and when it rebuilds them. Name this or `curve_id`, not both.
     #[serde(default)]
     pub curve_group_id: Option<String>,
     /// The version to read; the current one when absent.
@@ -723,7 +723,7 @@ impl ConvexMcpServer {
 #[allow(missing_docs)] // each tool's `description` attribute is the public doc.
 impl ConvexMcpServer {
     #[tool(
-        description = "Read one curve definition from the Convex server by curve_id (its currency, form, nodes and the market data keys they read, dependencies and construction), or one curve group by curve_group_id (the curves built together and when they rebuild). Current, or at a version. Returns the record as the server wrote it, with its key and version."
+        description = "Read one curve definition from the Convex server by curve_id (its currency, form, nodes and the market data keys they read, dependencies and construction), or one curve group by curve_group_id (the curves built together, the groups they are built on and when they rebuild). Current, or at a version. Returns the record as the server wrote it, with its key and version."
     )]
     pub async fn curve_definition(
         &self,

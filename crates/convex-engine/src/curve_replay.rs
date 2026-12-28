@@ -57,6 +57,15 @@ impl From<CurveReplayError> for TraitError {
 pub fn rebuild_curve_recipes(
     records: &[SnapshotCurveRecipe],
 ) -> Result<CurveBuildOutput, CurveReplayError> {
+    rebuild_curve_recipes_on(records, &CurveSet::new())
+}
+
+/// [`rebuild_curve_recipes`] of recipes that also read the curves of `supplied`, which are
+/// among those returned.
+pub(crate) fn rebuild_curve_recipes_on(
+    records: &[SnapshotCurveRecipe],
+    supplied: &CurveSet,
+) -> Result<CurveBuildOutput, CurveReplayError> {
     crate::calibration_replay::check_captured_capacity(records, &[])?;
     let mut ids = BTreeSet::new();
     let recipes = records
@@ -72,11 +81,11 @@ pub fn rebuild_curve_recipes(
         .collect::<Result<Vec<_>, _>>()?;
     if recipes.is_empty() {
         return Ok(CurveBuildOutput {
-            curves: CurveSet::new(),
+            curves: supplied.clone(),
             build_order: vec![],
         });
     }
-    build_curve_set(&recipes, &CurveSet::new()).map_err(CurveReplayError::from)
+    build_curve_set(&recipes, supplied).map_err(CurveReplayError::from)
 }
 
 /// Check every retained curve record and rebuild every recipe before numerical use.

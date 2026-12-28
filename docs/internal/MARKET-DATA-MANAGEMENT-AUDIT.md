@@ -779,7 +779,10 @@ group's trigger. The capture is held in memory and not written to `CurveStore` (
 - A snapshot prices on a capture fitted earlier on its UTC date. A product or risk operation
   still replays one only at its own instant, so replay stays exact.
 - A runtime fits every calibrated group that defines one of its configured curves, each
-  with its own capture (since Phase 7; before, the first by group ID alone).
+  with its own capture (since Phase 7; before, the first by group ID alone), and every group
+  beneath it. A group's `depends_on` names the groups whose curves its own read. Linked groups
+  are built in one job and land together, so an FX tick fits the EUR curve under USD
+  collateral again and leaves the USD and EUR captures alone.
 - A runtime fits until it outlives its settlement date, as its native groups build on the
   date read until then. Once it outlives that date, its calibrated groups fail with that
   reason and its native groups build on the settlement date.

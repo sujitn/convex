@@ -3,7 +3,7 @@
 #[path = "support/rates_fixtures.rs"]
 mod rates;
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 use convex_core::contracts::{BusinessDate, DataQuality, ReferenceDataId, RequestId, Version};
 use convex_core::fixings::ProjectionReason;
@@ -13,7 +13,6 @@ use convex_engine::market_data_sets::{SetCurves, SetCurvesError};
 use convex_ports::curve_definition::CurveDefinition;
 use convex_ports::fixing::{FixingRepository, PublishedFixing};
 use convex_ports::market_data_keys::{ObservableKind, ObservableSchedule};
-use convex_ports::market_data_set::{DatedMarketDataSet, MarketDataSetImage};
 use convex_ports::quote_event::QuoteUnit;
 use convex_ports::reference_repository::{ReferenceCommand, ReferenceRepository};
 use rates::*;
@@ -368,29 +367,10 @@ async fn build_frozen(
     };
     let committed_at = time("2026-10-01T00:00:00Z");
     reference.commit(&command, committed_at).await.unwrap();
-    let set = DatedMarketDataSet {
-        set_id: ReferenceDataId::new("DESK").unwrap(),
-        business_date: BusinessDate::parse(DATE).unwrap(),
-        image_id: serde_json::from_value(json!("0".repeat(64))).unwrap(),
-        copied_from: None,
-        frozen_by: None,
-        frozen_at: time(frozen_at),
-        signed_off_by: None,
-        corrects: None,
-        effective: serde_json::from_value(json!({"from": AFTER, "until": null})).unwrap(),
-        provenance: provenance(),
-    };
-    let mut observations = rates.values.clone();
-    for value in observations.values_mut() {
+    let (set, mut image) = frozen_desk_set(rates, AFTER, frozen_at);
+    for value in image.observations.values_mut() {
         value.source_time = time(BEFORE);
     }
-    let image = MarketDataSetImage {
-        levels: BTreeMap::new(),
-        observations,
-        missing: BTreeSet::new(),
-        groups_not_in_force: BTreeSet::new(),
-        overrides: Vec::new(),
-    };
     let group_id = ReferenceDataId::new("USD").unwrap();
     let curves = SetCurves::read(&reference, &set, Version::FIRST, image, &group_id).await?;
     curves.build(fixings).await

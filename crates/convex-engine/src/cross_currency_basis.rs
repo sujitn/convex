@@ -25,7 +25,7 @@ use convex_core::{Currency, Date};
 use convex_curves::contracts::{CurveKey, CurveRole, CurveSet};
 use convex_ports::level_pricing::ResolvedCrossCurrencyBasis;
 use convex_ports::reference_master::{LegConvention, LegNotional, RateIndexDefinition};
-use convex_ports::snapshot::{capture_of, SnapshotContent, SnapshotFixing};
+use convex_ports::snapshot::{SnapshotContent, SnapshotFixing};
 use convex_ports::storage::{BondPricingConfig, CrossCurrencyBasisConfig};
 use rust_decimal::Decimal;
 
@@ -35,7 +35,7 @@ use crate::configured_swap::{
     terms_failure, LastBuilt, ObservedRate, SwapCache, SwapCalendarSet, SwapDates, SwapFixings,
 };
 use crate::convention_swap::{self, FloatingIndex, SwapHelperTerms, UnadjustedDates};
-use crate::curve_builder::{calibration_inputs_hash, recipe_inputs_hash};
+use crate::curve_builder::curve_inputs_hash;
 use crate::index_fixings::IndexFixings;
 use crate::optional_valuation::{failure, Failure};
 
@@ -124,20 +124,9 @@ impl BasisCurveInputs {
 
 /// What curve `curve_id` of a snapshot's `content` is built from.
 fn inputs_hash(content: &SnapshotContent, curve_id: &str) -> Result<String, Failure> {
-    let record = content
-        .curve_recipes
-        .iter()
-        .find(|record| record.curve_id.as_str() == curve_id);
-    let hash = match record {
-        Some(record) => recipe_inputs_hash(record, &content.curve_recipes),
-        None => {
-            let (capture, pin) = capture_of(&content.calibrations, curve_id)
-                .and_then(|capture| Some((capture, capture.curve_pin(curve_id)?)))
-                .ok_or_else(|| missing_curve(curve_id))?;
-            calibration_inputs_hash(capture, pin)
-        }
-    };
-    hash.map_err(|error| invalid(error.to_string()))
+    curve_inputs_hash(&content.curve_recipes, &content.calibrations, curve_id)
+        .map_err(|error| invalid(error.to_string()))?
+        .ok_or_else(|| missing_curve(curve_id))
 }
 
 fn missing_curve(curve_id: &str) -> Failure {

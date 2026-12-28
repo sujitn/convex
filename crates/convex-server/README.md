@@ -1987,7 +1987,7 @@ Build `cargo build --locked -p convex-server --bins` to obtain `convex-config` a
 |---|---|
 | `convex_ingress_seconds` | `POST /api/v1/market/quotes`: one parsed batch through ingress validation and queue admission, the whole batch or nothing. It starts after JSON extraction and excludes the runtime's work. |
 | `convex_snapshot_assemble_seconds` | One tick's snapshot, including the stored-curve read for an unpinned Live document |
-| `convex_curve_build_seconds{path}` | One curve graph built from recipes: `request`, `stream` (the Live build check), `graph` (the one build per snapshot at activation, shared by every instrument it values) or `valuation` (a single valuation that missed the cache, such as a supplied context); or `live_fit`, one calibrated group fitted by a Live runtime, off its loop |
+| `convex_curve_build_seconds{path}` | One curve graph built from recipes: `request`, `stream` (the Live build check), `graph` (the one build per snapshot at activation, shared by every instrument it values) or `valuation` (a single valuation that missed the cache, such as a supplied context); or `live_fit`, one job a Live runtime runs off its loop: a calibrated group fitted, with the groups linked to it that are built with it |
 | `convex_live_capture_age_seconds` | One calibration capture a Live tick prices on, one for each calibrated group it reads: the tick's `as_of` less the capture's source time, that of the latest value it was fitted to |
 | `convex_valuation_seconds` | One instrument valued in the runtime |
 | `convex_calculate_seconds` | Every instrument of one snapshot, including graph commits |

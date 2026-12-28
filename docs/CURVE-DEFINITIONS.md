@@ -278,10 +278,12 @@ from nothing else:
   bond's discount curve prices nothing: a request refuses its role, and a snapshot refuses
   it as a role or currency mismatch.
 
-One group holds both currencies' curves, within its 128 calibrated nodes. A Live runtime
-fits it again on any node's change, the spot's included. In a release build, a group of
-the USD and €STR OIS curves at three tenors fits and replays in about 3 ms; with the EUR
-curve under USD collateral beside them, in about 32 ms.
+One group can hold both currencies' curves, within its 128 calibrated nodes. A Live runtime
+then fits them all again on any node's change, the spot's included. In a release build, a
+group of the USD and €STR OIS curves at three tenors fits and replays in about 3 ms; with the
+EUR curve under USD collateral beside them, in about 8 ms. With the EUR curve in a
+[group of its own](#groups-built-on-other-groups) over a USD group and a EUR group, an FX tick
+fits that curve alone.
 
 ## Inflation curves
 
@@ -336,7 +338,8 @@ newest version started:
 
 A group holds 1 to 64 curves, each named once, with at most 4,096 nodes between them,
 origins included. Its calibrated curves hold at most 128, since one capture fits them all.
-Every member's `depends_on` names members only. Curves are built in dependency order.
+Every member's `depends_on` names members, or curves of the groups that the group's own
+`depends_on` names. Curves are built in dependency order.
 
 `rebuild` says when a [Live runtime](#live-curves) builds the group again. Leave it out
 for `immediate`.
@@ -353,6 +356,33 @@ for `immediate`.
 An interval is 1 to 86,400,000 milliseconds. A trigger with a field it does not take is
 refused.
 
+### Groups built on other groups
+
+A group's `depends_on` names the groups whose curves its own read. It is left out where there
+are none:
+
+```json
+{"group_id": "EUR-USD-CSA", "curves": ["D.EUR.USDCSA"], "depends_on": ["USD", "EUR"],
+ "effective": {"from": "2026-01-01T00:00:00Z", "until": null},
+ "provenance": {"source": "desk", "evidence_reference": "groups"}}
+```
+
+Each group keeps its own nodes, its own bound of 128 calibrated nodes and its own capture.
+The curves have the values that one group of them all would fit.
+
+- **Every group read is named.** A curve reads its own group's curves and those of the groups
+  its group names. A group beneath a named one is not named with it.
+- **Every group named is read.** One of the group's curves reads a curve of each.
+- **No group leads back to itself,** and no two linked groups define one curve.
+- **Together they fit one snapshot:** at most 64 curves and 4,096 nodes, counting every group
+  beneath.
+- **What a curve may read.** A calibrated curve reads any curve of a named group, native or
+  calibrated. A native curve reads only a native one that its group builds as a stored recipe:
+  a calibrated curve, and a native one fitted beside it, exist only in their group's capture.
+- **A capture names the curves it was fitted on.** Its `upstream_curves` give each one's ID,
+  definition version and `inputs_hash`. It is replayed on those builds and no others. See
+  [calibration snapshots](CALIBRATION-SNAPSHOT-REPLAY.md#curves-from-another-capture).
+
 ## What a commit refuses
 
 The reference master refuses, in both repositories and in the file importer:
@@ -364,8 +394,9 @@ The reference master refuses, in both repositories and in the file importer:
   curve, except a cross-currency basis or an FX spot or forward;
 - a dependency with no definition, or one whose current definitions lead back to the
   curve within a group's size;
-- a group with an undefined curve, a member depending on a non-member, or more nodes than
-  a group holds;
+- a group with an undefined curve, or more nodes than a group holds;
+- a group that breaks a rule on [the groups it is built on](#groups-built-on-other-groups),
+  or that depends on one which has come to break them since it was committed;
 - a definition breaking its own bounds: node counts, tolerances, labels, dependencies,
   construction size.
 
@@ -376,8 +407,8 @@ Each is refused when the curves are built:
 - **An observable or rate index changed on its own.** The definition may now read a side the
   observable no longer has. A build also checks the index version each convention pins,
   where a commit checks the current one.
-- **A member changed on its own.** Its group is not read again, so the member may now depend
-  on a curve outside the group.
+- **A member, or a group beneath, changed on its own.** The groups that read it are not checked
+  again, so a member may now depend on a curve that neither its group nor a named one defines.
 - **Versions that start on different dates.** A build for a past or future date can pair two
   definitions that were never current together, and those may depend on each other.
 
@@ -407,6 +438,7 @@ definition it imported, or an observable changed since, is refused then.
 `build_curve_instances` takes:
 
 - a group and its version, or none;
+- the builds of the groups it depends on, each curve in them at the version its record names;
 - each curve's definition version;
 - the definition of every key a node reads;
 - each resource a definition or observable pins (conventions, rate indices), at its pinned
@@ -441,8 +473,8 @@ A native curve's records are rebuilt by the library before they are returned. A
 calibrated group is fitted once, and its capture holds the fit's full diagnostics, which
 replay compares. Nothing partial is returned.
 
-`GET /api/v1/market/sets/curves` builds a group from a frozen market data set and returns it
-without storing it. See [frozen market data sets](MARKET-DATA-SETS.md#routes).
+`GET /api/v1/market/sets/curves` builds a group from a frozen market data set, with the groups
+beneath it, and returns them without storing them. See [frozen market data sets](MARKET-DATA-SETS.md#routes).
 
 ## Refused at build
 
@@ -462,7 +494,7 @@ naming what is missing. Nothing is approximated.
 | A calibrated group whose capture names more than 1,280 inputs | Each published rate it reads counts as one, beside its definitions, conventions and calendars |
 | A swap of one period on the index its curve projects, once its rate is held | Its cash no longer depends on the curve, so it fits no node of it |
 | An overnight swap that observes a rate from before the curve starts, not yet due | The curve cannot project a date before its own |
-| A native curve over a calibrated one | A calibrated curve exists only in its capture, which no stored recipe reads |
+| A native curve over a calibrated one of another group | A calibrated curve exists only in its capture, which no stored recipe reads |
 
 ## Required curves
 
@@ -482,15 +514,16 @@ builds curve groups the set selects from the observations posted to
 `POST /api/v1/market/observations`, each read through its fallback chain under the
 [rules](MARKET-DATA-RULES.md) in force, with the set's [overrides](MARKET-OVERRIDES.md) of
 observations, nodes and curves applied. It builds only the groups that define one of its
-configured curves, which change only with a restart. The curves of the set's other groups
-are missing, so a stored curve built on one is not read. Every curve no group of the set
-defines is read from the store.
+configured curves, which change only with a restart, and the groups beneath them. The curves
+of the set's other groups are missing, so a stored curve built on one is not read. Every curve
+no group of the set defines is read from the store.
 
 A group is built:
 
 - when the runtime starts;
 - on its `rebuild` trigger;
 - at each midnight UTC;
+- when a group it is built on is built, whatever its own trigger;
 - when an `immediate` or `throttled` group's value changes, or goes stale under its rule:
   the millisecond after its oldest field outlives the rule's limit. A heartbeat in
   sequence changes no value;
@@ -510,8 +543,8 @@ curves built last keep pricing until one succeeds; the bounds above hold from th
 A failed read leaves a group's curves as they were, unlike a group that cannot be built,
 which loses them.
 
-An `on_demand` group is built only when the runtime starts, at midnight UTC and when what
-its set's groups are built from changes. There is no route that asks for a build.
+An `on_demand` group is built only when the runtime starts, at midnight UTC, when what its
+set's groups are built from changes and when a group it is built on is built. There is no route that asks for a build.
 
 Each build is a new version of its curves: the millisecond of the read, or one past the
 last if later. Its records name the set as their source. A bond's result names each
@@ -523,7 +556,8 @@ that is earlier: a runtime prices for one settlement date, so its curves never s
 it.
 
 A group that cannot be built has no curves until it builds again: a node without a value,
-for example. Only the bonds priced on its curves fail. A curve two selected groups define
+for example. Neither has a group built on it, whose reason names it. Only the bonds priced on
+their curves fail. A curve two selected groups define
 is missing too, whether or not the runtime builds both, and so is any curve of a group the
 set still selects once that group leaves force, even one a group in force defines too. The
 runtime values again at once when curves are lost this way, as it does after a build.
@@ -562,8 +596,14 @@ A calibrated group is fitted off the runtime's loop, so a fit never holds up a t
 - **While a fit runs,** ticks price on the group's last fit. The group is not built again
   until the fit lands; a value that changes meanwhile asks for the next build then.
 - **Each group is fitted on its own,** and has its own capture. A tick in one group leaves the
-  others' captures alone, and only the bonds priced on its curves are valued again. A group
-  that fails leaves the others' fits to land.
+  captures of groups not built on it alone, and only the bonds priced on the curves that moved
+  are valued again. A group that fails leaves the others' fits to land, except those built on
+  it.
+- **Linked groups are built together.** Groups joined by `depends_on` are built in one job,
+  each after those it is built on, one job at a time. The job builds each group that is due and
+  each built on one of those. The rest keep their last build of the same UTC date. All of a
+  job's builds land at one instant, so no tick reads a curve beside another build of a curve
+  it was fitted on. If any group of them is calibrated, the whole job runs off the loop.
 - **When it lands,** the runtime values again at once, before any build that is due, at
   the instant its values were read or at the last valuation's cutoff if that is later: a
   fit moves the cutoffs on, never back. A fit that lands after the set's groups were read
@@ -576,20 +616,24 @@ A calibrated group is fitted off the runtime's loop, so a fit never holds up a t
   it is next built. The earlier fit prices ticks until the new one lands. A correction to a
   fixing already read is read by the next build, and does not ask for one.
 - **When fixings cannot be read,** the last fit is kept, and the group is tried again each
-  second.
+  second. So is every group that was being built with it.
 - **One fit for each build.** Every tick that prices on it shares its capture and the fit,
   so no tick or valuation fits it again or hashes its inputs again.
 - **On its own date.** A tick prices on a capture whose values were read earlier on its
   UTC date, whatever curves it fits. From midnight UTC, the bonds priced on it fail until
   that date's fit lands. Where fits read on either side of midnight land together, only the
   new date's is priced on.
+- **With every capture beneath it.** A tick reads a capture only with the captures it was
+  fitted on, each the build it names, or leaves it out. A curve that is read brings the
+  captures beneath it into the snapshot, whether or not the runtime requires their curves.
 - **Within a snapshot's bounds.** Captures that, with the tick's other curves, would take the
-  snapshot past its curves or inputs, or that pass 16 MiB together, are left out whole, the
-  last by group ID first, with a warning when ticks start to leave one out. So only the bonds
-  priced on their curves fail.
+  snapshot past its curves or inputs, or that pass 16 MiB together, are left out whole. Those
+  no other capture is fitted on go first, the last by group ID before the others, and each
+  takes with it the captures read for it alone. A warning is logged when ticks start to leave
+  one out. So only the bonds priced on their curves fail.
 - **Whole.** A calibrated group is not fitted while another group, in force or not,
   defines one of its curves: a tick reads that curve as missing, and the capture would
-  restore it.
+  restore it. No group built on a curve that two groups define is built either.
 
 A runtime that settled before today fits nothing, since a capture is valued on the date it
 is read. Its calibrated groups fail with that reason, and its native groups keep building on
@@ -600,10 +644,10 @@ A refused group loses its last fit at once, and is not tried again until what th
 groups are built from changes; a changed value does not try it.
 
 When the set's groups are read again, a group keeps its last build while it is built again
-only if it defines the same curves, and a capture only if it is still calibrated. Otherwise
-its curves are read as stored until it is built again.
+only if it defines the same curves on the same groups, and a capture only if it is still
+calibrated. Otherwise its curves are read as stored until it is built again.
 
-`convex_curve_build_seconds{path="live_fit"}` times each fit with its read of published
+`convex_curve_build_seconds{path="live_fit"}` times each job with its read of published
 fixings, and `convex_live_capture_age_seconds` records how old each tick's capture is.
 
 ## Tests
@@ -664,6 +708,20 @@ fixings, and `convex_live_capture_age_seconds` records how old each tick's captu
   - The server builds the curve from a frozen desk close
     (`crates/convex-server/tests/market_data_sets.rs`), and Live, fitting it again when only
     the spot ticks (`live_curves.rs`).
+- **Groups built on other groups** (`crates/convex-engine/tests/linked_curve_groups.rs`, and the
+  runtime's unit tests).
+  - A USD group, a EUR group and the EUR curve under USD collateral over both have the bits of
+    one group of them all, frozen and Live, and each capture replays.
+  - A capture is refused where a build it was fitted on is missing, of another definition
+    version or of other inputs.
+  - Each commit rule above is refused in both repositories, and a set that lacks a group is
+    refused at commit and, where its groups changed since, when it is built.
+  - Live, a value builds its group and those built on it alone. A group that fails, is
+    contested or leaves force takes those built on it with it. A job started before midnight
+    is not mixed with the new date's.
+  - A EUR bond's cross-currency spread is priced Live on the three groups
+    (`crates/convex-server/tests/live_curves.rs`). A spot tick leaves the USD and EUR captures'
+    versions alone, and an indicative spot leaves the bond's other measures `Valid`.
 - **Largest definitions.** Every form of supplied values builds at its most nodes.
 - **Live curves** (`crates/convex-server/tests/live_curves.rs`, and the runtime's unit
   tests).
@@ -692,8 +750,8 @@ fixings, and `convex_live_capture_age_seconds` records how old each tick's captu
 | Bound | Value |
 |---|---|
 | Nodes per definition | 1,024 counting an origin; 1,023 deposits and FRAs; 128 on a calibrated curve |
-| Curves per group | 64 |
-| Nodes per group | 4,096; 128 across its calibrated curves |
+| Curves per group | 64, counting every group beneath it |
+| Nodes per group | 4,096, counting every group beneath it; 128 across its own calibrated curves |
 | Construction | 64 KiB, 16 levels deep |
 | Clash gap | 1–3,660 days |
 | Fixings one capture's fit reads | 32,768, once each per index and date: 30 years of SOFR and €STR read about 15,000 |
@@ -704,8 +762,10 @@ identities in its access scope, so a 1,024-node definition commits and lists.
 
 ## Not covered yet
 
-A group built on another group's curves, request-time pricing on built curves and the
-definition editor come later.
+Request-time pricing on built curves, and the definition editor, come later.
+
+Risk on a capture fitted on another group's curves is refused, since it does not hold those
+curves' quotes. See [calibration snapshots](CALIBRATION-SNAPSHOT-REPLAY.md#curves-from-another-capture).
 
 A runtime knows the curves of a group the set selects that is not in force only once it
 has seen the group in force. After a cold start, such a group's curves are read as stored,

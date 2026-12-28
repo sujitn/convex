@@ -93,6 +93,12 @@ pub struct MarketDataSetDefinition {
 }
 
 impl MarketDataSetDefinition {
+    /// The curve groups it selects.
+    pub fn curve_group_ids(&self) -> BTreeSet<&ReferenceDataId> {
+        let selectors = self.observations.iter();
+        selectors.map(|selector| &selector.curve_group_id).collect()
+    }
+
     /// Validate the definition on its own: its ID leaves room for a date and a version, its
     /// cutoff is a time of day, it names each curve group once, and each fallback chain is
     /// valid.
@@ -108,12 +114,7 @@ impl MarketDataSetDefinition {
         if self.observations.len() > MAX_SET_CURVE_GROUPS {
             return Err(ReferenceError::CapacityExceeded);
         }
-        let groups: BTreeSet<_> = self
-            .observations
-            .iter()
-            .map(|selector| &selector.curve_group_id)
-            .collect();
-        if groups.len() != self.observations.len() {
+        if self.curve_group_ids().len() != self.observations.len() {
             return Err(invalid("a market data set names each curve group once"));
         }
         for selector in &self.observations {
@@ -366,9 +367,9 @@ fn invalid(reason: &'static str) -> ReferenceError {
     ReferenceError::InvalidInput(reason)
 }
 
-/// Check each set against what it names, at commit: a definition's curve groups exist, a
-/// dated set's definition is frozen daily, a copy's original is a stored desk close, and so
-/// is the set a book's close pins.
+/// Check each set against what it names, at commit: a definition's curve groups exist, and it
+/// names every group they depend on; a dated set's definition is frozen daily, a copy's
+/// original is a stored desk close, and so is the set a book's close pins.
 pub(crate) fn validate_set_links(
     commit: &ReferenceCommit,
     current: impl FnMut(&MasterKey) -> Result<Option<MasterRecord>, ReferenceError>,
@@ -378,10 +379,15 @@ pub(crate) fn validate_set_links(
     for record in &commit.master_records {
         match &record.definition {
             MasterDefinition::MarketDataSet(set) => {
-                for selector in &set.observations {
-                    let group = MasterKey::CurveGroup(selector.curve_group_id.clone());
-                    if resources.get(group)?.is_none() {
-                        return Err(invalid("a market data set's curve group is defined"));
+                let selected = set.curve_group_ids();
+                for group_id in &selected {
+                    let group = resources
+                        .curve_group(group_id)?
+                        .ok_or(invalid("a market data set's curve group is defined"))?;
+                    if group.depends_on.iter().any(|id| !selected.contains(id)) {
+                        return Err(invalid(
+                            "a market data set selects every group its curve groups depend on",
+                        ));
                     }
                 }
             }

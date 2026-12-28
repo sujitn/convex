@@ -634,7 +634,7 @@ async fn build_set_curves<T: Send + 'static>(
 
 fn curves_error(error: SetCurvesError) -> Response {
     match error {
-        SetCurvesError::NotInForce => typed_error(
+        SetCurvesError::NotInForce(_) => typed_error(
             StatusCode::UNPROCESSABLE_ENTITY,
             "CURVE_GROUP_NOT_IN_FORCE",
             &error.to_string(),
@@ -643,7 +643,14 @@ fn curves_error(error: SetCurvesError) -> Response {
         SetCurvesError::FixingsUnavailable(_) | SetCurvesError::Stopped => {
             reference_error(ReferenceError::Unavailable)
         }
-        SetCurvesError::Build(error) => typed_error(
+        SetCurvesError::NotSelected { .. } => typed_error(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "CURVE_GROUP_NOT_SELECTED",
+            &error.to_string(),
+        ),
+        SetCurvesError::Linked(_)
+        | SetCurvesError::UpstreamNotBuilt(_)
+        | SetCurvesError::Build(_) => typed_error(
             StatusCode::UNPROCESSABLE_ENTITY,
             "SET_CURVES_NOT_BUILT",
             &error.to_string(),

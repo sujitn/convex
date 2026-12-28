@@ -78,7 +78,10 @@ snapshot lists only the calendars its bonds name, and a section of bonds with th
 calendars in full is refused. A table of 4,096 holidays that 4,096 notes read is written
 once. Each calibration capture is a shared, immutable section like the references: a Live
 runtime's capture can hold megabytes of inputs, and every tick that prices on it shares
-it, so its digest and its fit are computed once.
+it, so its digest and its fit are computed once. A capture fitted on curves that another
+capture or a recipe holds names each in `upstream_curves`, and the snapshot requires those
+too: one it does not hold is judged missing, as is every curve fitted on it. A bond's
+quality, expiry and inputs follow the captures beneath the curves it reads.
 
 A Replay or Captured restart rebuilds its committed checkpoint's snapshot from the trace
 and publishes it: an exact retry when it is stored, stored again when it is not. A

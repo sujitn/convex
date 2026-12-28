@@ -130,8 +130,8 @@ function FrozenSetSummary({ frozen }: { frozen: FrozenSet }) {
 }
 
 /**
- * One curve group built from the frozen version on demand. A build takes one of the
- * server's analytics slots, so a busy server refuses it (429) until one is free.
+ * One curve group built from the frozen version on demand, on the groups it depends on, whose curves are shown too.
+ * A build takes one of the server's analytics slots, so a busy server refuses it (429) until one is free.
  */
 function GroupCurves({ groupId, isInForce, query }: { groupId: string; isInForce: boolean; query: string }) {
   const { call } = useSession()
@@ -172,8 +172,9 @@ function GroupCurves({ groupId, isInForce, query }: { groupId: string; isInForce
       {built.data?.calibrations.map((capture) => (
         <div key={capture.graph_id} className="flex flex-col gap-1">
           <p className="text-sm">
-            Calibrated capture · {capture.quality} · curves{' '}
+            <span className="font-mono">{capture.graph_id}</span> calibrated capture · {capture.quality} · curves{' '}
             {capture.curves.map((pin) => `${pin.curve_id} v${pin.version}`).join(', ')}
+            {capture.upstream_curves && ` · fitted on ${capture.upstream_curves.map((read) => read.curve_id).join(', ')}`}
           </p>
           <JsonBlock value={capture.expected} />
         </div>

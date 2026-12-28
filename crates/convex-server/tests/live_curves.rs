@@ -31,7 +31,8 @@ use convex_server::access::identity::{AccessMode, AccessSettings, TlsBoundary};
 use convex_server::access::*;
 use convex_server::ServerConfig;
 use cross_currency_resources::{
-    eur_under_usd_resources, observable, quotes_with_spot, EUR_UNDER_USD, FX_SPOT,
+    eur_under_usd_resources, linked_eur_under_usd_resources, observable, quotes_with_spot,
+    EUR_UNDER_USD, FX_SPOT, LINKED_GROUPS,
 };
 use live_server::{
     built_curve_live_setup, calibrated_curve_live_setup, configured_curve_live_setup,
@@ -640,13 +641,12 @@ async fn a_posted_fixing_is_read_by_the_next_live_fit() {
     server.stop().await;
 }
 
-/// A bond funded into EUR reads the calibrated group's EUR curve in its basis swap alone. A
-/// tick of the EURUSD spot moves the basis and the cross-currency spread together, and
-/// leaves its yield-yield spread, on the USD curves, where it was.
-#[tokio::test]
-async fn a_spot_tick_moves_a_bonds_cross_currency_spread_and_not_its_yield_yield_one() {
-    let (_dir, config) = configured_curve_live_setup(
-        eur_under_usd_resources(SOURCE, "USD", "USD-FIXTURE"),
+/// A server whose bond is funded into EUR, on the curves of `resources`: its yield-yield
+/// spread reads the USD curves, and its basis and cross-currency spread the EUR ones too.
+/// The set reads `groups`, and the bond's price is posted.
+async fn eur_funded_bond(resources: Vec<Value>, groups: &[&str]) -> (tempfile::TempDir, Running) {
+    let (dir, config) = configured_curve_live_setup(
+        resources,
         |pricing| {
             let collateral = json!({"id": "usd-csa", "version": 1});
             pricing.analytics_curves.swap_curve = Some("P.SOFR".into());
@@ -669,20 +669,30 @@ async fn a_spot_tick_moves_a_bonds_cross_currency_spread_and_not_its_yield_yield
     )
     .await;
     let server = Running::start(config).await;
-    server
-        .commit("read-the-group", vec![set(1, &["USD"])])
-        .await;
+    server.commit("read-the-groups", vec![set(1, groups)]).await;
     let prices = live_server::images(&[support::fixture::quote_requirement().key], 1, "99.25");
     assert_eq!(
         server.post_quotes(prices).await.status(),
         StatusCode::ACCEPTED
     );
-    let spreads = |result: &Value| {
-        let read = |name: &str| result["results"][name]["value"]["value"].as_f64();
-        let basis = read("xccy_funding_leg_basis_mid")?;
-        let spread = read("xccy_asw_yield_yield_mid")?;
-        Some((read("asw_yield_yield_mid")?, basis, spread))
-    };
+    (dir, server)
+}
+
+/// The yield-yield spread, the basis and the cross-currency spread of [`eur_funded_bond`].
+fn spreads(result: &Value) -> Option<(f64, f64, f64)> {
+    let read = |name: &str| result["results"][name]["value"]["value"].as_f64();
+    let basis = read("xccy_funding_leg_basis_mid")?;
+    let spread = read("xccy_asw_yield_yield_mid")?;
+    Some((read("asw_yield_yield_mid")?, basis, spread))
+}
+
+/// A bond funded into EUR reads the calibrated group's EUR curve in its basis swap alone. A
+/// tick of the EURUSD spot moves the basis and the cross-currency spread together, and
+/// leaves its yield-yield spread, on the USD curves, where it was.
+#[tokio::test]
+async fn a_spot_tick_moves_a_bonds_cross_currency_spread_and_not_its_yield_yield_one() {
+    let resources = eur_under_usd_resources(SOURCE, "USD", "USD-FIXTURE");
+    let (_dir, server) = eur_funded_bond(resources, &["USD"]).await;
     server
         .observe_in_units(SOURCE, 1, 0, &quotes_with_spot("1.10"))
         .await;
@@ -700,6 +710,67 @@ async fn a_spot_tick_moves_a_bonds_cross_currency_spread_and_not_its_yield_yield
     let moved = later_basis - basis;
     assert!(moved.abs() > 1e-3, "{basis} to {later_basis}");
     assert!((later_spread - spread - moved).abs() < 2e-4);
+    server.stop().await;
+}
+
+/// The bond's cross-currency spread on three linked groups: the EUR curve under USD
+/// collateral in a group on the USD and the €STR ones. A tick of the EURUSD spot fits its own
+/// group again and leaves the captures beneath it, which the bond's result names too, at
+/// their versions. An indicative spot makes what reads that curve indicative, and leaves the
+/// bond's other measures valid.
+#[tokio::test]
+async fn a_spot_tick_leaves_the_groups_beneath_a_bonds_eur_curve_alone() {
+    let resources = linked_eur_under_usd_resources(SOURCE, "USD-FIXTURE");
+    let (_dir, server) = eur_funded_bond(resources, &LINKED_GROUPS).await;
+    let [usd, eur, under_usd] = LINKED_GROUPS;
+    let captured = |result: &Value| {
+        let inputs = &result["provenance"]["input_versions"];
+        let version = |id| named_input(inputs, "calibration", id)?["version"].as_u64();
+        Some([version(usd)?, version(eur)?, version(under_usd)?])
+    };
+    let qualities = |result: &Value| {
+        let quality = |name: &str| result["results"][name]["quality"].clone();
+        [
+            quality("asw_yield_yield_mid"),
+            quality("xccy_funding_leg_basis_mid"),
+            quality("xccy_asw_yield_yield_mid"),
+        ]
+    };
+    let read = |result: &Value| Some((spreads(result)?, captured(result)?, qualities(result)));
+
+    server
+        .observe_in_units(SOURCE, 1, 0, &quotes_with_spot("1.10"))
+        .await;
+    let ((spreads, versions, quality), _) = read_after(&server, None, read).await;
+    assert_eq!(quality, ["Valid"; 3]);
+
+    // `read_after` waits for a new version of the USD curve, which a spot tick does not make.
+    let after_spot = |previous: u64| {
+        let server = &server;
+        async move {
+            let pick = |record: &Value| {
+                let read = read(&record["result"])?;
+                (read.1[2] > previous).then_some(read)
+            };
+            server.wait_for_result(pick).await
+        }
+    };
+    server
+        .observe_in_units(SOURCE, 2, 0, &[(FX_SPOT, "1.30", "exchange_rate")])
+        .await;
+    let (moved, moved_versions, quality) = after_spot(versions[2]).await;
+    assert_eq!(moved_versions[..2], versions[..2]);
+    assert_eq!(quality, ["Valid"; 3]);
+    assert_eq!(moved.0, spreads.0, "the USD measure reads the same capture");
+    assert!((moved.1 - spreads.1).abs() > 1e-3);
+
+    let spot = [(FX_SPOT, "1.30", "exchange_rate")];
+    server
+        .observe_at_quality(SOURCE, 3, 0, "indicative", &spot)
+        .await;
+    let (_, later_versions, quality) = after_spot(moved_versions[2]).await;
+    assert_eq!(later_versions[..2], versions[..2]);
+    assert_eq!(quality, ["Valid", "Indicative", "Indicative"]);
     server.stop().await;
 }
 

@@ -37,12 +37,17 @@ fn a_captured_snapshot_keeps_its_id() {
     );
 }
 
-/// Content that holds `captures`, in the order given, and requires each curve they pin.
+/// Content that holds `captures`, in the order given, and requires each curve they pin or
+/// were fitted on.
 fn content_of(captures: Vec<SnapshotCalibration>) -> SnapshotContent {
     let mut content = fixture::content();
     content.curves.clear();
     let pinned = captures.iter().flat_map(|capture| &capture.curves);
-    let required: std::collections::BTreeSet<_> = pinned.map(|pin| pin.curve_id.clone()).collect();
+    let upstream = captures.iter().flat_map(|capture| &capture.upstream_curves);
+    let required: std::collections::BTreeSet<_> = pinned
+        .map(|pin| pin.curve_id.clone())
+        .chain(upstream.map(|curve| curve.curve_id.clone()))
+        .collect();
     content.required_curves = required.into_iter().collect();
     content.calibrations = captures.into_iter().map(Into::into).collect();
     content
@@ -70,6 +75,113 @@ fn a_snapshot_holds_a_capture_for_each_graph_in_graph_id_order() {
     let snapshot = MarketSnapshot::new(content_of(vec![usd(), stale])).unwrap();
     assert_eq!(snapshot.curve_quality("EUR-FIXTURE"), DataQuality::Stale);
     assert_eq!(snapshot.curve_quality("USD-FIXTURE"), DataQuality::Valid);
+}
+
+/// `graph_id`'s capture of `curve_id`, fitted on `upstream`'s curves.
+fn built_on(graph_id: &str, curve_id: &str, upstream: &[&str]) -> SnapshotCalibration {
+    let mut capture = fixture::calibration(graph_id, &[curve_id]);
+    capture.upstream_curves = upstream
+        .iter()
+        .map(|curve_id| UpstreamCurve {
+            curve_id: CurveId::new(*curve_id).unwrap(),
+            definition_version: "1".into(),
+            inputs_hash: "0".repeat(64),
+        })
+        .collect();
+    capture
+}
+
+/// A curve is judged on every capture beneath its own: one that is stale, indicative or
+/// missing counts as if the valuation named its curve. The captures above are not read.
+#[test]
+fn a_curve_is_judged_on_every_capture_beneath_its_own() {
+    let chain = |change: &dyn Fn(&mut SnapshotCalibration)| {
+        let mut usd = fixture::calibration("USD", &["D.USD"]);
+        change(&mut usd);
+        content_of(vec![
+            usd,
+            built_on("EUR", "D.EUR", &["D.USD"]),
+            built_on("GBP", "D.GBP", &["D.EUR"]),
+        ])
+    };
+    let qualities = |content: SnapshotContent| {
+        let snapshot = MarketSnapshot::new(content).unwrap();
+        ["D.USD", "D.EUR", "D.GBP"].map(|id| snapshot.curve_quality(id))
+    };
+    use DataQuality::{Indicative, Invalid, Stale, Valid};
+    assert_eq!(qualities(chain(&|_| {})), [Valid; 3]);
+    let indicative = |usd: &mut SnapshotCalibration| usd.quality = Indicative;
+    assert_eq!(qualities(chain(&indicative)), [Indicative; 3]);
+    let aged =
+        |usd: &mut SnapshotCalibration| usd.source_time = fixture::time("2026-10-02T14:00:00Z");
+    assert_eq!(qualities(chain(&aged)), [Stale; 3]);
+    // Indicative above, it caps no curve beneath.
+    let mut above = chain(&|_| {});
+    let eur = above.calibrations.iter_mut();
+    let eur = eur.filter(|capture| capture.graph_id.as_str() == "EUR");
+    eur.for_each(|capture| capture.make_mut().quality = Indicative);
+    assert_eq!(qualities(above), [Valid, Indicative, Indicative]);
+    // Required and not held, it is missing.
+    let mut absent = chain(&|_| {});
+    let is_usd = |capture: &SharedCalibration| capture.graph_id.as_str() == "USD";
+    absent.calibrations.retain(|capture| !is_usd(capture));
+    assert_eq!(qualities(absent.clone()), [Invalid; 3]);
+    // So one that is not required is refused, and never read as valid.
+    absent.required_curves.retain(|id| id.as_str() != "D.USD");
+    assert!(matches!(
+        MarketSnapshot::new(absent),
+        Err(TraitError::InvalidInput(
+            "unrequested curve a calibration was fitted on"
+        ))
+    ));
+}
+
+/// A bond's inputs are the captures beneath its curve's too: a new capture beneath changes
+/// them, and one above does not.
+#[test]
+fn a_bonds_inputs_follow_the_captures_beneath_its_curves() {
+    let snapshot = |change: &str| {
+        let mut captures = vec![
+            fixture::calibration("USD", &["D.USD"]),
+            built_on("EUR", "D.EUR", &["D.USD"]),
+        ];
+        let changed = captures.iter_mut();
+        let changed = changed.filter(|capture| capture.graph_id.as_str() == change);
+        changed.for_each(|capture| capture.version = Version::new(9).unwrap());
+        MarketSnapshot::new(content_of(captures)).unwrap()
+    };
+    let (first, usd, eur) = (snapshot(""), snapshot("USD"), snapshot("EUR"));
+    let bond = first.content().references[0].record.instrument_id.clone();
+    let same =
+        |now: &MarketSnapshot, curve: &str| now.same_inputs(&first, bond.as_str(), &[curve], &[]);
+    assert!(same(&first, "D.EUR"));
+    assert!(!same(&usd, "D.USD") && !same(&usd, "D.EUR"));
+    assert!(same(&eur, "D.USD") && !same(&eur, "D.EUR"));
+}
+
+/// A capture's upstream curves are not written when it has none, are held by curve ID, and
+/// are each named once and never its own.
+#[test]
+fn a_capture_names_each_upstream_curve_once_and_none_of_its_own() {
+    let alone = serde_json::to_value(fixture::calibration("EUR", &["D.EUR"])).unwrap();
+    assert!(alone.get("upstream_curves").is_none());
+    let mut capture = built_on("EUR", "D.EUR", &["P.USD", "D.USD"]);
+    capture.validate().unwrap();
+    capture.normalize();
+    assert_eq!(capture.upstream_curves[0].curve_id.as_str(), "D.USD");
+    let wire = serde_json::to_value(&capture).unwrap();
+    assert_eq!(
+        serde_json::from_value::<SnapshotCalibration>(wire).unwrap(),
+        capture
+    );
+    for upstream in [["D.USD", "D.USD"], ["D.USD", "D.EUR"]] {
+        assert!(matches!(
+            built_on("EUR", "D.EUR", &upstream).validate(),
+            Err(TraitError::InvalidInput(
+                "a capture names each upstream curve once, and none of its own"
+            ))
+        ));
+    }
 }
 
 /// A graph is captured once, and a curve is held by one capture.

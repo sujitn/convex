@@ -10,7 +10,7 @@ use convex_curves::contracts::*;
 use convex_engine::{
     calibration_replay::*, curve_replay::replay_snapshot_curves, CalculationGraph,
 };
-use convex_ports::{snapshot::*, TraitError};
+use convex_ports::{calibration::UpstreamCurve, snapshot::*, TraitError};
 use serde_json::{json, Value};
 use support::*;
 
@@ -391,6 +391,20 @@ fn an_operation_runs_on_the_capture_of_the_graph_it_names() {
         build(&snapshot, "GBP"),
         Err(CalibrationReplayError::Record(TraitError::InvalidInput(
             "snapshot has no product calibration of this graph"
+        )))
+    ));
+    // One fitted on the other's curves does not hold their quotes, which its risk would omit.
+    let mut linked = snapshot.content().clone();
+    let pin = linked.calibrations[1].curves[0].clone();
+    linked.calibrations[0].make_mut().upstream_curves = vec![UpstreamCurve {
+        curve_id: pin.curve_id,
+        definition_version: pin.definition_version,
+        inputs_hash: "usd".into(),
+    }];
+    assert!(matches!(
+        build(&MarketSnapshot::new(linked).unwrap(), "EUR"),
+        Err(CalibrationReplayError::Record(TraitError::Unsupported(
+            "risk on a calibration fitted on another graph's curves is not supported"
         )))
     ));
     let mut tampered = snapshot.content().clone();

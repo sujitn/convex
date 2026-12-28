@@ -201,6 +201,7 @@ pub fn calibration(graph_id: &str, curve_ids: &[&str]) -> SnapshotCalibration {
                 version: version(7),
             })
             .collect(),
+        upstream_curves: vec![],
         inputs: serde_json::json!({
             "curves": [],
             "calibration": {"rates": [], "credit": [], "cash": []}

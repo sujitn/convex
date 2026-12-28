@@ -1420,13 +1420,25 @@ impl MarketSnapshot {
         let mut recipes = self.0.content.curve_recipes.iter();
         recipes.find(|recipe| recipe.curve_id.as_str() == id)
     }
-    /// [`InputSet::curves`] of a valuation that names `curves`. A curve this snapshot requires
-    /// and does not hold is among them, so it is missing.
+    /// [`InputSet::curves`] of a valuation that names `curves`: those, and each curve their
+    /// recipes or captures are built on. A capture is held whole, so one of its curves reads
+    /// every curve the capture was fitted on. A curve this snapshot requires and does not
+    /// hold is among them, so it is missing.
     fn required_with_dependencies(&self, curves: &[&str]) -> Vec<&CurveId> {
         let mut read = curves.to_vec();
         let mut next = 0;
-        while let Some(recipe) = read.get(next).map(|id| self.curve_recipe(id)) {
-            for (id, _) in recipe.iter().flat_map(|recipe| recipe.dependencies()) {
+        while let Some(&id) = read.get(next) {
+            let recipe = self.curve_recipe(id);
+            let capture = match recipe {
+                Some(_) => None,
+                None => capture_of(&self.0.content.calibrations, id),
+            };
+            let dependencies = recipe.into_iter().flat_map(|r| r.dependencies());
+            let upstream = capture.into_iter().flat_map(|c| &c.upstream_curves);
+            for id in dependencies
+                .map(|(id, _)| id)
+                .chain(upstream.map(|curve| curve.curve_id.as_str()))
+            {
                 if !read.contains(&id) {
                     read.push(id);
                 }
@@ -2372,6 +2384,13 @@ fn validate_inputs(content: &SnapshotContent) -> Result<(), TraitError> {
                     "duplicate/unrequested calibration curve",
                 ));
             }
+        }
+        // Required, one this snapshot does not hold is judged missing.
+        let mut upstream = capture.upstream_curves.iter();
+        if !upstream.all(|curve| content.required_curves.contains(&curve.curve_id)) {
+            return Err(TraitError::InvalidInput(
+                "unrequested curve a calibration was fitted on",
+            ));
         }
     }
 

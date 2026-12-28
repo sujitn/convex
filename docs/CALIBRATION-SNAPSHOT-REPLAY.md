@@ -67,8 +67,32 @@ A new capture creates a new content-addressed snapshot with the full graph.
 Stored snapshots are never overwritten, relabelled or completed from current
 providers. Separate direct-recipe graphs can coexist only with disjoint
 identities, and so can two captures. None can supply inputs that a captured
-graph omitted. A graph's dependencies stay inside its own inputs, and zero records
-cannot supply missing calibration dependencies.
+graph omitted, unless the capture names [the curves it reads](#curves-from-another-capture).
+Zero records cannot supply missing calibration dependencies.
+
+### Curves from another capture
+
+A capture may be fitted on curves that another capture, or a stored recipe, of the same
+snapshot holds. A curve group [built on other groups](CURVE-DEFINITIONS.md#groups-built-on-other-groups)
+is. Its `upstream_curves` name each one, by curve ID:
+
+```json
+"upstream_curves": [{"curve_id": "D.OIS", "definition_version": "...", "inputs_hash": "..."}]
+```
+
+- **They are not in its inputs.** The capture's own recipes name each by ID and definition
+  version, and its `expected` output holds only its own curves. The library refuses the inputs
+  alone, naming the missing curve. `CalibrationReplay::build_on` builds them on curves already
+  built.
+- **Replay builds each capture after those it names.** A curve that is absent, or whose
+  definition version or `inputs_hash` differs, is refused, and so are captures that lead back
+  to each other. A kept fit is reused only where those three fields match.
+- **Freshness and quality reach through.** A bond is judged on every capture beneath the
+  curves it reads: a stale or indicative one marks the bond, and the earliest expiry holds.
+- **No product or risk operation runs on one.** It does not hold the quotes of the curves it
+  reads, so its risk would leave them out. Risk through several captures is not covered yet.
+
+The field is omitted when it is empty.
 
 A standalone product and risk snapshot, one with a capture, can omit unrelated bond
 references and market marks. A snapshot without a capture needs its references. The

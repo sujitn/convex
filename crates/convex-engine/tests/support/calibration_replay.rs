@@ -51,6 +51,7 @@ pub fn unsealed(inputs: Value, as_of: UtcTimestamp) -> SnapshotCalibration {
                 version: Version::new(7).unwrap(),
             })
             .collect(),
+        upstream_curves: vec![],
         inputs,
         expected: serde_json::json!({}),
     }

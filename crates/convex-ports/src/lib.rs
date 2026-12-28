@@ -43,6 +43,7 @@ pub mod inflation_reference;
 pub mod issuer_reference;
 pub mod level_pricing;
 pub mod limits;
+pub mod linked_curve_groups;
 pub mod market_data;
 pub mod market_data_keys;
 pub mod market_data_rules;

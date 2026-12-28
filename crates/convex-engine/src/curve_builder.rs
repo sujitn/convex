@@ -85,6 +85,22 @@ pub(crate) fn calibration_inputs_hash(
     ))
 }
 
+/// The hash of the inputs of curve `curve_id`, held as one of `recipes` or in one of
+/// `calibrations`; `None` where neither holds it.
+pub(crate) fn curve_inputs_hash(
+    recipes: &[convex_ports::snapshot::SnapshotCurveRecipe],
+    calibrations: &[convex_ports::snapshot::SharedCalibration],
+    curve_id: &str,
+) -> Result<Option<String>, convex_ports::TraitError> {
+    if let Some(record) = recipes.iter().find(|r| r.curve_id.as_str() == curve_id) {
+        return recipe_inputs_hash(record, recipes).map(Some);
+    }
+    convex_ports::snapshot::capture_of(calibrations, curve_id)
+        .and_then(|capture| Some((capture, capture.curve_pin(curve_id)?)))
+        .map(|(capture, pin)| calibration_inputs_hash(capture, pin))
+        .transpose()
+}
+
 impl BuiltCurve {
     /// Original continuous-zero query. Invalid/unbuilt values return NaN;
     /// numerical callers should use the checked RateCurveDyn queries.

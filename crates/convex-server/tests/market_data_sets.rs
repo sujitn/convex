@@ -16,7 +16,10 @@ mod term_rate_resources;
 
 use convex_mcp::server::ConvexMcpServer;
 use convex_mcp::server_tools::{CurveDefinitionParams, MarketDataSetParams, ServerClient};
-use cross_currency_resources::{eur_under_usd_resources, quotes_with_spot, EUR_UNDER_USD};
+use cross_currency_resources::{
+    eur_under_usd_resources, linked_eur_under_usd_resources, quotes_with_spot, EUR_UNDER_USD,
+    LINKED_GROUPS,
+};
 use inflation_resources::{cpi_level, cpi_resources, usny, CPI_5Y, CPI_CURVE, CPI_GROUP};
 use live_server::{
     images, level_live_setup_from, master_change as change, LevelKeys, Running, OVERRIDE_SET,
@@ -529,6 +532,55 @@ async fn a_eur_curve_under_usd_collateral_builds_from_a_frozen_set() {
         desk.group_curves(&pin(&close), "EURUSD").await,
         (status, built)
     );
+    desk.server.stop().await;
+}
+
+/// A group on two others builds from a frozen set with both, dependencies first, each its own
+/// capture. A set is refused at its commit where it selects the group without them.
+#[tokio::test]
+async fn a_linked_group_builds_from_a_frozen_set_with_the_groups_beneath_it() {
+    let desk = desk().await;
+    let mut resources = linked_eur_under_usd_resources("rates-feed", "D.OIS");
+    let selected = |groups: &[&str]| {
+        let groups = groups.iter().chain([&"USD-GOV"]);
+        let selected: Vec<Value> = groups
+            .map(|id| json!({"curve_group_id": id, "fallback": chain(&["rates-feed"])}))
+            .collect();
+        desk_set(2, json!(selected))
+    };
+    let [usd, eur, under_usd] = LINKED_GROUPS;
+    let mut without_eur = resources.clone();
+    without_eur.push(selected(&[usd, under_usd]));
+    let (status, refused) = desk.server.try_commit("without-eur", without_eur).await;
+    assert!(!status.is_success());
+    let reason = "a market data set selects every group its curve groups depend on";
+    assert!(refused.to_string().contains(reason), "{refused}");
+
+    resources.push(selected(&LINKED_GROUPS));
+    desk.server.commit("linked-curves", resources).await;
+    desk.server
+        .observe_in_units("rates-feed", 2, 1_000, &quotes_with_spot("1.10"))
+        .await;
+    let close = desk.freeze("close", json!({"set_id": OVERRIDE_SET})).await;
+    let captured = |built: &Value| -> Vec<String> {
+        let captures = built["calibrations"].as_array().unwrap().iter();
+        captures
+            .map(|capture| capture["graph_id"].as_str().unwrap().to_owned())
+            .collect()
+    };
+    let (status, built) = desk.group_curves(&pin(&close), under_usd).await;
+    assert_eq!(status, StatusCode::OK, "{built}");
+    assert_eq!(captured(&built), [usd, eur, under_usd]);
+    let read: Vec<_> = built["calibrations"][2]["upstream_curves"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|read| read["curve_id"].as_str().unwrap())
+        .collect();
+    assert_eq!(read, ["D.OIS", "P.ESTR", "P.SOFR"]);
+    // One beneath builds alone, to the same capture.
+    let (_, alone) = desk.group_curves(&pin(&close), usd).await;
+    assert_eq!(alone["calibrations"], json!([built["calibrations"][0]]));
     desk.server.stop().await;
 }
 

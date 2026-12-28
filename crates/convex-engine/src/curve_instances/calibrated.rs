@@ -41,7 +41,7 @@ use convex_core::fixings::{
 };
 use convex_core::{Currency, Date};
 use convex_curves::contracts::{
-    CalibrationMode, CurveKey, CurvePoint, CurveRecipe, CurveRole, CurveSource,
+    CalibrationMode, CurveKey, CurvePoint, CurveRecipe, CurveRole, CurveSet, CurveSource,
     FitNumericalControls,
 };
 use convex_ports::calibration::{CalibrationCurvePin, SnapshotCalibration};
@@ -57,7 +57,7 @@ use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 
 use crate::calendars::ResolvedCalendar;
-use crate::calibration_replay::capture_calibration;
+use crate::calibration_replay::capture_calibration_on;
 use crate::convention_swap::{
     self, profile, stub_type, swap_legs, FloatingIndex, SwapHelperTerms, UnadjustedDates,
 };
@@ -341,6 +341,8 @@ pub(super) struct UnfittedCapture {
     record: SnapshotCalibration,
     /// Its inputs, without fixings.
     inputs: LibraryInputs,
+    /// The curves of other groups its own read, as it names them.
+    upstream: CurveSet,
     /// The instant its rate curves are fitted at.
     as_of: UtcTimestamp,
     /// Each fixing its helpers observe by the reference date, in index and date order.
@@ -356,8 +358,8 @@ impl UnfittedCapture {
             .collect()
     }
 
-    /// Fit it on those of `fixings` its helpers observe, and list the rates it projects
-    /// until their fixing is held.
+    /// Fit it on those of `fixings` its helpers observe, and list the rates it projects until
+    /// their fixing is held.
     pub(super) fn fit(
         mut self,
         fixings: &[PublishedFixing],
@@ -365,7 +367,7 @@ impl UnfittedCapture {
         let projected = self.hold(fixings)?;
         self.record.inputs = serde_json::to_value(&self.inputs)?;
         let known_at = self.record.recorded_at;
-        let capture = capture_calibration(self.record, self.as_of, known_at)
+        let capture = capture_calibration_on(self.record, &self.upstream, self.as_of, known_at)
             .map_err(|error| CurveInstanceError::Calibration(Box::new(error)))?;
         Ok((capture, projected))
     }
@@ -544,14 +546,20 @@ pub(super) fn prepare(
             .map(|publication| publication.rule.clone())
             .collect(),
     };
-    let observed = observed_calibration_fixings(&inputs)?
+    let observed = observed_calibration_fixings(&inputs, request.upstream.curves())?
         .into_iter()
         .map(|requirement| calendars.fixing_for(requirement))
         .collect::<Result<_, _>>()?;
     let mut seen = BTreeSet::new();
     let mut versions: Vec<InputVersion> = Vec::new();
+    let mut upstream = BTreeMap::new();
     // Every curve in the capture names its definition, a fitted projection's included.
     for member in members.iter().filter(|m| pins.contains(m.curve_id())) {
+        for id in &member.definition().depends_on {
+            if let Some(read) = request.upstream.upstream_curve(id)? {
+                upstream.insert(id, read);
+            }
+        }
         for version in input_versions(member.version, request)? {
             if seen.insert((version.kind.clone(), version.id.clone())) {
                 versions.push(version);
@@ -577,12 +585,16 @@ pub(super) fn prepare(
                 version: request.stamp.version,
             })
             .collect(),
+        upstream_curves: upstream.into_values().collect(),
         inputs: serde_json::Value::Null,
         expected: serde_json::json!({}),
     };
+    let upstream = (request.upstream.read_by(&record))
+        .map_err(|error| CurveInstanceError::Calibration(Box::new(error)))?;
     Ok(UnfittedCapture {
         record,
         inputs,
+        upstream,
         as_of: request.as_of,
         observed,
     })
@@ -668,7 +680,7 @@ fn swap_setup<'a>(
         "a curve with a swap node declares its swap terms",
     ))?;
     let discount = discount.clone().ok_or(CurveInstanceError::Invalid(
-        "a swap is collateralized on a discount curve in its group",
+        "a swap is collateralized on a discount curve its curve is, or depends on",
     ))?;
     let convention = dates::convention(observable, request)?;
     let swap_dates = dates::swap_dates(observable, convention, request)?;
@@ -706,13 +718,19 @@ impl CrossCurrencyCurves {
         else {
             return Ok(None);
         };
-        let mut discounts = curves_where(definition.depends_on.iter(), members, |member| {
-            member.definition().currency == collateral_currency
-                && member.construction.role
+        let is_collateral_discount = |currency: Currency, role: &CurveRole| {
+            currency == collateral_currency
+                && *role
                     == CurveRole::Discount {
                         collateral_currency,
                     }
-        });
+        };
+        let mut discounts = keys_where(
+            definition.depends_on.iter(),
+            members,
+            request,
+            is_collateral_discount,
+        );
         let (Some(collateral_discount), None) = (discounts.next(), discounts.next()) else {
             return Err(CurveInstanceError::Invalid(
                 "a curve under another currency's collateral depends on one discount curve of that currency, collateralised in it",
@@ -722,7 +740,7 @@ impl CrossCurrencyCurves {
             currency: definition.currency,
             collateral_currency,
             own: key(&definition.curve_id, request.stamp),
-            collateral_discount: key(collateral_discount, request.stamp),
+            collateral_discount,
         }))
     }
 
@@ -740,17 +758,23 @@ impl CrossCurrencyCurves {
     }
 }
 
-/// The curves among `ids` whose group member `is_wanted`, in order.
-fn curves_where<'i>(
+/// The library keys of the curves among `ids` whose currency and role are wanted, in order:
+/// each a member of the build or a curve another group built.
+fn keys_where<'i>(
     ids: impl Iterator<Item = &'i CurveId> + 'i,
     members: &'i [Member<'i>],
-    is_wanted: impl Fn(&Member<'i>) -> bool + 'i,
-) -> impl Iterator<Item = &'i CurveId> + 'i {
+    request: InstanceRequest<'i>,
+    is_wanted: impl Fn(Currency, &CurveRole) -> bool + 'i,
+) -> impl Iterator<Item = CurveKey> + 'i {
     ids.filter(move |id| {
-        members
-            .iter()
-            .any(|member| member.curve_id() == *id && is_wanted(member))
+        let member = members.iter().find(|member| member.curve_id() == *id);
+        match (member, request.upstream.curve(id)) {
+            (Some(member), _) => is_wanted(member.definition().currency, &member.construction.role),
+            (None, Some(built)) => is_wanted(built.recipe().currency, &built.recipe().role),
+            (None, None) => false,
+        }
     })
+    .map(move |id| request.key(id))
 }
 
 /// A two-leg basis convention's legs and the one its quote's spread is on: the leg paying
@@ -799,9 +823,7 @@ fn rate_recipe(
         let ids = std::iter::once(&definition.curve_id)
             .chain(projection.as_ref().map(|(id, _)| *id))
             .chain(&definition.depends_on);
-        curves_where(ids, members, |member| wanted(&member.construction.role))
-            .next()
-            .map(|id| key(id, request.stamp))
+        keys_where(ids, members, request, |_, role| wanted(role)).next()
     };
     let discount = reads(&|role| matches!(role, CurveRole::Discount { .. }));
     let project = |index: &RateIndexDefinition| {
@@ -820,12 +842,11 @@ fn rate_recipe(
     // A cross-currency leg's index is projected by a curve this one depends on, in the
     // index's currency.
     let project_in_currency = |index: &RateIndexDefinition| {
-        curves_where(definition.depends_on.iter(), members, |member| {
-            member.definition().currency == index.currency
-                && matches!(&member.construction.role, CurveRole::Projection { index_id } if index_id == index.index_id.as_str())
+        keys_where(definition.depends_on.iter(), members, request, |currency, role| {
+            currency == index.currency
+                && matches!(role, CurveRole::Projection { index_id } if index_id == index.index_id.as_str())
         })
         .next()
-        .map(|id| key(id, request.stamp))
             .ok_or(CurveInstanceError::Invalid(
                 "a cross-currency leg's index is projected in its currency by a curve its curve depends on",
             ))
