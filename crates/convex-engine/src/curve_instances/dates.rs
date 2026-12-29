@@ -2,12 +2,15 @@
 //! is inferred from a currency or an index name: the spot lag, adjustment, end-of-month
 //! rule and calendars are the convention's, and an index's fixing offset is its own.
 
+use convex::futures::LastRate;
 use convex_core::calendars::checked::add_business_days;
 use convex_core::calendars::{BusinessDayConvention, Calendar, JointCalendar};
 use convex_core::contracts::{ReferenceDataId, Version};
+use convex_core::futures::FuturesSettlement;
 use convex_core::ids::Tenor;
 use convex_core::{ConvexError, Currency, Date};
 use convex_curves::contracts::{FraSettlement, MoneyMarketHelper, MoneyMarketTerms};
+use convex_ports::futures_reference::FuturesDefinition;
 use convex_ports::inflation_reference::InflationSwapConvention;
 use convex_ports::market_data_keys::{ObservableDefinition, ObservableKind, ObservableSchedule};
 use convex_ports::reference_master::{
@@ -18,7 +21,7 @@ use convex_ports::reference_master::{
 use crate::calendars::ResolvedCalendar;
 use crate::convention_swap::UnadjustedDates;
 
-use super::{tolerance, CurveInstanceError, InstanceRequest, Member, ResolvedNode};
+use super::{refused, tolerance, CurveInstanceError, InstanceRequest, Member, ResolvedNode};
 
 /// An instrument's start and end, on the days it starts and ends.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -98,23 +101,111 @@ pub(super) fn rate_index<'a>(
     }
 }
 
+/// Rate index `rate_index_id`, named by id, at the version in force at the build's instant:
+/// the newest supplied that is in effect then. A convention may pin another beside it.
+fn rate_index_in_force<'a>(
+    rate_index_id: &ReferenceDataId,
+    request: InstanceRequest<'a>,
+) -> Result<(Version, &'a RateIndexDefinition), CurveInstanceError> {
+    supplied_versions(&MasterKey::RateIndex(rate_index_id.clone()), request)
+        .filter_map(|(version, definition)| match definition {
+            MasterDefinition::RateIndex(index) => Some((version, index.as_ref())),
+            _ => None,
+        })
+        .filter(|(_, index)| index.effective.contains(request.as_of))
+        .last()
+        .ok_or(CurveInstanceError::Invalid(
+            "every rate index a build reads is supplied",
+        ))
+}
+
+/// The listed contract an overnight index future names, and its rate index: each named by id,
+/// at the version the build reads.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct OvernightFuture<'a> {
+    pub future: &'a FuturesDefinition,
+    pub future_version: Version,
+    pub index: &'a RateIndexDefinition,
+    pub index_version: Version,
+    /// The last rate the contract settles on.
+    pub last_rate: LastRate,
+}
+
+impl OvernightFuture<'_> {
+    /// Whether a curve starting on `reference_date` gives none of the rates the contract
+    /// settles on: the last is observed before it. Its window has then ended, or has only days
+    /// off left.
+    pub(super) fn has_ended(&self, reference_date: Date) -> bool {
+        self.last_rate.observation_date < reference_date
+    }
+}
+
+/// The contract and rate index of `observable`, checked against it as its commit checked
+/// them, since each may have been revised; none where it is no overnight index future.
+pub(super) fn overnight_future<'a>(
+    observable: &ObservableDefinition,
+    request: InstanceRequest<'a>,
+) -> Result<Option<OvernightFuture<'a>>, CurveInstanceError> {
+    let ObservableKind::OisFuture {
+        rate_index_id,
+        futures_id,
+    } = &observable.kind
+    else {
+        return Ok(None);
+    };
+    let supplied = read_by_id(&MasterKey::Futures(futures_id.clone()), request)?;
+    let Some((future_version, MasterDefinition::Futures(future))) = supplied else {
+        return Err(CurveInstanceError::Invalid(
+            "every futures contract a build reads is supplied",
+        ));
+    };
+    let (index_version, index) = rate_index_in_force(rate_index_id, request)?;
+    observable
+        .check_overnight_contract(future, index)
+        .map_err(refused)?;
+    let FuturesSettlement::Rate { accrual, .. } = &future.contract.settlement else {
+        return Err(CurveInstanceError::Invalid(
+            "a rate future settles on a rate",
+        ));
+    };
+    let calendar = resolved_calendar(&index.calendar_id, request)?;
+    let last_rate = LastRate::of(accrual, &calendar).map_err(|_| {
+        CurveInstanceError::Invalid("a future's rates lie within its index's calendar")
+    })?;
+    Ok(Some(OvernightFuture {
+        future,
+        future_version,
+        index,
+        index_version,
+        last_rate,
+    }))
+}
+
 /// The record `key`, named by id, at the one version the build reads: the one in effect at
 /// its cutoff. None where the build is supplied none.
 pub(super) fn read_by_id<'a>(
     key: &MasterKey,
     request: InstanceRequest<'a>,
 ) -> Result<Option<(Version, &'a MasterDefinition)>, CurveInstanceError> {
-    let mut held = request
-        .references
-        .range((key.clone(), Version::FIRST)..)
-        .take_while(|((held, _), _)| held == key);
-    let read = held.next();
-    if held.next().is_some() {
+    let mut supplied = supplied_versions(key, request);
+    let read = supplied.next();
+    if supplied.next().is_some() {
         return Err(CurveInstanceError::Invalid(
             "a build reads one version of each record named by id",
         ));
     }
-    Ok(read.map(|((_, version), definition)| (*version, definition)))
+    Ok(read)
+}
+
+/// Each version of the record `key` the build is supplied, the oldest first.
+fn supplied_versions<'a, 'k>(
+    key: &'k MasterKey,
+    request: InstanceRequest<'a>,
+) -> impl Iterator<Item = (Version, &'a MasterDefinition)> + use<'a, 'k> {
+    (request.references)
+        .range((key.clone(), Version::FIRST)..)
+        .take_while(move |((held, _), _)| held == key)
+        .map(|((_, version), definition)| (*version, definition))
 }
 
 /// Calendar `calendar_id` at the version the build reads.

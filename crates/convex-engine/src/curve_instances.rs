@@ -51,14 +51,15 @@ use convex_ports::reference_master::{
 use convex_ports::reference_repository::{ReferenceCommand, ReferenceError, ReferenceRepository};
 use convex_ports::snapshot::{SharedCalibration, SnapshotCurveRecipe};
 use convex_ports::TraitError;
+use rust_decimal::Decimal;
 use serde::Serialize;
 
 use crate::calibration_replay::CapturedCurves;
 use inflation::InflationReferences;
 
-/// Overrides and calendars one curve reads together: its record names 256 inputs, of which
-/// its definition, its group and its market data set are three.
-pub const MAX_CURVE_OVERRIDES_AND_CALENDARS: usize = 253;
+/// Overrides, and records read by id, one curve reads together: its record names 256 inputs,
+/// of which its definition, its group and its market data set are three.
+pub const MAX_CURVE_OVERRIDES_AND_RECORDS: usize = 253;
 
 /// Why no instance was built. Nothing partial is returned.
 #[derive(Debug, thiserror::Error)]
@@ -222,7 +223,8 @@ pub struct InstanceRequest<'a> {
     pub overrides: &'a BTreeMap<OverrideTarget, OverrideVersion>,
     /// Each resource a definition or observable reads, at the version read: rates
     /// conventions and rate indices as pinned, and one version of each calendar, inflation
-    /// index and index level, the one in effect at the build's cutoff.
+    /// index, index level and futures contract, the one in effect at the build's cutoff. A
+    /// future's rate index is read in effect then too, beside any a convention pins.
     pub references: &'a BTreeMap<(MasterKey, Version), MasterDefinition>,
     /// The curves other groups built that these may read.
     pub upstream: &'a CapturedCurves<'a>,
@@ -236,6 +238,23 @@ pub struct InstanceRequest<'a> {
 }
 
 impl<'a> InstanceRequest<'a> {
+    /// The definition of `key`, which a node reads.
+    fn observable(
+        &self,
+        key: &MarketDataKey,
+    ) -> Result<&'a ObservableDefinition, CurveInstanceError> {
+        self.observables.get(key).ok_or(CurveInstanceError::Invalid(
+            "every key a node reads has its definition",
+        ))
+    }
+
+    /// The override of `key`'s value, if any.
+    fn key_override(&self, key: &MarketDataKey) -> Option<&'a OverrideVersion> {
+        self.overrides.get(&OverrideTarget::Observation {
+            market_data_key: key.clone(),
+        })
+    }
+
     /// The override `node` of `curve` reads in place of its key's value: its own, or its
     /// key's.
     fn node_override(
@@ -247,25 +266,77 @@ impl<'a> InstanceRequest<'a> {
             curve_id: curve.curve_id.clone(),
             label: node.label.clone(),
         };
-        let of_key = OverrideTarget::Observation {
-            market_data_key: node.market_data_key.clone(),
-        };
         self.overrides
             .get(&of_node)
-            .or_else(|| self.overrides.get(&of_key))
+            .or_else(|| self.key_override(&node.market_data_key))
     }
 
-    /// The value `node` of `curve` reads: its override, else its key's observation on the
-    /// node's side. An optional node without one is left out of the build.
-    fn node_value(&self, curve: &CurveDefinition, node: &NodeDefinition) -> Option<NodeValue> {
-        match self.node_override(curve, node) {
+    /// The value of `key`: `held`, its override, else its observation on `side`. It is in its
+    /// observable's unit, no later than the build's instant, and not invalid. None where no
+    /// value is held.
+    fn value(
+        &self,
+        key: &MarketDataKey,
+        side: ObservationSide,
+        held: Option<&OverrideVersion>,
+    ) -> Result<Option<NodeValue>, CurveInstanceError> {
+        let value = match held {
             Some(held) => Some(NodeValue::of_override(held, self.as_of)),
             None => self
                 .observations
                 .values
-                .get(&node.market_data_key)
-                .and_then(|value| NodeValue::of_observation(value, node.side)),
+                .get(key)
+                .and_then(|value| NodeValue::of_observation(value, side)),
+        };
+        let Some(value) = value else {
+            return Ok(None);
+        };
+        if value.unit != self.observable(key)?.unit {
+            return Err(CurveInstanceError::Invalid(
+                "a value is in its observable's unit",
+            ));
         }
+        if value.source_time > self.as_of {
+            return Err(CurveInstanceError::Invalid(LATER_VALUE));
+        }
+        if value.quality == DataQuality::Invalid {
+            return Err(CurveInstanceError::Invalid(
+                "an invalid value builds no curve",
+            ));
+        }
+        Ok(Some(value))
+    }
+
+    /// What `node` of `curve` reads.
+    fn read_node(
+        &self,
+        curve: &CurveDefinition,
+        node: &'a NodeDefinition,
+    ) -> Result<NodeReading<'a>, CurveInstanceError> {
+        let key = &node.market_data_key;
+        let terms = dates::overnight_future(self.observable(key)?, *self)?;
+        if terms.is_some_and(|terms| terms.has_ended(self.reference_date)) {
+            return Ok(NodeReading::Ended);
+        }
+        let Some(mut value) = self.value(key, node.side, self.node_override(curve, node))? else {
+            return Ok(NodeReading::Missing(key));
+        };
+        let Some(terms) = terms else {
+            let future = None;
+            return Ok(NodeReading::Read { value, future });
+        };
+        let mut convexity = ExactDecimal::new(Decimal::ZERO);
+        if let Some(key) = node.convexity_key() {
+            let observed = self.value(key, ObservationSide::Mid, self.key_override(key))?;
+            let Some(observed) = observed else {
+                return Ok(NodeReading::Missing(key));
+            };
+            convexity = observed.value;
+            value.source_time = value.source_time.max(observed.source_time);
+            value.quality = worse(value.quality, observed.quality);
+        }
+        let future = Some(QuotedFuture { terms, convexity });
+        Ok(NodeReading::Read { value, future })
     }
 
     /// The shift of `curve`'s zero rates.
@@ -317,9 +388,9 @@ impl CurveInstances {
     }
 }
 
-/// A fixing observed by the curves' reference date with no revision a build may read: none is
-/// held, or the one held is preliminary or not entitled.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// A fixing by the curves' reference date with no revision a build may read: none is held, or
+/// the one held is preliminary or not entitled.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub struct AwaitedFixing {
     /// The fixing.
     pub key: FixingKey,
@@ -336,13 +407,14 @@ impl AwaitedFixing {
     }
 }
 
-/// One build's curves, and the fixings whose rates they project until each is held.
+/// One build's curves, and the fixings they did without: their fit projects or carries each
+/// one's rate until it is held.
 #[derive(Debug, Clone, PartialEq)]
 pub struct CurveBuild {
     /// The curves.
     pub instances: CurveInstances,
     /// The fixings, in index and date order.
-    pub projected_fixings: Vec<AwaitedFixing>,
+    pub awaited_fixings: Vec<AwaitedFixing>,
 }
 
 /// A request's curves with everything they are built from but the published fixings, which
@@ -353,21 +425,22 @@ pub struct PreparedCurves {
 }
 
 impl PreparedCurves {
-    /// Each fixing the calibrated curves' instruments observe by the reference date, once.
+    /// Each fixing the calibrated curves' instruments observe by the reference date, and each
+    /// whose rate one of those may carry, once.
     pub fn fixing_keys(&self) -> Vec<FixingKey> {
         self.calibration
             .as_ref()
             .map_or_else(Vec::new, calibrated::UnfittedCapture::fixing_keys)
     }
 
-    /// Build the curves from those of `fixings` the calibrated curves observe. One that is
-    /// due and not held is projected or refuses the build, by the definitions' history
+    /// Build the curves from those of `fixings` the calibrated curves read. One that is due and
+    /// not held is projected or carried, or refuses the build, by the definitions' history
     /// policy.
     pub fn build(self, fixings: &[PublishedFixing]) -> Result<CurveBuild, CurveInstanceError> {
-        let (calibrations, projected_fixings) = match self.calibration {
+        let (calibrations, awaited_fixings) = match self.calibration {
             Some(unfitted) => {
-                let (capture, projected) = unfitted.fit(fixings)?;
-                (vec![capture], projected)
+                let (capture, awaited) = unfitted.fit(fixings)?;
+                (vec![capture], awaited)
             }
             None => (Vec::new(), Vec::new()),
         };
@@ -377,7 +450,7 @@ impl PreparedCurves {
                 recipes: self.recipes,
                 calibrations,
             },
-            projected_fixings,
+            awaited_fixings,
         })
     }
 }
@@ -697,6 +770,8 @@ struct ResolvedNode<'a> {
     source_time: UtcTimestamp,
     quality: DataQuality,
     revision: Version,
+    /// The contract an overnight index future quotes, and its convexity.
+    future: Option<QuotedFuture<'a>>,
 }
 
 impl ResolvedNode<'_> {
@@ -710,6 +785,29 @@ impl ResolvedNode<'_> {
             unit,
         })
     }
+}
+
+/// What a build reads for one node.
+enum NodeReading<'a> {
+    /// The curve gives none of the rates its future's contract settles on, so it is left out,
+    /// whatever is held of it.
+    Ended,
+    /// No value is held of this key, its quote's or its convexity's.
+    Missing(&'a MarketDataKey),
+    /// Its quote's value, and an overnight index future's contract. The value's time and
+    /// quality count its convexity's.
+    Read {
+        value: NodeValue,
+        future: Option<QuotedFuture<'a>>,
+    },
+}
+
+/// An overnight index future a node quotes.
+#[derive(Debug, Clone, Copy)]
+struct QuotedFuture<'a> {
+    terms: dates::OvernightFuture<'a>,
+    /// Its futures rate less the forward rate.
+    convexity: ExactDecimal,
 }
 
 /// The value one node reads, before its declared spread.
@@ -776,7 +874,8 @@ fn shift_in_unit(
 }
 
 /// Each node's value, and its pillar where its rule alone places it, without the optional
-/// nodes that have no value.
+/// nodes that have no value or no convexity they are to read, and without each future, required
+/// or not, whose contract has ended.
 fn resolve_nodes<'a>(
     definition: &'a CurveDefinition,
     request: InstanceRequest<'a>,
@@ -787,36 +886,18 @@ fn resolve_nodes<'a>(
     }
     let mut nodes = Vec::with_capacity(definition.nodes.len());
     for node in &definition.nodes {
-        let observable =
-            request
-                .observables
-                .get(&node.market_data_key)
-                .ok_or(CurveInstanceError::Invalid(
-                    "every key a node reads has its definition",
-                ))?;
-        let Some(value) = request.node_value(definition, node) else {
-            if node.required {
+        let observable = request.observable(&node.market_data_key)?;
+        let (value, future) = match request.read_node(definition, node)? {
+            NodeReading::Read { value, future } => (value, future),
+            NodeReading::Missing(key) if node.required => {
                 return Err(CurveInstanceError::Missing {
                     curve: definition.curve_id.clone(),
                     label: node.label.clone(),
-                    market_data_key: node.market_data_key.clone(),
+                    market_data_key: key.clone(),
                 });
             }
-            continue;
+            NodeReading::Missing(_) | NodeReading::Ended => continue,
         };
-        if value.unit != observable.unit {
-            return Err(CurveInstanceError::Invalid(
-                "a value is in its observable's unit",
-            ));
-        }
-        if value.source_time > request.as_of {
-            return Err(CurveInstanceError::Invalid(LATER_VALUE));
-        }
-        if value.quality == DataQuality::Invalid {
-            return Err(CurveInstanceError::Invalid(
-                "an invalid value builds no curve",
-            ));
-        }
         let shift = match shift {
             Some(held) => Some(shift_in_unit(held, observable)?),
             None => None,
@@ -847,6 +928,7 @@ fn resolve_nodes<'a>(
             source_time: value.source_time,
             quality: value.quality,
             revision: value.revision,
+            future,
         });
     }
     Ok(nodes)
@@ -1033,8 +1115,8 @@ fn input_version(
     })
 }
 
-/// The versions behind one curve: its definition, group and set, and the calendars and
-/// overrides it reads.
+/// The versions behind one curve: its definition, group and set, and the records it reads by
+/// id and overrides it reads.
 fn input_versions(
     definition: &DefinitionVersion,
     request: InstanceRequest<'_>,
@@ -1059,68 +1141,73 @@ fn input_versions(
         inputs.push(input_version("dated_market_data_set", &set, *version)?);
     }
     let definition = &definition.definition;
-    let calendars = calendars_read(definition, request)?;
-    let applied: BTreeMap<String, Version> = definition
-        .nodes
-        .iter()
-        .filter_map(|node| request.node_override(definition, node))
-        .chain(request.shift(definition))
-        .map(|held| (held.definition.override_key().input_id(), held.version))
-        .collect();
-    if applied.len() + calendars.len() > MAX_CURVE_OVERRIDES_AND_CALENDARS {
+    let mut read = node_inputs(definition, request)?;
+    read.extend(request.shift(definition).map(override_input));
+    if read.len() > MAX_CURVE_OVERRIDES_AND_RECORDS {
         return Err(CurveInstanceError::Invalid(
-            "a curve reads at most 253 overrides and calendars",
+            "a curve reads at most 253 overrides and records named by id",
         ));
     }
-    for (calendar_id, version) in calendars {
-        let kind = crate::snapshot::CALENDAR_INPUT_KIND;
-        inputs.push(input_version(kind, calendar_id.as_str(), version)?);
-    }
-    for (override_id, version) in applied {
-        inputs.push(input_version("market_override", &override_id, version)?);
+    for ((kind, id), version) in read {
+        inputs.push(input_version(kind, &id, version)?);
     }
     Ok(inputs)
 }
 
-/// Each calendar `definition`'s dates are taken on, at the version the build reads: the
-/// calendars its nodes' conventions name, of those that have a value, and those of the rate
-/// indices their legs pay.
-fn calendars_read(
+/// An override as an input: its kind, ID and version.
+fn override_input(held: &OverrideVersion) -> ((&'static str, String), Version) {
+    let id = held.definition.override_key().input_id();
+    (("market_override", id), held.version)
+}
+
+/// What the nodes of `definition` that have a value read beside their observations, by input
+/// kind and ID: each override, and each record named by id at the version the build reads. The
+/// records are the calendars the nodes' conventions name, those of the rate indices their legs
+/// pay, and each future's contract, its rate index and that index's calendar.
+fn node_inputs(
     definition: &CurveDefinition,
     request: InstanceRequest<'_>,
-) -> Result<BTreeMap<ReferenceDataId, Version>, CurveInstanceError> {
-    let mut named = BTreeSet::new();
+) -> Result<BTreeMap<(&'static str, String), Version>, CurveInstanceError> {
+    let mut calendars = BTreeSet::new();
+    let mut read = BTreeMap::new();
     for node in &definition.nodes {
-        if request.node_value(definition, node).is_none() {
+        let NodeReading::Read { future, .. } = request.read_node(definition, node)? else {
             continue;
+        };
+        let convexity = node
+            .convexity_key()
+            .and_then(|key| request.key_override(key));
+        let overrides = request.node_override(definition, node).into_iter();
+        read.extend(overrides.chain(convexity).map(override_input));
+        if let Some(QuotedFuture { terms, .. }) = future {
+            let contract_id = terms.future.contract.instrument_id.to_string();
+            let index_id = terms.index.rate_index_id.to_string();
+            read.insert(("futures", contract_id), terms.future_version);
+            read.insert(("rate_index", index_id), terms.index_version);
+            calendars.insert(&terms.index.calendar_id);
         }
-        let Some(pin) = request
-            .observables
-            .get(&node.market_data_key)
-            .and_then(|observable| observable.convention.as_ref())
-        else {
+        let Some(pin) = &request.observable(&node.market_data_key)?.convention else {
             continue;
         };
         let resource = request.resource(&MasterKey::Convention(pin.id.clone()), pin)?;
-        named.extend(resource.calendar_ids());
+        calendars.extend(resource.calendar_ids());
         let MasterDefinition::Convention(convention) = resource else {
             continue;
         };
         if let ConventionSettings::Rates(rates) = &convention.settings {
             for leg in &rates.legs {
                 if let LegRate::Floating { rate_index } = &leg.rate {
-                    named.insert(&dates::rate_index(rate_index, request)?.calendar_id);
+                    calendars.insert(&dates::rate_index(rate_index, request)?.calendar_id);
                 }
             }
         }
     }
-    named
-        .into_iter()
-        .map(|calendar_id| {
-            let (version, _) = dates::calendar_read(calendar_id, request)?;
-            Ok((calendar_id.clone(), version))
-        })
-        .collect()
+    for calendar_id in calendars {
+        let (version, _) = dates::calendar_read(calendar_id, request)?;
+        let kind = crate::snapshot::CALENDAR_INPUT_KIND;
+        read.insert((kind, calendar_id.to_string()), version);
+    }
+    Ok(read)
 }
 
 /// An exact decimal's binary64 value: the correctly rounded parse of its own text.
@@ -1178,19 +1265,23 @@ pub async fn admit_curve_definitions(
         .collect();
     let missing = ReferenceError::InvalidInput("a node's key has an observable definition");
     for definition in &definitions {
-        for node in &definition.nodes {
-            if observables.contains_key(&node.market_data_key) {
+        for key in definition
+            .nodes
+            .iter()
+            .flat_map(NodeDefinition::market_data_keys)
+        {
+            if observables.contains_key(key) {
                 continue;
             }
             let record = reference
-                .get_master(&MasterKey::Observable(node.market_data_key.clone()))
+                .get_master(&MasterKey::Observable(key.clone()))
                 .await?;
             let Some(MasterDefinition::Observable(observable)) =
                 record.map(|record| record.definition)
             else {
                 return Err(missing);
             };
-            observables.insert(&node.market_data_key, *observable);
+            observables.insert(key, *observable);
         }
     }
     for definition in definitions {

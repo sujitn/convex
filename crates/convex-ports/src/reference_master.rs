@@ -2538,7 +2538,12 @@ pub fn validate_reference_links(
             _ => {}
         }
     }
-    crate::market_data_keys::validate_market_data_links(commit, &mut resource, &mut bond_current)?;
+    crate::market_data_keys::validate_market_data_links(
+        commit,
+        &mut master_current,
+        &mut resource,
+        &mut bond_current,
+    )?;
     crate::calendar::validate_calendar_links(commit, &mut master_current, &mut resource)?;
     crate::curve_definition::validate_curve_links(commit, &mut master_current)?;
     crate::market_override::validate_override_links(

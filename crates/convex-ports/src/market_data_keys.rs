@@ -12,6 +12,7 @@
 use convex_core::contracts::{
     BusinessDate, CurveId, EntityId, ExactDecimal, IndexId, InstrumentId, ReferenceDataId, SourceId,
 };
+use convex_core::futures::{FuturesConvexityPolicy, FuturesSettlement, RateAccrual};
 use convex_core::ids::{CurrencyPair, Tenor, YearMonth};
 use convex_core::types::SpreadType;
 use convex_core::Currency;
@@ -19,9 +20,12 @@ use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 use std::fmt;
 
+use crate::curve_definition::AtCommit;
+use crate::futures_reference::FuturesDefinition;
 use crate::quote_event::QuoteUnit;
 use crate::reference_master::{
-    EffectiveInterval, ExternalIdentifier, MasterKey, ReferencePin, ReferenceProvenance,
+    EffectiveInterval, ExternalIdentifier, MasterDefinition, MasterKey, MasterRecord,
+    RateIndexDefinition, RateIndexKind, ReferencePin, ReferenceProvenance,
 };
 use crate::reference_repository::ReferenceError;
 
@@ -115,6 +119,13 @@ pub enum ObservableKind {
     },
     /// An overnight index future's price.
     OisFuture {
+        /// The overnight index resource.
+        rate_index_id: ReferenceDataId,
+        /// The listed contract.
+        futures_id: InstrumentId,
+    },
+    /// How far an overnight index future's rate is above the forward rate over its window.
+    FuturesConvexity {
         /// The overnight index resource.
         rate_index_id: ReferenceDataId,
         /// The listed contract.
@@ -427,6 +438,7 @@ impl ObservableKind {
             Self::Deposit { .. } => "deposit",
             Self::Ois { .. } => "ois",
             Self::OisFuture { .. } => "ois_future",
+            Self::FuturesConvexity { .. } => "futures_convexity",
             Self::Swap { .. } => "swap",
             Self::Fra { .. } => "fra",
             Self::RateFuture { .. } => "rate_future",
@@ -454,6 +466,7 @@ impl ObservableKind {
             Self::Deposit { rate_index_id }
             | Self::Ois { rate_index_id }
             | Self::OisFuture { rate_index_id, .. }
+            | Self::FuturesConvexity { rate_index_id, .. }
             | Self::Swap { rate_index_id }
             | Self::Fra { rate_index_id }
             | Self::RateFuture { rate_index_id, .. } => vec![rate_index_id.to_string()],
@@ -517,7 +530,9 @@ impl ObservableKind {
             | Self::InflationZeroCoupon { .. }
             | Self::InflationYearOnYear { .. } => &[S::Spot, S::Explicit],
             Self::Ois { .. } => &[S::Spot, S::ForwardStart, S::MeetingDated, S::Explicit],
-            Self::OisFuture { .. } | Self::RateFuture { .. } => &[S::Imm],
+            Self::OisFuture { .. } | Self::FuturesConvexity { .. } | Self::RateFuture { .. } => {
+                &[S::Imm]
+            }
             Self::Swap { .. } | Self::TenorBasis { .. } | Self::CrossCurrencyBasis { .. } => {
                 &[S::Spot, S::ForwardStart, S::Explicit]
             }
@@ -541,6 +556,7 @@ impl ObservableKind {
             | Self::InflationYearOnYear { .. }
             | Self::Fixing { .. } => RATE,
             Self::OisFuture { .. } | Self::RateFuture { .. } => &[U::FuturePrice100MinusRate],
+            Self::FuturesConvexity { .. } => &[U::DecimalRate],
             Self::TenorBasis { .. }
             | Self::CrossCurrencyBasis { .. }
             | Self::CdsParSpread { .. } => &[U::SpreadBasisPoints],
@@ -575,11 +591,14 @@ impl ObservableKind {
         )
     }
 
-    /// The sides this kind's values may be supplied on: a curve value or a fixing is a mid.
+    /// The sides this kind's values may be supplied on: a curve value, a fixing or a future's
+    /// convexity is a mid.
     fn sides(&self) -> &'static [SuppliedSides] {
         use SuppliedSides as S;
         match self {
-            Self::CurveValue { .. } | Self::Fixing { .. } => &[S::Mid],
+            Self::CurveValue { .. } | Self::Fixing { .. } | Self::FuturesConvexity { .. } => {
+                &[S::Mid]
+            }
             Self::Deposit { .. }
             | Self::Ois { .. }
             | Self::OisFuture { .. }
@@ -619,6 +638,7 @@ impl ObservableKind {
                 Some(RequiredConvention::Fx { pair })
             }
             Self::OisFuture { .. }
+            | Self::FuturesConvexity { .. }
             | Self::RateFuture { .. }
             | Self::CdsParSpread { .. }
             | Self::CdsUpfront { .. }
@@ -637,6 +657,7 @@ impl ObservableKind {
             Self::Deposit { .. }
             | Self::Ois { .. }
             | Self::OisFuture { .. }
+            | Self::FuturesConvexity { .. }
             | Self::Swap { .. }
             | Self::Fra { .. }
             | Self::RateFuture { .. }
@@ -658,6 +679,7 @@ impl ObservableKind {
             Self::Deposit { rate_index_id }
             | Self::Ois { rate_index_id }
             | Self::OisFuture { rate_index_id, .. }
+            | Self::FuturesConvexity { rate_index_id, .. }
             | Self::Swap { rate_index_id }
             | Self::Fra { rate_index_id }
             | Self::RateFuture { rate_index_id, .. }
@@ -819,6 +841,16 @@ impl ObservableDefinition {
                 ));
             }
         }
+        if self.effective.until.is_some()
+            && matches!(
+                self.kind,
+                ObservableKind::OisFuture { .. } | ObservableKind::FuturesConvexity { .. }
+            )
+        {
+            return Err(invalid(
+                "an overnight index future and its convexity have no end date",
+            ));
+        }
         if self.canonical_key()? != self.market_data_key.as_str() {
             return Err(invalid(
                 "a market data key is the canonical rendering of its definition",
@@ -828,7 +860,9 @@ impl ObservableDefinition {
             return Err(invalid("the observable's kind does not take this unit"));
         }
         if !self.kind.sides().contains(&self.sides) {
-            return Err(invalid("a curve value or a fixing is a mid"));
+            return Err(invalid(
+                "a curve value, a fixing or a future's convexity is a mid",
+            ));
         }
         match (self.kind.required_convention(), &self.convention) {
             (Some(RequiredConvention::Rates { .. }), None) => {
@@ -844,7 +878,86 @@ impl ObservableDefinition {
             _ => Ok(()),
         }
     }
+
+    /// Check an overnight index future or its convexity against the contract it names and its
+    /// rate index: the contract settles on that overnight index over the key's month, in its
+    /// currency and on its calendar, and adjusts for no convexity of its own. The contract
+    /// states no end date, as the observable does not: one would take every curve of a group
+    /// that reads it out of force that day.
+    pub fn check_overnight_contract(
+        &self,
+        future: &FuturesDefinition,
+        index: &RateIndexDefinition,
+    ) -> Result<(), ReferenceError> {
+        let contract = &future.contract;
+        let FuturesSettlement::Rate {
+            accrual, convexity, ..
+        } = &contract.settlement
+        else {
+            return Err(invalid(NOT_AN_OVERNIGHT_FUTURE));
+        };
+        if !matches!(accrual, RateAccrual::Overnight { .. })
+            || index.kind != RateIndexKind::Overnight
+        {
+            return Err(invalid(NOT_AN_OVERNIGHT_FUTURE));
+        }
+        if *accrual.index() != index.index_id {
+            return Err(invalid("a future's contract settles on its key's index"));
+        }
+        let month = contract.contract_month;
+        if !matches!(&self.schedule, Some(ObservableSchedule::Imm { contract })
+            if (contract.year, contract.month) == (month.year, month.month))
+        {
+            return Err(invalid("a future's contract is of its key's month"));
+        }
+        if contract.currency != index.currency {
+            return Err(invalid("a future's contract is in its index's currency"));
+        }
+        if accrual.calendar().id != index.calendar_id {
+            return Err(invalid(
+                "a future's contract accrues on its index's calendar",
+            ));
+        }
+        if *convexity != FuturesConvexityPolicy::NotAdmitted {
+            return Err(invalid(
+                "a curve's future has no convexity adjustment in its contract",
+            ));
+        }
+        if future.effective.until.is_some() {
+            return Err(invalid("a curve's futures contract has no end date"));
+        }
+        Ok(())
+    }
+
+    /// Check that this, which a node reads its convexity from, is the convexity of `future`,
+    /// the overnight index future the node quotes: on its index, its listed contract and its
+    /// month. What the contract is checked for with the one then holds for the other.
+    pub fn check_convexity_of(&self, future: &Self) -> Result<(), ReferenceError> {
+        match (&self.kind, &future.kind) {
+            (
+                ObservableKind::FuturesConvexity {
+                    rate_index_id,
+                    futures_id,
+                },
+                ObservableKind::OisFuture {
+                    rate_index_id: quoted_index_id,
+                    futures_id: quoted_id,
+                },
+            ) if rate_index_id == quoted_index_id
+                && futures_id == quoted_id
+                && self.schedule == future.schedule =>
+            {
+                Ok(())
+            }
+            _ => Err(invalid(
+                "a node's convexity is that of the contract it quotes",
+            )),
+        }
+    }
 }
+
+const NOT_AN_OVERNIGHT_FUTURE: &str =
+    "an overnight index future's contract settles on an overnight rate index";
 
 /// A provider's field name, such as one side's column in its feed.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1004,7 +1117,6 @@ fn check_cross_currency_legs(
         convex_core::contracts::Version,
     ) -> Result<crate::reference_master::MasterRecord, ReferenceError>,
 ) -> Result<(), ReferenceError> {
-    use crate::reference_master::{MasterDefinition, MasterKey};
     // The caller has checked the convention's two legs.
     let [one, other] = rates.legs.as_slice() else {
         return Err(invalid("a cross-currency basis swap has two legs"));
@@ -1034,7 +1146,8 @@ fn check_cross_currency_legs(
 }
 
 /// Check market data definitions against the resources they name, at commit:
-/// - an observable's rate indices, listed contract, entity and bond exist;
+/// - an observable's rate indices, listed contract, entity and bond exist, and an overnight
+///   index future's contract fits it ([`ObservableDefinition::check_overnight_contract`]);
 /// - an FX spot or forward's convention is an FX convention of its pair, and an inflation
 ///   swap's an inflation swap convention on its index;
 /// - any other observable's convention is a rates convention of the kind's leg count,
@@ -1045,6 +1158,7 @@ fn check_cross_currency_legs(
 /// - a binding's observable exists.
 pub(crate) fn validate_market_data_links(
     commit: &crate::reference_repository::ReferenceCommit,
+    current: impl FnMut(&MasterKey) -> Result<Option<MasterRecord>, ReferenceError>,
     resource: &mut impl FnMut(
         &crate::reference_master::MasterKey,
         convex_core::contracts::Version,
@@ -1058,8 +1172,8 @@ pub(crate) fn validate_market_data_links(
 ) -> Result<(), ReferenceError> {
     use crate::reference_master::{
         bond_at_commit, ensure_master_exists, ensure_rate_index, ConventionSettings, LegRate,
-        MasterDefinition,
     };
+    let mut resources = AtCommit::new(commit, current);
     for record in &commit.master_records {
         if let Some(index_id) = record.definition.inflation_index_id() {
             let index = MasterKey::InflationIndex(index_id.clone());
@@ -1072,8 +1186,27 @@ pub(crate) fn validate_market_data_links(
                     ensure_master_exists(commit, &index, resource)?;
                 }
                 match &observable.kind {
-                    ObservableKind::OisFuture { futures_id, .. }
-                    | ObservableKind::RateFuture { futures_id, .. } => {
+                    ObservableKind::OisFuture {
+                        rate_index_id,
+                        futures_id,
+                    }
+                    | ObservableKind::FuturesConvexity {
+                        rate_index_id,
+                        futures_id,
+                    } => {
+                        let future = MasterKey::Futures(futures_id.clone());
+                        let Some(MasterDefinition::Futures(future)) =
+                            resources.get(future)?.cloned()
+                        else {
+                            return Err(invalid("a future's listed contract is defined"));
+                        };
+                        let index = MasterKey::RateIndex(rate_index_id.clone());
+                        let Some(MasterDefinition::RateIndex(index)) = resources.get(index)? else {
+                            return Err(invalid("a future's rate index is defined"));
+                        };
+                        observable.check_overnight_contract(&future, index)?;
+                    }
+                    ObservableKind::RateFuture { futures_id, .. } => {
                         ensure_master_exists(
                             commit,
                             &MasterKey::Futures(futures_id.clone()),

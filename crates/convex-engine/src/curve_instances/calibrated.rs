@@ -7,6 +7,7 @@
 //! declared fit settings. Nothing is inferred from a currency or an index name.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 use convex::cash_calibration::{
     CashBootstrapSettings, CashCalibrationHelper, CashCurveRecipe, CashOverlapPolicy,
@@ -20,7 +21,7 @@ use convex::library::{
 };
 use convex::rate_calibration::{
     DatedRateHelper, OvernightProjectionBinding, RateBootstrapSettings, RateCalibrationHelper,
-    RateCalibrationTerms, RateCurveRecipe, RateOverlapPolicy,
+    RateCalibrationTerms, RateCurveRecipe, RateFutureCalibrationTerms, RateOverlapPolicy,
 };
 use convex::rates::basis::{BasisQuotedLeg, BasisSwapTerms};
 use convex::rates::cross_currency::{
@@ -37,7 +38,7 @@ use convex_core::contracts::{
     UtcTimestamp, Version,
 };
 use convex_core::fixings::{
-    FixingContext, FixingRequirement, FixingSeries, UnpublishedFixingPolicy,
+    FixingContext, FixingRequirement, FixingSeries, FixingStatus, UnpublishedFixingPolicy,
 };
 use convex_core::{Currency, Date};
 use convex_curves::contracts::{
@@ -49,7 +50,7 @@ use convex_ports::curve_definition::{CurveForm, NodeDateRule, NodeDefinition};
 use convex_ports::fixing::{FixingKey, PublishedFixing};
 use convex_ports::market_data_keys::{ObservableDefinition, ObservableKind, ObservableSchedule};
 use convex_ports::reference_master::{
-    LegConvention, LegRate, RateIndexDefinition, RatesConvention, SwapLegs,
+    LegConvention, LegRate, RateIndexDefinition, RateIndexKind, RatesConvention, SwapLegs,
 };
 use convex_ports::reference_repository::ReferenceError;
 use convex_ports::snapshot::{SharedCalibration, SnapshotCurveRecipe};
@@ -62,6 +63,8 @@ use crate::convention_swap::{
     self, profile, stub_type, swap_legs, FloatingIndex, SwapHelperTerms, UnadjustedDates,
 };
 use crate::core_workflow::fixing_observation;
+use crate::index_fixings::{carried_to, IndexFixings};
+use crate::snapshot::as_of_date;
 
 use super::construction::{foreign_collateral, invalid};
 use super::{
@@ -231,6 +234,8 @@ struct IndexPublication {
 struct Calendars {
     read: BTreeSet<ReferenceDataId>,
     publications: BTreeMap<IndexId, IndexPublication>,
+    /// The fixings of each overnight index observed.
+    overnight: BTreeMap<IndexId, IndexFixings>,
     last: Option<Date>,
 }
 
@@ -253,11 +258,16 @@ impl Calendars {
         index: &RateIndexDefinition,
         request: InstanceRequest<'_>,
     ) -> Result<convex::rates::ReferencePin, CurveInstanceError> {
-        let calendar = self.note(&index.calendar_id, request)?.pin().clone();
+        let calendar = self.note(&index.calendar_id, request)?;
+        let pin = calendar.pin().clone();
+        if index.kind == RateIndexKind::Overnight {
+            let fixings = IndexFixings::new(index, Arc::new(calendar))?;
+            self.overnight.insert(index.index_id.clone(), fixings);
+        }
         let publication = IndexPublication {
             rule: PublicationRuleInput {
                 index_id: index.index_id.clone(),
-                calendar: calendar.clone(),
+                calendar: pin.clone(),
                 lag_business_days: index.publication_lag_business_days,
                 utc_seconds: index.publication_utc_seconds,
             },
@@ -272,7 +282,7 @@ impl Calendars {
                 "one index publishes by one rule, from one source, in a capture",
             ));
         }
-        Ok(calendar)
+        Ok(pin)
     }
 
     /// The fixing that meets `requirement`, from its index's source.
@@ -296,6 +306,59 @@ impl Calendars {
             },
             requirement,
         })
+    }
+
+    /// What the overnight rates `observed` from before the curves start are carried from in
+    /// `context`, by index: a curve cannot project a date before its own. Only an index with
+    /// one no earlier than its latest due has any to carry, and none does where the history
+    /// policy forecasts nothing.
+    fn carries(
+        &self,
+        observed: &[ObservedFixing],
+        context: FixingContext,
+    ) -> Result<BTreeMap<IndexId, RateCarry>, CurveInstanceError> {
+        let mut carries = BTreeMap::new();
+        if context.unpublished == UnpublishedFixingPolicy::RequirePublished {
+            return Ok(carries);
+        }
+        let known_on = as_of_date(context.known_at);
+        for (index_id, fixings) in &self.overnight {
+            let uncovered =
+                |_| CurveInstanceError::Invalid("an index's calendar covers its latest fixing due");
+            let latest_due_before = |date: Date| -> Result<ObservedFixing, CurveInstanceError> {
+                let observation_date = fixings
+                    .latest_due_before(date, context.known_at)
+                    .map_err(uncovered)?;
+                self.fixing_for(FixingRequirement {
+                    index_id: index_id.clone(),
+                    observation_date,
+                    expected_publication: fixings.publication(index_id, observation_date)?,
+                })
+            };
+            let next = (fixings.first_on_or_after(context.valuation_date)).map_err(uncovered)?;
+            let latest_due = latest_due_before(next.min(known_on).add_days(1))?;
+            let while_late = match context.unpublished {
+                UnpublishedFixingPolicy::ForecastUntilHeld => {
+                    let latest_date = latest_due.requirement.observation_date;
+                    Some(latest_due_before(latest_date)?)
+                }
+                UnpublishedFixingPolicy::Forecast | UnpublishedFixingPolicy::RequirePublished => {
+                    None
+                }
+            };
+            let carry = RateCarry {
+                latest_due,
+                while_late,
+            };
+            let is_needed = observed.iter().any(|fixing| {
+                fixing.requirement.index_id == *index_id
+                    && carry.stands_in_for(fixing, context.valuation_date)
+            });
+            if is_needed {
+                carries.insert(index_id.clone(), carry);
+            }
+        }
+        Ok(carries)
     }
 
     fn reach(&mut self, date: Date) {
@@ -335,10 +398,34 @@ impl Calendars {
     }
 }
 
-/// One fixing a capture's helpers observe by its reference date.
+/// One fixing a capture's helpers observe by its reference date, or carry a rate from.
 struct ObservedFixing {
     key: FixingKey,
     requirement: FixingRequirement,
+}
+
+/// What an overnight index's observations from before the curves start are carried from until
+/// their own fixings are held: the latest rate due, and where that is late, the one before it.
+struct RateCarry {
+    /// The index's latest fixing due by the build's instant, of those up to its first on or
+    /// after the curves' date.
+    latest_due: ObservedFixing,
+    /// The fixing before it, where the history policy waits for a late one.
+    while_late: Option<ObservedFixing>,
+}
+
+impl RateCarry {
+    /// The fixings it may carry a rate from, the latest first.
+    fn sources(&self) -> impl Iterator<Item = &ObservedFixing> {
+        std::iter::once(&self.latest_due).chain(&self.while_late)
+    }
+
+    /// Whether it stands in for `observed`, which is not held, on a curve starting on
+    /// `reference_date`. Once the index's next fixing is due, an earlier one is missing.
+    fn stands_in_for(&self, observed: &ObservedFixing, reference_date: Date) -> bool {
+        let date = observed.requirement.observation_date;
+        self.latest_due.requirement.observation_date <= date && date < reference_date
+    }
 }
 
 /// A capture whose curves are not fitted yet: all but the published fixings its helpers
@@ -354,35 +441,40 @@ pub(super) struct UnfittedCapture {
     as_of: UtcTimestamp,
     /// Each fixing its helpers observe by the reference date, in index and date order.
     observed: Vec<ObservedFixing>,
+    /// What those of each overnight index from before the reference date are carried from.
+    carries: BTreeMap<IndexId, RateCarry>,
 }
 
 impl UnfittedCapture {
-    /// Each fixing its helpers observe by the reference date, once.
+    /// Each fixing its helpers observe by the reference date, and each whose rate one of those
+    /// may carry, once.
     pub(super) fn fixing_keys(&self) -> Vec<FixingKey> {
-        self.observed
-            .iter()
-            .map(|fixing| fixing.key.clone())
-            .collect()
+        let sources = self.carries.values().flat_map(RateCarry::sources);
+        let read: BTreeSet<&FixingKey> = (self.observed.iter().chain(sources))
+            .map(|fixing| &fixing.key)
+            .collect();
+        read.into_iter().cloned().collect()
     }
 
-    /// Fit it on those of `fixings` its helpers observe, and list the rates it projects until
-    /// their fixing is held.
+    /// Fit it on those of `fixings` it reads, and list the fixings whose rates it projects or
+    /// carries until they are held.
     pub(super) fn fit(
         mut self,
         fixings: &[PublishedFixing],
     ) -> Result<(SharedCalibration, Vec<AwaitedFixing>), CurveInstanceError> {
-        let projected = self.hold(fixings)?;
+        let awaited = self.resolve_fixings(fixings)?;
         self.record.inputs = serde_json::to_value(&self.inputs)?;
         let known_at = self.record.recorded_at;
         let capture = capture_calibration_on(self.record, &self.upstream, self.as_of, known_at)
             .map_err(|error| CurveInstanceError::Calibration(Box::new(error)))?;
-        Ok((capture, projected))
+        Ok((capture, awaited))
     }
 
-    /// Put each of `fixings` its fit reads in its inputs, named among its versions, and list
-    /// those it projects. One it reads that is preliminary, and one that is due and not
-    /// held, makes its quality no better than indicative.
-    fn hold(
+    /// Put each of `fixings` its fit reads in its inputs, named among its versions, with each
+    /// rate it carries, and list those it awaits. One it reads that is preliminary, and one
+    /// that is due and not held, makes its quality no better than indicative. A rate carried
+    /// for one not yet due does not.
+    fn resolve_fixings(
         &mut self,
         fixings: &[PublishedFixing],
     ) -> Result<Vec<AwaitedFixing>, CurveInstanceError> {
@@ -391,53 +483,81 @@ impl UnfittedCapture {
         let Some(context) = rate_context.map(|context| context.cashflows.fixings) else {
             return Ok(Vec::new());
         };
-        let by_key: BTreeMap<&FixingKey, &PublishedFixing> =
-            fixings.iter().map(|fixing| (&fixing.key, fixing)).collect();
-        let mut projected = Vec::new();
-        let mut missing = Vec::new();
-        let mut not_entitled = Vec::new();
+        let keys: BTreeSet<FixingKey> = self.fixing_keys().into_iter().collect();
+        let held: BTreeMap<&FixingKey, &PublishedFixing> = (fixings.iter())
+            .filter(|fixing| keys.contains(&fixing.key))
+            .map(|fixing| (&fixing.key, fixing))
+            .collect();
+        let history = FixingSeries::new(held.values().map(|f| fixing_observation(f)).collect())?;
+        let resolve = |fixing: &ObservedFixing| {
+            history.resolve(std::slice::from_ref(&fixing.requirement), context)
+        };
+        let awaiting = |fixing: &ObservedFixing| AwaitedFixing {
+            key: fixing.key.clone(),
+            due_at: fixing.requirement.expected_publication,
+            final_only: context.final_only,
+        };
+        // Each rate the fit reads, published or carried, by the fixing it is the rate of.
+        let mut rates = BTreeMap::new();
+        let mut awaited = BTreeSet::new();
+        let mut missing = BTreeSet::new();
         for observed in &self.observed {
-            let held = by_key.get(&observed.key).copied();
-            let history = FixingSeries::new(held.map(fixing_observation).into_iter().collect())?;
-            let resolution =
-                history.resolve(std::slice::from_ref(&observed.requirement), context)?;
-            let awaited = AwaitedFixing {
-                key: observed.key.clone(),
-                due_at: observed.requirement.expected_publication,
-                final_only: context.final_only,
+            let resolution = resolve(observed)?;
+            if let Some(rate) = resolution.published().next() {
+                rates.insert(&observed.key, (observed, rate.clone()));
+                continue;
+            }
+            let carry = (self.carries.get(&observed.requirement.index_id))
+                .filter(|carry| carry.stands_in_for(observed, context.valuation_date));
+            let Some(carry) = carry else {
+                let unheld = match resolution.missing() {
+                    [] => &mut awaited,
+                    _ => &mut missing,
+                };
+                unheld.insert(awaiting(observed));
+                continue;
             };
-            if let (Some(fixing), Some(observation)) = (held, resolution.published().next()) {
-                if !fixing.entitled {
-                    not_entitled.push(awaited);
-                    continue;
+            awaited.insert(awaiting(observed));
+            let mut source = None;
+            for fixing in carry.sources() {
+                if let Some(rate) = resolve(fixing)?.published().next() {
+                    source = Some((fixing, rate.clone()));
+                    break;
                 }
-                if fixing.is_preliminary {
-                    self.record.quality = worse(self.record.quality, DataQuality::Indicative);
-                }
-                self.record.input_versions.push(input_version(
-                    "fixing",
-                    &fixing.key.input_id(),
-                    fixing.version,
-                )?);
-                self.inputs.fixings.push(observation.clone());
+                awaited.insert(awaiting(fixing));
+            }
+            let Some((source, rate)) = source else {
+                missing.extend(carry.sources().map(awaiting));
                 continue;
-            }
-            if !resolution.missing().is_empty() {
-                missing.push(awaited);
-                continue;
-            }
-            if awaited.due_at <= context.known_at {
-                self.record.quality = worse(self.record.quality, DataQuality::Indicative);
-            }
-            projected.push(awaited);
+            };
+            let date = observed.requirement.observation_date;
+            let carried = carried_to(date, &rate, context.known_at);
+            rates.insert(&observed.key, (observed, carried));
+            rates.insert(&source.key, (source, rate));
         }
         if !missing.is_empty() {
+            let missing = missing.into_iter().collect();
             return Err(CurveInstanceError::MissingFixings(missing));
         }
+        let published = || rates.values().filter(|(_, rate)| !rate.is_carried());
+        let not_entitled: Vec<AwaitedFixing> = published()
+            .filter(|(fixing, _)| !held[&fixing.key].entitled)
+            .map(|(fixing, _)| awaiting(fixing))
+            .collect();
         if !not_entitled.is_empty() {
             return Err(CurveInstanceError::FixingsNotEntitled(not_entitled));
         }
-        Ok(projected)
+        let is_preliminary = published().any(|(_, rate)| rate.status == FixingStatus::Preliminary);
+        let is_late = (awaited.iter()).any(|fixing| fixing.due_at <= context.known_at);
+        if is_preliminary || is_late {
+            self.record.quality = worse(self.record.quality, DataQuality::Indicative);
+        }
+        for (fixing, rate) in published() {
+            let input = input_version("fixing", &fixing.key.input_id(), rate.revision)?;
+            self.record.input_versions.push(input);
+        }
+        self.inputs.fixings = rates.into_values().map(|(_, rate)| rate).collect();
+        Ok(awaited.into_iter().collect())
     }
 }
 
@@ -552,10 +672,15 @@ pub(super) fn prepare(
             .map(|publication| publication.rule.clone())
             .collect(),
     };
-    let observed = observed_calibration_fixings(&inputs, request.upstream.curves())?
-        .into_iter()
-        .map(|requirement| calendars.fixing_for(requirement))
-        .collect::<Result<_, _>>()?;
+    let observed: Vec<ObservedFixing> =
+        observed_calibration_fixings(&inputs, request.upstream.curves())?
+            .into_iter()
+            .map(|requirement| calendars.fixing_for(requirement))
+            .collect::<Result<_, _>>()?;
+    let carries = match context {
+        Some(context) => calendars.carries(&observed, context.fixings)?,
+        None => BTreeMap::new(),
+    };
     let mut seen = BTreeSet::new();
     let mut versions: Vec<InputVersion> = Vec::new();
     let mut upstream = BTreeMap::new();
@@ -603,6 +728,7 @@ pub(super) fn prepare(
         upstream,
         as_of: request.as_of,
         observed,
+        carries,
     })
 }
 
@@ -1094,10 +1220,31 @@ fn rate_recipe(
                     dates.end,
                 )
             }
-            ObservableKind::OisFuture { .. } | ObservableKind::RateFuture { .. } => {
+            ObservableKind::OisFuture { .. } => {
+                let quoted = node.future.ok_or(CurveInstanceError::Invalid(
+                    "an overnight index future names its contract",
+                ))?;
+                let dates::OvernightFuture {
+                    future,
+                    index,
+                    last_rate,
+                    ..
+                } = quoted.terms;
+                calendars.observe(index, request)?;
+                let terms = RateFutureCalibrationTerms {
+                    contract: future.contract.clone(),
+                    projection_curve: project(index)?,
+                    convexity: quoted.convexity,
+                };
+                (
+                    RateCalibrationTerms::RateFuture(Box::new(terms)),
+                    last_rate.end,
+                )
+            }
+            ObservableKind::RateFuture { .. } => {
                 return Err(CurveInstanceError::Unsupported {
-                    kind: "rate future node",
-                    reason: "a future's convexity is held by no master yet",
+                    kind: "term rate future node",
+                    reason: "a term rate future ends on its fixing date, before its rate's own period starts, and no node is placed for one yet",
                 })
             }
             kind => return Err(unsupported_kind(kind)),

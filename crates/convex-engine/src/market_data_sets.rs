@@ -18,13 +18,15 @@ use convex_core::contracts::{
 };
 use convex_core::Date;
 use convex_ports::config::UpdateFrequency;
-use convex_ports::curve_definition::{CurveForm, CurveGroupDefinition, MAX_GROUP_CURVES};
+use convex_ports::curve_definition::{
+    CurveForm, CurveGroupDefinition, NodeDefinition, MAX_GROUP_CURVES,
+};
 use convex_ports::fixing::{FixingKey, FixingRepository, PublishedFixing};
 use convex_ports::linked_curve_groups::{
     dependency_ordered_groups, order_linked_groups, DefinedCurveGroup, LinkedGroupError,
 };
 use convex_ports::market_data_keys::{
-    MarketDataKey, ObservableDefinition, ObservationKey, ObservationSide,
+    MarketDataKey, ObservableDefinition, ObservableKind, ObservationKey, ObservationSide,
 };
 use convex_ports::market_data_rules::{
     FallbackExhaustion, FallbackPolicy, RuleSelector, RulesInForce, MAX_MARKET_DATA_RULES,
@@ -78,7 +80,8 @@ pub(crate) fn defined_curves_stamp(
 }
 
 /// Each resource a group's observables read: conventions and rate indices at their pinned
-/// versions, and each calendar, inflation index and index level at the version in effect.
+/// versions, and each futures contract with its rate index, calendar, inflation index and
+/// index level at the version in effect.
 pub type GroupReferences = BTreeMap<(MasterKey, Version), MasterDefinition>;
 
 /// One curve group in force at one lookup, with its curves and what they read.
@@ -139,18 +142,23 @@ impl GroupInForce {
             let MasterDefinition::CurveDefinition(definition) = curve.definition else {
                 return Ok(None);
             };
-            for node in &definition.nodes {
-                if observables.contains_key(&node.market_data_key) {
+            for key in definition
+                .nodes
+                .iter()
+                .flat_map(NodeDefinition::market_data_keys)
+            {
+                if observables.contains_key(key) {
                     continue;
                 }
-                let key = MasterKey::Observable(node.market_data_key.clone());
-                let record = reference.get_master_at(&key, lookup).await?;
+                let record = reference
+                    .get_master_at(&MasterKey::Observable(key.clone()), lookup)
+                    .await?;
                 let Some(MasterDefinition::Observable(observable)) =
                     record.map(|record| record.definition)
                 else {
                     return Ok(None);
                 };
-                observables.insert(node.market_data_key.clone(), *observable);
+                observables.insert(key.clone(), *observable);
             }
             definitions.push(DefinitionVersion {
                 version: curve.version,
@@ -219,9 +227,11 @@ impl GroupInForce {
 
     /// Every convention its observables pin, with the rate indices each pins and the
     /// calendars and inflation index each names: an exact version as pinned, an id at the
-    /// version in force at `lookup`, the group's own. With an inflation index come the
-    /// levels in effect that a curve starting on `reference_date` may read. What is named by
-    /// id and in force at no version is not read, so the build that needs it refuses.
+    /// version in force at `lookup`, the group's own. An overnight index future names its
+    /// contract and its rate index by id too, and that index its calendar. With an inflation
+    /// index come the levels in effect that a curve starting on `reference_date` may read. What
+    /// is named by id and in force at no version is not read, so the build that needs it
+    /// refuses.
     pub async fn references(
         &self,
         reference: &dyn ReferenceRepository,
@@ -230,6 +240,20 @@ impl GroupInForce {
     ) -> Result<GroupReferences, ReferenceError> {
         let mut read = BTreeMap::new();
         let mut in_force = BTreeSet::new();
+        for observable in self.observables.values() {
+            if let ObservableKind::OisFuture {
+                rate_index_id,
+                futures_id,
+            }
+            | ObservableKind::FuturesConvexity {
+                rate_index_id,
+                futures_id,
+            } = &observable.kind
+            {
+                in_force.insert(MasterKey::Futures(futures_id.clone()));
+                in_force.insert(MasterKey::RateIndex(rate_index_id.clone()));
+            }
+        }
         let mut pinned: Vec<(MasterKey, Version)> = self
             .observables
             .values()
@@ -264,10 +288,13 @@ impl GroupInForce {
             in_force.extend(calendar_ids.map(MasterKey::Calendar));
             read.insert((key, version), record.definition);
         }
-        for key in in_force {
-            if let Some(record) = reference.get_master_at(&key, lookup).await? {
-                read.insert((key, record.version), record.definition);
-            }
+        while let Some(key) = in_force.pop_last() {
+            let Some(record) = reference.get_master_at(&key, lookup).await? else {
+                continue;
+            };
+            let calendar_ids = record.definition.calendar_ids().into_iter().cloned();
+            in_force.extend(calendar_ids.map(MasterKey::Calendar));
+            read.insert((key, record.version), record.definition);
         }
         Ok(read)
     }
@@ -812,13 +839,13 @@ impl SetCurves {
         fixings: Option<&dyn FixingRepository>,
     ) -> Result<CurveBuild, SetCurvesError> {
         let mut instances = CurveInstances::default();
-        let mut projected_fixings = Vec::new();
+        let mut awaited_fixings = Vec::new();
         for (_, build) in self.build_each(fixings).await? {
             let build = build?;
             instances.extend(build.instances);
-            for fixing in build.projected_fixings {
-                if !projected_fixings.contains(&fixing) {
-                    projected_fixings.push(fixing);
+            for fixing in build.awaited_fixings {
+                if !awaited_fixings.contains(&fixing) {
+                    awaited_fixings.push(fixing);
                 }
             }
         }
@@ -829,7 +856,7 @@ impl SetCurves {
         .map_err(CurveInstanceError::from)?;
         Ok(CurveBuild {
             instances,
-            projected_fixings,
+            awaited_fixings,
         })
     }
 

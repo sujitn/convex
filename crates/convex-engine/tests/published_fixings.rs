@@ -5,16 +5,15 @@ mod rates;
 
 use std::collections::BTreeMap;
 
-use convex_core::contracts::{BusinessDate, DataQuality, ReferenceDataId, RequestId, Version};
+use convex_core::contracts::{BusinessDate, DataQuality, ReferenceDataId};
 use convex_core::fixings::ProjectionReason;
 use convex_core::ids::Tenor;
 use convex_engine::curve_instances::{AwaitedFixing, CurveBuild, CurveInstanceError};
-use convex_engine::market_data_sets::{SetCurves, SetCurvesError};
+use convex_engine::market_data_sets::SetCurvesError;
 use convex_ports::curve_definition::CurveDefinition;
 use convex_ports::fixing::{FixingRepository, PublishedFixing};
 use convex_ports::market_data_keys::{ObservableKind, ObservableSchedule};
 use convex_ports::quote_event::QuoteUnit;
-use convex_ports::reference_repository::{ReferenceCommand, ReferenceRepository};
 use rates::*;
 use serde::Deserialize;
 use serde_json::json;
@@ -79,17 +78,9 @@ fn published_at(mut fixings: Vec<PublishedFixing>, at: &str) -> Vec<PublishedFix
     fixings
 }
 
-fn quality(built: &CurveBuild) -> DataQuality {
-    only_capture(&built.instances).quality
-}
-
 /// Each fixing the capture names, and its revision.
 fn named_fixings(built: &CurveBuild) -> Vec<(String, u64)> {
-    let inputs = only_capture(&built.instances).input_versions.iter();
-    inputs
-        .filter(|input| input.kind.as_str() == "fixing")
-        .map(|input| (input.id.to_string(), input.version.get()))
-        .collect()
+    named_inputs(built, "fixing")
 }
 
 /// The zero rates of the group's fitted curves.
@@ -153,9 +144,9 @@ fn a_rate_is_projected_until_it_is_due_and_read_once_held() {
     let rates = same_day_rates();
     let before = build_group_at(&rates, until_held(), BEFORE, &[]).unwrap();
     assert_eq!(quality(&before), DataQuality::Valid);
-    assert_eq!(indices(&before.projected_fixings), TERM_RATES);
+    assert_eq!(indices(&before.awaited_fixings), TERM_RATES);
     let due_at = time("2026-10-07T12:00:00Z");
-    assert!(before.projected_fixings.iter().all(|f| f.due_at == due_at));
+    assert!(before.awaited_fixings.iter().all(|f| f.due_at == due_at));
     assert!(is_projected_for(
         &before,
         ProjectionReason::AwaitingPublication
@@ -165,7 +156,7 @@ fn a_rate_is_projected_until_it_is_due_and_read_once_held() {
     // Due and not held, the same rates are projected and the curves are indicative.
     let late = build_group_at(&rates, until_held(), AFTER, &[]).unwrap();
     assert_eq!(quality(&late), DataQuality::Indicative);
-    assert_eq!(late.projected_fixings, before.projected_fixings);
+    assert_eq!(late.awaited_fixings, before.awaited_fixings);
     assert!(is_projected_for(&late, ProjectionReason::NotHeld));
     assert_eq!(zeros(&late), zeros(&before));
 
@@ -174,7 +165,7 @@ fn a_rate_is_projected_until_it_is_due_and_read_once_held() {
     let held = held_on(DATE);
     let after = build_group_at(&rates, until_held(), AFTER, &held).unwrap();
     assert_eq!(quality(&after), DataQuality::Valid);
-    assert_eq!(after.projected_fixings, []);
+    assert_eq!(after.awaited_fixings, []);
     let named = [
         "USD.TERM3M/2026-10-07/official-fixings",
         "USD.TERM6M/2026-10-07/official-fixings",
@@ -196,7 +187,7 @@ fn a_rate_is_projected_until_it_is_due_and_read_once_held() {
     // One posted before it is due is used at once.
     let early = published_at(held, "2026-10-07T09:00:00Z");
     let built = build_group_at(&rates, until_held(), BEFORE, &early).unwrap();
-    assert_eq!(built.projected_fixings, []);
+    assert_eq!(built.awaited_fixings, []);
     assert_eq!(zeros(&built), zeros(&after));
 }
 
@@ -243,8 +234,8 @@ fn a_preliminary_rate_is_read_only_where_the_policy_takes_one() {
     let mut held = held_on(DATE);
     held[0].is_preliminary = true;
     let final_only = build_group_at(&rates, until_held(), AFTER, &held).unwrap();
-    assert_eq!(indices(&final_only.projected_fixings), ["USD.TERM3M"]);
-    assert!(!final_only.projected_fixings[0].is_met_by(&held[0]));
+    assert_eq!(indices(&final_only.awaited_fixings), ["USD.TERM3M"]);
+    assert!(!final_only.awaited_fixings[0].is_met_by(&held[0]));
     assert_eq!(named_fixings(&final_only).len(), 1);
     assert_eq!(quality(&final_only), DataQuality::Indicative);
 
@@ -255,7 +246,7 @@ fn a_preliminary_rate_is_read_only_where_the_policy_takes_one() {
         }
     }
     let read = build_group_at(&rates, takes_preliminary, AFTER, &held).unwrap();
-    assert_eq!(read.projected_fixings, []);
+    assert_eq!(read.awaited_fixings, []);
     assert_eq!(named_fixings(&read).len(), 2);
     assert_eq!(quality(&read), DataQuality::Indicative);
 }
@@ -333,29 +324,19 @@ fn seasoned_overnight_swaps_read_every_rate_since_they_started() {
     assert_eq!(quality(&built), DataQuality::Valid);
 }
 
-/// Group `USD` of `definitions`, built from a set frozen at `frozen_at` on `rates` as
-/// observed before the day's term rates are due, reading what it observes from `fixings`.
-async fn build_frozen(
+/// [`until_held`], built from a set frozen at `frozen_at` on `rates` as observed before the
+/// day's term rates are due.
+async fn build_until_held(
     rates: &Rates,
     definitions: Vec<CurveDefinition>,
     frozen_at: &str,
     fixings: Option<&dyn FixingRepository>,
 ) -> Result<CurveBuild, SetCurvesError> {
-    let reference = convex_ext_file::MemoryReferenceRepository::default();
-    let command = ReferenceCommand {
-        idempotency_key: RequestId::new("usd").unwrap(),
-        changes: Vec::new(),
-        master_changes: first_versions(rates, definitions),
-    };
-    let committed_at = time("2026-10-01T00:00:00Z");
-    reference.commit(&command, committed_at).await.unwrap();
-    let (set, mut image) = frozen_desk_set(rates, AFTER, frozen_at);
-    for value in image.observations.values_mut() {
+    let mut rates = rates.clone();
+    for value in rates.values.values_mut() {
         value.source_time = time(BEFORE);
     }
-    let group_id = ReferenceDataId::new("USD").unwrap();
-    let curves = SetCurves::read(&reference, &set, Version::FIRST, image, &group_id).await?;
-    curves.build(fixings).await
+    build_frozen(&rates, definitions, (AFTER, frozen_at), Vec::new(), fixings).await
 }
 
 /// A frozen set reads the fixings as they were known when it was frozen, so one recorded
@@ -366,12 +347,13 @@ async fn a_frozen_set_builds_the_same_curves_whatever_is_published_later() {
     let dir = tempfile::tempdir().unwrap();
     let storage = convex_ext_redb::open_redb_storage(dir.path().join("fixings.redb")).unwrap();
     let fixings = storage.fixings;
-    let build = |frozen_at| build_frozen(&rates, until_held(), frozen_at, Some(fixings.as_ref()));
+    let build =
+        |frozen_at| build_until_held(&rates, until_held(), frozen_at, Some(fixings.as_ref()));
 
     let frozen_at = "2026-10-07T14:01:00Z";
     let first = build(frozen_at).await.unwrap();
     assert_eq!(quality(&first), DataQuality::Indicative);
-    assert_eq!(indices(&first.projected_fixings), TERM_RATES);
+    assert_eq!(indices(&first.awaited_fixings), TERM_RATES);
 
     let late = published_at(held_on(DATE), "2026-10-07T14:05:00Z");
     fixings.publish(&late).await.unwrap();
@@ -388,10 +370,12 @@ async fn a_group_that_observes_no_rate_builds_without_a_fixing_store() {
     let rates = same_day_rates();
     let mut overnight = until_held();
     overnight.truncate(2);
-    let built = build_frozen(&rates, overnight, AFTER, None).await.unwrap();
+    let built = build_until_held(&rates, overnight, AFTER, None)
+        .await
+        .unwrap();
     assert_eq!(quality(&built), DataQuality::Valid);
 
-    let refused = build_frozen(&rates, until_held(), AFTER, None).await;
+    let refused = build_until_held(&rates, until_held(), AFTER, None).await;
     assert!(matches!(
         refused,
         Err(SetCurvesError::FixingsUnavailable(_))

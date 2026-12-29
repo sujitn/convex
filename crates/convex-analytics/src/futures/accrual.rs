@@ -32,6 +32,31 @@ pub(crate) struct AccrualWindow {
     rates: Vec<WindowRate>,
 }
 
+/// The last rate a rate contract's window reads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LastRate {
+    /// The date it is observed.
+    pub observation_date: Date,
+    /// The date it runs to: the window's end, or the business day after one that is on a
+    /// holiday or at a weekend.
+    pub end: Date,
+}
+
+impl LastRate {
+    /// The last rate of `accrual`'s window on `calendar`.
+    pub fn of(accrual: &RateAccrual, calendar: &dyn Calendar) -> FuturesResult<Self> {
+        let window = AccrualWindow::new(accrual, calendar)?;
+        let last = window
+            .rates
+            .last()
+            .ok_or_else(|| invalid("rate_window", "a window reads a rate"))?;
+        Ok(Self {
+            observation_date: last.observation_date,
+            end: last.rate_end,
+        })
+    }
+}
+
 /// Calendar days of a window by where their rates come from.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]

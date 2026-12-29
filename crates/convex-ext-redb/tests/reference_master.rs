@@ -265,6 +265,12 @@ async fn an_observable_keeps_its_listed_contract() {
 }
 
 #[tokio::test]
+async fn an_overnight_future_fits_its_contract() {
+    let (_dir, repo) = repository();
+    conformance::an_overnight_future_fits_its_contract(repo).await;
+}
+
+#[tokio::test]
 async fn curve_definitions_link_to_keys_and_dependencies() {
     let (_dir, repo) = repository();
     conformance::curve_definitions_link_to_keys_and_dependencies(repo).await;

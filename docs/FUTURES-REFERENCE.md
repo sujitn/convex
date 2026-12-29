@@ -83,6 +83,10 @@ is 2026-12-16. Its point multiplier is USD 2,500. The 0.005 and 0.0025 outright
 ticks give USD 12.50 and 6.25 cash increments. These follow
 [CME's SOFR contract explanation](https://www.cmegroup.com/education/articles-and-reports/understanding-sofr-futures).
 
+A curve reads an overnight contract through its
+[observable](MARKET-DATA-KEYS.md#futures-convexity), which says what the contract must be. The
+fixture's SR3U6 accrues on a calendar of its own, so only an index on that calendar takes it.
+
 - `tick_at` selects the tick for the date you give.
 - `validate_order_units` checks for a nonzero signed integer number of contracts
   and an exact on-tick outright price. It never rounds orders, and it checks

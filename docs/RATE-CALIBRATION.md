@@ -73,7 +73,8 @@ is positive where the futures rate is the higher, as in QuantLib:
 quote, while any of the window's rates is projected. It is required, and may be
 zero. The contract states no adjustment of its own (`not_admitted`), so the
 curve has one source for it. A contract that does is refused: its field has the
-opposite sign, and only [a valued position](FUTURES-VALUATION.md) reads it.
+opposite sign, and only [a valued position](FUTURES-VALUATION.md) reads it. `LastRate::of`
+gives a window's last observation and where its rate ends, before any curve is built.
 
 A future reads its rates as a swap does: from the build's own history, each at
 its latest eligible revision. It reads the calendar its contract names by ID, at
@@ -192,7 +193,8 @@ A due rate that is not held can be stood in for by an earlier date's: supply an
 observation of the date with the earlier rate and the status
 `Carried { from }`, the date that rate was published for. It is read as a known
 rate, a swap's evidence keeps its status, and a future's summary counts its days
-as carried. Whether a rate may be carried is the caller's decision.
+as carried. Whether a rate may be carried is the caller's decision. A curve built from its
+definition [carries by its own rule](CURVE-DEFINITIONS.md#rates-carried-to-the-curves-start).
 
 `observed_fixings` lists the fixings a graph's helpers observe by the valuation date, each once
 with its publication time, before any is held. A caller reads those from its own store, then

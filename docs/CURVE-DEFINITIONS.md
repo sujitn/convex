@@ -62,7 +62,7 @@ Three fields are only for some curves:
 | `overnight_projection { discount }` | none | — | `Direct` | stored recipe, a zero-basis projection of `discount`; or fitted with a calibrated `discount` |
 | `money_market` | 1–1,023 | `deposit`, `fra` | `Piecewise` | stored recipe, an exact deposit and FRA chain |
 | `zero_coupon_inflation_swaps` | 1–128 | `inflation_zc` | `Piecewise` | stored recipe, the index's published levels and the swaps |
-| `calibrated` | 1–128 | any other instrument kind: not `curve_value`, `fixing` or an inflation swap | `Piecewise`, `Global`, `Parametric`, `Ufr` or `CreditGlobal` | calibration capture |
+| `calibrated` | 1–128 | any other instrument kind: not `curve_value`, `fixing`, `futures_convexity` or an inflation swap | `Piecewise`, `Global`, `Parametric`, `Ufr` or `CreditGlobal` | calibration capture |
 
 Each deposit or FRA in a `money_market` chain must start at the reference date or where an
 earlier one ends; the library refuses any other start rather than interpolate it. Its nodes
@@ -96,7 +96,8 @@ definition, never market data.
 | `side` | `bid`, `ask` or `mid`; the observable must consume it |
 | `date_rule` | Where the pillar sits (below) |
 | `clash` | Optional: `{min_gap_days, drop: this_node \| other_node}` |
-| `declared_spread` | Optional: added to the value, in the observable's unit |
+| `convexity` | An `ois_future` node's convexity, required there and refused elsewhere: `{"kind": "zero"}`, or `{"kind": "observed", "market_data_key": ...}` ([below](#overnight-index-futures)) |
+| `declared_spread` | Optional: added to the value, in the observable's unit; refused on an `ois_future` node |
 | `tolerance` | The repricing tolerance in the observable's unit; required on a `money_market`, `zero_coupon_inflation_swaps` or `calibrated` node but an FX spot, which nothing reprices, and refused elsewhere |
 | `required` | Whether the curve cannot be built without the node's value; an optional node with no value is left out |
 
@@ -105,8 +106,8 @@ Date rules:
 | Rule | Pillar |
 |---|---|
 | `model_time` | A `curve_value`'s model time, on the curve's time basis |
-| `end_date` | The instrument's end: a deposit's maturity, an FRA's accrual end, a swap's last payment, a bond's maturity, an FX spot's settlement |
-| `explicit { date }` | That date. The definition must end by the end of that date, since the pillar is then in the past. A piecewise repo curve takes only `end_date`, where the library fits a loan |
+| `end_date` | The instrument's end: a deposit's maturity, an FRA's accrual end, a swap's last payment, where a future's last rate ends, a bond's maturity, an FX spot's settlement |
+| `explicit { date }` | That date. The definition must end by the end of that date, since the pillar is then in the past. A piecewise repo curve takes only `end_date`, where the library fits a loan, and so does an `ois_future` node |
 
 A clash policy compares dated pillars. When this node's pillar falls within
 `min_gap_days` of another kept node's, one of the two is dropped, in node order.
@@ -164,9 +165,10 @@ family:
 
 Each family has its own fit settings:
 
-- **`rates`** fits discount and projection curves from deposits, FRAs, OIS, swaps and
-  tenor basis swaps, and a discount curve under another currency's collateral from FX
-  forwards and cross-currency basis swaps ([below](#curves-under-another-currencys-collateral)).
+- **`rates`** fits discount and projection curves from deposits, FRAs, OIS, swaps, tenor basis
+  swaps and [overnight index futures](#overnight-index-futures), and a discount curve under
+  another currency's collateral from FX forwards and cross-currency basis swaps
+  ([below](#curves-under-another-currencys-collateral)).
   - A piecewise fit has a `bootstrap` bracket.
   - Swaps take the declared `swaps` terms. A floating leg projects on the curve itself, or
     on the first projection curve for its index that the curve depends on. A fitted
@@ -180,10 +182,49 @@ Each family has its own fit settings:
 - **`credit`** is accepted, and its CDS nodes are refused at build (below).
 
 The curves of one group share their numerical controls and history policy. The capture
-holds the publication rule of each rate index an FRA or a swap observes: its business-day
+holds the publication rule of each rate index an FRA, a swap or a future observes: its business-day
 lag on its calendar, at its time of day. The library times each fixing by it, so the
 capture no longer grows with each daily fixing. An index has one rule and one fixing source
 in a group.
+
+### Overnight index futures
+
+An `ois_future` node fits the price of a listed contract on an overnight index, such as
+three-month (SR3) or one-month (SR1) SOFR. Its window, averaging and day count are the
+[contract's](FUTURES-REFERENCE.md); the curve holds none of them.
+
+```json
+{"label": "SR3-2027-03", "market_data_key": "ois_future:USD.SOFR:imm.2027-03", "side": "mid",
+ "date_rule": {"kind": "end_date"},
+ "convexity": {"kind": "observed", "market_data_key": "futures_convexity:USD.SOFR:imm.2027-03"},
+ "clash": {"min_gap_days": 10, "drop": "this_node"}, "tolerance": "0.0000001", "required": true}
+```
+
+- **Its convexity** is the futures rate less the forward rate, as a decimal: `0.00002` puts the
+  forward 0.2 bp below the futures rate. An observed one is
+  [market data](MARKET-DATA-KEYS.md#futures-convexity) of the node's own contract. It is read
+  through the same sources, ageing rules and overrides as the price, and counts in the curve's
+  source time and quality. While none is held, the node has no value. `zero` takes the futures
+  rate as the forward.
+- **Its pillar** is where the contract's last rate ends. A window that ends on a holiday or at a
+  weekend has its pillar on the next business day.
+- **An ended contract is left out,** required or not, whatever is held of it: from the first
+  curve date after the last rate it settles on is observed. That is the window's end, or a
+  weekend or holiday just before it. The strip then rolls with no change to the definition.
+- **Its rates from before the curve starts** are read as [published](#published-rates), and
+  carried until they are.
+
+**A strip that builds every day** needs a node for the days before the front contract ends, and
+some room between nodes:
+
+- **Put a 1-week OIS first.** It gives the curve its first node once the front contract is close
+  to its end.
+- **Give each contract a clash rule** of 10 days that drops the contract. The front contract
+  then leaves when its end comes near the 1-week swap's.
+- **Give each swap among the contracts a clash rule** too, such as 30 days that drops the swap.
+
+SR1 and SR3 of one month share an index and a month, so one of them takes a
+[qualifier](MARKET-DATA-KEYS.md#keys).
 
 ### Published rates
 
@@ -199,14 +240,15 @@ date:
   `USD.TERM3M/2026-10-07/official-fixings` at its revision. A capture that reads none is
   unchanged.
 
-Until a rate is due for publication the curve projects it. The fit's `history.unpublished`
-says what happens to a rate that is due and not held:
+Until a rate is due for publication the curve projects it, or carries it where it is from
+before the curve starts ([below](#rates-carried-to-the-curves-start)). The fit's
+`history.unpublished` says what happens to a rate that is due and not held:
 
 | `unpublished` | The curve's own date | An earlier date |
 |---|---|---|
 | `Forecast` | Refused, naming the index and date | Refused, naming the index and date |
-| `ForecastUntilHeld` | Projected until it is held, and the curves are no better than `Indicative` | Refused, naming the index and date |
-| `RequirePublished` | Refused, before it is due as well | Refused, naming the index and date |
+| `ForecastUntilHeld` | Projected until it is held, and the curves are no better than `Indicative` | Carried for an overnight index ([below](#rates-carried-to-the-curves-start)). Any other is refused, naming the index and date |
+| `RequirePublished` | Refused, before it is due as well | Refused, before it is due as well |
 
 Use `ForecastUntilHeld` for a group that Live builds, so a rate published a minute late does
 not cost the desk its curves.
@@ -226,6 +268,25 @@ A build writes each curve once:
 A capture of rate curves prices in a snapshot whose `as_of` is the instant the build was
 given or later on the same UTC date. A product or risk operation replays it only at that
 instant.
+
+#### Rates carried to the curve's start
+
+A future in its window, or an overnight swap already under way, observes rates from before
+the curve starts. Yesterday's SOFR is not published until this morning, and the curve cannot
+project a date before its own. So the build reads the index's latest rate due in its place:
+
+- **Not yet due:** the awaited date takes the latest rate due, under `Forecast` and
+  `ForecastUntilHeld`. The curves' quality is unchanged. On a Monday morning, Friday's awaited
+  rate is Thursday's.
+- **Due and late:** under `ForecastUntilHeld`, it takes the rate of the observation before it,
+  and the curves are no better than `Indicative`. This ends when the index's next observation
+  falls due. From then the late rate is refused, whether or not the next is held. A curve that
+  starts on a holiday counts the first observation after it.
+- **The capture says so.** It holds the awaited date's rate with the status `Carried`, naming
+  the date it is from, and names among its inputs only the fixing it was read from.
+
+Only an overnight index's rates are carried here. A term rate from before the curve starts is
+read once it is held.
 
 ### Curves under another currency's collateral
 
@@ -389,6 +450,8 @@ The reference master refuses, in both repositories and in the file importer:
   a schedule its date rule does not fit;
 - a node whose instrument, or its rate or inflation index, is in another currency than the
   curve, except a cross-currency basis or an FX spot or forward;
+- an `ois_future` node with no convexity, one observed of another contract, a
+  `declared_spread` or an `explicit` date; and any other node with a convexity;
 - a dependency with no definition, or one whose current definitions lead back to the
   curve within a group's size;
 - a group with an undefined curve, or more nodes than a group holds;
@@ -439,8 +502,8 @@ definition it imported, or an observable changed since, is refused then.
 - each curve's definition version;
 - the definition of every key a node reads;
 - each resource a definition or observable pins (conventions, rate indices), at its pinned
-  version, and each one named by id (calendars, inflation indices and their levels), at the
-  version in effect;
+  version, and each one named by id (calendars, inflation indices and their levels, futures
+  contracts and a future's rate index), at the version in effect;
 - one resolved value per key, with its source, quality, source time and revision, and
   where the values came from: a market data set version, the Live snapshot, or values
   supplied directly;
@@ -460,6 +523,7 @@ Each record names what it was built from in `input_versions`:
 - the [frozen set's](MARKET-DATA-SETS.md) version, as `dated_market_data_set`, when the
   values came from one;
 - each market override applied, and each calendar read;
+- each futures contract read, as `futures`, and its rate index, as `rate_index`;
 - an inflation curve's index, as `inflation_index`, and each level read, as
   `inflation_index_level` with an id such as `US.CPI/2026-09`.
 
@@ -480,7 +544,7 @@ naming what is missing. Nothing is approximated.
 
 | Node or curve | Why |
 |---|---|
-| `ois_future`, `rate_future` | A future's convexity is held by no master yet |
+| `rate_future` | A term rate future ends on its fixing date, before its rate's own period starts, and no node is placed for one yet |
 | `cds_spread`, `cds_upfront` | A CDS's dates and terms come from a CDS convention, which the convention master does not hold yet |
 | `bond` levels on a government or issuer curve | Bond-level nodes are not yet built into cash helpers from their bonds |
 | `meeting_dated` schedules | The end is the next policy meeting, and no master holds meeting dates |
@@ -490,7 +554,6 @@ naming what is missing. Nothing is approximated.
 | A calibrated group reading more than 32,768 fixings | The fit freezes each fixing's publication once, at most 32,768 in a group: about 130 years of one overnight index's daily fixings. SOFR and €STR curves to 50 years build; to 70 years they are refused with `ResourceLimit` |
 | A calibrated group whose capture names more than 1,280 inputs | Each published rate it reads counts as one, beside its definitions, conventions and calendars |
 | A swap of one period on the index its curve projects, once its rate is held | Its cash no longer depends on the curve, so it fits no node of it |
-| An overnight swap that observes a rate from before the curve starts, not yet due | The curve cannot project a date before its own |
 | A native curve over a calibrated one of another group | A calibrated curve exists only in its capture, which no stored recipe reads |
 
 ## Required curves
@@ -525,7 +588,7 @@ A group is built:
   the millisecond after its oldest field outlives the rule's limit. A heartbeat in
   sequence changes no value;
 - when what its set's groups are built from changes: the set, one of its groups, their
-  definitions or observables, a calendar their conventions name, an inflation index of theirs
+  definitions or observables, a calendar they read, an inflation index of theirs
   or one of its levels, a rule for an observable or source its chains read, or the
   set's override of an observable or curve a group in force reads, committed or coming
   into or out of force. Any such change builds every group the runtime builds, since one
@@ -533,7 +596,8 @@ A group is built:
 
 An override coming into or out of force is seen at that instant. Any other record that
 comes into or out of force without a commit, such as a group whose interval ends or an index
-level committed ahead of its publication, is seen within a minute.
+level committed ahead of its publication, is seen within a minute. So is a futures contract, or
+the rate index a future names, when it is committed.
 
 A read that fails, of the set or of the observations, is tried again each second, and the
 curves built last keep pricing until one succeeds; the bounds above hold from that read.

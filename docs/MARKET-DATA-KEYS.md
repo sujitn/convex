@@ -30,7 +30,8 @@ a key, such as a rate index id, may hold neither `:` nor `/`.
 | Kind | Subject | Example |
 |---|---|---|
 | `deposit`, `ois`, `swap`, `fra` | rate index resource | `ois:USD.SOFR:5Y` |
-| `ois_future`, `rate_future` | rate index resource (the listed contract is a field) | `rate_future:USD.SOFR:imm.2027-03` |
+| `ois_future`, `rate_future` | rate index resource (the listed contract is a field) | `ois_future:USD.SOFR:imm.2027-03` |
+| `futures_convexity` | rate index resource (the listed contract is a field) | `futures_convexity:USD.SOFR:imm.2027-03` |
 | `tenor_basis` | reference index / basis index | `tenor_basis:USD.SOFR/USD.TERM3M:5Y` |
 | `xccy_basis` | currency pair / spread leg's index | `xccy_basis:EURUSD/EUR.ESTR:5Y` |
 | `repo` | collateral / currency | `repo:UST-GC/USD:1W` |
@@ -78,6 +79,7 @@ Each kind takes only its own schedules, units and sides:
 | `swap` | spot, forward start, explicit | decimal or percent rate | rates, two legs |
 | `fra` | forward start, explicit | decimal or percent rate | rates, one leg |
 | `ois_future`, `rate_future` | IMM month | 100 minus rate | none |
+| `futures_convexity` | IMM month | decimal rate | none |
 | `tenor_basis`, `xccy_basis` | spot, forward start, explicit | basis points | rates, two legs |
 | `fx_spot` | none | exchange rate | FX |
 | `fx_points` | spot, explicit | forward points | FX |
@@ -88,7 +90,7 @@ Each kind takes only its own schedules, units and sides:
 | `fixing` | none | decimal or percent rate | none |
 | `curve_value` | model time | the measure's: a rate, a discount factor or a survival probability | none |
 
-A curve value and a fixing are a mid. A `bond` level's spread names a library spread
+A curve value, a fixing and a futures convexity are a mid. A `bond` level's spread names a library spread
 type (`ZSpread`, `GSpread`, `ISpread`, `AssetSwapPar`, `AssetSwapProceeds`,
 `AssetSwapYieldYield`, `CrossCurrencyAssetSwapYieldYield`, `OAS`, `Credit`,
 `DiscountMargin`).
@@ -106,6 +108,25 @@ one of the kind's rate indices:
 A `bond` level's values are the bond's own quotes, and a `fixing`'s are published
 fixings. Neither arrives as an observation, so they are refused at the observation route.
 Phase 2 reads them where they already live.
+
+### Futures convexity
+
+An `ois_future` is the price of a listed contract on an overnight index, and a
+`futures_convexity` how far its rate is above the forward rate over its window, as a decimal:
+`0.00002` for 0.2 bp. A convexity is supplied and approved like any observation, at least once a
+day under the ageing rules, and a [curve's futures node](CURVE-DEFINITIONS.md#overnight-index-futures)
+reads it. No model here estimates one.
+
+A commit of either checks the contract and the rate index it names:
+
+- the contract settles on that index, which is an overnight one, over the key's month and in the
+  index's currency;
+- it accrues on the index's calendar, by id;
+- its own `convexity` is `not_admitted`, so a curve has one source for it;
+- neither it nor the observable states an end date. A date would take every curve that reads it
+  out of force that day. A build leaves an ended contract out by itself.
+
+A build checks the contract and the index again, since either may have changed on its own.
 
 ## Rates conventions
 

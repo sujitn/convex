@@ -126,6 +126,17 @@ fn every_schedule_form_renders_one_canonical_key() {
             QuoteUnit::FuturePrice100MinusRate,
         ),
         (
+            "futures_convexity:USD.SOFR:imm.2027-03",
+            ObservableKind::FuturesConvexity {
+                rate_index_id: index("USD.SOFR"),
+                futures_id: InstrumentId::new("SR3H7").unwrap(),
+            },
+            Some(ObservableSchedule::Imm {
+                contract: YearMonth::new(2027, 3),
+            }),
+            QuoteUnit::DecimalRate,
+        ),
+        (
             "tenor_basis:USD.SOFR/USD.TERM3M:5Y",
             ObservableKind::TenorBasis {
                 rate_index_id: index("USD.SOFR"),

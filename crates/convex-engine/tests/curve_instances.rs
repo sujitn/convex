@@ -20,9 +20,9 @@ use convex_engine::calibration_replay::CapturedCurves;
 use convex_engine::curve_instances::*;
 use convex_ports::curve_definition::*;
 use convex_ports::market_data_keys::*;
-use convex_ports::market_data_set::{OverrideVersion, ResolvedObservation};
-use convex_ports::market_override::{MarketOverride, OverrideReason, OverrideTarget};
-use convex_ports::quote_event::{QuoteUnit as PortsUnit, QuoteValue};
+use convex_ports::market_data_set::ResolvedObservation;
+use convex_ports::market_override::OverrideTarget;
+use convex_ports::quote_event::QuoteUnit as PortsUnit;
 use convex_ports::reference_master::*;
 use rates::*;
 use serde_json::{json, Value};
@@ -185,6 +185,7 @@ fn take(recipe: &Value) -> Taken {
             side: ObservationSide::Mid,
             date_rule,
             clash: None,
+            convexity: None,
             declared_spread: None,
             tolerance: None,
             required: true,
@@ -958,7 +959,7 @@ fn each_unbuilt_instrument_is_admitted_and_refused_at_build_with_its_reason() {
                 contract: YearMonth::new(2027, 3),
             }),
             PortsUnit::FuturePrice100MinusRate,
-            "rate future node",
+            "term rate future node",
         ),
         (
             discount,
@@ -1238,13 +1239,7 @@ fn one_index_publishes_by_one_rule_from_one_source_in_a_capture() {
 fn sofr_published_two_ways(change: fn(&mut RateIndexDefinition)) -> Rates {
     let mut rates = Rates::new();
     let second = Version::new(2).unwrap();
-    let sofr = MasterKey::RateIndex(ReferenceDataId::new("USD.SOFR").unwrap());
-    let mut index = rates.references[&(sofr.clone(), Version::new(1).unwrap())].clone();
-    let MasterDefinition::RateIndex(later) = &mut index else {
-        unreachable!()
-    };
-    change(later);
-    rates.references.insert((sofr, second), index);
+    rates.revise_rate_index("USD.SOFR", change);
     let convention = MasterKey::Convention(ReferenceDataId::new("USD-SOFR-OIS").unwrap());
     let mut other = rates.references[&(convention.clone(), Version::new(1).unwrap())].clone();
     if let MasterDefinition::Convention(definition) = &mut other {
@@ -1527,41 +1522,6 @@ async fn a_retried_definition_returns_its_receipt_after_its_observable_changes()
         .is_err());
 }
 
-/// The desk's override of `target`, from the morning of 7 October 2026 until `until`.
-fn in_force(
-    target: OverrideTarget,
-    value: &str,
-    unit: PortsUnit,
-) -> (OverrideTarget, OverrideVersion) {
-    let definition = MarketOverride {
-        set_id: ReferenceDataId::new("DESK").unwrap(),
-        target: target.clone(),
-        value: QuoteValue {
-            value: value.parse().unwrap(),
-            unit,
-        },
-        reason: OverrideReason::SourceError,
-        note: None,
-        proposed_by: "trader-a".into(),
-        approved_by: "trader-b".into(),
-        proposal_version: Some(Version::new(1).unwrap()),
-        effective: EffectiveInterval {
-            from: time("2026-10-07T09:00:00Z"),
-            until: Some(time("2026-10-07T21:00:00Z")),
-        },
-        provenance: provenance(),
-    };
-    definition.validate().unwrap();
-    let version = Version::new(4).unwrap();
-    (
-        target,
-        OverrideVersion {
-            version,
-            definition,
-        },
-    )
-}
-
 /// A build reads an override in force in place of the value it overrides, shifts a curve
 /// supplied as zero rates, and names each override it read.
 #[test]
@@ -1679,7 +1639,7 @@ fn a_curve_reads_as_many_overrides_as_its_record_names() {
     let mut recipe = support::recipe();
     recipe["interpolation"] = "Linear".into();
     recipe["extrapolation"] = "None".into();
-    let nodes: Vec<Value> = (0..=MAX_CURVE_OVERRIDES_AND_CALENDARS as u32)
+    let nodes: Vec<Value> = (0..=MAX_CURVE_OVERRIDES_AND_RECORDS as u32)
         .map(|n| {
             let quote = json!({"unit": "DecimalRate", "value": 0.03});
             json!({"pillar": {"Tenor": f64::from(n) / 8.0}, "quote": quote})
@@ -1736,11 +1696,11 @@ fn a_curve_reads_as_many_overrides_as_its_record_names() {
             stamp: &stamp,
         })
     };
-    let built = build(MAX_CURVE_OVERRIDES_AND_CALENDARS).unwrap();
+    let built = build(MAX_CURVE_OVERRIDES_AND_RECORDS).unwrap();
     assert_eq!(built.recipes[0].input_versions.len(), 256);
     assert_eq!(
-        invalid(build(MAX_CURVE_OVERRIDES_AND_CALENDARS + 1)),
-        "a curve reads at most 253 overrides and calendars"
+        invalid(build(MAX_CURVE_OVERRIDES_AND_RECORDS + 1)),
+        "a curve reads at most 253 overrides and records named by id"
     );
 }
 

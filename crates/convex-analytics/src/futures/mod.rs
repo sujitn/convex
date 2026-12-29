@@ -13,8 +13,8 @@ mod graph;
 mod rates;
 mod settlement;
 
-pub use accrual::AccrualDays;
 pub(crate) use accrual::{price_of_rate, AccrualTotals, AccrualWindow};
+pub use accrual::{AccrualDays, LastRate};
 pub use bond::*;
 pub use cash::*;
 pub use graph::*;
