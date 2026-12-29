@@ -1437,7 +1437,7 @@ mod tests {
     use super::rates_fixture::{
         build_group_at, captured_inputs, eurusd_group, eurusd_groups, fixing,
         linked_first_versions, only_capture, usd_group, with_eurusd, with_unpublished_policy,
-        zero_rates, GroupOfCurves, Rates,
+        zero_rates, GroupOfCurves, Rates, SofrFuture,
     };
     use super::*;
     use convex_core::contracts::{DataQuality, ModelId, SourceId};
@@ -2067,6 +2067,55 @@ mod tests {
             None
         );
         assert!(quoted.live.in_job.is_empty());
+    }
+
+    /// A strip under way carries the day before's SOFR until noon, and past it on an indicative
+    /// curve, and reads it within a minute of its being posted.
+    #[tokio::test]
+    async fn a_strip_follows_yesterdays_rate_through_its_publication() {
+        let mut rates = Rates::new();
+        rates.rate_index_mut("USD.SOFR").publication_utc_seconds = 12 * 3_600;
+        let mut curves = with_unpublished_policy(usd_group(), "ForecastUntilHeld");
+        curves.truncate(2);
+        curves[0].nodes = [("2026-10-01", "2026-11-01"), ("2026-11-01", "2026-12-01")]
+            .map(|(start, end)| {
+                rates.sofr_future(&SofrFuture {
+                    product: "SR1",
+                    start,
+                    end,
+                    price: "96.38",
+                    convexity: "0.00001",
+                })
+            })
+            .into();
+        let settlement = Date::from_ymd(2026, 10, 7).unwrap();
+        let groups = vec![("USD", curves, &[][..])];
+        let mut strip = QuotedLive::new(settlement, rates, groups, &["D.OIS"]).await;
+        let held = [
+            ("2026-10-01", "2026-10-02"),
+            ("2026-10-02", "2026-10-05"),
+            ("2026-10-05", "2026-10-06"),
+        ]
+        .map(|(date, posted)| fixing("USD.SOFR", date, "0.036", &format!("{posted}T12:00:00Z")));
+        strip.live.fixings.publish(&held).await.unwrap();
+        let read = |strip: &QuotedLive| {
+            let curves = strip.curves(&usd()).unwrap();
+            let fixings = captured_inputs(curves).fixings;
+            let is_carried = fixings.iter().any(|fixing| fixing.is_carried());
+            (curves.calibrations[0].quality, is_carried)
+        };
+
+        assert_eq!(strip.build(time("2026-10-07T10:00:00Z")).await, ["USD"]);
+        assert_eq!(read(&strip), (DataQuality::Valid, true));
+        let due_at = time("2026-10-07T12:00:00Z");
+        assert_eq!(strip.live.groups[&usd()].due, Some(due_at));
+        assert_eq!(strip.build(due_at).await, ["USD"]);
+        assert_eq!(read(&strip), (DataQuality::Indicative, true));
+
+        let posted = fixing("USD.SOFR", "2026-10-06", "0.0372", "2026-10-07T12:01:30Z");
+        strip.live.fixings.publish(&[posted]).await.unwrap();
+        assert_eq!(strip.build(time("2026-10-07T12:02:00Z")).await, ["USD"]);
+        assert_eq!(read(&strip), (DataQuality::Valid, false));
     }
 
     #[tokio::test]

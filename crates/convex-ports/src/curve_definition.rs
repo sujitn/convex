@@ -369,9 +369,9 @@ impl CurveDefinition {
 
     /// Check one of the curve's nodes against its observable's definition: the form reads
     /// its kind, the node takes a side it consumes, its own currency is the curve's, and
-    /// the date rule fits it. A repriced node declares its tolerance, and an overnight index
-    /// future's its convexity, whose own observable
-    /// [`ObservableDefinition::check_convexity_of`] checks.
+    /// the date rule fits it. A repriced node declares its tolerance. An overnight index
+    /// future's sits where its contract's last rate ends and states its convexity, whose own
+    /// observable [`ObservableDefinition::check_convexity_of`] checks.
     /// An FX spot is not repriced: it sits at its settlement, with no tolerance or clash, and
     /// supplies its forwards' spot.
     pub fn check_node(
@@ -400,6 +400,11 @@ impl CurveDefinition {
         if is_future != node.convexity.is_some() {
             return Err(invalid(
                 "an overnight index future's node, and no other, states its convexity",
+            ));
+        }
+        if is_future && node.date_rule != NodeDateRule::EndDate {
+            return Err(invalid(
+                "an overnight index future's node sits where its contract's last rate ends",
             ));
         }
         if is_future && node.declared_spread.is_some() {

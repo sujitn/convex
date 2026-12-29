@@ -2240,8 +2240,9 @@ the changes that matter when you upgrade.
   observed like any quote. See
   [futures convexity](docs/MARKET-DATA-KEYS.md#futures-convexity).
   - **Breaking:** `NodeDefinition` gains `convexity`, a `NodeConvexity`: `zero`, or `observed` under
-    a key of the node's own contract. An `ois_future` node must state one, and takes no
-    `declared_spread`. Any other node refuses one. Its wire form is unchanged where absent.
+    a key of the node's own contract. An `ois_future` node must state one, takes no
+    `declared_spread`, and sits at its `end_date`. Any other node refuses one. Its wire form is
+    unchanged where absent.
   - **Breaking:** an `ois_future` observable commits only on a contract that settles on its overnight
     index, over its month, in its currency and on its calendar, that adjusts for no convexity, and
     where neither states an end date.

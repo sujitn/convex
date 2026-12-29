@@ -677,7 +677,7 @@ fn a_calibrated_node_reads_any_instrument_at_its_end_date() {
 }
 
 /// An overnight index future's node, and no other, states its convexity, zero or a key's
-/// value, and takes no spread beside it.
+/// value, and takes no spread beside it. It sits where its contract's last rate ends.
 #[test]
 fn an_overnight_future_node_states_its_convexity() {
     use convex_core::ids::{Tenor, YearMonth};
@@ -728,6 +728,16 @@ fn an_overnight_future_node_states_its_convexity() {
             stated
         );
     }
+    let dated = NodeDefinition {
+        date_rule: NodeDateRule::Explicit {
+            date: BusinessDate::parse("2027-06-17").unwrap(),
+        },
+        ..stated.clone()
+    };
+    assert_eq!(
+        refusal(&dated, &future),
+        "an overnight index future's node sits where its contract's last rate ends"
+    );
     stated.declared_spread = Some(ExactDecimal::parse("0.01").unwrap());
     assert_eq!(
         refusal(&stated, &future),

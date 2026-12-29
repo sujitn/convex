@@ -107,7 +107,7 @@ Date rules:
 |---|---|
 | `model_time` | A `curve_value`'s model time, on the curve's time basis |
 | `end_date` | The instrument's end: a deposit's maturity, an FRA's accrual end, a swap's last payment, where a future's last rate ends, a bond's maturity, an FX spot's settlement |
-| `explicit { date }` | That date. The definition must end by the end of that date, since the pillar is then in the past. A piecewise repo curve takes only `end_date`, where the library fits a loan |
+| `explicit { date }` | That date. The definition must end by the end of that date, since the pillar is then in the past. A piecewise repo curve takes only `end_date`, where the library fits a loan, and so does an `ois_future` node |
 
 A clash policy compares dated pillars. When this node's pillar falls within
 `min_gap_days` of another kept node's, one of the two is dropped, in node order.
@@ -450,8 +450,8 @@ The reference master refuses, in both repositories and in the file importer:
   a schedule its date rule does not fit;
 - a node whose instrument, or its rate or inflation index, is in another currency than the
   curve, except a cross-currency basis or an FX spot or forward;
-- an `ois_future` node with no convexity, one observed of another contract, or a
-  `declared_spread`; and any other node with a convexity;
+- an `ois_future` node with no convexity, one observed of another contract, a
+  `declared_spread` or an `explicit` date; and any other node with a convexity;
 - a dependency with no definition, or one whose current definitions lead back to the
   curve within a group's size;
 - a group with an undefined curve, or more nodes than a group holds;
