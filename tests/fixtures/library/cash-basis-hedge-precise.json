@@ -6763,8 +6763,8 @@
     }
   ],
   "source_reads": {
-    "tests/fixtures/library/cash-basis-hedge-admitted.json": "3f7bf6660d5063bb203aade1a80363ebee5eff14ab41c11dcaf517442cbfd3e3",
-    "tests/fixtures/library/cash-basis-hedge-rebuild-reference.json": "c0a7bfd5f4f0e4044652ee593630645e05d7d42dec938e9c89d1aec75ab1eef9"
+    "tests/fixtures/library/cash-basis-hedge-admitted.json": "9f138762fbd26908b0bddd933073da9f31a06e105c5e4ca4e0e1826793d08762",
+    "tests/fixtures/library/cash-basis-hedge-rebuild-reference.json": "f6e06bf078af0844535153d42f70c2b086a33c3c5799fbdbf502f5b76bf6c827"
   },
   "qualification": "Separate stricter declared new calibration inputs qualify the same original PV/risk/quote/cash answers at unchanged independent bounds. Raw cases/failures/tolerances stay unqualified. No original financial source/default or existing numeric control changes."
 }

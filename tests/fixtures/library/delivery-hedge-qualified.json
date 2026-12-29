@@ -8,7 +8,7 @@
     "exact_invoice": true
   },
   "source_reads": {
-    "tests/fixtures/library/cases.json": "2c9d43fe7f2bd4cbfd6c07613cd70de23653ca3564242cc7447df038577ff6ea"
+    "tests/fixtures/library/cases.json": "81c2d81dedf0065e4446f936aca95029341d1ffea10a7913479c1b5eba115759"
   },
   "cases": [
     {

@@ -6764,7 +6764,7 @@
   ],
   "source_reads": {
     "tests/fixtures/library/cash-basis-hedge-rebuild.json": "07331627eb6f37b01a9e3f23d5d85187367b55e44d827e635117e8501782b40e",
-    "tests/fixtures/library/cash-basis-hedge-rebuild-reference.json": "c0a7bfd5f4f0e4044652ee593630645e05d7d42dec938e9c89d1aec75ab1eef9"
+    "tests/fixtures/library/cash-basis-hedge-rebuild-reference.json": "f6e06bf078af0844535153d42f70c2b086a33c3c5799fbdbf502f5b76bf6c827"
   },
   "qualification": "Explicit original canonical spot tenor and separately supplied comparison-CDS maturity within the actual basis horizon. Original cash/quotes/parameters/five-PV/financial answers and bounds are byte-exact."
 }

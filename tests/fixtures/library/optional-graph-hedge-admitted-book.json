@@ -1,7 +1,7 @@
 {
   "certified": false,
   "source_reads": {
-    "tests/fixtures/library/optional-graph-hedge-book.json": "1843f6347b801bb22fad748e134f7fd7449a72cf4d33d90feb91e064db2a8c72"
+    "tests/fixtures/library/optional-graph-hedge-book.json": "9193ef645d7e91b6f236c0d969f6b64e891dd9b9f234f3f6fc6b3d5b75c4690d"
   },
   "tolerances": {
     "price_per100": 0.006,

@@ -2,7 +2,7 @@
   "schema_version": 1,
   "certified": false,
   "source_reads": {
-    "tests/fixtures/library/optional-graph-hedge-qualification.json": "b3f581cdfbcb29446148fa4291e8c6aac0347fdc190b258f814c2fe6905a8880",
+    "tests/fixtures/library/optional-graph-hedge-qualification.json": "8ab4d366795e47f9f1439e3e2e895f6b47794d3c12087e497563da3f81355579",
     "crates/convex-analytics/tests/fixtures/optional-bonds.json": "f0194a70a540b7006c8ad046c5148762aa693c7f56087367f18df09873f4b0d5"
   },
   "qualification": "Complete original OAS explicitly included in independently computed calibrated model controls. Original failed OAS omission, original answers and all bounds retained.",

@@ -2,7 +2,7 @@
   "certified": false,
   "source_reads": {
     "tests/fixtures/library/cash-basis-hedge-api.json": "a629277411e4147d5b80148e8781cbc4660c150f75f5e7ace7969cd9d77fd4bc",
-    "tests/fixtures/library/cash-basis-hedge-reference.json": "372a5c55f9fa8f538b7991734deed074325b1658fc2ad4b162fe5851b616f34f",
+    "tests/fixtures/library/cash-basis-hedge-reference.json": "f3e1c51826570c38b5ab502637a59152922f00596aa2a582e650f91e3137bada",
     "tests/scripts/cash_basis_hedge_reference.py": "bec94cae18a4f38235ebe66c846182ff7debbbf56d6a1ff2bb732843ed9bbb6c"
   },
   "qualification": "Separate full quote-rebuild and boundary controls; original raw controls unchanged. No native observed output is a financial oracle.",

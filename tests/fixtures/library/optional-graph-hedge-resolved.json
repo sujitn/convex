@@ -2,7 +2,7 @@
   "schema_version": 1,
   "certified": false,
   "source_reads": {
-    "tests/fixtures/library/optional-graph-hedge-admitted.json": "3e91498a600a89e0992b5b2a4347f6c3368dc1be310ab1e29a77ce368cab6b78"
+    "tests/fixtures/library/optional-graph-hedge-admitted.json": "3661669c32f9805743774b9e27352cc89438b80ebbf3356c48801063b2d93cbd"
   },
   "reference": "Independent Decimal60 dated cash/profiles and closed Gaussian portfolio moments at full notice, same common-state FRN economics, native-unit central h/h2 and exact close-out hedge arithmetic; no native captures or independent human certificate.",
   "primary_sources": [

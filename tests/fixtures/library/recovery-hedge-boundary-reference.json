@@ -1,8 +1,8 @@
 {
   "certified": false,
   "source_reads": {
-    "tests/fixtures/library/recovery-hedge-admitted.json": "f8cbe959f4287b18f38ecbc6146a4a7b62db2cfaf272c2c50d32279bbfe930cd",
-    "tests/fixtures/library/recovery-hedge-reference.json": "49afb2b9540197d3d29ae5529d137ccf7ac6935b5e1046239367cd5e7185964f",
+    "tests/fixtures/library/recovery-hedge-admitted.json": "33aa3507d0d20f05902ec6e4ea9eb81efbedc960c001511277121b2c2824d1aa",
+    "tests/fixtures/library/recovery-hedge-reference.json": "54025d63592145e62ddf899f0f7ac64b1a878b8ed4a28c3eced92c4e752872f8",
     "tests/scripts/recovery_hedge_reference.py": "8c32709cb01618947d5042f270851338b99be5c9f2de16ea11042475dc56a796",
     "tests/scripts/recovery_hedge_boundaries.py": "8636aadec6d8610b267ec304c012680903862c891dce930063fbec2b8bfd0b99"
   },
