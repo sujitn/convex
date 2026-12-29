@@ -2,9 +2,9 @@
 
 use convex_core::{
     cashflows::CashflowError,
-    contracts::UtcTimestamp,
+    contracts::{ExactDecimal, UtcTimestamp},
     fixings::RateOrigin,
-    futures::{FuturesContract, ReferenceStamp},
+    futures::{FuturesContract, InstrumentPin},
 };
 use convex_curves::contracts::*;
 use convex_math::{
@@ -23,9 +23,7 @@ use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 
 use super::*;
-use crate::futures::{
-    FuturesCalendar, FuturesClearingRules, FuturesError, FuturesFixings, RateFuturesValuation,
-};
+use crate::futures::{AccrualDays, FuturesError};
 
 /// Exact dated money market quotation, including an independently pinned calendar.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -40,23 +38,20 @@ pub struct DatedRateHelper {
     pub calendar: convex_rates::ReferencePin,
 }
 
-/// Full exchange rate futures and explicit native curve/model/source bindings.
+/// An exchange rate future and the curve its rates are read from. Its published rates and
+/// their calendar are the fit's own, as a swap's are.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct RateFutureCalibrationTerms {
-    /// Full dated strict overnight or single-term exchange contract.
+    /// Full dated strict overnight or single-term exchange contract. It states no convexity
+    /// adjustment of its own, so the curve has one source for it.
     pub contract: FuturesContract,
-    /// Actual revision selection and separate final rounding policy.
-    pub clearing: FuturesClearingRules,
     /// Exact index projection mapping.
     pub projection_curve: CurveKey,
-    /// Actual numeric curve revision/source facts; caller supplies these.
-    pub projection_stamp: ReferenceStamp,
-    /// Actual history-manifest source/version/quality.
-    pub fixing_stamp: ReferenceStamp,
-    /// Exact model source for Supplied convexity, absent for explicit zero.
-    pub convexity_model: Option<ReferenceStamp>,
+    /// The futures rate less the forward, a decimal rate: positive where the futures rate is
+    /// the higher. It applies while any of the contract's rates is projected.
+    pub convexity: ExactDecimal,
 }
 
 /// Closed product composition; every branch uses original dated economics.
@@ -244,13 +239,8 @@ pub enum RateHelperResources<'a> {
     MoneyMarket(CalendarBinding<'a>),
     /// Full independent fixed/float/reset/observation resources.
     Swap(SwapCalendars<'a>),
-    /// Actual exchange observation calendar and checked clearing history.
-    RateFuture {
-        /// Calendar plus source quality/version.
-        calendar: FuturesCalendar<'a>,
-        /// Explicit first-published/latest-eligible immutable history.
-        fixings: &'a FuturesFixings,
-    },
+    /// The calendar the contract names, at the revision the fit's other helpers read.
+    RateFuture(CalendarBinding<'a>),
     /// Complete independent resources for both floating legs.
     BasisSwap(BasisSwapCalendars<'a>),
     /// Each currency's leg resources.
@@ -313,6 +303,23 @@ pub struct DatedRateValuation {
     pub query: Option<CurveQueryValue>,
 }
 
+/// A rate future on the curve: what its price came to, and what its rates rest on.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct RateFutureHelperValuation {
+    /// The exchange contract.
+    pub contract: InstrumentPin,
+    /// The price it is quoted at.
+    pub quote: MarketQuote,
+    /// Its price on the curve.
+    pub model: MarketQuote,
+    /// The convexity in that price: none once every rate is known.
+    pub convexity: ExactDecimal,
+    /// The days of its accrual by where their rates come from.
+    pub days: AccrualDays,
+    /// Where the last rate read from the curve ends; none once every rate is known.
+    pub last_projected_end: Option<Date>,
+}
+
 /// Full final product evidence, not only a residual against a tenor proxy.
 #[derive(Debug, Clone, Serialize)]
 #[serde(tag = "kind", content = "valuation", rename_all = "snake_case")]
@@ -321,8 +328,9 @@ pub enum RateHelperValuation {
     MoneyMarket(Box<DatedRateValuation>),
     /// Full signed cash/accrued/PV/par/fixing/curve evidence.
     Swap(Box<convex_rates::pricing::SwapValuation>),
-    /// Full weighted known/unfixed window, convexity and source blocks.
-    RateFuture(Box<RateFuturesValuation>),
+    /// Price, convexity and days known and projected; [`crate::futures::price_rate_future`]
+    /// gives each day's rate.
+    RateFuture(Box<RateFutureHelperValuation>),
     /// Full independent basis cash/PV/par/known rates and mappings.
     BasisSwap(Box<BasisSwapValuation>),
     /// Both legs at the start date, their principal and notional resets.

@@ -181,6 +181,10 @@ the changes that matter when you upgrade.
 
 ### convex
 
+- **Breaking: a library calibration input loses `futures_calendar_stamps`.** A rate futures helper
+  states its `contract`, `projection_curve` and `convexity`, and is valued on the calendar its
+  contract names by ID, at the one revision supplied: none is a missing input, and two are
+  refused. The helper description operation no longer takes a `RateFuture`.
 - **`CalibrationReplay::build_on`** builds a calibration on curves already built, which its
   result does not hold. A calibration that reads a curve its inputs lack is refused by that
   curve's ID and version, where the error named none.
@@ -211,6 +215,13 @@ the changes that matter when you upgrade.
 
 ### convex-core
 
+- **A fixing can be carried from an earlier date.** `FixingStatus::Carried { from }` marks an
+  observation of a date whose own rate is not held, on the rate published for `from`. It resolves
+  as a known rate, under `final_only` too, and a result that names its fixings says which were
+  carried. One from a date not earlier, beside a published revision, or that is none of the
+  revisions its source date holds, is refused.
+  - **Breaking:** an exhaustive match on `FixingStatus` has a new variant.
+- **`RateAccrual::index` and `calendar`** give a rate future's index and its calendar's pin.
 - **Breaking: the SIFMA calendar opens three kinds of Friday it closed.** It observed every
   Saturday holiday on the Friday before, but the US bond market trades on the Friday before a
   Saturday New Year's Day or Veterans Day (31 December 2021 and 2027, 10 November 2023 and
@@ -529,6 +540,8 @@ the changes that matter when you upgrade.
 
 ### convex-rates
 
+- **A swap's common result names a carried rate's input by the date it was published for,** not the
+  date it stands in for.
 - **Cross-currency basis swaps and FX forwards**, in the new `cross_currency` module, value
   as `tests/scripts/cross_currency_reference.py` does: 18 swaps to 1e-12 in par basis, and 12
   forwards to 1e-8 in points.
@@ -574,6 +587,29 @@ the changes that matter when you upgrade.
 
 ### convex-analytics
 
+- **Breaking: a rate futures curve helper states its contract, its projection curve and its
+  convexity, and nothing else.** `RateFutureCalibrationTerms` loses `clearing`,
+  `projection_stamp`, `fixing_stamp` and `convexity_model`, and gains `convexity`: the futures
+  rate less the forward, a decimal rate, as QuantLib signs it.
+  - The contract must state no adjustment of its own (`not_admitted`). Its field, which only a
+    valued position reads, has the opposite sign: a helper's convexity is minus it.
+  - The helper reads its rates from the build's own `FixingSeries`, at the latest eligible
+    revision, as a swap does. It read a history of its own, at the first revision if its clearing
+    rules said so. `RateHelperResources::RateFuture` is the calendar the contract names by ID.
+  - `RateHelperValuation::RateFuture` is a summary, `RateFutureHelperValuation`: the quote, the
+    price on the curve, the convexity in it, the days on published, carried and projected rates,
+    and where the last projected rate ends. `price_rate_future` still gives each day.
+- **A strip of futures fits on an ordinary bracket.** A solver's trial may put a contract's rates
+  beyond ±100%; those of the fitted curve may not. Five years of quarterly contracts were refused
+  on a -8% to 15% bracket. The curves agree with `tests/scripts/futures_curve_reference.py`,
+  evaluated without the library, to a millionth of a basis point.
+- **A valued future counts a carried rate as known** and names the date it is from, as
+  `FuturesRateOrigin::Carried`. Its expected final price waits for every rate to be published.
+  A lifecycle books published rates only, and refuses a carried one.
+  - **Breaking:** an exhaustive match on `FuturesRateOrigin` has a new variant.
+- **Breaking: removed, as no fit read them:** `RateFutureHelper`, `FutureConvexity`,
+  `FutureAccrual` and `CurveHelperTerms::RateFuture`. A curve's helper is
+  `RateCalibrationTerms::RateFuture`.
 - **Rate calibration fits a discount curve of one currency's cash under another's
   collateral** from FX forwards and cross-currency basis swaps
   (`RateCalibrationTerms::FxForward` and `CrossCurrencyBasisSwap`), and from nothing else; they
@@ -1587,6 +1623,9 @@ the changes that matter when you upgrade.
 
 ### convex-engine
 
+- **A rate carried for one awaited is named as carried.** The rate a floating note is valued on
+  until its own is published reaches the library as `FixingStatus::Carried`, with the date it is
+  from. No value changes.
 - **An inflation curve is built from its definition,** frozen and Live, from its index's
   published levels and the day's zero-coupon swaps. A build reads the levels published by its
   instant, and a frozen set those known when it was frozen. It names the index and each level in

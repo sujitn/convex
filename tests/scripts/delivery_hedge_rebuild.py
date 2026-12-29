@@ -20,7 +20,7 @@ def generate():
             helper.update(id='delivery-full-deposit',pillar='2036-10-07',quote=dict(unit='DecimalRate',value=0.035),tolerance=1e-12)
             rate['recipe'].update(curve=copy.deepcopy(curve),pillars=['2036-10-07'],helpers=[helper],overnight_projection=None)
             rate['recipe']['curve'].update(calibration='Piecewise',source=dict(Helpers=['delivery-full-deposit']))
-            rate['quote_versions']=[9];rate['futures_calendar_stamps']=[None]
+            rate['quote_versions']=[9]
             g.update(rates=[rate],credit=[],cash=[]);resources['curves']=[]
             q=D('0.035');T=fraction(date('2026-10-07'),date('2036-10-07'))
             z=(1+q*T).ln()/T

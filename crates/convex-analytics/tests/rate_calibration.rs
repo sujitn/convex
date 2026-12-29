@@ -5,8 +5,8 @@ use convex_analytics::{futures::*, rate_calibration::*};
 use convex_core::{
     cashflows::{CashRounding, CashflowError},
     contracts::{ExactDecimal, Version},
-    fixings::{FixingSeries, RateOrigin},
-    futures::{FuturesConvexityPolicy, FuturesSettlement, RateAveraging},
+    fixings::{FixingObservation, FixingSeries, FixingStatus, RateOrigin},
+    futures::{FuturesSettlement, RateAveraging},
     Date,
 };
 use convex_curves::{contracts::*, ExtrapolationMethod, InterpolationMethod};
@@ -57,6 +57,26 @@ fn build<'a>(
         |i, d| f.publication(i, d),
     )
 }
+/// The future of `calibration`'s second helper valued as a position on the fitted curves.
+fn valued_on(
+    f: &Fixture,
+    output: &RateCurveBuildOutput,
+    calibration: usize,
+) -> RateFuturesValuation {
+    let RateCalibrationTerms::RateFuture(terms) =
+        &output.calibrations[calibration].recipe.helpers[1].terms
+    else {
+        panic!("missing future");
+    };
+    price_rate_future(
+        &f.valued_future(terms)
+            .unwrap()
+            .inputs(f, &output.curves)
+            .unwrap(),
+        |i, d| f.publication(i, d),
+    )
+    .unwrap()
+}
 fn validate_products(f: &Fixture, output: &RateCurveBuildOutput) {
     compare_reference(f, output).unwrap();
     assert_eq!(
@@ -79,12 +99,27 @@ fn validate_products(f: &Fixture, output: &RateCurveBuildOutput) {
             assert_eq!(q.helper_id, h.id);
         }
     }
-    let RateHelperValuation::RateFuture(future) = &output.calibrations[0].repriced_helpers[1]
+    let RateHelperValuation::RateFuture(summary) = &output.calibrations[0].repriced_helpers[1]
     else {
         panic!("missing future evidence");
     };
-    assert_eq!(future.known_days, 21);
-    assert_eq!(future.projected_days, 70);
+    assert_eq!(
+        summary.days,
+        AccrualDays {
+            published: 21,
+            carried: 0,
+            projected: 70
+        }
+    );
+    assert_eq!(summary.last_projected_end, Some(d("2026-12-16")));
+    // The contract valued on the fitted curves is the one the fit priced, day by day.
+    let future = valued_on(f, output, 0);
+    assert_eq!(
+        future.model_price_points.decimal().to_f64().unwrap(),
+        summary.model.value
+    );
+    assert_eq!(future.known_days, summary.days.known());
+    assert_eq!(future.projected_days, summary.days.projected);
     close(
         future.model_price_points.decimal().to_f64().unwrap(),
         reference(&expected["future_price"]),
@@ -265,13 +300,7 @@ fn validate_products_reordered(f: &Fixture, o: &RateCurveBuildOutput) {
 #[test]
 fn missing_due_histories_across_products_fail_before_any_fit_or_forecast() {
     let f = Fixture::load("nonflat-positive").unwrap();
-    let empty_futures =
-        FuturesFixings::new(vec![], FuturesFixingSelection::FirstPublished).unwrap();
-    let mut resources = f.resources(&f.recipes);
-    let RateHelperResources::RateFuture { fixings, .. } = &mut resources[0][1] else {
-        panic!()
-    };
-    *fixings = &empty_futures;
+    let resources = f.resources(&f.recipes);
     let err = build(
         &f,
         &f.recipes,
@@ -285,6 +314,54 @@ fn missing_due_histories_across_products_fail_before_any_fit_or_forecast() {
     assert!(missing.iter().any(|r| r.index_id.as_str() == "USD.SOFR"));
     assert!(missing.iter().any(|r| r.index_id.as_str() == "USD.TERM3M"));
     assert!(missing.iter().any(|r| r.index_id.as_str() == "USD.TERM6M"));
+}
+/// The seasoned swap and the partly published future read one SOFR rate as carried: the curves
+/// are the ones it gives as a published rate, and the evidence of both says which date it is from.
+#[test]
+fn a_carried_rate_fits_as_a_published_one_and_is_named_in_the_evidence() {
+    let f = Fixture::load("nonflat-positive").unwrap();
+    let resources = f.resources(&f.recipes);
+    let mut observations = f.observations.clone();
+    let mut sofr: Vec<_> = observations
+        .iter_mut()
+        .filter(|o| o.index_id.as_str() == "USD.SOFR")
+        .collect();
+    sofr.sort_by_key(|o| o.observation_date);
+    let [.., earlier, last] = &mut sofr[..] else {
+        panic!("two rates");
+    };
+    last.rate = earlier.rate;
+    let from = earlier.observation_date;
+    let mut carried_rate = last.clone();
+    carried_rate.status = FixingStatus::Carried { from };
+    let fitted = |observations: &[FixingObservation]| {
+        let history = FixingSeries::new(observations.to_vec()).unwrap();
+        build(&f, &f.recipes, &resources, &history).unwrap()
+    };
+    let published = fitted(&observations);
+    let awaited = |o: &&mut FixingObservation| {
+        o.index_id == carried_rate.index_id && o.observation_date == carried_rate.observation_date
+    };
+    *observations.iter_mut().find(awaited).unwrap() = carried_rate.clone();
+    let carried = fitted(&observations);
+    for (carried, published) in carried.calibrations.iter().zip(&published.calibrations) {
+        assert_eq!(
+            carried.curve.interpolation_grid().unwrap(),
+            published.curve.interpolation_grid().unwrap()
+        );
+    }
+
+    let [_, RateHelperValuation::RateFuture(future), RateHelperValuation::Swap(ois)] =
+        &carried.calibrations[0].repriced_helpers[..]
+    else {
+        panic!("a deposit, a future and a swap");
+    };
+    assert_eq!((future.days.published, future.days.carried), (20, 1));
+    assert!(ois
+        .cashflows
+        .rates
+        .iter()
+        .any(|rate| rate.resolved.origin == RateOrigin::Published(carried_rate.clone())));
 }
 #[test]
 fn publication_schedule_freezes_once_per_unique_index_date_for_whole_graph() {
@@ -460,7 +537,7 @@ fn a_known_fra_is_not_a_curve_parameter_and_global_rank_failure_is_explicit() {
     );
 }
 #[test]
-fn rounded_or_clipped_helpers_and_unadmitted_convexity_fail_instead_of_approximating() {
+fn rounded_or_clipped_helpers_fail_instead_of_approximating() {
     let f = Fixture::load("nonflat-positive").unwrap();
     let mut recipes = f.recipes.clone();
     let RateCalibrationTerms::Swap(t) = &mut recipes[1].helpers[2].terms else {
@@ -468,19 +545,6 @@ fn rounded_or_clipped_helpers_and_unadmitted_convexity_fail_instead_of_approxima
     };
     t.fixed.leg.rounding = CashRounding::NearestEven(2);
     assert!(f.fit(&recipes).is_err());
-    let mut recipes = f.recipes.clone();
-    let RateCalibrationTerms::RateFuture(t) = &mut recipes[0].helpers[1].terms else {
-        panic!()
-    };
-    let FuturesSettlement::Rate { convexity, .. } = &mut t.contract.settlement else {
-        panic!()
-    };
-    *convexity = FuturesConvexityPolicy::NotAdmitted;
-    assert!(f
-        .fit(&recipes)
-        .unwrap_err()
-        .to_string()
-        .contains("convexity"));
 }
 #[test]
 fn full_native_recipes_roundtrip_without_losing_profiles_dates_or_quote_units() {
@@ -632,9 +696,8 @@ fn arithmetic_future_calibration_retains_actual_weights_and_full_convexity() {
     let RateHelperValuation::RateFuture(v) = &output.calibrations[0].repriced_helpers[1] else {
         panic!()
     };
-    assert_eq!(v.known_days, 21);
-    assert_eq!(v.projected_days, 70);
-    assert_eq!(v.applied_forward_adjustment.decimal(), e("0.00015"));
+    assert_eq!((v.days.published, v.days.projected), (21, 70));
+    assert_eq!(v.convexity.decimal(), e("-0.00015"));
 }
 
 #[test]
@@ -666,8 +729,11 @@ fn single_term_future_fits_its_separate_fixing_and_value_dates_in_original_point
             else {
                 panic!()
             };
-            assert_eq!(v.observations.len(), 1);
-            let r = &v.observations[0];
+            assert_eq!((v.days.known(), v.days.projected), (0, 47));
+            assert_eq!(v.last_projected_end, Some(d("2026-12-16")));
+            let valued = valued_on(&f, &output, 1);
+            assert_eq!(valued.observations.len(), 1);
+            let r = &valued.observations[0];
             assert_eq!(r.requirement.observation_date, d("2026-10-28"));
             assert_eq!(r.rate_start, d("2026-10-30"));
             assert_eq!(r.rate_end, d("2026-12-16"));
@@ -675,8 +741,6 @@ fn single_term_future_fits_its_separate_fixing_and_value_dates_in_original_point
                 r.origin,
                 FuturesRateOrigin::FutureProjection { .. }
             ));
-            assert_eq!(v.known_days, 0);
-            assert_eq!(v.projected_days, 47);
         }
     }
 }
@@ -702,10 +766,7 @@ fn repin(recipes: &mut [RateCurveRecipe], version: &str) {
                         FloatingLegTerms::Overnight(t) => key(&mut t.projection_curve),
                     }
                 }
-                RateCalibrationTerms::RateFuture(t) => {
-                    key(&mut t.projection_curve);
-                    t.projection_stamp.version = Version::new(version.parse().unwrap()).unwrap();
-                }
+                RateCalibrationTerms::RateFuture(t) => key(&mut t.projection_curve),
                 RateCalibrationTerms::BasisSwap { terms: t, .. } => {
                     key(&mut t.collateral.discount_curve);
                     for leg in [&mut t.pay, &mut t.receive] {
@@ -786,20 +847,15 @@ fn complete_quote_rebuild_propagates_dependencies_without_changing_known_revisio
                     .iter()
                     .all(|q| q.residual.abs() <= q.tolerance));
             }
-            let RateHelperValuation::RateFuture(old) = &base.calibrations[0].repriced_helpers[1]
-            else {
-                panic!()
+            let known = |output: &RateCurveBuildOutput| {
+                let RateHelperValuation::RateFuture(v) =
+                    &output.calibrations[0].repriced_helpers[1]
+                else {
+                    panic!()
+                };
+                (v.days, v.convexity, v.last_projected_end)
             };
-            let RateHelperValuation::RateFuture(new) = &built.calibrations[0].repriced_helpers[1]
-            else {
-                panic!()
-            };
-            for (a, b) in old.observations.iter().zip(&new.observations) {
-                if matches!(a.origin, FuturesRateOrigin::Published { .. }) {
-                    assert_eq!(a.origin, b.origin);
-                    assert_eq!(a.decimal_rate, b.decimal_rate);
-                }
-            }
+            assert_eq!(known(&base), known(&built));
             // Reusing a supplied last-good set cannot replace its identity, even
             // with another version. Failure leaves every original curve intact.
             let resources = f.resources(&bumped);

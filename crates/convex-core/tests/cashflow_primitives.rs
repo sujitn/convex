@@ -1095,6 +1095,49 @@ fn ac2_not_yet_published_is_distinct_from_future_and_policy_is_explicit() {
 }
 
 #[test]
+fn a_carried_rate_is_known_and_names_the_earlier_date_it_was_published_for() {
+    let known_at = "2025-01-06T08:00:00Z";
+    let carried_from = |from: &str| FixingObservation {
+        status: FixingStatus::Carried { from: d(from) },
+        ..observation("2025-01-03", dec!(0.04), known_at, known_at, 1)
+    };
+    let carried = carried_from("2025-01-02");
+    let history = FixingSeries::new(vec![carried.clone()]).unwrap();
+    // Due and not held, it is missing without the carried rate, and final rates alone admit it.
+    let req = [requirement("2025-01-03", "2025-01-06T08:00:00Z")];
+    let at = context("2025-01-06", known_at);
+    assert_eq!(
+        FixingSeries::default().resolve(&req, at).unwrap().missing(),
+        &req
+    );
+    let resolved = history.resolve(&req, at).unwrap();
+    let rates = resolved.project(|_| panic!("a carried rate is no forecast"));
+    assert_eq!(
+        rates.unwrap()[0].origin,
+        RateOrigin::Published(carried.clone())
+    );
+
+    for from in ["2025-01-03", "2025-01-06"] {
+        assert!(
+            FixingSeries::new(vec![carried_from(from)]).is_err(),
+            "{from}"
+        );
+    }
+    let published = observation("2025-01-03", dec!(0.041), known_at, known_at, 2);
+    assert!(FixingSeries::new(vec![carried.clone(), published]).is_err());
+
+    // It is a rate its date holds, at that rate's revision.
+    let held = |rate, revision| {
+        let published_at = "2025-01-03T08:00:00Z";
+        let source = observation("2025-01-02", rate, published_at, published_at, revision);
+        FixingSeries::new(vec![source, carried.clone()])
+    };
+    assert!(held(dec!(0.04), 1).is_ok());
+    assert!(held(dec!(0.05), 1).is_err());
+    assert!(held(dec!(0.04), 2).is_err());
+}
+
+#[test]
 fn ac2_a_due_rate_is_projected_until_held_only_on_the_valuation_date_and_when_asked() {
     use ProjectionReason::{AwaitingPublication, FutureObservation, NotHeld};
     use UnpublishedFixingPolicy::{Forecast, ForecastUntilHeld, RequirePublished};

@@ -133,8 +133,6 @@ pub struct RateCalibrationInput {
     pub recipe: r::RateCurveRecipe,
     /// One actual immutable revision per helper in original source order.
     pub quote_versions: Vec<Version>,
-    /// Actual original calendar stamp for each futures helper; None otherwise.
-    pub futures_calendar_stamps: Vec<Option<convex_core::futures::ReferenceStamp>>,
 }
 /// Actual resources corresponding to one original cash helper.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -364,10 +362,10 @@ pub(super) fn graph_value(
     }
     Ok(output)
 }
-fn rate_histories(
-    rate: &RateCalibrationInput,
-    resources: &ResolvedInputs<'_>,
-) -> LibraryResult<Vec<Option<convex_analytics::futures::FuturesFixings>>> {
+fn rate_bindings<'a>(
+    rate: &'a RateCalibrationInput,
+    resources: &'a ResolvedInputs<'_>,
+) -> LibraryResult<Vec<r::RateHelperResources<'a>>> {
     if rate.recipe.helpers.len() > r::MAX_RATE_FIT_HELPERS {
         return Err(LibraryError::limit("at most128 complete rate helpers"));
     }
@@ -377,42 +375,8 @@ fn rate_histories(
             "one exact revision per original helper required",
         ));
     }
-    if rate.futures_calendar_stamps.len() != rate.recipe.helpers.len() {
-        return Err(LibraryError::invalid(
-            "futures_calendar_stamps",
-            "one entry per original rate helper required",
-        ));
-    }
-    let mut histories = Vec::new();
-    for helper in &rate.recipe.helpers {
-        histories.push(match &helper.terms {
-            r::RateCalibrationTerms::RateFuture(f) => {
-                Some(convex_analytics::futures::FuturesFixings::new(
-                    resources.fixing_observations().to_vec(),
-                    f.clearing.fixing_selection.ok_or_else(|| {
-                        LibraryError::invalid("clearing", "missing original revision selection")
-                    })?,
-                )?)
-            }
-            _ => None,
-        });
-    }
-    Ok(histories)
-}
-fn rate_bindings<'a>(
-    rate: &'a RateCalibrationInput,
-    histories: &'a [Option<convex_analytics::futures::FuturesFixings>],
-    resources: &'a ResolvedInputs<'_>,
-) -> LibraryResult<Vec<r::RateHelperResources<'a>>> {
     let mut bindings = Vec::new();
-    for (hi, helper) in rate.recipe.helpers.iter().enumerate() {
-        let stamp = &rate.futures_calendar_stamps[hi];
-        if !matches!(&helper.terms, r::RateCalibrationTerms::RateFuture(_)) && stamp.is_some() {
-            return Err(LibraryError::invalid(
-                "futures_calendar_stamps",
-                "non-future helper cannot consume future calendar stamp",
-            ));
-        }
+    for helper in &rate.recipe.helpers {
         bindings.push(match &helper.terms {
             r::RateCalibrationTerms::MoneyMarket(m) => {
                 r::RateHelperResources::MoneyMarket(resources.rate_binding(&m.calendar)?)
@@ -432,17 +396,9 @@ fn rate_bindings<'a>(
                 )
             }
             r::RateCalibrationTerms::FxForward(_) => r::RateHelperResources::FxForward,
-            r::RateCalibrationTerms::RateFuture(_) => r::RateHelperResources::RateFuture {
-                calendar: super::products::future_calendar(
-                    stamp.as_ref().ok_or_else(|| {
-                        LibraryError::missing("future calendar stamp", Value::Null)
-                    })?,
-                    resources,
-                )?,
-                fixings: histories[hi].as_ref().ok_or_else(|| {
-                    LibraryError::missing("original clearing history", Value::Null)
-                })?,
-            },
+            r::RateCalibrationTerms::RateFuture(t) => {
+                r::RateHelperResources::RateFuture(resources.accrual_calendar(&t.contract)?)
+            }
         });
     }
     Ok(bindings)
@@ -452,8 +408,7 @@ pub(super) fn reprice_rate_helpers(
     context: &CalibrationContext,
     resources: &ResolvedInputs<'_>,
 ) -> LibraryResult<Value> {
-    let histories = rate_histories(input, resources)?;
-    let bindings = rate_bindings(input, &histories, resources)?;
+    let bindings = rate_bindings(input, resources)?;
     let result = r::reprice_rate_helpers(
         &r::RateCurveBuildInput {
             recipe: &input.recipe,
@@ -496,21 +451,16 @@ pub fn observed_calibration_fixings(
         )?)
     })
 }
-/// `consume` of each of `rates`' builds: its recipe, with the calendars and history
-/// `resources` binds to each helper.
+/// `consume` of each of `rates`' builds: its recipe, with the calendars `resources` binds to
+/// each helper.
 fn with_rate_builds<T>(
     rates: &[RateCalibrationInput],
     resources: &ResolvedInputs<'_>,
     consume: impl FnOnce(&[r::RateCurveBuildInput<'_>]) -> LibraryResult<T>,
 ) -> LibraryResult<T> {
-    let histories = rates
-        .iter()
-        .map(|rate| rate_histories(rate, resources))
-        .collect::<LibraryResult<Vec<_>>>()?;
     let bindings = rates
         .iter()
-        .zip(&histories)
-        .map(|(rate, histories)| rate_bindings(rate, histories, resources))
+        .map(|rate| rate_bindings(rate, resources))
         .collect::<LibraryResult<Vec<_>>>()?;
     let builds = rates
         .iter()

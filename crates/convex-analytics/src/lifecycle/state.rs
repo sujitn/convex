@@ -161,6 +161,9 @@ impl LifecycleState {
             ));
         }
         FixingSeries::new(history.clone())?;
+        if history.iter().any(FixingObservation::is_carried) {
+            return Err(invalid("fixings", "published rates required"));
+        }
         let index = product_index(&instrument);
         if history.iter().any(|h| Some(&h.index_id) != index.as_ref()) {
             return Err(invalid("fixings", "unrelated product index"));
@@ -431,10 +434,11 @@ impl LifecycleState {
         if product_index(&self.instrument).as_ref() != Some(&o.index_id)
             || o.known_at > e.known_at
             || o.observation_date > e.effective_date
+            || o.is_carried()
         {
             return Err(invalid(
                 "fixing",
-                "actual product observation and available revision required",
+                "actual product observation and available published revision required",
             ));
         }
         let mut observations = self.history.clone();
@@ -585,10 +589,9 @@ pub(super) fn product_index(i: &LifecycleInstrument) -> Option<IndexId> {
         LifecycleInstrument::Bond { contract, .. } => contract.terms().coupon.index_id().cloned(),
         LifecycleInstrument::Swap(c) => Some(c.terms().floating.index_id().clone()),
         LifecycleInstrument::Futures { contract, .. } => match &contract.settlement {
-            convex_core::futures::FuturesSettlement::Rate { accrual, .. } => match accrual {
-                convex_core::futures::RateAccrual::Overnight { index, .. }
-                | convex_core::futures::RateAccrual::Term { index, .. } => Some(index.clone()),
-            },
+            convex_core::futures::FuturesSettlement::Rate { accrual, .. } => {
+                Some(accrual.index().clone())
+            }
             _ => None,
         },
         _ => None,

@@ -2,7 +2,10 @@
 #![allow(dead_code)]
 
 use convex_analytics::{
-    futures::{FuturesCalendar, FuturesFixingSelection, FuturesFixings},
+    futures::{
+        FuturesCalendar, FuturesClearingRules, FuturesCurve, FuturesFixingSelection,
+        FuturesFixings, RateFuturesInputs,
+    },
     rate_calibration::*,
 };
 use convex_core::{
@@ -10,7 +13,7 @@ use convex_core::{
     cashflows::{CashflowError, PaymentDateEntitlement},
     contracts::{ExactDecimal, IndexId, UtcTimestamp, Version},
     fixings::{FixingContext, FixingObservation, FixingSeries, UnpublishedFixingPolicy},
-    futures::ReferenceStamp,
+    futures::{EligibilityContext, FuturesContract, FuturesSettlement, ReferenceStamp},
     Date,
 };
 use convex_curves::{contracts::*, InterpolationMethod};
@@ -28,6 +31,7 @@ pub struct Fixture {
     pub recipes: Vec<RateCurveRecipe>,
     pub calendar: DynamicCalendar,
     pub calendar_stamp: ReferenceStamp,
+    pub calendar_pin: ReferencePin,
     pub observations: Vec<FixingObservation>,
     pub history: FixingSeries,
     pub futures_history: FuturesFixings,
@@ -37,7 +41,82 @@ pub fn text<'a>(v: &'a Value, field: &str) -> Result<&'a str, Error> {
         .as_str()
         .ok_or_else(|| format!("missing supplied {field}").into())
 }
+/// A rate future helper's contract as a position values it: its adjustment in its own record,
+/// beside its clearing rules and the sources of its rates.
+pub struct ValuedFuture {
+    pub contract: FuturesContract,
+    clearing: FuturesClearingRules,
+    projection_curve: CurveKey,
+    projection_stamp: ReferenceStamp,
+    fixing_stamp: ReferenceStamp,
+    convexity_model: ReferenceStamp,
+}
+impl ValuedFuture {
+    pub fn inputs<'a>(
+        &'a self,
+        f: &'a Fixture,
+        curves: &'a CurveSet,
+    ) -> Result<RateFuturesInputs<'a>, Error> {
+        let fixings = f.context()?.cashflows.fixings;
+        Ok(RateFuturesInputs {
+            contract: &self.contract,
+            calendar: FuturesCalendar {
+                stamp: &f.calendar_stamp,
+                calendar: &f.calendar,
+            },
+            clearing: &self.clearing,
+            fixings: &f.futures_history,
+            fixing_stamp: &self.fixing_stamp,
+            projection: Some(FuturesCurve {
+                curve: curves.get(&self.projection_curve)?,
+                stamp: &self.projection_stamp,
+            }),
+            convexity_model: Some(&self.convexity_model),
+            context: EligibilityContext {
+                as_of: f.context()?.as_of,
+                known_at: fixings.known_at,
+            },
+            unpublished: fixings.unpublished,
+            final_only: fixings.final_only,
+        })
+    }
+}
 impl Fixture {
+    pub fn valued_future(&self, terms: &RateFutureCalibrationTerms) -> Result<ValuedFuture, Error> {
+        let stamp = |id: &str| -> Result<ReferenceStamp, Error> {
+            Ok(ReferenceStamp {
+                id: id.to_string().try_into()?,
+                ..self.calendar_stamp.clone()
+            })
+        };
+        let mut contract = terms.contract.clone();
+        let FuturesSettlement::Rate { convexity, .. } = &mut contract.settlement else {
+            return Err("a rate future required".into());
+        };
+        // The contract's record adds its adjustment to the futures rate.
+        *convexity = serde_json::from_value(serde_json::json!({
+            "kind": "supplied",
+            "decimal_rate": ExactDecimal::new(-terms.convexity.decimal()),
+            "model": {"id": "convexity-control", "version": 1},
+            "evidence": "the helper's convexity, as the contract states it",
+        }))?;
+        let clearing = serde_json::from_value(serde_json::json!({
+            "contract": {"id": contract.instrument_id, "version": contract.stamp.version},
+            "stamp": stamp("clearing-control")?,
+            "money_method": "rounded_contract_values",
+            "final_rate_increment": "0.000001",
+            "final_rate_rounding": "nearest_up",
+            "fixing_selection": "first_published",
+        }))?;
+        Ok(ValuedFuture {
+            contract,
+            clearing,
+            projection_curve: terms.projection_curve.clone(),
+            projection_stamp: stamp(&terms.projection_curve.id)?,
+            fixing_stamp: stamp("fixings-control")?,
+            convexity_model: stamp("convexity-control")?,
+        })
+    }
     pub fn load(id: &str) -> Result<Self, Error> {
         let data: Value = serde_json::from_str(include_str!(
             "../../../../tests/fixtures/curves/mixed-rates.json"
@@ -67,7 +146,12 @@ impl Fixture {
                 })
                 .collect::<Result<Vec<_>, _>>()?,
         );
-        let calendar_stamp = serde_json::from_value(data["calendar_stamp"].clone())?;
+        let calendar_stamp: ReferenceStamp =
+            serde_json::from_value(data["calendar_stamp"].clone())?;
+        let calendar_pin = ReferencePin {
+            id: calendar_stamp.id.clone(),
+            version: calendar_stamp.version,
+        };
         let observations = row["history"]
             .as_array()
             .ok_or("missing explicit history")?
@@ -94,6 +178,7 @@ impl Fixture {
             recipes,
             calendar,
             calendar_stamp,
+            calendar_pin,
             observations,
             history,
             futures_history,
@@ -181,13 +266,9 @@ impl Fixture {
                             })
                         }
                         RateCalibrationTerms::FxForward(_) => RateHelperResources::FxForward,
-                        RateCalibrationTerms::RateFuture(_) => RateHelperResources::RateFuture {
-                            calendar: FuturesCalendar {
-                                stamp: &self.calendar_stamp,
-                                calendar: &self.calendar,
-                            },
-                            fixings: &self.futures_history,
-                        },
+                        RateCalibrationTerms::RateFuture(_) => {
+                            RateHelperResources::RateFuture(self.binding(&self.calendar_pin))
+                        }
                     })
                     .collect()
             })

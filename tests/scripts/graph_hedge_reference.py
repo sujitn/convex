@@ -158,7 +158,7 @@ def build():
     cds=dict(kind='cds',terms=ct,context=dict(valuation_date=str(REF),step_in_date='2026-10-08',cash_settlement_date='2026-10-13',initial_payment_state='NotContracted'))
     fi=deepcopy(lookup['rate_future.price']['operation']['input']);fi['projection']['curve']=dict(id='P.SOFR',version='1');fi['projection']['stamp']['id']='P.SOFR'
     fi['fixing_stamp']=rates.stamp('graph-hedge.fixings');fi['calendar_stamp']=rates.stamp('CME-calendar-reference')
-    term=deepcopy(fi); ft=mixed['term_future_terms'];term.update(contract=ft['contract'],clearing=ft['clearing'],convexity_model=ft['convexity_model'],projection=dict(curve=ft['projection_curve'],stamp=ft['projection_stamp']))
+    term=deepcopy(fi); ft=mixed['term_future_terms'];contract=rates.with_own_adjustment(ft['contract']);term.update(contract=contract,clearing=rates.clearing(contract),convexity_model=rates.stamp('convexity-control'),projection=dict(curve=ft['projection_curve'],stamp=rates.stamp(ft['projection_curve']['id'])))
     products={'bond':bond,'irs':swaps[0],'ois':swaps[1],'cds':cds,'overnight_future':dict(kind='rate_future',input=fi),'term_future':dict(kind='rate_future',input=term)}
     history={(r['index_id'],date.fromisoformat(r['observation_date'])):D(r['rate']) for r in full['fixings']}
     cases=[];references=[]

@@ -237,7 +237,6 @@ export function oisCurveCalibration({ key, projectionKey, def, tradeDate, quotes
       },
       rates: [
         {
-          futures_calendar_stamps: helpers.map(() => null),
           quote_versions: helpers.map(() => 1),
           recipe: {
             bootstrap: { lower_zero: -0.08, max_iterations: 100, upper_zero: 0.25 },

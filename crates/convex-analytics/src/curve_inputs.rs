@@ -1,8 +1,8 @@
 //! Dated pure product helper descriptions and composition, above curve solvers.
 //!
 //! Descriptions preserve economic terms and reuse core schedules/fixings. Only
-//! supported money-market helpers dispatch to construction here. Full future,
-//! bond, swap/basis and CDS calibration is explicitly pending its product task.
+//! supported money-market helpers dispatch to construction here. Full bond,
+//! swap/basis and CDS calibration is explicitly pending its product task.
 
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
@@ -184,102 +184,6 @@ pub struct FixedCouponBondHelper {
     pub quote_convention: BondHelperQuote,
 }
 
-/// Declared convexity policy. Zero is an explicit assumption with a versioned
-/// rationale, not the result of missing volatility/model inputs.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
-#[serde(deny_unknown_fields)]
-pub enum FutureConvexity {
-    /// Supplied annualized adjustment; forward rate = future rate - adjustment.
-    Supplied {
-        /// Decimal/percent/bp adjustment.
-        adjustment: MarketQuote,
-        /// Assumption/model version.
-        model_version: String,
-    },
-    /// Model calculation is representable but pending product model implementation.
-    Model {
-        /// Model identity.
-        model_id: String,
-        /// Exact parameter/volatility version.
-        model_version: String,
-    },
-}
-
-/// Rate-future settlement-rate definition; simple and compounded overnight
-/// products are distinct, and retain their exact observation window.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
-#[serde(deny_unknown_fields)]
-pub enum FutureAccrual {
-    /// Single term fixing for the contractual accrual period.
-    Term {
-        /// Index identity.
-        index_id: IndexId,
-        /// Contractual fixing date.
-        fixing_date: Date,
-    },
-    /// Arithmetic daily average of overnight observations.
-    OvernightAverage {
-        /// Index identity.
-        index_id: IndexId,
-        /// Lookback/shift/lockout terms.
-        convention: OvernightConvention,
-    },
-    /// Geometric compound product of overnight observations.
-    OvernightCompounded {
-        /// Index identity.
-        index_id: IndexId,
-        /// Lookback/shift/lockout terms.
-        convention: OvernightConvention,
-    },
-}
-
-/// Full rate-future description; no assumed IMM/3M window or unqualified convexity.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
-#[serde(deny_unknown_fields)]
-pub struct RateFutureHelper {
-    /// Exact contract identity.
-    pub contract_id: String,
-    /// Exact contract terms version.
-    pub contract_version: String,
-    /// Actual accrual/settlement-rate window start.
-    pub accrual_start: Date,
-    /// Actual accrual/settlement-rate window end.
-    pub accrual_end: Date,
-    /// Last trading date, distinct from accrual or final cash date.
-    pub last_trading_date: Date,
-    /// Final cash settlement date.
-    pub final_settlement_date: Date,
-    /// Observation calendar and version.
-    pub observation_calendar: ReferencePin,
-    /// Final settlement calendar and version.
-    pub settlement_calendar: ReferencePin,
-    /// Day-count weights for the settlement rate.
-    pub day_count: DayCountConvention,
-    /// Term/arithmetic/compounded definition.
-    pub accrual: FutureAccrual,
-    /// Contract quote tick in price points.
-    #[serde(with = "exact_decimal")]
-    #[cfg_attr(feature = "schemars", schemars(with = "String"))]
-    pub tick_size: Decimal,
-    /// Money per one price point per contract, in helper currency.
-    #[serde(with = "exact_decimal")]
-    #[cfg_attr(feature = "schemars", schemars(with = "String"))]
-    pub price_multiplier: Decimal,
-    /// Money per tick per contract; must equal tick_size * price_multiplier.
-    #[serde(with = "exact_decimal")]
-    #[cfg_attr(feature = "schemars", schemars(with = "String"))]
-    pub tick_value: Decimal,
-    /// Explicit convexity policy.
-    pub convexity: FutureConvexity,
-    /// Every required observation with supplied publication instants.
-    pub fixing_requirements: Vec<FixingRequirement>,
-    /// Valuation date, information cutoff and observation eligibility policy.
-    pub fixing_context: FixingContext,
-}
-
 /// CDS original quotation, including sign and clean/dirty upfront semantics.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
@@ -435,8 +339,6 @@ pub enum BasisQuoteLeg {
 pub enum CurveHelperTerms {
     /// Dated deposit/FRA simple-rate terms; supported native construction.
     MoneyMarket(MoneyMarketTerms),
-    /// Rate-future full contract, observation and convexity terms.
-    RateFuture(RateFutureHelper),
     /// Fixed/stepped/amortizing bond with original settlement/quotation.
     FixedCouponBond(FixedCouponBondHelper),
     /// Standard declared single-name CDS economics.
@@ -558,10 +460,6 @@ pub fn describe_helper(
                 helper.validate(reference_date)?;
                 let (_, end, _) = terms.period();
                 (end, end, true)
-            }
-            CurveHelperTerms::RateFuture(terms) => {
-                validate_future(input.quote, terms, reference_date, resources)?;
-                (terms.accrual_end, terms.final_settlement_date, false)
             }
             CurveHelperTerms::FixedCouponBond(terms) => {
                 let last = validate_bond(input.quote, terms, resources)?;
@@ -781,118 +679,6 @@ fn validate_bond(
         _ => (),
     }
     last_payment(&schedule)
-}
-
-fn validate_future(
-    quote: MarketQuote,
-    terms: &RateFutureHelper,
-    reference_date: Date,
-    resources: &HelperResources<'_>,
-) -> Result<()> {
-    label(&terms.contract_id, "contract_id")?;
-    label(&terms.contract_version, "contract_version")?;
-    if quote.unit != QuoteUnit::FuturePrice100MinusRate {
-        return Err(invalid(
-            "future.quote",
-            "100-minus-rate price points required",
-        ));
-    }
-    convex_curves::contracts::year_fraction(
-        terms.accrual_start,
-        terms.accrual_end,
-        terms.day_count,
-    )?;
-    date(terms.last_trading_date)?;
-    date(terms.final_settlement_date)?;
-    if terms.last_trading_date > terms.final_settlement_date
-        || terms.final_settlement_date < terms.accrual_end
-    {
-        return Err(invalid(
-            "future.dates",
-            "final settlement must be no earlier than accrual end/last trade",
-        ));
-    }
-    let calendar = resources.calendar(&terms.observation_calendar)?;
-    let settlement_calendar = resources.calendar(&terms.settlement_calendar)?;
-    if !settlement_calendar
-        .try_is_business_day(terms.final_settlement_date)
-        .map_err(convex_core::cashflows::CashflowError::from)?
-    {
-        return Err(invalid(
-            "future.settlement",
-            "must be a supplied-calendar business day",
-        ));
-    }
-    for value in [terms.tick_size, terms.price_multiplier, terms.tick_value] {
-        if value <= Decimal::ZERO || value > Decimal::from(1_000_000_000_000_000_000_i64) {
-            return Err(invalid(
-                "future.tick",
-                "positive contract amounts <=1e18 required",
-            ));
-        }
-    }
-    if terms.tick_size.checked_mul(terms.price_multiplier) != Some(terms.tick_value) {
-        return Err(invalid(
-            "future.tick_value",
-            "must equal tick size times price multiplier exactly",
-        ));
-    }
-    match &terms.convexity {
-        FutureConvexity::Supplied {
-            adjustment,
-            model_version,
-        } => {
-            adjustment.decimal_rate()?;
-            label(model_version, "convexity.model_version")?;
-        }
-        FutureConvexity::Model {
-            model_id,
-            model_version,
-        } => {
-            label(model_id, "convexity.model_id")?;
-            label(model_version, "convexity.model_version")?;
-        }
-    }
-    let expected: BTreeSet<_> = match &terms.accrual {
-        FutureAccrual::Term {
-            index_id,
-            fixing_date,
-        } => {
-            date(*fixing_date)?;
-            if *fixing_date > terms.accrual_start {
-                return Err(invalid("future.fixing_date", "follows term accrual start"));
-            }
-            BTreeSet::from([(index_id.clone(), *fixing_date)])
-        }
-        FutureAccrual::OvernightAverage {
-            index_id,
-            convention,
-        }
-        | FutureAccrual::OvernightCompounded {
-            index_id,
-            convention,
-        } => {
-            let schedule = OvernightSchedule::generate(
-                terms.accrual_start,
-                terms.accrual_end,
-                terms.day_count,
-                calendar,
-                *convention,
-            )?;
-            schedule
-                .observations()
-                .iter()
-                .map(|observation| (index_id.clone(), observation.observation_date))
-                .collect()
-        }
-    };
-    validate_fixings(
-        &terms.fixing_requirements,
-        terms.fixing_context,
-        &expected,
-        reference_date,
-        resources,
-    )
 }
 
 fn validate_cds(

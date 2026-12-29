@@ -2,7 +2,7 @@
 mod support;
 use convex_analytics::{futures::*, risk::HedgeExecutionStatus};
 use convex_core::{
-    calendars::{DynamicCalendar, WeekendType},
+    calendars::{DynamicCalendar, USGovernmentCalendar, WeekendType},
     contracts::*,
     daycounts::DayCountConvention,
     fixings::*,
@@ -599,6 +599,107 @@ fn missing_due_history_fails_before_projection_or_convexity() {
     assert!(matches!(err, FuturesError::Cashflow(_)));
     assert!(err.to_string().contains("missing") || err.to_string().contains("Missing"));
     assert!(!err.to_string().contains("missing exact index projection"));
+}
+
+/// A carried rate counts as the date it stands in for, as a published one does, and says where
+/// it is from. First-published rules refuse one carried at a correction.
+#[test]
+fn a_carried_rate_is_a_known_rate_of_its_date() {
+    let mut p = RatePack::new(&fixture()["rates"]["cases"][0]);
+    let first_published =
+        |o: &[_]| FuturesFixings::new(o.to_vec(), FuturesFixingSelection::FirstPublished);
+    let last = p.observations.len() - 1;
+    let from = p.observations[last - 1].observation_date;
+    p.observations[last].rate = p.observations[last - 1].rate;
+    p.history = first_published(&p.observations).unwrap();
+    let published = price_rate_future(&p.inputs(), |i, d| p.publication(i, d)).unwrap();
+    p.observations[last].status = FixingStatus::Carried { from };
+    p.history = first_published(&p.observations).unwrap();
+    let mut correction = p.observations[last - 1].clone();
+    correction.revision = Version::new(2).unwrap();
+    correction.rate = e("0.0412").decimal();
+    let mut corrected = p.observations.clone();
+    (corrected[last].rate, corrected[last].revision) = (correction.rate, correction.revision);
+    corrected.push(correction);
+    FuturesFixings::new(corrected.clone(), FuturesFixingSelection::LatestEligible).unwrap();
+    assert!(first_published(&corrected).is_err());
+    let carried = price_rate_future(&p.inputs(), |i, d| p.publication(i, d)).unwrap();
+    assert_eq!(carried.model_price_points, published.model_price_points);
+    assert_eq!(carried.known_days, published.known_days);
+    assert_eq!(
+        carried.observations[last].origin,
+        FuturesRateOrigin::Carried {
+            from,
+            source: p.observations[last].source_id.clone(),
+            known_at: p.observations[last].known_at,
+        }
+    );
+    // The valuation is still evidence that its remaining rate can be read back from.
+    let inverse = |v: &RateFuturesValuation| {
+        remaining_rate_from_price(&p.contract, v, v.model_price_points).unwrap()
+    };
+    assert_eq!(inverse(&carried), inverse(&published));
+}
+
+/// Each contract's window counts the days `tests/scripts/futures_curve_reference.py` gives its
+/// rates: a window that starts on a holiday takes the rate of the business day before, and one
+/// that ends on a holiday ends before the last rate's own interval does.
+#[test]
+fn windows_with_holidays_at_their_edges_match_the_independent_day_counts() {
+    let curves: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../tests/fixtures/curves/futures-curves.json"
+    ))
+    .unwrap();
+    let windows = curves["windows"].as_array().unwrap();
+    assert_eq!(windows.len(), 5);
+    let market = USGovernmentCalendar::new();
+    for window in windows {
+        let mut p = RatePack::new(&fixture()["rates"]["cases"][0]);
+        let (from, until) = (&window["start"], &window["end"]);
+        let (from, until) = (d(from.as_str().unwrap()), d(until.as_str().unwrap()));
+        p.contract.contract_month = ContractMonth {
+            year: from.date().year(),
+            month: from.date().month(),
+        };
+        p.contract.last_trade = until.date().add_days(-1).try_into().unwrap();
+        p.contract.expiry = until;
+        if let FuturesSettlement::Rate {
+            final_settlement,
+            accrual:
+                RateAccrual::Overnight {
+                    start,
+                    end,
+                    averaging,
+                    ..
+                },
+            ..
+        } = &mut p.contract.settlement
+        {
+            (*start, *end, *final_settlement) = (from, until, until);
+            *averaging = match window["contract"].as_str().unwrap() {
+                "SR3" => RateAveraging::Compounded,
+                _ => RateAveraging::Arithmetic,
+            };
+        }
+        let mut inputs = p.inputs();
+        inputs.calendar.calendar = &market;
+        let publication = |_: &IndexId, day| {
+            let rule = PublicationRule::new(1, 12 * 3600)?;
+            rule.expected_publication(&market, day)
+        };
+        let valued = price_rate_future(&inputs, publication).unwrap();
+        let days: serde_json::Map<_, _> = valued
+            .observations
+            .iter()
+            .map(|o| {
+                let days = o.weight_start.days_between(&o.weight_end);
+                (o.requirement.observation_date.to_string(), json!(days))
+            })
+            .collect();
+        assert_eq!(json!(days), window["days"], "{window}");
+        let node = valued.observations.last().unwrap().rate_end;
+        assert_eq!(json!(node), window["node"]);
+    }
 }
 
 #[test]

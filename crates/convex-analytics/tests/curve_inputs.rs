@@ -3,9 +3,9 @@ use convex_analytics::curve_inputs::*;
 use convex_core::{
     calendars::WeekendCalendar,
     cashflows::CashflowError,
-    contracts::{IndexId, UtcTimestamp},
+    contracts::UtcTimestamp,
     daycounts::DayCountConvention as Dc,
-    fixings::{FixingRequirement, FixingSeries},
+    fixings::FixingSeries,
     types::{Currency, Date},
 };
 use convex_curves::{contracts::*, ExtrapolationMethod as Ext, InterpolationMethod as Int};
@@ -80,11 +80,11 @@ fn money_helper() -> CurveHelperInput {
 #[test]
 fn all_economic_helper_terms_roundtrip_without_loss() {
     let mut helpers = fixture();
-    if let CurveHelperTerms::RateFuture(future) = &mut helpers[0].terms {
-        future.fixing_context.known_at =
+    if let CurveHelperTerms::Swap { floating, .. } = &mut helpers[2].terms {
+        floating.fixing_context.known_at =
             UtcTimestamp::parse("2024-01-01T12:00:00.000000007Z").unwrap();
     }
-    assert_eq!(helpers.len(), 5);
+    assert_eq!(helpers.len(), 4);
     for helper in helpers {
         let encoded = serde_json::to_string(&helper).unwrap();
         let decoded: CurveHelperInput = serde_json::from_str(&encoded).unwrap();
@@ -101,18 +101,12 @@ fn all_economic_helper_terms_roundtrip_without_loss() {
 }
 
 #[test]
-fn contractual_decimal_profiles_face_and_ticks_preserve_every_digit_and_scale() {
+fn contractual_decimal_profiles_and_face_preserve_every_digit_and_scale() {
     let mut helpers = fixture();
     let rate: rust_decimal::Decimal = "0.0523456789012345678901234567".parse().unwrap();
     let cash: rust_decimal::Decimal = "99999999999999999.00000000001".parse().unwrap();
-    let tick: rust_decimal::Decimal = "0.0025000000000000000000000001".parse().unwrap();
     for helper in &mut helpers {
         let profiles = match &mut helper.terms {
-            CurveHelperTerms::RateFuture(future) => {
-                future.tick_size = tick;
-                future.tick_value = tick.checked_mul(future.price_multiplier).unwrap();
-                continue;
-            }
             CurveHelperTerms::FixedCouponBond(bond) => {
                 bond.quoted_face = cash;
                 bond.redemption_fraction = "1.0000000000000000000000000000".parse().unwrap();
@@ -146,9 +140,6 @@ fn contractual_decimal_profiles_face_and_ticks_preserve_every_digit_and_scale() 
             CurveHelperTerms::FixedCouponBond(_) => {
                 assert!(encoded.contains(&format!("\"quoted_face\":\"{cash}\"")))
             }
-            CurveHelperTerms::RateFuture(_) => {
-                assert!(encoded.contains(&format!("\"tick_size\":\"{tick}\"")))
-            }
             _ => assert!(encoded.contains(&format!("\"value\":\"{cash}\""))),
         }
     }
@@ -156,7 +147,7 @@ fn contractual_decimal_profiles_face_and_ticks_preserve_every_digit_and_scale() 
 
 #[test]
 fn exact_contractual_decimals_reject_numeric_and_inexact_string_ingress() {
-    let helper = fixture().remove(1);
+    let helper = fixture().remove(0);
     let json = serde_json::to_value(helper).unwrap();
     for invalid in [
         serde_json::json!(100.123),
@@ -174,7 +165,7 @@ fn exact_contractual_decimals_reject_numeric_and_inexact_string_ingress() {
 }
 
 #[test]
-fn full_future_bond_credit_swap_and_basis_descriptions_use_actual_core_primitives() {
+fn full_bond_credit_swap_and_basis_descriptions_use_actual_core_primitives() {
     let calendar = WeekendCalendar;
     let fixings = FixingSeries::default();
     let resources = resources(&calendar, &fixings);
@@ -186,24 +177,17 @@ fn full_future_bond_credit_swap_and_basis_descriptions_use_actual_core_primitive
     assert!(described
         .iter()
         .all(|d| d.calibration_status == CurveCapabilityStatus::DescribedUnsupported));
-    assert_eq!(described[0].pillar, date("2024-07-02"));
-    assert_eq!(described[1].pillar, date("2025-01-17"));
-    assert_eq!(described[2].pillar, date("2029-12-24"));
-    assert_eq!(described[3].pillar, date("2024-10-03"));
-    let CurveHelperTerms::RateFuture(future) = &helpers[0].terms else {
-        panic!("future fixture")
-    };
-    assert_eq!(future.tick_size, dec!(0.0025));
-    assert_eq!(future.tick_value, dec!(2.5));
-    assert_eq!(future.fixing_requirements.len(), 1);
-    let CurveHelperTerms::FixedCouponBond(bond) = &helpers[1].terms else {
+    assert_eq!(described[0].pillar, date("2025-01-17"));
+    assert_eq!(described[1].pillar, date("2029-12-24"));
+    assert_eq!(described[2].pillar, date("2024-10-03"));
+    let CurveHelperTerms::FixedCouponBond(bond) = &helpers[0].terms else {
         panic!("bond fixture")
     };
     assert_eq!(bond.coupons[1].value, dec!(0.06));
     assert_eq!(bond.notionals[1].value, dec!(60));
     assert_eq!(bond.redemption_fraction, dec!(1.025));
     assert!(bond.coupon_schedule.dates.ex_coupon.is_some());
-    let CurveHelperTerms::Cds(cds) = &helpers[2].terms else {
+    let CurveHelperTerms::Cds(cds) = &helpers[1].terms else {
         panic!("credit fixture")
     };
     assert_eq!(cds.running_coupon.unit, QuoteUnit::BasisPoints);
@@ -265,10 +249,10 @@ fn recipe_id_dimensions_currency_weights_pillars_and_expiry_are_checked() {
         h.weight = bad;
         assert!(describe_helper(&h, date("2024-01-01"), &resources).is_err());
     }
-    let mut bond = fixture()[1].clone();
+    let mut bond = fixture()[0].clone();
     bond.pillar = HelperPillar::Explicit(date("2025-02-01"));
     assert!(describe_helper(&bond, date("2024-01-01"), &resources).is_err());
-    assert!(describe_helper(&fixture()[1], date("2026-01-01"), &resources).is_err());
+    assert!(describe_helper(&fixture()[0], date("2026-01-01"), &resources).is_err());
 }
 
 #[test]
@@ -276,7 +260,7 @@ fn calendars_require_exact_versions_and_duplicate_bindings_fail() {
     let calendar = WeekendCalendar;
     let fixings = FixingSeries::default();
     let mut resources = resources(&calendar, &fixings);
-    let mut helper = fixture()[1].clone();
+    let mut helper = fixture()[0].clone();
     if let CurveHelperTerms::FixedCouponBond(terms) = &mut helper.terms {
         terms.coupon_schedule.calendar.version = "unavailable-v2".into();
     }
@@ -293,7 +277,7 @@ fn stepped_bond_overlaps_gaps_bad_quote_and_principal_terms_fail() {
     let calendar = WeekendCalendar;
     let fixings = FixingSeries::default();
     let resources = resources(&calendar, &fixings);
-    let original = fixture()[1].clone();
+    let original = fixture()[0].clone();
     let mut overlap = original.clone();
     if let CurveHelperTerms::FixedCouponBond(b) = &mut overlap.terms {
         b.coupons[1].start = date("2024-08-14");
@@ -318,78 +302,19 @@ fn stepped_bond_overlaps_gaps_bad_quote_and_principal_terms_fail() {
 }
 
 #[test]
-fn future_ticks_units_and_observation_requirements_are_exact() {
+fn missing_published_history_remains_a_complete_typed_failure() {
     let calendar = WeekendCalendar;
     let fixings = FixingSeries::default();
     let resources = resources(&calendar, &fixings);
-    let original = fixture()[0].clone();
-    let mut bad = original.clone();
-    if let CurveHelperTerms::RateFuture(f) = &mut bad.terms {
-        f.tick_value = dec!(2.6);
-    }
-    assert!(describe_helper(&bad, date("2024-01-01"), &resources).is_err());
-    let mut bad = original.clone();
-    if let CurveHelperTerms::RateFuture(f) = &mut bad.terms {
-        f.fixing_requirements[0].index_id = IndexId::new("OTHER").unwrap();
-    }
-    assert!(describe_helper(&bad, date("2024-01-01"), &resources).is_err());
-    let mut bad = original;
-    bad.quote.unit = QuoteUnit::DecimalRate;
-    assert!(describe_helper(&bad, date("2024-01-01"), &resources).is_err());
-}
-
-#[test]
-fn future_missing_published_history_remains_a_complete_typed_failure() {
-    let calendar = WeekendCalendar;
-    let fixings = FixingSeries::default();
-    let resources = resources(&calendar, &fixings);
-    let mut future = fixture()[0].clone();
-    if let CurveHelperTerms::RateFuture(f) = &mut future.terms {
+    let mut swap = fixture()[2].clone();
+    if let CurveHelperTerms::Swap { floating: f, .. } = &mut swap.terms {
         f.fixing_context.valuation_date = date("2024-04-02");
         f.fixing_context.known_at = UtcTimestamp::parse("2024-04-02T12:00:00Z").unwrap();
     }
-    let result = describe_helper(&future, date("2024-04-02"), &resources);
+    let result = describe_helper(&swap, date("2024-04-02"), &resources);
     assert!(
         matches!(result,Err(CurveContractError::Primitives(CashflowError::MissingFixings(requirements))) if requirements.len()==1&&requirements[0].observation_date==date("2024-03-28"))
     );
-}
-
-#[test]
-fn overnight_future_preserves_compounding_window_and_generated_publications() {
-    let calendar = WeekendCalendar;
-    let fixings = FixingSeries::default();
-    let resources = resources(&calendar, &fixings);
-    let mut helper = fixture()[0].clone();
-    if let CurveHelperTerms::RateFuture(f) = &mut helper.terms {
-        f.accrual_start = date("2024-04-01");
-        f.accrual_end = date("2024-04-08");
-        f.last_trading_date = date("2024-04-05");
-        f.final_settlement_date = date("2024-04-09");
-        f.accrual = FutureAccrual::OvernightCompounded {
-            index_id: IndexId::new("USD.SOFR").unwrap(),
-            convention: convex_core::cashflows::OvernightConvention {
-                lookback_business_days: 0,
-                observation_shift: false,
-                lockout_business_days: 0,
-            },
-        };
-        f.fixing_requirements = (1..=5)
-            .map(|day| FixingRequirement {
-                index_id: IndexId::new("USD.SOFR").unwrap(),
-                observation_date: Date::from_ymd(2024, 4, day).unwrap(),
-                expected_publication: UtcTimestamp::parse(&format!("2024-04-0{day}T12:00:00Z"))
-                    .unwrap(),
-            })
-            .collect();
-    }
-    assert!(describe_helper(&helper, date("2024-01-01"), &resources).is_ok());
-    let roundtrip: CurveHelperInput =
-        serde_json::from_str(&serde_json::to_string(&helper).unwrap()).unwrap();
-    assert_eq!(roundtrip, helper);
-    if let CurveHelperTerms::RateFuture(f) = &mut helper.terms {
-        f.fixing_requirements.pop();
-    }
-    assert!(describe_helper(&helper, date("2024-01-01"), &resources).is_err());
 }
 
 #[test]
@@ -397,7 +322,7 @@ fn credit_recovery_upfront_running_coupon_and_protection_are_checked() {
     let calendar = WeekendCalendar;
     let fixings = FixingSeries::default();
     let resources = resources(&calendar, &fixings);
-    let original = fixture()[2].clone();
+    let original = fixture()[1].clone();
     let mut bad = original.clone();
     if let CurveHelperTerms::Cds(c) = &mut bad.terms {
         c.recovery = f64::NAN;
@@ -423,7 +348,7 @@ fn floating_spread_gearing_reset_and_projection_terms_cannot_be_dropped() {
     let calendar = WeekendCalendar;
     let fixings = FixingSeries::default();
     let resources = resources(&calendar, &fixings);
-    let original = fixture()[3].clone();
+    let original = fixture()[2].clone();
     let mut bad = original.clone();
     if let CurveHelperTerms::Swap { floating, .. } = &mut bad.terms {
         floating.gearings[0].end = date("2024-09-30");
@@ -443,12 +368,12 @@ fn floating_spread_gearing_reset_and_projection_terms_cannot_be_dropped() {
 
 #[test]
 fn unrecognized_economic_terms_are_rejected_in_nested_dtos() {
-    let helper = fixture()[1].clone();
+    let helper = fixture()[0].clone();
     let mut value = serde_json::to_value(&helper).unwrap();
     value["terms"]["FixedCouponBond"]["coupon_schedule"]["dates"]["missing_model"] =
         serde_json::json!(1);
     assert!(serde_json::from_value::<CurveHelperInput>(value).is_err());
-    let mut value = serde_json::to_value(&fixture()[3]).unwrap();
+    let mut value = serde_json::to_value(&fixture()[2]).unwrap();
     value["terms"]["Swap"]["cap"] = serde_json::json!(0.1);
     assert!(serde_json::from_value::<CurveHelperInput>(value).is_err());
 }

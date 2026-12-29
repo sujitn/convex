@@ -47,7 +47,7 @@ strictly; deserializing alone does not validate a product.
 |---|---|
 | Deposit | Business value/maturity dates, pinned calendar and context-free date day count; simple annualized rate in decimal, percent or basis points. |
 | FRA | Separate index fixing, value start/end, explicit start/end settlement and eligible publication-aware fixing; annualized simple rate in its original rate unit. |
-| Rate future | Full `FuturesContract`, actual observation/value window, calendar, clearing/history selection and convexity model pins; native `FuturePrice100MinusRate` price points. |
+| Rate future | Full `FuturesContract` with its actual observation/value window, the projection curve and a convexity; native `FuturePrice100MinusRate` price points. |
 | IRS/OIS | Full `SwapTerms`, actual independent schedules, dated notional/spread/gearing profiles, fixing policies and exact discount/index mappings; original uniform par-fixed rate. |
 | Tenor basis | Full `BasisSwapTerms`, independent floating schedules/projection indices and external collateral discount; original uniform absolute spread on an explicitly named paid or received leg. |
 
@@ -66,13 +66,25 @@ A materially different embedded quote fails. Inverse quotes are distinct from
 parallel shifts of all existing spread steps.
 
 Rate futures keep arithmetic or compounded overnight holiday weights, partly
-fixed windows and the separation of single-term fixing and value dates. They use
-the [futures valuation](FUTURES-VALUATION.md) convention:
-`forward rate = futures-implied rate + adjustment`, applied once to the whole
-quote. An explicit zero adjustment is allowed; a missing one fails. Final
-settlement precision stays separate from the unrounded calibration price and
-exchange trading ticks. Synthetic or stale inputs keep their source blocks and
-cannot become execution authority by passing calibration.
+fixed windows and the separation of single-term fixing and value dates. A
+helper's `convexity` is the futures rate less the forward, a decimal rate, so it
+is positive where the futures rate is the higher, as in QuantLib:
+`forward rate = (100 - price) / 100 - convexity`. It applies once, to the whole
+quote, while any of the window's rates is projected. It is required, and may be
+zero. The contract states no adjustment of its own (`not_admitted`), so the
+curve has one source for it. A contract that does is refused: its field has the
+opposite sign, and only [a valued position](FUTURES-VALUATION.md) reads it.
+
+A future reads its rates as a swap does: from the build's own history, each at
+its latest eligible revision. It reads the calendar its contract names by ID, at
+the one revision supplied: with two, the build is refused. Clearing rules and
+source stamps are a position's, not inputs here. Its pillar is where its last
+projected rate ends, which is a day or more after a window that ends on a holiday
+or at a weekend.
+
+A future's rates lie within ±100%, and so do the forwards it reads from the
+fitted curve. A solver's trial may pass that limit: over five years of quarterly
+contracts, the ends of a -8% to 15% bracket put forwards near ±250%.
 
 ## Basis pricing
 
@@ -171,9 +183,14 @@ The library answers each from a supplied decision or from the index's supplied
 publication rule. All due histories
 across all products are resolved before any trial forecast. Every missing due
 observation is kept in the typed missing list. Future projections cannot
-overwrite an eligible known rate. Futures keep their explicit FirstPublished
-versus LatestEligible clearing rules; swap/FRA history keeps its checked
-eligible-revision selection. No calendar or fixing source is invented.
+overwrite an eligible known rate. Every helper, futures included, reads the
+latest eligible revision. No calendar or fixing source is invented.
+
+A due rate that is not held can be stood in for by an earlier date's: supply an
+observation of the date with the earlier rate and the status
+`Carried { from }`, the date that rate was published for. It is read as a known
+rate, a swap's evidence keeps its status, and a future's summary counts its days
+as carried. Whether a rate may be carried is the caller's decision.
 
 `observed_fixings` lists the fixings a graph's helpers observe by the valuation date, each once
 with its publication time, before any is held. A caller reads those from its own store, then
@@ -217,7 +234,10 @@ instrument, without collapsing schedules or substituting raw forwards.
 
 `RateCurveBuildOutput` keeps the immutable `CurveSet`, the build order, the
 recipes, the final helper valuations, `QuoteRepricing`, the frozen publication
-requirements and the measured numerical work. Piecewise returns each root result;
+requirements and the measured numerical work. A future's valuation is a summary:
+its quote, its price on the curve, the convexity in it, the days on published,
+carried and projected rates, and where its last projected rate ends.
+`price_rate_future` gives each day. Piecewise returns each root result;
 global returns the shared `FitDiagnostics`.
 
 ## Rebuilding changed quotes
@@ -225,9 +245,8 @@ global returns the shared `FitDiagnostics`.
 Use `RateCalibrationHelper::with_quote` to replace a quote and the uniform
 fixed-rate or quoted-leg spread profile together. Other dates, schedules,
 economic steps and known history stay intact. Ingestion owns the new immutable
-curve revisions and must update all dependent term mappings, aliases and numeric
-futures projection stamps consistently. No source or version is minted
-automatically.
+curve revisions and must update all dependent term mappings and aliases
+consistently. No source or version is minted automatically.
 
 Call `build_rate_curve_set` again with the whole affected graph and only its
 unchanged external dependencies. Keeping an old graph as a dependency does not
@@ -256,6 +275,15 @@ declared before the Rust numerics ran: zero 1e-9 absolute + 1e-10 relative, cash
 basis-point and percent residual bounds correspond to the same rate precision.
 The fixture values and bounds are never generated from a fitted Rust result.
 
+`tests/scripts/futures_curve_reference.py` fits 15 curves to three-month and
+one-month SOFR futures in Decimal precision 60, alone, beside each other and with
+overnight swaps: a front contract part published, rates carried over a weekend, a
+holiday or a late publication, windows that start or end on a holiday, and five
+years of quarterly contracts. QuantLib 1.40 bootstraps the same curves, except
+past a window that ends on a holiday or at a weekend, whose node it puts at the
+window's end. Fitted node by node or by least squares, the library's zero rates
+agree with the script's to 1e-10, a millionth of a basis point.
+
 `tests/scripts/cross_currency_reference.py` values 18 cross-currency swaps and 12
 FX forwards on EUR/USD and USD/JPY curves in Decimal precision 60. The cases cover
 constant and resetting legs, the basis on either leg, an index on and off its
@@ -272,8 +300,7 @@ For design, we read the [ORE tenor-basis implementation](https://github.com/Open
 and [QuantLib 1.40 dated rate helpers](https://github.com/lballabio/QuantLib/blob/v1.40/ql/termstructures/yield/ratehelpers.cpp).
 Independent leg projection, spread inverses, an explicit duplicate policy and
 exact dated dependency handling came from that reading. The ORE links point at
-the master branch, which can change, and no ORE comparison was run. QuantLib
-futures adjustment signs must be translated explicitly before reuse.
+the master branch, which can change, and no ORE comparison was run.
 
 ## Related work and gaps
 

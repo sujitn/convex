@@ -9,7 +9,7 @@ use crate::reference_master::{EffectiveInterval, ReferenceProvenance};
 use crate::reference_master::{MasterDefinition, MasterKey, MasterRecord};
 use crate::reference_repository::{ReferenceCommit, ReferenceError, ReferenceRecord};
 use convex_core::contracts::{BusinessDate, Version};
-use convex_core::futures::{FuturesSettlement, InstrumentPin, RateAccrual, ResourcePin};
+use convex_core::futures::{FuturesSettlement, InstrumentPin, ResourcePin};
 
 /// Complete supplied futures master definition; storage assigns no economic defaults.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -182,12 +182,7 @@ fn validate_contract_links(
         }
         FuturesSettlement::Rate { accrual, .. } => {
             let (start, end) = accrual.window();
-            let calendar = match accrual {
-                RateAccrual::Overnight { calendar, .. } | RateAccrual::Term { calendar, .. } => {
-                    calendar
-                }
-            };
-            validate_calendar(calendar, start, end, master)?;
+            validate_calendar(accrual.calendar(), start, end, master)?;
         }
     }
     Ok(())

@@ -71,9 +71,9 @@ fn actual_known_history_cash_and_future_weights_survive_dispatch() {
     );
     let future = output("rate_helpers.rate_future.positive");
     let v = &future["repricing"]["valuations"][0]["valuation"];
-    assert_eq!(v["known_days"], 21);
-    assert_eq!(v["projected_days"], 70);
-    assert!(!v["observations"].as_array().unwrap().is_empty());
+    let days = serde_json::json!({"published": 21, "carried": 0, "projected": 70});
+    assert_eq!(v["days"], days);
+    assert_eq!(v["last_projected_end"], "2026-12-16");
     for kind in ["irs", "ois", "basis"] {
         let out = output(&format!("rate_helpers.{kind}.positive"));
         let v = &out["repricing"]["valuations"][0]["valuation"];
