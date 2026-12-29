@@ -2157,49 +2157,88 @@ pub async fn fx_and_cross_currency_observables_link_to_their_conventions(
     assert_eq!(observables.len(), 4);
 }
 
+/// The September 2026 observable of `kind`, a SOFR future or its convexity.
+fn sofr_future(kind: ObservableKind) -> ObservableDefinition {
+    use convex_ports::quote_event::QuoteUnit;
+    let (token, unit) = match kind {
+        ObservableKind::FuturesConvexity { .. } => ("futures_convexity", QuoteUnit::DecimalRate),
+        _ => ("ois_future", QuoteUnit::FuturePrice100MinusRate),
+    };
+    ObservableDefinition {
+        market_data_key: MarketDataKey::new(format!("{token}:USD.SOFR:imm.2026-09")).unwrap(),
+        kind,
+        schedule: Some(ObservableSchedule::Imm {
+            contract: convex_core::ids::YearMonth::new(2026, 9),
+        }),
+        convention: None,
+        qualifier: None,
+        unit,
+        sides: SuppliedSides::Mid,
+        effective: EffectiveInterval {
+            from: time("2026-01-01T00:00:00Z"),
+            until: None,
+        },
+        provenance: ReferenceProvenance {
+            source: SourceId::new("fixture").unwrap(),
+            evidence_reference: "fixture".into(),
+        },
+    }
+}
+
+/// The price of `futures_id`, a SOFR future.
+fn sofr_price(futures_id: &str) -> ObservableKind {
+    ObservableKind::OisFuture {
+        rate_index_id: ReferenceDataId::new("USD.SOFR").unwrap(),
+        futures_id: InstrumentId::new(futures_id).unwrap(),
+    }
+}
+
+/// The convexity of `futures_id`, a SOFR future.
+fn sofr_convexity(futures_id: &str) -> ObservableKind {
+    ObservableKind::FuturesConvexity {
+        rate_index_id: ReferenceDataId::new("USD.SOFR").unwrap(),
+        futures_id: InstrumentId::new(futures_id).unwrap(),
+    }
+}
+
+fn define_observable(expected: Option<u64>, definition: ObservableDefinition) -> MasterChange {
+    MasterChange {
+        expected_version: expected.map(version),
+        definition: MasterDefinition::Observable(Box::new(definition)),
+    }
+}
+
+type RateIndexChange = fn(&mut RateIndexDefinition);
+
+/// A calendar and USD.SOFR, on the calendar the futures fixture's contracts accrue on, with
+/// `change` made to the index.
+fn sofr_index(change: RateIndexChange) -> Vec<MasterChange> {
+    let mut resources = rates_resources(EffectiveInterval {
+        from: time("2026-01-01T00:00:00Z"),
+        until: None,
+    });
+    resources.truncate(2);
+    let MasterDefinition::RateIndex(index) = &mut resources[1].definition else {
+        unreachable!()
+    };
+    index.calendar_id = ReferenceDataId::new("CME-calendar-reference").unwrap();
+    change(index);
+    resources
+}
+
 /// A SOFR future's key renders its index and IMM month but not its listed contract, so a
 /// later version keeps the contract; a second contract on that month takes a qualifier.
 pub async fn an_observable_keeps_its_listed_contract(repository: Arc<dyn ReferenceRepository>) {
     let at = time("2026-12-01T00:00:00Z");
     repository.commit(&futures::command(), at).await.unwrap();
-    let effective = EffectiveInterval {
-        from: time("2026-01-01T00:00:00Z"),
-        until: None,
-    };
-    let future = |futures_id: &str| {
-        MasterDefinition::Observable(Box::new(ObservableDefinition {
-            market_data_key: MarketDataKey::new("ois_future:USD.SOFR:imm.2026-09").unwrap(),
-            kind: ObservableKind::OisFuture {
-                rate_index_id: ReferenceDataId::new("USD.SOFR").unwrap(),
-                futures_id: InstrumentId::new(futures_id).unwrap(),
-            },
-            schedule: Some(ObservableSchedule::Imm {
-                contract: convex_core::ids::YearMonth::new(2026, 9),
-            }),
-            convention: None,
-            qualifier: None,
-            unit: convex_ports::quote_event::QuoteUnit::FuturePrice100MinusRate,
-            sides: SuppliedSides::Mid,
-            effective,
-            provenance: ReferenceProvenance {
-                source: SourceId::new("fixture").unwrap(),
-                evidence_reference: "fixture".into(),
-            },
-        }))
-    };
-    let mut changes = rates_resources(effective)[..2].to_vec();
-    changes.push(MasterChange {
-        expected_version: None,
-        definition: future("CME-SR3U6"),
-    });
+    let future = |futures_id: &str| sofr_future(sofr_price(futures_id));
+    let mut changes = sofr_index(|_| ());
+    changes.push(define_observable(None, future("CME-SR3U6")));
     repository
         .commit(&command("sofr-future", vec![], changes), at)
         .await
         .unwrap();
-    let next = |futures_id: &str| MasterChange {
-        expected_version: Some(version(1)),
-        definition: future(futures_id),
-    };
+    let next = |futures_id: &str| define_observable(Some(1), future(futures_id));
     let outcome = repository
         .commit(
             &command("other-contract", vec![], vec![next("CME-ZNZ6")]),
@@ -2215,6 +2254,191 @@ pub async fn an_observable_keeps_its_listed_contract(repository: Arc<dyn Referen
             &command("same-contract", vec![], vec![next("CME-SR3U6")]),
             at,
         )
+        .await
+        .unwrap();
+}
+
+/// An overnight index future and its convexity commit only on a contract that settles on the
+/// key's overnight index, over its month, in its currency and on its calendar, adjusting for
+/// no convexity of its own; and neither they nor the contract state an end date. A curve's
+/// node reads the convexity of the contract it quotes.
+pub async fn an_overnight_future_fits_its_contract(repository: Arc<dyn ReferenceRepository>) {
+    use convex_core::futures::{FuturesConvexityPolicy, FuturesSettlement};
+    use convex_ports::futures_reference::FuturesDefinition;
+    let at = time("2026-12-01T00:00:00Z");
+    repository.commit(&futures::command(), at).await.unwrap();
+    let refused = |key, changes, reason| check_refused(&repository, at, key, changes, reason);
+    let price = || define_observable(None, sofr_future(sofr_price("CME-SR3U6")));
+    let with_index = |change: MasterChange| [sofr_index(|_| ()), vec![change]].concat();
+
+    let indices: [(&str, RateIndexChange, &'static str); 4] = [
+        (
+            "off-calendar",
+            |sofr| sofr.calendar_id = ReferenceDataId::new("USNY").unwrap(),
+            "a future's contract accrues on its index's calendar",
+        ),
+        (
+            "other-currency",
+            |sofr| sofr.currency = convex_core::Currency::EUR,
+            "a future's contract is in its index's currency",
+        ),
+        (
+            "other-index",
+            |sofr| sofr.index_id = IndexId::new("USD.EFFR").unwrap(),
+            "a future's contract settles on its key's index",
+        ),
+        (
+            "term-index",
+            |sofr| sofr.kind = RateIndexKind::Term,
+            "an overnight index future's contract settles on an overnight rate index",
+        ),
+    ];
+    for (key, change, reason) in indices {
+        refused(key, [sofr_index(change), vec![price()]].concat(), reason).await;
+    }
+
+    let mut other_month = sofr_future(sofr_price("CME-SR3U6"));
+    other_month.market_data_key = MarketDataKey::new("ois_future:USD.SOFR:imm.2026-12").unwrap();
+    other_month.schedule = Some(ObservableSchedule::Imm {
+        contract: convex_core::ids::YearMonth::new(2026, 12),
+    });
+    let ending = |kind| {
+        let mut ending = sofr_future(kind);
+        ending.effective.until = Some(time("2026-12-16T00:00:00Z"));
+        ending
+    };
+    let no_end_date = "an overnight index future and its convexity have no end date";
+    for (key, observable, reason) in [
+        (
+            "bond-future",
+            sofr_future(sofr_price("CME-ZNZ6")),
+            "an overnight index future's contract settles on an overnight rate index",
+        ),
+        (
+            "no-contract",
+            sofr_future(sofr_convexity("CME-SR3Z9")),
+            "a future's listed contract is defined",
+        ),
+        (
+            "other-month",
+            other_month,
+            "a future's contract is of its key's month",
+        ),
+        ("ending-price", ending(sofr_price("CME-SR3U6")), no_end_date),
+        (
+            "ending-convexity",
+            ending(sofr_convexity("CME-SR3U6")),
+            no_end_date,
+        ),
+    ] {
+        refused(key, with_index(define_observable(None, observable)), reason).await;
+    }
+
+    // Contract `futures_id`, the fixture's changed by `change`.
+    let contract = |futures_id: &str, change: fn(&mut FuturesDefinition)| {
+        let fixture = futures::command().master_changes.into_iter();
+        let mut future = fixture
+            .filter_map(|change| match change.definition {
+                MasterDefinition::Futures(future) => Some(future),
+                _ => None,
+            })
+            .find(|future| future.contract.instrument_id.as_str() == "CME-SR3U6")
+            .unwrap();
+        future.contract.instrument_id = InstrumentId::new(futures_id).unwrap();
+        future.contract.stamp.id = ReferenceDataId::new(futures_id).unwrap();
+        change(&mut future);
+        MasterChange {
+            expected_version: None,
+            definition: MasterDefinition::Futures(future),
+        }
+    };
+    let ended = contract("ENDED", |future| {
+        future.effective.until = Some(time("2026-12-16T00:00:00Z"));
+    });
+    let adjusted = contract("ADJUSTED", |future| {
+        let FuturesSettlement::Rate { convexity, .. } = &mut future.contract.settlement else {
+            unreachable!()
+        };
+        *convexity = FuturesConvexityPolicy::ZeroAssumption {
+            evidence: "fixture".into(),
+        };
+    });
+    for (key, listed, id, reason) in [
+        (
+            "ended-contract",
+            ended,
+            "ENDED",
+            "a curve's futures contract has no end date",
+        ),
+        (
+            "adjusted-contract",
+            adjusted,
+            "ADJUSTED",
+            "a curve's future has no convexity adjustment in its contract",
+        ),
+    ] {
+        let mut changes = with_index(define_observable(None, sofr_future(sofr_price(id))));
+        changes.push(listed);
+        refused(key, changes, reason).await;
+    }
+    // SR3 and SR1 of one month: the second key is qualified.
+    let serial = |kind, key: &str| {
+        let mut serial = sofr_future(kind);
+        serial.market_data_key = MarketDataKey::new(key).unwrap();
+        serial.qualifier = Some(ReferenceDataId::new("SR1").unwrap());
+        define_observable(None, serial)
+    };
+    let mut keys = with_index(price());
+    keys.extend([
+        define_observable(None, sofr_future(sofr_convexity("CME-SR3U6"))),
+        contract("CME-SR1U6", |_| ()),
+        serial(
+            sofr_price("CME-SR1U6"),
+            "ois_future:USD.SOFR:imm.2026-09:SR1",
+        ),
+        serial(
+            sofr_convexity("CME-SR1U6"),
+            "futures_convexity:USD.SOFR:imm.2026-09:SR1",
+        ),
+    ]);
+    repository
+        .commit(&command("strip", vec![], keys), at)
+        .await
+        .unwrap();
+    let curve = |convexity: &str| {
+        let mut curve = zero_curve("D.OIS", &["ois_future:USD.SOFR:imm.2026-09"], &[]);
+        curve.form = CurveForm::Calibrated;
+        let node = &mut curve.nodes[0];
+        node.date_rule = NodeDateRule::EndDate;
+        node.tolerance = Some(ExactDecimal::parse("0.0000000001").unwrap());
+        node.convexity = Some(NodeConvexity::Observed {
+            market_data_key: MarketDataKey::new(convexity).unwrap(),
+        });
+        vec![define(None, curve)]
+    };
+    refused(
+        "undefined-convexity",
+        curve("futures_convexity:USD.SOFR:imm.2027-03"),
+        "a node's key has an observable definition",
+    )
+    .await;
+    for (key, convexity) in [
+        (
+            "other-contract",
+            "futures_convexity:USD.SOFR:imm.2026-09:SR1",
+        ),
+        ("a-price", "ois_future:USD.SOFR:imm.2026-09"),
+    ] {
+        refused(
+            key,
+            curve(convexity),
+            "a node's convexity is that of the contract it quotes",
+        )
+        .await;
+    }
+    let strip = curve("futures_convexity:USD.SOFR:imm.2026-09");
+    repository
+        .commit(&command("strip-curve", vec![], strip), at)
         .await
         .unwrap();
 }
@@ -2288,6 +2512,7 @@ fn zero_curve(id: &str, keys: &[&str], depends_on: &[&str]) -> CurveDefinition {
                 side: ObservationSide::Mid,
                 date_rule: NodeDateRule::ModelTime,
                 clash: None,
+                convexity: None,
                 declared_spread: None,
                 tolerance: None,
                 required: true,

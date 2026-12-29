@@ -8,15 +8,21 @@ use std::collections::{BTreeMap, BTreeSet};
 use convex::library::LibraryInputs;
 use convex::rate_calibration::RateCurveRecipe;
 use convex_core::contracts::*;
+use convex_core::ids::YearMonth;
 use convex_core::Date;
 use convex_engine::calibration_replay::{rebuild_captured_curves, CapturedCurves};
 use convex_engine::curve_instances::*;
+use convex_engine::market_data_sets::{SetCurves, SetCurvesError};
 use convex_ports::curve_definition::*;
-use convex_ports::fixing::{FixingKey, PublishedFixing};
+use convex_ports::fixing::{FixingKey, FixingRepository, PublishedFixing};
 use convex_ports::market_data_keys::*;
-use convex_ports::market_data_set::{DatedMarketDataSet, MarketDataSetImage, ResolvedObservation};
-use convex_ports::quote_event::QuoteUnit as PortsUnit;
+use convex_ports::market_data_set::{
+    DatedMarketDataSet, MarketDataSetImage, OverrideVersion, ResolvedObservation,
+};
+use convex_ports::market_override::*;
+use convex_ports::quote_event::{QuoteUnit as PortsUnit, QuoteValue};
 use convex_ports::reference_master::*;
+use convex_ports::reference_repository::{ReferenceCommand, ReferenceRepository};
 use convex_ports::snapshot::SharedCalibration;
 use serde_json::{json, Value};
 
@@ -96,6 +102,7 @@ pub fn deposit_curve() -> CurveDefinition {
         side: ObservationSide::Mid,
         date_rule: NodeDateRule::EndDate,
         clash: None,
+        convexity: None,
         declared_spread: None,
         tolerance: Some(ExactDecimal::parse("0.000000000001").unwrap()),
         required: true,
@@ -431,20 +438,27 @@ impl Rates {
             }
             _ => None,
         };
-        let mut observable = ObservableDefinition {
-            market_data_key: MarketDataKey::new("pending").unwrap(),
-            kind,
-            schedule,
-            convention: convention.map(pin),
-            qualifier: None,
-            unit,
-            sides: SuppliedSides::Mid,
-            effective: EffectiveInterval {
-                until,
-                ..effective()
+        self.define(
+            ObservableDefinition {
+                market_data_key: MarketDataKey::new("pending").unwrap(),
+                kind,
+                schedule,
+                convention: convention.map(pin),
+                qualifier: None,
+                unit,
+                sides: SuppliedSides::Mid,
+                effective: EffectiveInterval {
+                    until,
+                    ..effective()
+                },
+                provenance: provenance(),
             },
-            provenance: provenance(),
-        };
+            value,
+        )
+    }
+
+    /// Define `observable` under the key it renders, with its day's mid, and return the key.
+    fn define(&mut self, mut observable: ObservableDefinition, value: &str) -> MarketDataKey {
         let key = MarketDataKey::new(observable.canonical_key().unwrap()).unwrap();
         observable.market_data_key = key.clone();
         observable.validate().unwrap();
@@ -452,7 +466,7 @@ impl Rates {
             key.clone(),
             ResolvedObservation {
                 source: SourceId::new("rates-feed").unwrap(),
-                unit,
+                unit: observable.unit,
                 bid: None,
                 ask: None,
                 mid: Some(ExactDecimal::parse(value).unwrap()),
@@ -463,6 +477,59 @@ impl Rates {
         );
         self.observables.insert(key.clone(), observable);
         key
+    }
+
+    /// Define a SOFR future: its contract, the day's price and convexity, and the node that
+    /// reads them.
+    pub fn sofr_future(&mut self, future: &SofrFuture<'_>) -> NodeDefinition {
+        let id = InstrumentId::new(future.id()).unwrap();
+        let definition = serde_json::from_value(future.definition()).unwrap();
+        self.references.insert(
+            (MasterKey::Futures(id.clone()), Version::FIRST),
+            MasterDefinition::Futures(Box::new(definition)),
+        );
+        let rate_index_id = ReferenceDataId::new("USD.SOFR").unwrap();
+        let start = BusinessDate::parse(future.start).unwrap().date();
+        let mut define = |kind, unit, value| {
+            let observable = ObservableDefinition {
+                market_data_key: MarketDataKey::new("pending").unwrap(),
+                kind,
+                schedule: Some(ObservableSchedule::Imm {
+                    contract: YearMonth::new(start.year(), start.month()),
+                }),
+                convention: None,
+                // A key names an index and a month, which SR1 shares with SR3.
+                qualifier: (future.product != "SR3")
+                    .then(|| ReferenceDataId::new(future.product).unwrap()),
+                unit,
+                sides: SuppliedSides::Mid,
+                effective: effective(),
+                provenance: provenance(),
+            };
+            self.define(observable, value)
+        };
+        let price = define(
+            ObservableKind::OisFuture {
+                rate_index_id: rate_index_id.clone(),
+                futures_id: id.clone(),
+            },
+            PortsUnit::FuturePrice100MinusRate,
+            future.price,
+        );
+        let convexity = define(
+            ObservableKind::FuturesConvexity {
+                rate_index_id,
+                futures_id: id,
+            },
+            PortsUnit::DecimalRate,
+            future.convexity,
+        );
+        NodeDefinition {
+            convexity: Some(NodeConvexity::Observed {
+                market_data_key: convexity,
+            }),
+            ..calibrated_node(price.as_str(), &future.label())
+        }
     }
 
     /// Change one stored rates convention.
@@ -508,6 +575,27 @@ impl Rates {
         }
     }
 
+    /// Rate index `id`, version 1, to change.
+    pub fn rate_index_mut(&mut self, id: &str) -> &mut RateIndexDefinition {
+        let key = MasterKey::RateIndex(ReferenceDataId::new(id).unwrap());
+        let Some(MasterDefinition::RateIndex(index)) =
+            self.references.get_mut(&(key, Version::FIRST))
+        else {
+            panic!("no rate index {id}");
+        };
+        index
+    }
+
+    /// Store a second version of rate index `id`: the first with `change` made to it.
+    pub fn revise_rate_index(&mut self, id: &str, change: fn(&mut RateIndexDefinition)) {
+        let mut second = self.rate_index_mut(id).clone();
+        change(&mut second);
+        let key = MasterKey::RateIndex(second.rate_index_id.clone());
+        let second = MasterDefinition::RateIndex(Box::new(second));
+        self.references
+            .insert((key, Version::new(2).unwrap()), second);
+    }
+
     /// Calendar `id`, version 1, to change.
     pub fn calendar_mut(&mut self, id: &str) -> &mut CalendarDefinition {
         let key = MasterKey::Calendar(ReferenceDataId::new(id).unwrap());
@@ -520,6 +608,73 @@ impl Rates {
     }
 }
 
+/// A listed SOFR future, with the price and convexity a curve reads of it.
+#[derive(Clone, Copy)]
+pub struct SofrFuture<'a> {
+    /// `SR3`, which compounds, or `SR1`, which averages.
+    pub product: &'a str,
+    pub start: &'a str,
+    pub end: &'a str,
+    pub price: &'a str,
+    pub convexity: &'a str,
+}
+
+impl SofrFuture<'_> {
+    /// Its node's label: its product and the month its window starts in.
+    pub fn label(&self) -> String {
+        format!("{}-{}", self.product, &self.start[..7])
+    }
+
+    /// Its contract's ID.
+    pub fn id(&self) -> String {
+        format!("CME-{}", self.label())
+    }
+
+    /// Its contract's stored definition.
+    pub fn definition(&self) -> Value {
+        let Self { start, end, .. } = self;
+        let id = self.id();
+        let first = BusinessDate::parse(start).unwrap().date();
+        let last_trade = BusinessDate::parse(end).unwrap().date().add_days(-1);
+        let (averaging, currency_per_point) = match self.product {
+            "SR3" => ("compounded", "2500"),
+            _ => ("arithmetic", "4167"),
+        };
+        let provenance = provenance();
+        json!({
+            "contract": {
+                "instrument_id": id,
+                "stamp": {
+                    "id": id, "version": 1, "source": provenance.source,
+                    "source_at": "2026-01-02T00:00:00Z", "available_at": "2026-01-02T00:00:00Z",
+                    "valid_until": "2040-01-01T00:00:00Z", "quality": "synthetic",
+                    "evidence": provenance.evidence_reference,
+                },
+                "exchange": "CME", "product_code": self.product, "contract_code": id,
+                "contract_month": {"year": first.year(), "month": first.month()},
+                "currency": "USD", "listed_from": "2026-01-02",
+                "last_trade": last_trade.to_string(), "expiry": end,
+                "currency_per_price_point": currency_per_point,
+                "ticks": [{"from": "2026-01-02", "until": null, "increment": "0.0025"}],
+                "daily_settlement": {
+                    "calendar": pin("USNY"), "time_zone": "America/Chicago",
+                    "cash_decimal_places": 2,
+                },
+                "settlement": {
+                    "kind": "rate", "final_settlement": end,
+                    "accrual": {
+                        "kind": "overnight", "index": "USD.SOFR", "start": start, "end": end,
+                        "calendar": pin("USNY"), "averaging": averaging, "day_count": "Act360",
+                    },
+                    "convexity": {"kind": "not_admitted"},
+                },
+            },
+            "effective": effective(),
+            "provenance": provenance,
+        })
+    }
+}
+
 pub fn calibrated_node(key: &str, label: &str) -> NodeDefinition {
     NodeDefinition {
         label: ReferenceDataId::new(label).unwrap(),
@@ -527,6 +682,7 @@ pub fn calibrated_node(key: &str, label: &str) -> NodeDefinition {
         side: ObservationSide::Mid,
         date_rule: NodeDateRule::EndDate,
         clash: None,
+        convexity: None,
         declared_spread: None,
         tolerance: Some(ExactDecimal::parse("0.0000001").unwrap()),
         required: true,
@@ -846,6 +1002,65 @@ pub fn linked_first_versions(rates: &Rates, groups: Vec<GroupOfCurves>) -> Vec<M
         .collect()
 }
 
+/// The desk's override of `target`, from the morning of 7 October 2026 until `until`.
+pub fn in_force(
+    target: OverrideTarget,
+    value: &str,
+    unit: PortsUnit,
+) -> (OverrideTarget, OverrideVersion) {
+    let definition = MarketOverride {
+        set_id: ReferenceDataId::new("DESK").unwrap(),
+        target: target.clone(),
+        value: QuoteValue {
+            value: value.parse().unwrap(),
+            unit,
+        },
+        reason: OverrideReason::SourceError,
+        note: None,
+        proposed_by: "trader-a".into(),
+        approved_by: "trader-b".into(),
+        proposal_version: Some(Version::new(1).unwrap()),
+        effective: EffectiveInterval {
+            from: time("2026-10-07T09:00:00Z"),
+            until: Some(time("2026-10-07T21:00:00Z")),
+        },
+        provenance: provenance(),
+    };
+    definition.validate().unwrap();
+    let version = Version::new(4).unwrap();
+    (
+        target,
+        OverrideVersion {
+            version,
+            definition,
+        },
+    )
+}
+
+/// Group `USD` of `definitions`, built from a set frozen at `frozen_at` on `rates` as at
+/// `as_of`, with `overrides` in force, reading what it observes from `fixings`.
+pub async fn build_frozen(
+    rates: &Rates,
+    definitions: Vec<CurveDefinition>,
+    (as_of, frozen_at): (&str, &str),
+    overrides: Vec<OverrideVersion>,
+    fixings: Option<&dyn FixingRepository>,
+) -> Result<CurveBuild, SetCurvesError> {
+    let reference = convex_ext_file::MemoryReferenceRepository::default();
+    let command = ReferenceCommand {
+        idempotency_key: RequestId::new("usd").unwrap(),
+        changes: Vec::new(),
+        master_changes: first_versions(rates, definitions),
+    };
+    let committed_at = time("2026-10-01T00:00:00Z");
+    reference.commit(&command, committed_at).await.unwrap();
+    let (set, mut image) = frozen_desk_set(rates, as_of, frozen_at);
+    image.overrides = overrides;
+    let group_id = ReferenceDataId::new("USD").unwrap();
+    let curves = SetCurves::read(&reference, &set, Version::FIRST, image, &group_id).await?;
+    curves.build(fixings).await
+}
+
 /// Set `DESK` frozen at `frozen_at` with `rates`' values as at `as_of`, and those values.
 pub fn frozen_desk_set(
     rates: &Rates,
@@ -1129,6 +1344,20 @@ pub fn only_capture(built: &CurveInstances) -> &SharedCalibration {
         panic!("a calibrated group is captured once");
     };
     capture
+}
+
+/// The quality of a build's one capture.
+pub fn quality(built: &CurveBuild) -> DataQuality {
+    only_capture(&built.instances).quality
+}
+
+/// Each input of `kind` a build's one capture names, and its version.
+pub fn named_inputs(built: &CurveBuild, kind: &str) -> Vec<(String, u64)> {
+    let inputs = only_capture(&built.instances).input_versions.iter();
+    inputs
+        .filter(|input| input.kind.as_str() == kind)
+        .map(|input| (input.id.to_string(), input.version.get()))
+        .collect()
 }
 
 /// The library inputs a group's capture holds.

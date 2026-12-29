@@ -92,6 +92,8 @@ pub(super) fn measure_of(representation: CurveRepresentation) -> Option<CurveVal
 ///   nodes are swaps on its index under one convention;
 /// - an origin is a discount factor or survival probability of 1;
 /// - each supplied curve value is the measure its representation reads;
+/// - an overnight index future's node states its convexity, zero or an observable's of the
+///   same contract;
 /// - an FRA curve declares its settlement, and a fit suits its role;
 /// - a piecewise repo curve's node sits at its loan's end date, where the library fits it;
 /// - FX and cross-currency nodes fit only a discount curve under another currency's
@@ -105,7 +107,7 @@ pub(super) fn measure_of(representation: CurveRepresentation) -> Option<CurveVal
 /// observable it reads may have changed.
 pub fn admit_curve_definition<'o>(
     definition: &CurveDefinition,
-    mut observable: impl FnMut(
+    mut definition_of: impl FnMut(
         &convex_ports::market_data_keys::MarketDataKey,
     ) -> Result<&'o ObservableDefinition, ReferenceError>,
 ) -> Result<Construction, ReferenceError> {
@@ -145,9 +147,12 @@ pub fn admit_curve_definition<'o>(
     let measure = measure_of(construction.representation);
     let mut observables = Vec::with_capacity(definition.nodes.len());
     for node in &definition.nodes {
-        let observable = observable(&node.market_data_key)?;
+        let observable = definition_of(&node.market_data_key)?;
         observables.push(observable);
         definition.check_node(node, observable)?;
+        if let Some(key) = node.convexity_key() {
+            definition_of(key)?.check_convexity_of(observable)?;
+        }
         // A zero spread curve's one node is a zero spread, as its form already requires.
         if let ObservableKind::CurveValue {
             measure: supplied, ..

@@ -2,7 +2,8 @@
 //! falls due for publication, the fixing it is read by, and the fixing a product carries
 //! for an observation awaiting publication before its projection curve starts. A floating
 //! rate note, a dated swap and each leg of a cross-currency basis swap read their index's
-//! fixings this way.
+//! fixings this way. A calibrated curve carries its overnight indices' by its own rule, which
+//! allows a late one.
 #![forbid(unsafe_code)]
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
@@ -149,14 +150,24 @@ impl IndexFixings {
         }))
     }
 
+    /// The index's first observation on or after `date`.
+    pub(crate) fn first_on_or_after(&self, date: Date) -> Result<Date, Failure> {
+        add_business_days(date.add_days(-1), 1, self.calendar.as_ref())
+            .map_err(|e| failure(ErrorCode::InvalidInput, e.to_string()))
+    }
+
     /// The index's latest observation before `date` due for publication by `known_at`,
-    /// where `date` is observed by the cutoff's UTC date: an observation its publication
-    /// lag and one more business days before `date` is due the business day before it, so
-    /// the walk back ends by then.
-    fn latest_due_before(&self, date: Date, known_at: UtcTimestamp) -> Result<Date, Failure> {
+    /// where `date` is no later than the day after the cutoff's UTC date. An observation its
+    /// publication lag and one more business days before the cutoff's date is due before that
+    /// date starts, so the walk back ends by then.
+    pub(crate) fn latest_due_before(
+        &self,
+        date: Date,
+        known_at: UtcTimestamp,
+    ) -> Result<Date, Failure> {
         let invalid = |e: String| failure(ErrorCode::InvalidInput, e);
         let mut observation = date;
-        for _ in 0..=self.rule.lag_business_days() {
+        for _ in 0..=self.rule.lag_business_days() + 1 {
             observation = add_business_days(observation, -1, self.calendar.as_ref())
                 .map_err(|e| invalid(e.to_string()))?;
             let published = self
@@ -207,6 +218,24 @@ pub(crate) fn is_awaiting_publication(
 ) -> bool {
     let observed_by = valuation_date.min(Date::from(known_at.datetime().date_naive()));
     requirement.observation_date <= observed_by && requirement.expected_publication > known_at
+}
+
+/// `published`'s rate carried to `date`, a later observation of its index whose own rate is
+/// not held at `known_at`.
+pub(crate) fn carried_to(
+    date: Date,
+    published: &FixingObservation,
+    known_at: UtcTimestamp,
+) -> FixingObservation {
+    FixingObservation {
+        observation_date: date,
+        published_at: known_at,
+        known_at,
+        status: FixingStatus::Carried {
+            from: published.observation_date,
+        },
+        ..published.clone()
+    }
 }
 
 /// The fixing a product carries for its index's observations awaiting publication whose
@@ -294,15 +323,7 @@ impl FixingCarry {
                 )
             })?;
         Ok(dates
-            .map(|awaited| FixingObservation {
-                observation_date: awaited.observation_date,
-                published_at: known_at,
-                known_at,
-                status: FixingStatus::Carried {
-                    from: carried.observation_date,
-                },
-                ..carried.clone()
-            })
+            .map(|awaited| carried_to(awaited.observation_date, &carried, known_at))
             .collect())
     }
 }

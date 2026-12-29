@@ -133,7 +133,8 @@ zero, or supplied with a model revision. The reference convention is
 `forward = futures_rate + adjustment`, so the model futures rate is the window's
 curve-equivalent rate minus the adjustment. A
 [curve's futures helper](RATE-CALIBRATION.md) states its convexity with the
-opposite sign. This is a whole-quote adjustment that you supply and that is held
+opposite sign, and so does the
+[`futures_convexity` observable](MARKET-DATA-KEYS.md#futures-convexity) it is read from. This is a whole-quote adjustment that you supply and that is held
 fixed under risk; no partial-period proration is inferred. Once fully fixed, the
 adjustment is zero. No stochastic convexity model is fitted here.
 

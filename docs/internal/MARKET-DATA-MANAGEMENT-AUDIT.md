@@ -670,7 +670,8 @@ two outputs:
 
 Accepted, and refused at build with a typed `Unsupported` until the masters exist:
 
-- futures, which need a convexity;
+- term rate futures, which end before their rate's own period starts. Overnight index futures
+  are now built, on a convexity that is an observable of its own;
 - CDS, which needs a CDS convention;
 - bond levels, which are not yet built into cash helpers.
 

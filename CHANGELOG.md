@@ -604,6 +604,8 @@ the changes that matter when you upgrade.
   beyond ±100%; those of the fitted curve may not. Five years of quarterly contracts were refused
   on a -8% to 15% bracket. The curves agree with `tests/scripts/futures_curve_reference.py`,
   evaluated without the library, to a millionth of a basis point.
+- **`futures::LastRate`** is the last rate a rate future's window settles on: the date it is
+  observed, and where it ends.
 - **A valued future counts a carried rate as known** and names the date it is from, as
   `FuturesRateOrigin::Carried`. Its expected final price waits for every rate to be published.
   A lifecycle books published rates only, and refuses a carried one.
@@ -1747,13 +1749,30 @@ the changes that matter when you upgrade.
     states it is refused. It had to equal the fit's `history`, which now says which fixings the
     swaps read. Curves do not change. Seed a store that holds such a definition again.
 - **Breaking:** `SetCurves::build` is async, takes the `FixingRepository` it reads from, and
-  returns a `CurveBuild`: the curves, and the fixings they project. With no repository, only
+  returns a `CurveBuild`: the curves, and the fixings they await. With no repository, only
   a group whose instruments observe no fixing builds. `prepare_curve_instances`
   gives a build's `PreparedCurves`, whose `fixing_keys` the caller reads before `build`.
   `CurveInstanceError` gains `MissingFixings`, `FixingsNotEntitled` and `FixingRefused`, and
   `SetCurvesError` gains `FixingsUnavailable` and `Stopped`. `market_data_sets::on_blocking_pool`
   runs other work on a set's curves as a build runs its own.
 
+- **A calibrated curve fits overnight index futures,** such as three-month and one-month SOFR,
+  alone, beside each other or with swaps. An `ois_future` node reads its listed contract's own
+  terms, and a convexity held as market data. See
+  [curve definitions](docs/CURVE-DEFINITIONS.md#overnight-index-futures).
+  - The node sits where the contract's last rate ends. A contract whose last rate was observed
+    before the curve starts is left out, required or not, so a strip rolls with no new definition.
+  - Fifteen curves have the zero rates of `tests/scripts/futures_curve_reference.py` to a
+    millionth of a basis point, and a strip builds morning and afternoon on every day of a year.
+  - `InstanceRequest::references` holds each contract, its rate index in effect and that index's
+    calendar. A capture names them, the contract as `futures` and the index as `rate_index`.
+  - A term rate future, `rate_future`, is still refused at build.
+- **A calibrated curve carries an overnight rate it awaits from before its start.** A future in its
+  window, or an overnight swap under way, reads yesterday's rate, which is published this morning;
+  such a curve could not be built until then. It now takes the index's latest rate due, at no cost
+  to its quality. Under `ForecastUntilHeld` a late rate takes the one before it, on an `Indicative`
+  curve, until the index's next rate falls due. The capture holds each carried rate as `Carried`.
+  See [published rates](docs/CURVE-DEFINITIONS.md#rates-carried-to-the-curves-start).
 - **`ResolvedCalendar::holidays_in`** reads one calendar version's weekend days and holidays
   in a year, over the dates of the year it covers, as pricing reads them.
 - **`PricingEngineBuilder::with_runtime_clock`** sets the `RuntimeClock` a runtime reads
@@ -1815,7 +1834,7 @@ the changes that matter when you upgrade.
   Each record names its definition's version, and the group's and market data set's when
   the build has them. Instrument dates come from the observables' rates conventions, on
   calendars that cover them, and the swap terms no convention holds from the definition's
-  declared fit. Rate futures, CDS, bond levels, meeting-dated OIS, cross-currency, FX and
+  declared fit. Term rate futures, CDS, bond levels, meeting-dated OIS, cross-currency, FX and
   inflation nodes are accepted and refused at build with a typed `Unsupported`. A golden
   test builds the six showcase curves, the curve replay fixture, its discount view and
   1,673 cases of the library's curve pack from definitions to the same canonical recipes
@@ -2216,6 +2235,18 @@ the changes that matter when you upgrade.
 - **Breaking:** `PricingMethod` gains `AssetSwapPar`, and `level_curve` replaces
   `reads_discount_curve`. `QuoteInput` and `SnapshotQuote` gain `market_override`, omitted
   when absent.
+- **A future's convexity is an observable.** `ObservableKind::FuturesConvexity`, key
+  `futures_convexity:USD.SOFR:imm.2027-03`, is the futures rate less the forward, a decimal rate,
+  observed like any quote. See
+  [futures convexity](docs/MARKET-DATA-KEYS.md#futures-convexity).
+  - **Breaking:** `NodeDefinition` gains `convexity`, a `NodeConvexity`: `zero`, or `observed` under
+    a key of the node's own contract. An `ois_future` node must state one, and takes no
+    `declared_spread`. Any other node refuses one. Its wire form is unchanged where absent.
+  - **Breaking:** an `ois_future` observable commits only on a contract that settles on its overnight
+    index, over its month, in its currency and on its calendar, that adjusts for no convexity, and
+    where neither states an end date.
+  - `ObservableDefinition::check_overnight_contract` and `check_convexity_of` are those checks, which
+    a build makes again.
 - **Curve definitions and groups** (`curve_definition`): `CurveDefinition` (curve, currency,
   the library's construction as its JSON, a `CurveForm`, an optional origin, nodes and
   `depends_on`) and `CurveGroupDefinition`, as the `curve_definition` and `curve_group`

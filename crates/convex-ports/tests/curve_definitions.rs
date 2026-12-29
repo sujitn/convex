@@ -21,6 +21,7 @@ fn node(label: &str, key: &str) -> NodeDefinition {
         side: ObservationSide::Mid,
         date_rule: NodeDateRule::ModelTime,
         clash: None,
+        convexity: None,
         declared_spread: None,
         tolerance: None,
         required: true,
@@ -474,7 +475,7 @@ fn a_group_rebuilds_on_a_typed_trigger() {
 }
 
 /// Every instrument kind a calibrated curve reads takes a node at its end date; a curve
-/// value or a fixing is not an instrument.
+/// value, a fixing or a future's convexity is not an instrument.
 #[test]
 fn a_calibrated_node_reads_any_instrument_at_its_end_date() {
     use convex_core::ids::{CurrencyPair, Tenor, YearMonth};
@@ -589,8 +590,13 @@ fn a_calibrated_node_reads_any_instrument_at_its_end_date() {
     end_date.date_rule = NodeDateRule::EndDate;
     end_date.tolerance = Some(ExactDecimal::parse("0.0000001").unwrap());
     for (kind, schedule) in kinds {
+        let is_overnight_future = matches!(kind, ObservableKind::OisFuture { .. });
+        let node = NodeDefinition {
+            convexity: is_overnight_future.then_some(NodeConvexity::Zero {}),
+            ..end_date.clone()
+        };
         curve
-            .check_node(&end_date, &observable(kind.clone(), schedule))
+            .check_node(&node, &observable(kind.clone(), schedule))
             .unwrap_or_else(|error| panic!("{kind:?}: {error:?}"));
     }
     // An FX spot reprices nothing: it sits at its settlement, with no tolerance or clash,
@@ -631,6 +637,10 @@ fn a_calibrated_node_reads_any_instrument_at_its_end_date() {
         ObservableKind::Fixing {
             index_id: IndexId::new("USD.SOFR").unwrap(),
         },
+        ObservableKind::FuturesConvexity {
+            rate_index_id: id("USD.SOFR"),
+            futures_id: InstrumentId::new("SR1").unwrap(),
+        },
     ] {
         assert!(curve
             .check_node(&model_time, &observable(kind, None))
@@ -663,6 +673,65 @@ fn a_calibrated_node_reads_any_instrument_at_its_end_date() {
         Err(ReferenceError::InvalidInput(
             "a money market or inflation curve's node sits at its instrument's end date"
         ))
+    );
+}
+
+/// An overnight index future's node, and no other, states its convexity, zero or a key's
+/// value, and takes no spread beside it.
+#[test]
+fn an_overnight_future_node_states_its_convexity() {
+    use convex_core::ids::{Tenor, YearMonth};
+    use convex_ports::market_data_keys::*;
+    let rate_index_id = ReferenceDataId::new("USD.SOFR").unwrap();
+    let contract = Some(ObservableSchedule::Imm {
+        contract: YearMonth::new(2027, 3),
+    });
+    let future = ObservableKind::OisFuture {
+        rate_index_id: rate_index_id.clone(),
+        futures_id: InstrumentId::new("SR3H7").unwrap(),
+    };
+    let future = observable(future, contract);
+    let tenor = Tenor::Years(5);
+    let ois = observable(
+        ObservableKind::Ois { rate_index_id },
+        Some(ObservableSchedule::Spot { tenor }),
+    );
+    let mut curve = discount_curve();
+    curve.form = CurveForm::Calibrated;
+    let refusal = |node: &NodeDefinition, observable| match curve.check_node(node, observable) {
+        Err(ReferenceError::InvalidInput(reason)) => reason,
+        other => panic!("expected a refusal, got {other:?}"),
+    };
+    let mut stated = node("SR3H7", "any");
+    stated.date_rule = NodeDateRule::EndDate;
+    stated.tolerance = Some(ExactDecimal::parse("0.0000000001").unwrap());
+    let states_it = "an overnight index future's node, and no other, states its convexity";
+    assert_eq!(refusal(&stated, &future), states_it);
+    curve.check_node(&stated, &ois).unwrap();
+    for (convexity, wire) in [
+        (NodeConvexity::Zero {}, json!({"kind": "zero"})),
+        (
+            NodeConvexity::Observed {
+                market_data_key: MarketDataKey::new("futures_convexity:USD.SOFR:imm.2027-03")
+                    .unwrap(),
+            },
+            json!({"kind": "observed",
+                   "market_data_key": "futures_convexity:USD.SOFR:imm.2027-03"}),
+        ),
+    ] {
+        stated.convexity = Some(convexity);
+        curve.check_node(&stated, &future).unwrap();
+        assert_eq!(refusal(&stated, &ois), states_it);
+        assert_eq!(serde_json::to_value(&stated).unwrap()["convexity"], wire);
+        assert_eq!(
+            serde_json::from_value::<NodeDefinition>(json!(stated)).unwrap(),
+            stated
+        );
+    }
+    stated.declared_spread = Some(ExactDecimal::parse("0.01").unwrap());
+    assert_eq!(
+        refusal(&stated, &future),
+        "an overnight index future's node takes no declared spread beside its convexity"
     );
 }
 

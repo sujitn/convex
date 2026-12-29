@@ -117,6 +117,14 @@ async fn an_observable_keeps_its_listed_contract() {
 }
 
 #[tokio::test]
+async fn an_overnight_future_fits_its_contract() {
+    conformance::an_overnight_future_fits_its_contract(Arc::new(
+        MemoryReferenceRepository::default(),
+    ))
+    .await;
+}
+
+#[tokio::test]
 async fn curve_definitions_link_to_keys_and_dependencies() {
     conformance::curve_definitions_link_to_keys_and_dependencies(Arc::new(
         MemoryReferenceRepository::default(),

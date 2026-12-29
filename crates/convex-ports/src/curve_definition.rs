@@ -62,7 +62,8 @@ pub enum CurveForm {
     ZeroCouponInflationSwaps,
     /// Instruments the library calibrates as one graph: OIS, swaps, futures, basis swaps,
     /// CDS, bonds and repo. The fit is captured with the snapshot that uses it. A curve
-    /// value or a fixing is not such an instrument, and nor is an inflation swap.
+    /// value, a fixing or a future's convexity is not such an instrument, and nor is an
+    /// inflation swap.
     Calibrated,
     /// A continuous zero spread over a base curve; the one node is the spread.
     ZeroSpread {
@@ -132,6 +133,7 @@ impl CurveForm {
                 kind,
                 ObservableKind::CurveValue { .. }
                     | ObservableKind::Fixing { .. }
+                    | ObservableKind::FuturesConvexity { .. }
                     | ObservableKind::InflationZeroCoupon { .. }
                     | ObservableKind::InflationYearOnYear { .. }
             ),
@@ -191,6 +193,20 @@ pub struct ClashPolicy {
     pub drop: ClashDrop,
 }
 
+/// The convexity of an overnight index future's node: how far its futures rate is above the
+/// forward rate the curve gives.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum NodeConvexity {
+    /// None: the futures rate is taken as the forward.
+    Zero {},
+    /// The value of an observable, resolved as the node's quote is.
+    Observed {
+        /// The futures convexity observable of the node's own contract.
+        market_data_key: MarketDataKey,
+    },
+}
+
 /// One node of a curve definition: the key whose value it takes and where it sits.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -206,7 +222,11 @@ pub struct NodeDefinition {
     /// What happens when another node's pillar is too close.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub clash: Option<ClashPolicy>,
-    /// A spread added to the value, in the observable's unit.
+    /// An overnight index future's convexity, which its node must state and no other may.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub convexity: Option<NodeConvexity>,
+    /// A spread added to the value, in the observable's unit. An overnight index future takes
+    /// none: its convexity is its one adjustment.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub declared_spread: Option<ExactDecimal>,
     /// The absolute repricing tolerance, in the observable's unit. A repriced node
@@ -349,9 +369,11 @@ impl CurveDefinition {
 
     /// Check one of the curve's nodes against its observable's definition: the form reads
     /// its kind, the node takes a side it consumes, its own currency is the curve's, and
-    /// the date rule fits it. A repriced node declares its tolerance. An FX spot is not
-    /// repriced: it sits at its settlement, with no tolerance or clash, and supplies its
-    /// forwards' spot.
+    /// the date rule fits it. A repriced node declares its tolerance, and an overnight index
+    /// future's its convexity, whose own observable
+    /// [`ObservableDefinition::check_convexity_of`] checks.
+    /// An FX spot is not repriced: it sits at its settlement, with no tolerance or clash, and
+    /// supplies its forwards' spot.
     pub fn check_node(
         &self,
         node: &NodeDefinition,
@@ -373,6 +395,17 @@ impl CurveDefinition {
             }
         } else if self.form.is_repriced() && node.tolerance.is_none() {
             return Err(invalid("a repriced node declares its tolerance"));
+        }
+        let is_future = matches!(observable.kind, ObservableKind::OisFuture { .. });
+        if is_future != node.convexity.is_some() {
+            return Err(invalid(
+                "an overnight index future's node, and no other, states its convexity",
+            ));
+        }
+        if is_future && node.declared_spread.is_some() {
+            return Err(invalid(
+                "an overnight index future's node takes no declared spread beside its convexity",
+            ));
         }
         if !observable.sides.has(node.side) {
             return Err(invalid("a node takes a side its observable consumes"));
@@ -412,6 +445,19 @@ impl CurveDefinition {
 const WRONG_CURRENCY: &str = "a node's instrument is in its curve's currency";
 
 impl NodeDefinition {
+    /// The key its convexity is read from, where it is observed.
+    pub fn convexity_key(&self) -> Option<&MarketDataKey> {
+        match &self.convexity {
+            Some(NodeConvexity::Observed { market_data_key }) => Some(market_data_key),
+            Some(NodeConvexity::Zero {}) | None => None,
+        }
+    }
+
+    /// Every key it reads a value of: its quote's, and its observed convexity's.
+    pub fn market_data_keys(&self) -> impl Iterator<Item = &MarketDataKey> {
+        std::iter::once(&self.market_data_key).chain(self.convexity_key())
+    }
+
     fn validate(&self, repriced: bool) -> Result<(), ReferenceError> {
         match (repriced, &self.tolerance) {
             (false, Some(_)) => {
@@ -653,6 +699,8 @@ where
 /// Check curve definitions and groups against the resources they name, at commit.
 /// - Each node's observable exists and passes [`CurveDefinition::check_node`], and its rate
 ///   or inflation indices are in the curve's currency, but for a cross-currency basis.
+/// - The observable of each node's convexity exists and passes
+///   [`ObservableDefinition::check_convexity_of`].
 /// - Each dependency's definition exists, and following definitions from the curve never
 ///   returns to it within one group's size.
 /// - Each group's curves exist, and the calibrated ones hold at most 128 nodes.
@@ -675,10 +723,16 @@ pub(crate) fn validate_curve_links(
         match &record.definition {
             MasterDefinition::CurveDefinition(definition) => {
                 for node in &definition.nodes {
+                    let missing = invalid("a node's key has an observable definition");
                     let observable = resources
                         .observable(&node.market_data_key)?
-                        .ok_or(invalid("a node's key has an observable definition"))?;
-                    definition.check_node(node, observable)?;
+                        .cloned()
+                        .ok_or(missing.clone())?;
+                    definition.check_node(node, &observable)?;
+                    if let Some(key) = node.convexity_key() {
+                        let convexity = resources.observable(key)?.ok_or(missing)?;
+                        convexity.check_convexity_of(&observable)?;
+                    }
                     let indices = match &observable.kind {
                         ObservableKind::CrossCurrencyBasis { .. } => vec![],
                         kind => kind.index_keys(),

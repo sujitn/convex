@@ -209,7 +209,7 @@ impl Group {
         build: Result<CurveBuild, SetCurvesError>,
     ) {
         let (curves, awaited) = match build {
-            Ok(build) => (Some(build.instances), build.projected_fixings),
+            Ok(build) => (Some(build.instances), build.awaited_fixings),
             Err(error) => {
                 tracing::warn!("Live curve group {group_id} was not built: {error}");
                 let refused_for = match error {
@@ -1820,7 +1820,7 @@ mod tests {
     ) -> CurveSignal {
         let build = CurveBuild {
             instances: curves,
-            projected_fixings: Vec::new(),
+            awaited_fixings: Vec::new(),
         };
         landed_build(group_id, epoch, read_at, Ok(build))
     }
@@ -1912,7 +1912,7 @@ mod tests {
         live.in_job.insert(usd());
         let build = CurveBuild {
             instances: overnight_curve(),
-            projected_fixings: vec![projected],
+            awaited_fixings: vec![projected],
         };
         let read_at = time(read_at);
         live.note(landed_build(&usd(), 0, read_at, Ok(build)), read_at);
