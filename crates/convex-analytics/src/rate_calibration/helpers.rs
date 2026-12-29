@@ -508,7 +508,6 @@ fn rate_future_valuation(
         value: number(price_of_rate(futures_rate)?)?,
         unit: helper.quote.unit,
     };
-    model.validate()?;
     Ok(RateFutureHelperValuation {
         contract: InstrumentPin {
             id: terms.contract.instrument_id.clone(),

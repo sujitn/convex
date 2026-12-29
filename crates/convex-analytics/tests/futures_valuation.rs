@@ -602,7 +602,7 @@ fn missing_due_history_fails_before_projection_or_convexity() {
 }
 
 /// A carried rate counts as the date it stands in for, as a published one does, and says where
-/// it is from. First-published rules refuse one carried at a correction.
+/// it is from.
 #[test]
 fn a_carried_rate_is_a_known_rate_of_its_date() {
     let mut p = RatePack::new(&fixture()["rates"]["cases"][0]);
@@ -615,14 +615,6 @@ fn a_carried_rate_is_a_known_rate_of_its_date() {
     let published = price_rate_future(&p.inputs(), |i, d| p.publication(i, d)).unwrap();
     p.observations[last].status = FixingStatus::Carried { from };
     p.history = first_published(&p.observations).unwrap();
-    let mut correction = p.observations[last - 1].clone();
-    correction.revision = Version::new(2).unwrap();
-    correction.rate = e("0.0412").decimal();
-    let mut corrected = p.observations.clone();
-    (corrected[last].rate, corrected[last].revision) = (correction.rate, correction.revision);
-    corrected.push(correction);
-    FuturesFixings::new(corrected.clone(), FuturesFixingSelection::LatestEligible).unwrap();
-    assert!(first_published(&corrected).is_err());
     let carried = price_rate_future(&p.inputs(), |i, d| p.publication(i, d)).unwrap();
     assert_eq!(carried.model_price_points, published.model_price_points);
     assert_eq!(carried.known_days, published.known_days);
@@ -639,6 +631,25 @@ fn a_carried_rate_is_a_known_rate_of_its_date() {
         remaining_rate_from_price(&p.contract, v, v.model_price_points).unwrap()
     };
     assert_eq!(inverse(&carried), inverse(&published));
+
+    // Once its own date is corrected, only first-published rules still read it.
+    let mut corrected = p.observations.clone();
+    corrected.push(p.observations[last - 1].clone());
+    let correction = corrected.last_mut().unwrap();
+    correction.revision = Version::new(2).unwrap();
+    correction.rate = e("0.0412").decimal();
+    p.history = first_published(&corrected).unwrap();
+    price_rate_future(&p.inputs(), |i, d| p.publication(i, d)).unwrap();
+    p.clearing.fixing_selection = Some(FuturesFixingSelection::LatestEligible);
+    p.history =
+        FuturesFixings::new(corrected.clone(), FuturesFixingSelection::LatestEligible).unwrap();
+    let error = price_rate_future(&p.inputs(), |i, d| p.publication(i, d)).unwrap_err();
+    assert!(error.to_string().contains("carried rate"), "{error}");
+    // And they read no rate carried from the correction.
+    let corrected_rate = corrected.last().unwrap().clone();
+    corrected[last].rate = corrected_rate.rate;
+    corrected[last].revision = corrected_rate.revision;
+    assert!(first_published(&corrected).is_err());
 }
 
 /// Each contract's window counts the days `tests/scripts/futures_curve_reference.py` gives its

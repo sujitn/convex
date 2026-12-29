@@ -218,8 +218,9 @@ the changes that matter when you upgrade.
 - **A fixing can be carried from an earlier date.** `FixingStatus::Carried { from }` marks an
   observation of a date whose own rate is not held, on the rate published for `from`. It resolves
   as a known rate, under `final_only` too, and a result that names its fixings says which were
-  carried. One from a date not earlier, beside a published revision, or that is none of the
-  revisions its source date holds, is refused.
+  carried. One is refused unless its earlier date itself resolves to that rate, so once a
+  correction is known, or where only a preliminary rate is held under `final_only`. So is one
+  beside a published rate of its own date.
   - **Breaking:** an exhaustive match on `FixingStatus` has a new variant.
 - **`RateAccrual::index` and `calendar`** give a rate future's index and its calendar's pin.
 - **Breaking: the SIFMA calendar opens three kinds of Friday it closed.** It observed every

@@ -1102,7 +1102,11 @@ fn a_carried_rate_is_known_and_names_the_earlier_date_it_was_published_for() {
         ..observation("2025-01-03", dec!(0.04), known_at, known_at, 1)
     };
     let carried = carried_from("2025-01-02");
-    let history = FixingSeries::new(vec![carried.clone()]).unwrap();
+    let held = |rate, published_at, revision| {
+        observation("2025-01-02", rate, published_at, published_at, revision)
+    };
+    let source = held(dec!(0.04), "2025-01-03T08:00:00Z", 1);
+    let history = FixingSeries::new(vec![source.clone(), carried.clone()]).unwrap();
     // Due and not held, it is missing without the carried rate, and final rates alone admit it.
     let req = [requirement("2025-01-03", "2025-01-06T08:00:00Z")];
     let at = context("2025-01-06", known_at);
@@ -1119,22 +1123,32 @@ fn a_carried_rate_is_known_and_names_the_earlier_date_it_was_published_for() {
 
     for from in ["2025-01-03", "2025-01-06"] {
         assert!(
-            FixingSeries::new(vec![carried_from(from)]).is_err(),
+            FixingSeries::new(vec![source.clone(), carried_from(from)]).is_err(),
             "{from}"
         );
     }
     let published = observation("2025-01-03", dec!(0.041), known_at, known_at, 2);
-    assert!(FixingSeries::new(vec![carried.clone(), published]).is_err());
+    assert!(FixingSeries::new(vec![source.clone(), carried.clone(), published]).is_err());
 
-    // It is a rate its date holds, at that rate's revision.
-    let held = |rate, revision| {
-        let published_at = "2025-01-03T08:00:00Z";
-        let source = observation("2025-01-02", rate, published_at, published_at, revision);
-        FixingSeries::new(vec![source, carried.clone()])
+    // It is the rate its date itself resolves to: held, final where final rates alone count, and
+    // not corrected by then.
+    let resolves = |sources: &[FixingObservation], known_at| {
+        let history = FixingSeries::new([sources, std::slice::from_ref(&carried)].concat());
+        let at = context("2025-01-06", known_at);
+        history.unwrap().resolve(&req, at).is_ok()
     };
-    assert!(held(dec!(0.04), 1).is_ok());
-    assert!(held(dec!(0.05), 1).is_err());
-    assert!(held(dec!(0.04), 2).is_err());
+    assert!(!resolves(&[], known_at));
+    assert!(!resolves(
+        &[held(dec!(0.05), "2025-01-03T08:00:00Z", 1)],
+        known_at
+    ));
+    let mut preliminary = source.clone();
+    preliminary.status = FixingStatus::Preliminary;
+    assert!(!resolves(&[preliminary], known_at));
+    let later = "2025-01-06T09:00:00Z";
+    let corrected = [source, held(dec!(0.041), later, 2)];
+    assert!(resolves(&corrected, known_at));
+    assert!(!resolves(&corrected, later));
 }
 
 #[test]

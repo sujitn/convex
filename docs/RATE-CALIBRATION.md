@@ -84,7 +84,9 @@ or at a weekend.
 
 A future's rates lie within ±100%, and so do the forwards it reads from the
 fitted curve. A solver's trial may pass that limit: over five years of quarterly
-contracts, the ends of a -8% to 15% bracket put forwards near ±250%.
+contracts, the ends of a -8% to 15% bracket put forwards near ±250%. As for every
+helper, no daily rate may pass ±1,000%, even in a trial. Quarterly contracts reach
+that on the same bracket some 17 years out or later, and monthly ones after five.
 
 ## Basis pricing
 

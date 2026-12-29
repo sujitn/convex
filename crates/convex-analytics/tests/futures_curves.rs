@@ -430,7 +430,16 @@ fn a_contract_with_an_adjustment_of_its_own_is_refused() {
     }
 }
 
-/// A trial may put a contract's daily rates anywhere; those of the curve it ends on keep to 100%.
+/// On a wide bracket a trial compounds to more than the ±1,000% any quote may state.
+#[test]
+fn a_trial_price_that_no_quote_may_state_does_not_stop_the_fit() {
+    let case = case("five_years_of_quarters");
+    let mut recipe = case.recipe();
+    recipe.bootstrap.as_mut().unwrap().upper_zero = 0.30;
+    assert_matches(&case, &fit(&case, &recipe).unwrap(), "a wide bracket");
+}
+
+/// A trial may put a contract's daily rates past 100%; those of the curve it ends on may not.
 #[test]
 fn a_fitted_rate_beyond_one_hundred_percent_is_refused() {
     let case = case("quarters_with_convexity");

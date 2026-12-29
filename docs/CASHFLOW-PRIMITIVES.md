@@ -202,9 +202,11 @@ explicit policy.
 Where a contract or a market practice values a missing rate on an earlier
 date's, supply that rate for the date with the status `Carried { from }`, the
 date it was published for. It counts as a known rate, under a final-only policy
-too, and a result that lists its fixings keeps the status. Where the history
-holds that date, it is one of its revisions. It cannot stand beside a published
-rate of its own date. A lifecycle books published rates only, so it refuses one.
+too, and a result that lists its fixings keeps the status. Supply the rate it is
+carried from as well: it is refused unless that date itself resolves to the same
+rate, revision and source, so not once a correction is known. It cannot stand
+beside a published rate of its own date. A lifecycle books published rates only,
+so it refuses one.
 
 `FixingResolution::project` checks the whole missing list before it calls any
 forecast callback, and callback failures propagate.

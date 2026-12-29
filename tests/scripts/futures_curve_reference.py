@@ -56,7 +56,7 @@ but this script checks which rate is carried, or until when.
 import argparse
 from datetime import date, datetime, time, timedelta
 from decimal import Decimal as D
-from itertools import groupby
+from itertools import groupby, takewhile
 import json
 from pathlib import Path
 
@@ -396,6 +396,13 @@ def is_priced_alike_in_quantlib(contract):
     return contract.symbol == 'SR1' or contract.is_between_business_days
 
 
+def instruments_quantlib_fits(case):
+    """Those before the first contract that QuantLib's helper places or prices differently."""
+    return list(takewhile(
+        lambda i: isinstance(i, Swap) or i.node == i.end and is_priced_alike_in_quantlib(i),
+        case['instruments']))
+
+
 class QuantLibCurves(swaps.QuantLibCurves):
     """A case's curve through QuantLib's own SOFR calendar, contracts and rate helpers."""
 
@@ -429,19 +436,17 @@ class QuantLibCurves(swaps.QuantLibCurves):
                 averaging.Compound if contract.symbol == 'SR3' else averaging.Simple)
 
     def zero_rates(self):
-        """The zero rates of QuantLib's helpers, before the first contract that differs there."""
+        """The zero rates of QuantLib's helpers, for the instruments it fits."""
         ql, index, helpers = self.ql, self.index(), []
-        for instrument in self.case['instruments']:
+        for instrument in instruments_quantlib_fits(self.case):
             if isinstance(instrument, Swap):
                 helpers.append(ql.OISRateHelper(
                     2, ql.Period(instrument.tenor), self.handle(instrument.rate), index,
                     paymentConvention=ql.ModifiedFollowing, endOfMonth=False))
-            elif instrument.node == instrument.end and is_priced_alike_in_quantlib(instrument):
+            else:
                 start, end, convexity, averaging = self.contract_terms(instrument)
                 helpers.append(ql.OvernightIndexFutureRateHelper(
                     self.handle(instrument.price), start, end, index, convexity, averaging))
-            else:
-                break
         return swaps.quantlib_zeros(self.bootstrap(helpers)) if helpers else []
 
     def futures_rates(self, nodes):
@@ -471,10 +476,14 @@ def compare(rows, compared):
     if set(compared) != {row['id'] for row in rows}:
         raise SystemExit('the QuantLib cases are not the script\'s')
     zero_gaps, rate_gaps = [], []
-    for row in rows:
+    for case, row in zip(cases(), rows, strict=True):
         theirs = compared[row['id']]
+        fitted = row['nodes'][:len(instruments_quantlib_fits(case))]
+        if len(theirs['zero_rates']) != len(fitted):
+            raise SystemExit(f"{row['id']} has {len(theirs['zero_rates'])} of QuantLib's "
+                             f'{len(fitted)} zero rates')
         zero_gaps += [abs(D(ours['zero_rate']) - D(zero))
-                      for ours, zero in zip(row['nodes'], theirs['zero_rates'])]
+                      for ours, zero in zip(fitted, theirs['zero_rates'], strict=True)]
         for node in row['nodes']:
             if 'contract' in node:
                 expected = node.get('grown_futures_rate', 1 - D(node['price']) / 100)

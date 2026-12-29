@@ -360,25 +360,45 @@ impl FixingSeries {
                 }
             }
         }
-        for carried in history.values().flatten().filter(|o| o.is_carried()) {
-            let from = (carried.index_id.clone(), carried.published_for());
-            let is_published = |held: &FixingObservation| {
-                !held.is_carried()
-                    && held.revision == carried.revision
-                    && held.rate == carried.rate
-                    && held.source_id == carried.source_id
-            };
-            if history
-                .get(&from)
-                .is_some_and(|revisions| !revisions.iter().any(is_published))
-            {
-                return Err(CashflowError::terms(
-                    "fixing_status",
-                    "a carried rate is one published for the date it is from",
-                ));
-            }
-        }
         Ok(Self { history })
+    }
+
+    fn latest_eligible(
+        &self,
+        key: &(IndexId, Date),
+        context: FixingContext,
+    ) -> Option<&FixingObservation> {
+        self.history.get(key)?.iter().rev().find(|observation| {
+            observation.published_at <= context.known_at
+                && observation.known_at <= context.known_at
+                && (!context.final_only || observation.status != FixingStatus::Preliminary)
+        })
+    }
+
+    /// A carried rate is the one its earlier date itself resolves to.
+    fn check_carried(
+        &self,
+        observation: &FixingObservation,
+        context: FixingContext,
+    ) -> Result<(), CashflowError> {
+        if !observation.is_carried() {
+            return Ok(());
+        }
+        let from = (observation.index_id.clone(), observation.published_for());
+        let is_current = self.latest_eligible(&from, context).is_some_and(|source| {
+            !source.is_carried()
+                && source.revision == observation.revision
+                && source.rate == observation.rate
+                && source.source_id == observation.source_id
+        });
+        if is_current {
+            Ok(())
+        } else {
+            Err(CashflowError::terms(
+                "fixing_status",
+                "a carried rate is not the latest one held for the date it is from",
+            ))
+        }
     }
 
     /// Resolve a unique list with caller-supplied expected publication times.
@@ -411,13 +431,8 @@ impl FixingSeries {
             }
             let selection = if requirement.observation_date > context.valuation_date {
                 Selection::Project(ProjectionReason::FutureObservation)
-            } else if let Some(observation) = self.history.get(&key).and_then(|revisions| {
-                revisions.iter().rev().find(|observation| {
-                    observation.published_at <= context.known_at
-                        && observation.known_at <= context.known_at
-                        && (!context.final_only || observation.status != FixingStatus::Preliminary)
-                })
-            }) {
+            } else if let Some(observation) = self.latest_eligible(&key, context) {
+                self.check_carried(observation, context)?;
                 Selection::Published(observation.clone())
             } else if let Some(reason) = context.forecast_reason(requirement) {
                 Selection::Project(reason)
