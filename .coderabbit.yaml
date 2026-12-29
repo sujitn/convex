@@ -1,0 +1,6 @@
+# yaml-language-server: $schema=https://coderabbit.ai/integrations/schema.v2.json
+reviews:
+  path_filters:
+    # Written by the reference scripts, and compared byte for byte in CI. A change to one script
+    # can move the digests in hundreds of them. The Rust test code beside them is still reviewed.
+    - "!tests/fixtures/**/*.json"
