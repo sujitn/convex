@@ -105,7 +105,7 @@ def build():
                 rates=[]; cash_inputs=[]
                 if owner=='rate':
                     recipe.update(overnight_projection=None,overlap_policy='Reject')
-                    rates=[dict(recipe=recipe,quote_versions=[11+i for i in range(len(dates))],futures_calendar_stamps=[None]*len(dates))]
+                    rates=[dict(recipe=recipe,quote_versions=[11+i for i in range(len(dates))])]
                 else:
                     recipe.update(basis_model=None,overlap='Reject')
                     cash_inputs=[dict(recipe=recipe,calendars=calendars)]

@@ -117,12 +117,7 @@ impl FuturesClearingRules {
         let rule = self
             .final_rate_rounding
             .ok_or_else(|| invalid("final_rate", "missing rounding rule"))?;
-        arithmetic(
-            rounded(decimal_rate, increment, rule)?
-                .checked_mul(Decimal::from(100))
-                .and_then(|r| Decimal::from(100).checked_sub(r)),
-            "final_rate",
-        )
+        price_of_rate(rounded(decimal_rate, increment, rule)?)
     }
 }
 

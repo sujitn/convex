@@ -167,8 +167,8 @@ fn exact_parametric_dependencies_use_original_fra_irs_ois_futures_and_basis_call
         else {
             panic!("full original future valuation");
         };
-        assert_eq!(future.known_days, 21);
-        assert_eq!(future.projected_days, 70);
+        assert_eq!(future.days.published, 21);
+        assert_eq!(future.days.projected, 70);
         assert!(matches!(
             &output.calibrations[0].repriced_helpers[2],
             RateHelperValuation::Swap(_)

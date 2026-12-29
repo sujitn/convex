@@ -334,7 +334,7 @@ node curve cannot impersonate that assumption.
 Native recipe validation and complete missing-history preflight run before
 valuation. Publication decisions are frozen once per index/date. Pricing uses
 the original helper functions, including actual query-horizon, quote-profile,
-linear par-exposure and exchange fixing/source guards. Known FRA observations
+and linear par-exposure guards. Known FRA observations
 retain their full revision and require no forward query. Optional payoffs,
 missing due fixings, mismatched resources and failed native calculations return
 no partial result.

@@ -3,11 +3,11 @@
   "certified": false,
   "qualification": "Complete actual product columns replace independently calculated reference columns only in execution. Known identified target uses explicit original trades; no native answer read. All original solver policies remain unchanged. Separate scaled financial exposure limits; raw broad-limit numerical_failure is not promoted. Original numerical policy, actual prices/trades/targets/costs/lots stay.",
   "source_reads": {
-    "tests/fixtures/library/graph-hedge-actual-cash-reference.json": "fcd53661e261f1ea3d0f2c6f542b24cadd3599e350753258058c28272c1cf2cd",
-    "tests/fixtures/library/graph-hedge-terms.json": "2aa00512940aef9ce8f02d9c557526511a6a1b1876bc3d98267826c4a94975a2",
+    "tests/fixtures/library/graph-hedge-actual-cash-reference.json": "1854f43ae1c1a276b66dff3d4d9d4dcbf65c2512676fb751031cc90272ae36f7",
+    "tests/fixtures/library/graph-hedge-terms.json": "835db90a61e54875608ad90e3afa6021b68c51d02f94cbcc915dab217d0174c7",
     "tests/scripts/constrained_hedge_reference.py": "d829c6f4673b1e23328dc57bbb2828a5c58a40fa03f889727366248090aa91e4",
-    "tests/fixtures/library/graph-hedge-reference.json": "db42093c6ea35d1f901057dc9ffed12a76f5d390f6d324db0bff9c1776adf604",
-    "tests/scripts/graph_hedge_reference.py": "94065640c593edd1f027424050809ea36fd0e78bedde0ea6e3d7806397599781",
+    "tests/fixtures/library/graph-hedge-reference.json": "ce58d5ceb71e976f7f1f3f7985d8754b582778d19ef38fc26821f1e1d4f6aa39",
+    "tests/scripts/graph_hedge_reference.py": "8a46cf96b7885aeacd0e5c50cd8f11b44a5c0dd63174591cf6880e8af846529e",
     "tests/scripts/graph_hedge_problem_reference.py": "d3ca4820a7078fed049d63647ff32bdbf7bd46bcff7f82da3bc53f09a4a380a3"
   },
   "tolerances": {
@@ -582,5 +582,5 @@
       }
     }
   ],
-  "application_limits_source_sha256": "528b6de9a65ca0efb81a4bf906aa1494444e360cfc3e98d543f797f833d41afd"
+  "application_limits_source_sha256": "ac3c7ffc6b352abcca883c0117cc30e5f967acb1e6020e767ba736d37aa36f00"
 }

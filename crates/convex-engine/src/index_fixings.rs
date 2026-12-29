@@ -265,10 +265,9 @@ impl FixingCarry {
     }
 
     /// The library's fixing for each date it stands in for over `fixings`: the carried
-    /// fixing's rate, published and known at `known_at`. The library values a fixing it is
-    /// given as published, so it values those dates on the carried rate rather than
-    /// forecasting them. The carried fixing missing, or preliminary, fails the valuation,
-    /// as a due fixing missing does.
+    /// fixing's rate, known at `known_at` and named as carried. The library values a carried
+    /// rate as it does a published one, so it does not forecast those dates. The carried
+    /// fixing missing, or preliminary, fails the valuation, as a due fixing missing does.
     fn stand_ins(
         &self,
         fixings: &[SnapshotFixing],
@@ -299,6 +298,9 @@ impl FixingCarry {
                 observation_date: awaited.observation_date,
                 published_at: known_at,
                 known_at,
+                status: FixingStatus::Carried {
+                    from: carried.observation_date,
+                },
                 ..carried.clone()
             })
             .collect())

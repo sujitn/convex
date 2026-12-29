@@ -3,8 +3,8 @@
   "certified": false,
   "qualification": "Complete actual product columns replace independently calculated reference columns only in execution. Known identified target uses explicit original trades; no native answer read. All original solver policies remain unchanged.",
   "source_reads": {
-    "tests/fixtures/library/graph-hedge-reference.json": "db42093c6ea35d1f901057dc9ffed12a76f5d390f6d324db0bff9c1776adf604",
-    "tests/fixtures/library/graph-hedge.json": "010f1a29594e8bcda42ac8bc25fcaa3620225e6a3f80695ffd8f453934f22526",
+    "tests/fixtures/library/graph-hedge-reference.json": "ce58d5ceb71e976f7f1f3f7985d8754b582778d19ef38fc26821f1e1d4f6aa39",
+    "tests/fixtures/library/graph-hedge.json": "4d1c0dfdc33760c4451f995bce21ecf61ea9fb3721d2c4e32de80e8e20b2471b",
     "tests/scripts/constrained_hedge_reference.py": "d829c6f4673b1e23328dc57bbb2828a5c58a40fa03f889727366248090aa91e4"
   },
   "tolerances": {

@@ -1,7 +1,12 @@
 //! Complete owned economics and immutable supplied resource values.
 use super::*;
 use convex_bonds::contracts::{BondCalendarIds, BondCalendars, BondTerms};
-use convex_core::{calendars::Calendar, contracts::ReferenceDataId, fixings::*};
+use convex_core::{
+    calendars::Calendar,
+    contracts::ReferenceDataId,
+    fixings::*,
+    futures::{FuturesContract, FuturesSettlement},
+};
 use convex_rates::{CalendarBinding, LegCalendars, ReferencePin, SwapCalendars};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -268,6 +273,34 @@ impl<'a> ResolvedInputs<'a> {
             pin,
             calendar: self.calendar(pin)?,
         })
+    }
+    /// The calendar a rate future names, at the one revision supplied.
+    pub fn accrual_calendar(
+        &self,
+        contract: &'a FuturesContract,
+    ) -> LibraryResult<CalendarBinding<'a>> {
+        let FuturesSettlement::Rate { accrual, .. } = &contract.settlement else {
+            return Err(LibraryError::invalid(
+                "contract",
+                "a rate future's accrual required",
+            ));
+        };
+        let id = &accrual.calendar().id;
+        let mut revisions = self.calendars.values().filter(|c| c.pin.id == *id);
+        match (revisions.next(), revisions.next()) {
+            (Some(calendar), None) => Ok(CalendarBinding {
+                pin: &calendar.pin,
+                calendar: *calendar,
+            }),
+            (None, _) => Err(LibraryError::missing(
+                "calendar",
+                serde_json::json!({"id": id}),
+            )),
+            (Some(_), Some(_)) => Err(LibraryError::invalid(
+                "calendar",
+                "one supplied revision of a futures contract's calendar required",
+            )),
+        }
     }
     pub fn leg_calendars<'b>(
         &self,

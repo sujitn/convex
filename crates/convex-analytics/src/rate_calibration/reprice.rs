@@ -11,7 +11,7 @@ pub struct RateHelperRepricing {
     pub recipe: RateCurveRecipe,
     /// Original-unit model observations and finite signed model-minus-input residuals.
     pub quotes: Vec<QuoteRepricing>,
-    /// Complete cash, fixing, curve-query and futures-source evidence.
+    /// Complete cash, fixing and curve-query evidence.
     pub valuations: Vec<RateHelperValuation>,
     /// Whether every residual passes its original helper tolerance.
     pub within_tolerance: bool,
@@ -107,6 +107,7 @@ where
             context,
             &publications,
             &mut evaluations,
+            helpers::Pricing::Final,
         )?;
         helpers::horizon(&valuation, h.helper, input.recipe)?;
         let residual = model.value - h.helper.quote.value;

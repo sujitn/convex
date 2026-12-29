@@ -2,7 +2,7 @@
   "certified": false,
   "qualification": "Full original deposit helper and native-unit repricing rebuild all cash-member discount quotes, then same carry and CTD selection. Independent z=ln(1+qT)/T; all source units/revisions and every five-basket financial answer retained.",
   "source_reads": {
-    "tests/fixtures/library/graph-hedge-api-02.json": "f10243aaacb44dccf2c92fc48a6dc67d835db5cd22ad998fcb0a9829c813b56b"
+    "tests/fixtures/library/graph-hedge-api-02.json": "15c14257faeec569d57ab333ef60a40d684939a50b8b78b2cfd839577040cf8e"
   },
   "cases": [
     {
@@ -70,9 +70,6 @@
             },
             "rates": [
               {
-                "futures_calendar_stamps": [
-                  null
-                ],
                 "quote_versions": [
                   9
                 ],
@@ -5538,9 +5535,6 @@
             },
             "rates": [
               {
-                "futures_calendar_stamps": [
-                  null
-                ],
                 "quote_versions": [
                   9
                 ],

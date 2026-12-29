@@ -423,17 +423,6 @@ fn rates(c: &mut Vec<Case>) -> Result<(), Error> {
                     .map(|_| Version::new(1))
                     .collect::<Result<_, _>>()
                     .unwrap(),
-                futures_calendar_stamps: recipe
-                    .helpers
-                    .iter()
-                    .map(|h| {
-                        if matches!(h.terms, r::RateCalibrationTerms::RateFuture(_)) {
-                            Some(f.calendar_stamp.clone())
-                        } else {
-                            None
-                        }
-                    })
-                    .collect(),
             })
             .collect(),
         credit: vec![],

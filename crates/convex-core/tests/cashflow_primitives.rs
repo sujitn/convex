@@ -1095,6 +1095,63 @@ fn ac2_not_yet_published_is_distinct_from_future_and_policy_is_explicit() {
 }
 
 #[test]
+fn a_carried_rate_is_known_and_names_the_earlier_date_it_was_published_for() {
+    let known_at = "2025-01-06T08:00:00Z";
+    let carried_from = |from: &str| FixingObservation {
+        status: FixingStatus::Carried { from: d(from) },
+        ..observation("2025-01-03", dec!(0.04), known_at, known_at, 1)
+    };
+    let carried = carried_from("2025-01-02");
+    let held = |rate, published_at, revision| {
+        observation("2025-01-02", rate, published_at, published_at, revision)
+    };
+    let source = held(dec!(0.04), "2025-01-03T08:00:00Z", 1);
+    let history = FixingSeries::new(vec![source.clone(), carried.clone()]).unwrap();
+    // Due and not held, it is missing without the carried rate, and final rates alone admit it.
+    let req = [requirement("2025-01-03", "2025-01-06T08:00:00Z")];
+    let at = context("2025-01-06", known_at);
+    assert_eq!(
+        FixingSeries::default().resolve(&req, at).unwrap().missing(),
+        &req
+    );
+    let resolved = history.resolve(&req, at).unwrap();
+    let rates = resolved.project(|_| panic!("a carried rate is no forecast"));
+    assert_eq!(
+        rates.unwrap()[0].origin,
+        RateOrigin::Published(carried.clone())
+    );
+
+    for from in ["2025-01-03", "2025-01-06"] {
+        assert!(
+            FixingSeries::new(vec![source.clone(), carried_from(from)]).is_err(),
+            "{from}"
+        );
+    }
+    let published = observation("2025-01-03", dec!(0.041), known_at, known_at, 2);
+    assert!(FixingSeries::new(vec![source.clone(), carried.clone(), published]).is_err());
+
+    // It is the rate its date itself resolves to: held, final where final rates alone count, and
+    // not corrected by then.
+    let resolves = |sources: &[FixingObservation], known_at| {
+        let history = FixingSeries::new([sources, std::slice::from_ref(&carried)].concat());
+        let at = context("2025-01-06", known_at);
+        history.unwrap().resolve(&req, at).is_ok()
+    };
+    assert!(!resolves(&[], known_at));
+    assert!(!resolves(
+        &[held(dec!(0.05), "2025-01-03T08:00:00Z", 1)],
+        known_at
+    ));
+    let mut preliminary = source.clone();
+    preliminary.status = FixingStatus::Preliminary;
+    assert!(!resolves(&[preliminary], known_at));
+    let later = "2025-01-06T09:00:00Z";
+    let corrected = [source, held(dec!(0.041), later, 2)];
+    assert!(resolves(&corrected, known_at));
+    assert!(!resolves(&corrected, later));
+}
+
+#[test]
 fn ac2_a_due_rate_is_projected_until_held_only_on_the_valuation_date_and_when_asked() {
     use ProjectionReason::{AwaitingPublication, FutureObservation, NotHeld};
     use UnpublishedFixingPolicy::{Forecast, ForecastUntilHeld, RequirePublished};

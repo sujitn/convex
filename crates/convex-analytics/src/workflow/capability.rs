@@ -54,12 +54,8 @@ pub fn construction_requirements(input: &ConstructionInput<'_>) -> ConstructionR
                 }
             }
             convex_core::futures::FuturesSettlement::Rate { accrual, .. } => {
-                let calendar = match accrual {
-                    convex_core::futures::RateAccrual::Overnight { calendar, .. }
-                    | convex_core::futures::RateAccrual::Term { calendar, .. } => calendar.clone(),
-                };
                 ConstructionRequirements::Future {
-                    calendar,
+                    calendar: accrual.calendar().clone(),
                     basket: None,
                 }
             }

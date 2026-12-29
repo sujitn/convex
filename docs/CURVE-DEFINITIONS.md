@@ -480,7 +480,7 @@ naming what is missing. Nothing is approximated.
 
 | Node or curve | Why |
 |---|---|
-| `ois_future`, `rate_future` | A future's clearing rules, fixing history manifest and convexity source are held by no master yet |
+| `ois_future`, `rate_future` | A future's convexity is held by no master yet |
 | `cds_spread`, `cds_upfront` | A CDS's dates and terms come from a CDS convention, which the convention master does not hold yet |
 | `bond` levels on a government or issuer curve | Bond-level nodes are not yet built into cash helpers from their bonds |
 | `meeting_dated` schedules | The end is the next policy meeting, and no master holds meeting dates |

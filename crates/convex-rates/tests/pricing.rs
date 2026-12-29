@@ -6,7 +6,7 @@ use convex_core::{
         DataQuality, InputVersion, ModelId, Provenance, RequestId, SnapshotId, SourceId,
         ValuationSubject, Version,
     },
-    fixings::{FixingObservation, FixingSeries, RateOrigin},
+    fixings::{FixingObservation, FixingSeries, FixingStatus, RateOrigin},
 };
 use convex_curves::contracts::{build_curve_set, CurveContractError, CurveRecipe, CurveSet};
 use convex_rates::{
@@ -490,8 +490,33 @@ fn common_price_result_checks_trade_time_and_all_consumed_revisions() {
             .is_err());
     }
     assert!(priced
-        .price_result(request, provenance, DataQuality::Valid, &[])
+        .price_result(request, provenance.clone(), DataQuality::Valid, &[])
         .is_err());
+
+    // A carried rate's input is the one published for its date.
+    let mut carried = priced.clone();
+    let rates = carried.cashflows.rates.iter_mut();
+    let mut published = rates.filter_map(|rate| match &mut rate.resolved.origin {
+        RateOrigin::Published(observation) => Some(observation),
+        RateOrigin::Projected(_) => None,
+    });
+    let observation = published.next().unwrap();
+    let from = observation.observation_date.add_days(-1);
+    observation.status = FixingStatus::Carried { from };
+    let source = InputVersion {
+        kind: SourceId::new("fixing").unwrap(),
+        id: SourceId::new(format!("{}/{from}", observation.index_id.as_str())).unwrap(),
+        version: observation.revision,
+    };
+    let result = |provenance: &Provenance| {
+        let request = RequestId::new("test").unwrap();
+        carried.price_result(request, provenance.clone(), DataQuality::Valid, &bindings)
+    };
+    assert!(result(&provenance).is_err());
+    let mut with_source = provenance.clone();
+    with_source.input_versions.push(source);
+    result(&with_source).unwrap();
+
     let capabilities = swap_pricing_capabilities();
     assert!(capabilities
         .iter()

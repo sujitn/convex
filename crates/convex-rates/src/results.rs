@@ -107,7 +107,7 @@ impl SwapValuation {
                     &format!(
                         "{}/{}",
                         observation.index_id.as_str(),
-                        observation.observation_date
+                        observation.published_for()
                     ),
                     observation.revision,
                 )?;

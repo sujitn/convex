@@ -2,8 +2,8 @@
   "certified": false,
   "source_reads": {
     "tests/fixtures/library/cash-basis-hedge-api.json": "a629277411e4147d5b80148e8781cbc4660c150f75f5e7ace7969cd9d77fd4bc",
-    "tests/fixtures/library/graph-hedge-api.json": "231ccd2d5d7a9e35ca3ddf27236ca23cdff86d482590b1c68af0eb0dbd3c7348",
-    "tests/scripts/graph_hedge_reference.py": "94065640c593edd1f027424050809ea36fd0e78bedde0ea6e3d7806397599781",
+    "tests/fixtures/library/graph-hedge-api.json": "93a5e1651008bebfd2035dd0dfd2154e274b8a989e1e34b6d1e1f5df2219606d",
+    "tests/scripts/graph_hedge_reference.py": "8a46cf96b7885aeacd0e5c50cd8f11b44a5c0dd63174591cf6880e8af846529e",
     "tests/scripts/graph_hedge_cash_reference.py": "de4e5217c8bc94cf9fa0f13a3d62c4f8a0532adcd1b41f252d4a5e7356613198",
     "tests/scripts/cash_basis_hedge_reference.py": "bec94cae18a4f38235ebe66c846182ff7debbbf56d6a1ff2bb732843ed9bbb6c",
     "tests/scripts/constrained_hedge_reference.py": "d829c6f4673b1e23328dc57bbb2828a5c58a40fa03f889727366248090aa91e4",

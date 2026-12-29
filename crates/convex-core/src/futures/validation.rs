@@ -3,7 +3,7 @@ use std::collections::BTreeSet;
 use rust_decimal::Decimal;
 
 use super::{invalid, terms::*, FuturesReferenceError};
-use crate::contracts::{BusinessDate, ExactDecimal};
+use crate::contracts::{BusinessDate, ExactDecimal, IndexId};
 use crate::daycounts::DayCountConvention;
 
 pub(crate) fn text(value: &str) -> Result<(), FuturesReferenceError> {
@@ -86,6 +86,18 @@ impl RateAccrual {
     pub fn window(&self) -> (BusinessDate, BusinessDate) {
         match self {
             Self::Overnight { start, end, .. } | Self::Term { start, end, .. } => (*start, *end),
+        }
+    }
+    /// The rate index the contract accrues.
+    pub fn index(&self) -> &IndexId {
+        match self {
+            Self::Overnight { index, .. } | Self::Term { index, .. } => index,
+        }
+    }
+    /// The contract's own pin of its fixing calendar.
+    pub fn calendar(&self) -> &ResourcePin {
+        match self {
+            Self::Overnight { calendar, .. } | Self::Term { calendar, .. } => calendar,
         }
     }
     /// Validate rate-family semantics; no bond CTD input is applicable.

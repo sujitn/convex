@@ -164,70 +164,15 @@
                       "day_count": "Act360"
                     },
                     "convexity": {
-                      "kind": "supplied",
-                      "decimal_rate": "0.00015",
-                      "model": {
-                        "id": "convexity-control",
-                        "version": 1
-                      },
-                      "evidence": "Explicit supplied whole-quote additive forward-minus-future rate adjustment"
+                      "kind": "not_admitted"
                     }
                   }
-                },
-                "clearing": {
-                  "contract": {
-                    "id": "CME-SR3U6",
-                    "version": 1
-                  },
-                  "stamp": {
-                    "id": "clearing-control",
-                    "version": 1,
-                    "source": "engineering-CVX057",
-                    "source_at": "2026-09-01T00:00:00Z",
-                    "available_at": "2026-09-01T00:00:00Z",
-                    "valid_until": "2028-01-01T00:00:00Z",
-                    "quality": "synthetic",
-                    "evidence": "Explicit synthetic CVX-057 input, not live market or actual convention certification"
-                  },
-                  "money_method": "rounded_contract_values",
-                  "final_rate_increment": "0.000001",
-                  "final_rate_rounding": "nearest_up",
-                  "fixing_selection": "first_published"
                 },
                 "projection_curve": {
                   "id": "P.SOFR",
                   "version": "1"
                 },
-                "projection_stamp": {
-                  "id": "P.SOFR",
-                  "version": 1,
-                  "source": "engineering-CVX057",
-                  "source_at": "2026-09-01T00:00:00Z",
-                  "available_at": "2026-09-01T00:00:00Z",
-                  "valid_until": "2028-01-01T00:00:00Z",
-                  "quality": "synthetic",
-                  "evidence": "Explicit synthetic CVX-057 input, not live market or actual convention certification"
-                },
-                "fixing_stamp": {
-                  "id": "fixings-control",
-                  "version": 1,
-                  "source": "engineering-CVX057",
-                  "source_at": "2026-09-01T00:00:00Z",
-                  "available_at": "2026-09-01T00:00:00Z",
-                  "valid_until": "2028-01-01T00:00:00Z",
-                  "quality": "synthetic",
-                  "evidence": "Explicit synthetic CVX-057 input, not live market or actual convention certification"
-                },
-                "convexity_model": {
-                  "id": "convexity-control",
-                  "version": 1,
-                  "source": "engineering-CVX057",
-                  "source_at": "2026-09-01T00:00:00Z",
-                  "available_at": "2026-09-01T00:00:00Z",
-                  "valid_until": "2028-01-01T00:00:00Z",
-                  "quality": "synthetic",
-                  "evidence": "Explicit synthetic CVX-057 input, not live market or actual convention certification"
-                }
+                "convexity": "-0.00015"
               },
               "quote": {
                 "value": 96.69427607516135,
@@ -1305,70 +1250,15 @@
               "day_count": "Act360"
             },
             "convexity": {
-              "kind": "supplied",
-              "decimal_rate": "0.00015",
-              "model": {
-                "id": "convexity-control",
-                "version": 1
-              },
-              "evidence": "Explicit supplied whole-quote additive forward-minus-future rate adjustment"
+              "kind": "not_admitted"
             }
           }
-        },
-        "clearing": {
-          "contract": {
-            "id": "SYNTH.TERM3M.2026",
-            "version": 1
-          },
-          "stamp": {
-            "id": "clearing-control",
-            "version": 1,
-            "source": "engineering-CVX057",
-            "source_at": "2026-09-01T00:00:00Z",
-            "available_at": "2026-09-01T00:00:00Z",
-            "valid_until": "2028-01-01T00:00:00Z",
-            "quality": "synthetic",
-            "evidence": "Explicit synthetic CVX-057 input, not live market or actual convention certification"
-          },
-          "money_method": "rounded_contract_values",
-          "final_rate_increment": "0.000001",
-          "final_rate_rounding": "nearest_up",
-          "fixing_selection": "first_published"
         },
         "projection_curve": {
           "id": "P.3M",
           "version": "1"
         },
-        "projection_stamp": {
-          "id": "P.3M",
-          "version": 1,
-          "source": "engineering-CVX057",
-          "source_at": "2026-09-01T00:00:00Z",
-          "available_at": "2026-09-01T00:00:00Z",
-          "valid_until": "2028-01-01T00:00:00Z",
-          "quality": "synthetic",
-          "evidence": "Explicit synthetic CVX-057 input, not live market or actual convention certification"
-        },
-        "fixing_stamp": {
-          "id": "fixings-control",
-          "version": 1,
-          "source": "engineering-CVX057",
-          "source_at": "2026-09-01T00:00:00Z",
-          "available_at": "2026-09-01T00:00:00Z",
-          "valid_until": "2028-01-01T00:00:00Z",
-          "quality": "synthetic",
-          "evidence": "Explicit synthetic CVX-057 input, not live market or actual convention certification"
-        },
-        "convexity_model": {
-          "id": "convexity-control",
-          "version": 1,
-          "source": "engineering-CVX057",
-          "source_at": "2026-09-01T00:00:00Z",
-          "available_at": "2026-09-01T00:00:00Z",
-          "valid_until": "2028-01-01T00:00:00Z",
-          "quality": "synthetic",
-          "evidence": "Explicit synthetic CVX-057 input, not live market or actual convention certification"
-        }
+        "convexity": "-0.00015"
       },
       "expected_zeros": {
         "D.OIS": [
@@ -2162,70 +2052,15 @@
                       "day_count": "Act360"
                     },
                     "convexity": {
-                      "kind": "supplied",
-                      "decimal_rate": "0.00015",
-                      "model": {
-                        "id": "convexity-control",
-                        "version": 1
-                      },
-                      "evidence": "Explicit supplied whole-quote additive forward-minus-future rate adjustment"
+                      "kind": "not_admitted"
                     }
                   }
-                },
-                "clearing": {
-                  "contract": {
-                    "id": "CME-SR3U6",
-                    "version": 1
-                  },
-                  "stamp": {
-                    "id": "clearing-control",
-                    "version": 1,
-                    "source": "engineering-CVX057",
-                    "source_at": "2026-09-01T00:00:00Z",
-                    "available_at": "2026-09-01T00:00:00Z",
-                    "valid_until": "2028-01-01T00:00:00Z",
-                    "quality": "synthetic",
-                    "evidence": "Explicit synthetic CVX-057 input, not live market or actual convention certification"
-                  },
-                  "money_method": "rounded_contract_values",
-                  "final_rate_increment": "0.000001",
-                  "final_rate_rounding": "nearest_up",
-                  "fixing_selection": "first_published"
                 },
                 "projection_curve": {
                   "id": "P.SOFR",
                   "version": "1"
                 },
-                "projection_stamp": {
-                  "id": "P.SOFR",
-                  "version": 1,
-                  "source": "engineering-CVX057",
-                  "source_at": "2026-09-01T00:00:00Z",
-                  "available_at": "2026-09-01T00:00:00Z",
-                  "valid_until": "2028-01-01T00:00:00Z",
-                  "quality": "synthetic",
-                  "evidence": "Explicit synthetic CVX-057 input, not live market or actual convention certification"
-                },
-                "fixing_stamp": {
-                  "id": "fixings-control",
-                  "version": 1,
-                  "source": "engineering-CVX057",
-                  "source_at": "2026-09-01T00:00:00Z",
-                  "available_at": "2026-09-01T00:00:00Z",
-                  "valid_until": "2028-01-01T00:00:00Z",
-                  "quality": "synthetic",
-                  "evidence": "Explicit synthetic CVX-057 input, not live market or actual convention certification"
-                },
-                "convexity_model": {
-                  "id": "convexity-control",
-                  "version": 1,
-                  "source": "engineering-CVX057",
-                  "source_at": "2026-09-01T00:00:00Z",
-                  "available_at": "2026-09-01T00:00:00Z",
-                  "valid_until": "2028-01-01T00:00:00Z",
-                  "quality": "synthetic",
-                  "evidence": "Explicit synthetic CVX-057 input, not live market or actual convention certification"
-                }
+                "convexity": "-0.00015"
               },
               "quote": {
                 "value": 100.40619784734616,
@@ -3303,70 +3138,15 @@
               "day_count": "Act360"
             },
             "convexity": {
-              "kind": "supplied",
-              "decimal_rate": "0.00015",
-              "model": {
-                "id": "convexity-control",
-                "version": 1
-              },
-              "evidence": "Explicit supplied whole-quote additive forward-minus-future rate adjustment"
+              "kind": "not_admitted"
             }
           }
-        },
-        "clearing": {
-          "contract": {
-            "id": "SYNTH.TERM3M.2026",
-            "version": 1
-          },
-          "stamp": {
-            "id": "clearing-control",
-            "version": 1,
-            "source": "engineering-CVX057",
-            "source_at": "2026-09-01T00:00:00Z",
-            "available_at": "2026-09-01T00:00:00Z",
-            "valid_until": "2028-01-01T00:00:00Z",
-            "quality": "synthetic",
-            "evidence": "Explicit synthetic CVX-057 input, not live market or actual convention certification"
-          },
-          "money_method": "rounded_contract_values",
-          "final_rate_increment": "0.000001",
-          "final_rate_rounding": "nearest_up",
-          "fixing_selection": "first_published"
         },
         "projection_curve": {
           "id": "P.3M",
           "version": "1"
         },
-        "projection_stamp": {
-          "id": "P.3M",
-          "version": 1,
-          "source": "engineering-CVX057",
-          "source_at": "2026-09-01T00:00:00Z",
-          "available_at": "2026-09-01T00:00:00Z",
-          "valid_until": "2028-01-01T00:00:00Z",
-          "quality": "synthetic",
-          "evidence": "Explicit synthetic CVX-057 input, not live market or actual convention certification"
-        },
-        "fixing_stamp": {
-          "id": "fixings-control",
-          "version": 1,
-          "source": "engineering-CVX057",
-          "source_at": "2026-09-01T00:00:00Z",
-          "available_at": "2026-09-01T00:00:00Z",
-          "valid_until": "2028-01-01T00:00:00Z",
-          "quality": "synthetic",
-          "evidence": "Explicit synthetic CVX-057 input, not live market or actual convention certification"
-        },
-        "convexity_model": {
-          "id": "convexity-control",
-          "version": 1,
-          "source": "engineering-CVX057",
-          "source_at": "2026-09-01T00:00:00Z",
-          "available_at": "2026-09-01T00:00:00Z",
-          "valid_until": "2028-01-01T00:00:00Z",
-          "quality": "synthetic",
-          "evidence": "Explicit synthetic CVX-057 input, not live market or actual convention certification"
-        }
+        "convexity": "-0.00015"
       },
       "expected_zeros": {
         "D.OIS": [

@@ -2,10 +2,10 @@
   "schema_version": 1,
   "certified": false,
   "source_reads": {
-    "tests/fixtures/library/optional-graph-hedge-api.json": "93044eb92678f34f7ce903dbb31b41da49b2d72f50e08c57ce1adf298d80fdc7",
-    "tests/fixtures/library/optional-graph-hedge-reference.json": "2f30f383304818e08fbd7c027d99054645a34c066c5db0a4f27d08d8329272b0",
-    "tests/fixtures/library/optional-graph-hedge-direct.json": "f77647b0da9da1e3a2d2a52fb1fb2b678ce9cc37c0a5e260976f867334cd53f1",
-    "tests/fixtures/library/cases.json": "2c9d43fe7f2bd4cbfd6c07613cd70de23653ca3564242cc7447df038577ff6ea",
+    "tests/fixtures/library/optional-graph-hedge-api.json": "b9cfb8c05b180f77aed739a72bb68346ed327571ab16817de0d93823a28e26d3",
+    "tests/fixtures/library/optional-graph-hedge-reference.json": "3d92e016bfabf64a3475a3dbe7998996bed0296076b06aed7d333576351ead0d",
+    "tests/fixtures/library/optional-graph-hedge-direct.json": "58ebc33a31d9257f1e57347af050e25da56651b2b411385bfddc4bcdf2311257",
+    "tests/fixtures/library/cases.json": "81c2d81dedf0065e4446f936aca95029341d1ffea10a7913479c1b5eba115759",
     "crates/convex-analytics/tests/fixtures/optional-bonds.json": "f0194a70a540b7006c8ad046c5148762aa693c7f56087367f18df09873f4b0d5"
   },
   "reference": "Independent Decimal60 dated cash/profiles and closed Gaussian portfolio moments at full notice, same common-state FRN economics, native-unit central h/h2 and exact close-out hedge arithmetic; no native captures or independent human certificate.",

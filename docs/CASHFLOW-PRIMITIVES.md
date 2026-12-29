@@ -197,8 +197,19 @@ The caller must choose either to forecast it or to require publication. Under
 observation once it is due, until it is held. Its origin is `NotHeld`. An earlier
 date's observation is still missing. Future
 observations have the origin `FutureObservation`. Preliminary values need an
-explicit policy. `FixingResolution::project` checks the whole missing list before
-it calls any forecast callback, and callback failures propagate.
+explicit policy.
+
+Where a contract or a market practice values a missing rate on an earlier
+date's, supply that rate for the date with the status `Carried { from }`, the
+date it was published for. It counts as a known rate, under a final-only policy
+too, and a result that lists its fixings keeps the status. Supply the rate it is
+carried from as well: it is refused unless that date itself resolves to the same
+rate, revision and source, so not once a correction is known. It cannot stand
+beside a published rate of its own date. A lifecycle books published rates only,
+so it refuses one.
+
+`FixingResolution::project` checks the whole missing list before it calls any
+forecast callback, and callback failures propagate.
 
 Overnight compounding keeps each rate interval and weight. Lookback without
 shift uses the accrual-day weights. Observation shift uses the shifted-day

@@ -1,8 +1,8 @@
 {
   "certified": false,
   "source_reads": {
-    "tests/fixtures/library/optional-graph-hedge-api.json": "93044eb92678f34f7ce903dbb31b41da49b2d72f50e08c57ce1adf298d80fdc7",
-    "tests/fixtures/library/optional-graph-hedge-reference.json": "2f30f383304818e08fbd7c027d99054645a34c066c5db0a4f27d08d8329272b0"
+    "tests/fixtures/library/optional-graph-hedge-api.json": "b9cfb8c05b180f77aed739a72bb68346ed327571ab16817de0d93823a28e26d3",
+    "tests/fixtures/library/optional-graph-hedge-reference.json": "3d92e016bfabf64a3475a3dbe7998996bed0296076b06aed7d333576351ead0d"
   },
   "cases": [
     {

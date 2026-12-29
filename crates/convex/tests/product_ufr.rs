@@ -260,10 +260,6 @@ fn underidentified_ufr_speed_and_zero_weight_original_quotes_cannot_be_accepted(
         .as_array_mut()
         .unwrap()
         .push(json!(13));
-    rate["futures_calendar_stamps"]
-        .as_array_mut()
-        .unwrap()
-        .push(Value::Null);
     assert_eq!(
         fixture::pure(&bad).unwrap_err().code,
         LibraryErrorCode::NoConvergence

@@ -670,7 +670,7 @@ two outputs:
 
 Accepted, and refused at build with a typed `Unsupported` until the masters exist:
 
-- futures, which need clearing rules, a fixing manifest and a convexity source;
+- futures, which need a convexity;
 - CDS, which needs a CDS convention;
 - bond levels, which are not yet built into cash helpers.
 

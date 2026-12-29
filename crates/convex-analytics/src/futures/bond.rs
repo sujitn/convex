@@ -43,7 +43,7 @@ impl FuturesCarryRate {
                 "explicit money-market input must cover the full carry horizon",
             ));
         }
-        rate(self.decimal_rate.decimal(), "carry_rate")?;
+        check_rate(self.decimal_rate.decimal(), "carry_rate")?;
         report.add(&self.stamp)
     }
     pub(super) fn interest(
@@ -329,7 +329,7 @@ fn price_bond_future_scenario(
             financing.repo_decimal.decimal().checked_add(repo_bump),
             "repo_bump",
         )?);
-        rate(financing.repo_decimal.decimal(), "repo_rate")?;
+        check_rate(financing.repo_decimal.decimal(), "repo_rate")?;
         let haircut = financing.haircut_fraction.decimal();
         match (haircut.is_zero(), d.own_cash) {
             (false, Some(own)) => own.check(inputs.settlement, inputs.delivery, &mut report)?,

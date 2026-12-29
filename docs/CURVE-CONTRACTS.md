@@ -143,7 +143,6 @@ independently of them.
 | Helper | Terms kept and validated | Dispatch |
 |---|---|---|
 | Deposit/FRA | Accrual start/end, fixing/index, settlement date/convention, accrual basis and rate units | Exact chain through the same core contracts |
-| Term/arithmetic/compounded rate future | Contract/version, window, last trade/final cash dates, observation and settlement calendar versions, tick/point multiplier/tick cash, index, lookback/shift/lockout, convexity or model/version, publication-aware fixing requirements | Description and shared observation/history validation; calibration and pricing not yet implemented |
 | Fixed/stepped/amortizing bond | Security/version, issue/accrual/settlement dates, anchored stubs/reference periods, date and ex rules, coupon/notional steps, quote face, redemption fraction, principal boundary, cash rounding, negative coupon policy, ex accrued/payment-date entitlement and clean/dirty/yield conventions | Shared schedule/profile/coupon validation; quote-to-price and helper calibration not yet implemented |
 | Single-name CDS | Entity/document versions, seniority, trade/step-in/upfront cash dates, premium schedule/accrual, protection dates/inclusion, notional steps, running premium, recovery, accrual-on-default, protection cash timing, clean/dirty/par quote and sign, discount version | Description, shared schedule and domain validation; standard model and calibration not yet implemented |
 | IRS/OIS and basis | Leg schedules/calendars, dated notional/coupon/spread/gearing, term-index tenor or overnight observations, publication/cutoff requirements, projection and discount versions, quoted basis leg | Shared leg/profile/fixing validation; product-backed calibration not yet implemented |
@@ -164,14 +163,14 @@ extra economics fail deserialization. These descriptions do not approximate
 optional, inflation-linked or cross-currency products as vanilla.
 
 Full helper terms roundtrip exactly through serde. That includes Decimal step
-and tick amounts, publication nanoseconds, units and binary f64 quotes. The
+amounts, publication nanoseconds, units and binary f64 quotes. The
 workspace uses serde_json's `float_roundtrip` feature to avoid a one-ULP parse
 change that we observed. The [serde_json feature
 documentation](https://docs.rs/crate/serde_json/1.0.150/features) describes it,
 and the fixture tests demonstrate its effect.
 
 The helper DTOs encode every Decimal profile value, quoted face, redemption
-fraction and tick or multiplier amount as an exact decimal string. These fail:
+fraction and step amount as an exact decimal string. These fail:
 
 - numeric JSON amounts;
 - strings that need rounding;

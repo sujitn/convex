@@ -43,7 +43,7 @@ def check(binary, native_binary):
     request = {'schema_version': 1, 'inputs': inputs, 'operation': {'kind': 'curves'}}
     native.validate(request)
     malformed = []
-    for field in ['quote_versions', 'futures_calendar_stamps', 'recipe']:
+    for field in ['quote_versions', 'recipe']:
         changed = copy.deepcopy(request)
         changed['inputs']['calibration']['rates'][0].pop(field)
         malformed.append(changed)

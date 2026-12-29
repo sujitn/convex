@@ -55,7 +55,6 @@ def corpus():
                 "lower_zero": -0.08, "upper_zero": 0.15,
                 "objective_tolerance": 1e-12, "max_iterations": 100}}
         rate["quote_versions"] = [41 + hi]
-        rate["futures_calendar_stamps"] = [rate["futures_calendar_stamps"][hi]]
         supplied = copy.deepcopy(inputs)
         indices = set()
         def collect_indices(value):
@@ -126,7 +125,6 @@ def corpus():
             "lower_zero": -0.08, "upper_zero": 0.15,
             "objective_tolerance": 1e-12, "max_iterations": 100}}
         rate["quote_versions"] = list(range(1001, 1001 + count))
-        rate["futures_calendar_stamps"] = [None] * count
     add("deposit", "max_helpers", lambda r: repeated_deposits(r, 128))
     add("deposit", "helper_limit", lambda r: repeated_deposits(r, 129), "resource_limit")
 
@@ -160,8 +158,14 @@ def corpus():
     add("rate_future", "arithmetic", lambda r: helper(r)["terms"]["contract"]["settlement"]["accrual"].update(averaging="arithmetic"))
     add("rate_future", "off_market", off_market)
     add("rate_future", "missing_history", lambda r: r["inputs"].update(fixings=[]), "missing_input")
-    add("rate_future", "missing_stamp", lambda r: r["operation"]["input"]["input"].update(futures_calendar_stamps=[None]), "missing_input")
-    add("rate_future", "bad_projection_stamp", lambda r: helper(r)["terms"]["projection_stamp"].update(id="other"), "invalid_input")
+    def second_calendar_revision(request):
+        table = copy.deepcopy(next(c for c in request["inputs"]["calendars"]
+                                   if c["pin"]["id"] == "CME-calendar-reference"))
+        table["pin"]["version"] += 1
+        request["inputs"]["calendars"].append(table)
+    add("rate_future", "two_calendar_revisions", second_calendar_revision, "invalid_input")
+    add("rate_future", "own_adjustment", lambda r: helper(r)["terms"]["contract"]["settlement"].update(
+        convexity=dict(kind="zero_assumption", evidence="stated by the contract")), "invalid_input")
     add("basis", "negative_curve", lambda r: [n["quote"].update(value=-0.003) for n in curve(r)["source"]["Nodes"]])
     add("basis", "missing_history", lambda r: r["inputs"].update(fixings=[]), "missing_input")
     add("basis", "missing_dependency", lambda r: recipe(r)["curve"].update(dependencies=[]), "invalid_input")

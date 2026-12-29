@@ -2,7 +2,7 @@
 
 use super::{
     build,
-    helpers::{self, Prepared},
+    helpers::{self, Prepared, PreparedHelper, Pricing},
     *,
 };
 use convex_core::fixings::FixingSeries;
@@ -64,6 +64,29 @@ fn trial(
     Ok(curves)
 }
 
+/// A solver trial's model quote less the market's.
+fn trial_residual(
+    helper: &PreparedHelper<'_>,
+    curves: &CurveSet,
+    history: &FixingSeries,
+    context: RateCalibrationContext,
+    publications: &Publications,
+    evaluations: &mut usize,
+    recipe: &RateCurveRecipe,
+) -> Result<f64, RateCalibrationError> {
+    let (model, value) = helpers::value(
+        helper,
+        curves,
+        history,
+        context,
+        publications,
+        evaluations,
+        Pricing::Trial,
+    )?;
+    helpers::horizon(&value, helper.helper, recipe)?;
+    Ok(model.value - helper.helper.quote.value)
+}
+
 pub(super) fn fit(
     prepared: &Prepared<'_>,
     supplied: &CurveSet,
@@ -105,16 +128,15 @@ pub(super) fn fit(
                         .helpers
                         .iter()
                         .map(|h| {
-                            let (model, value) = helpers::value(
+                            trial_residual(
                                 h,
                                 &curves,
                                 history,
                                 context,
                                 publications,
                                 evaluations,
-                            )?;
-                            helpers::horizon(&value, h.helper, input)?;
-                            Ok(model.value - h.helper.quote.value)
+                                input,
+                            )
                         })
                         .collect::<Result<Vec<_>, RateCalibrationError>>()
                 },
@@ -161,16 +183,15 @@ pub(super) fn fit(
                         .helpers
                         .iter()
                         .map(|h| {
-                            let (model, value) = helpers::value(
+                            trial_residual(
                                 h,
                                 &curves,
                                 history,
                                 context,
                                 publications,
                                 evaluations,
-                            )?;
-                            helpers::horizon(&value, h.helper, input)?;
-                            Ok(model.value - h.helper.quote.value)
+                                input,
+                            )
                         })
                         .collect::<Result<Vec<_>, RateCalibrationError>>()
                 },
@@ -206,16 +227,15 @@ pub(super) fn fit(
                         values.push(zero);
                         let priced = trial(input, &input.pillars[..=i], &values, supplied)
                             .and_then(|curves| {
-                                let (model, value) = helpers::value(
+                                trial_residual(
                                     h,
                                     &curves,
                                     history,
                                     context,
                                     publications,
                                     s.0,
-                                )?;
-                                helpers::horizon(&value, h.helper, input)?;
-                                Ok(model.value - h.helper.quote.value)
+                                    input,
+                                )
                             });
                         match priced {
                             Ok(r) => {
@@ -294,16 +314,15 @@ pub(super) fn fit(
                     ordered
                         .iter()
                         .map(|(_, h)| {
-                            let (model, value) = helpers::value(
+                            trial_residual(
                                 h,
                                 &curves,
                                 history,
                                 context,
                                 publications,
                                 evaluations,
-                            )?;
-                            helpers::horizon(&value, h.helper, input)?;
-                            Ok(model.value - h.helper.quote.value)
+                                input,
+                            )
                         })
                         .collect::<Result<Vec<_>, RateCalibrationError>>()
                 },
@@ -322,8 +341,15 @@ pub(super) fn fit(
     let mut repriced_helpers = Vec::new();
     let mut quotes = Vec::new();
     for h in &prepared.helpers {
-        let (model, value) =
-            helpers::value(h, &curves, history, context, publications, evaluations)?;
+        let (model, value) = helpers::value(
+            h,
+            &curves,
+            history,
+            context,
+            publications,
+            evaluations,
+            Pricing::Final,
+        )?;
         helpers::horizon(&value, h.helper, input)?;
         let residual = model.value - h.helper.quote.value;
         if !residual.is_finite() || residual.abs() > h.helper.tolerance {

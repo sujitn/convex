@@ -1,8 +1,8 @@
 {
   "certified": false,
   "source_reads": {
-    "tests/fixtures/library/cases.json": "2c9d43fe7f2bd4cbfd6c07613cd70de23653ca3564242cc7447df038577ff6ea",
-    "tests/fixtures/library/graph-hedge-api.json": "231ccd2d5d7a9e35ca3ddf27236ca23cdff86d482590b1c68af0eb0dbd3c7348",
+    "tests/fixtures/library/cases.json": "81c2d81dedf0065e4446f936aca95029341d1ffea10a7913479c1b5eba115759",
+    "tests/fixtures/library/graph-hedge-api.json": "93a5e1651008bebfd2035dd0dfd2154e274b8a989e1e34b6d1e1f5df2219606d",
     "crates/convex-analytics/tests/fixtures/optional-bonds.json": "f0194a70a540b7006c8ad046c5148762aa693c7f56087367f18df09873f4b0d5"
   },
   "reference": "Independent Decimal60 dated cash/profiles and closed Gaussian portfolio moments at full notice, same common-state FRN economics, native-unit central h/h2 and exact close-out hedge arithmetic; no native captures or independent human certificate.",

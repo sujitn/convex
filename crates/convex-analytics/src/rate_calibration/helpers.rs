@@ -3,8 +3,9 @@
 use convex_core::Currency;
 use convex_core::{
     cashflows::{CashRounding, NegativeCouponPolicy},
-    fixings::{FixingSeries, RateOrigin, MAX_FIXING_REQUIREMENTS},
-    futures::{EligibilityContext, FuturesSettlement, RateAccrual},
+    contracts::ExactDecimal,
+    fixings::{FixingResolution, FixingSeries, RateOrigin, MAX_FIXING_REQUIREMENTS},
+    futures::{FuturesConvexityPolicy, FuturesSettlement, InstrumentPin},
     types::Compounding,
 };
 use convex_curves::contracts::*;
@@ -17,17 +18,35 @@ use convex_rates::{
     pricing::{price_swap, SwapParQuotes, SwapValuationInputs},
     FloatingLegTerms, SwapContract,
 };
-use rust_decimal::prelude::ToPrimitive;
+use rust_decimal::{prelude::ToPrimitive, Decimal};
 
 use super::*;
 use crate::futures::{
-    price_rate_future, rate_futures_requirements, FuturesCurve, RateFuturesInputs,
+    check_rate, number, price_of_rate, AccrualWindow, FuturesRateObservation, FuturesResult,
 };
+
+/// Whether a helper is priced for a solver's trial or for a result. A trial may put rates
+/// beyond the limits a result keeps to.
+#[derive(Clone, Copy)]
+pub(super) enum Pricing {
+    Trial,
+    Final,
+}
+impl Pricing {
+    /// A result's rates lie within ±100%.
+    fn limit(self, value: Decimal, field: &'static str) -> FuturesResult<()> {
+        match self {
+            Self::Trial => Ok(()),
+            Self::Final => check_rate(value, field),
+        }
+    }
+}
 
 pub(super) enum Product {
     MoneyMarket,
     Swap(Box<SwapContract>),
-    RateFuture,
+    /// With the window's fixings, which no trial moves.
+    RateFuture(AccrualWindow, FixingResolution),
     BasisSwap(Box<BasisSwapContract>),
     CrossCurrencyBasisSwap(Box<CrossCurrencyBasisSwapContract>),
     /// From the recipe's spot.
@@ -35,7 +54,6 @@ pub(super) enum Product {
 }
 pub(super) struct PreparedHelper<'a> {
     pub helper: &'a RateCalibrationHelper,
-    pub resource: &'a RateHelperResources<'a>,
     pub product: Product,
 }
 pub(super) struct Prepared<'a> {
@@ -46,7 +64,7 @@ pub(super) struct Prepared<'a> {
 // Decimal economic profiles and f64 native quotes have separate ingress paths.
 // Require exact equality in either decimal-rate or original native units; the
 // scale roundtrip can round once differently. No financial tolerance is used.
-fn profile_matches_quote(value: rust_decimal::Decimal, quote: MarketQuote) -> bool {
+fn profile_matches_quote(value: Decimal, quote: MarketQuote) -> bool {
     // Parse the exact base-ten representation with correctly rounded f64 ingress;
     // Decimal::to_f64 divides floating limbs and can add another rounding step.
     value.to_string().parse::<f64>().is_ok_and(|rate| {
@@ -269,7 +287,7 @@ where
                 dependencies.insert(t.floating.projection_curve().clone());
                 Product::Swap(Box::new(contract))
             }
-            (RateCalibrationTerms::RateFuture(t), RateHelperResources::RateFuture { .. }) => {
+            (RateCalibrationTerms::RateFuture(t), RateHelperResources::RateFuture(calendar)) => {
                 if helper.quote.unit != QuoteUnit::FuturePrice100MinusRate
                     || t.contract.currency != recipe.curve.currency
                 {
@@ -278,35 +296,40 @@ where
                         "native price points and exact cash currency required",
                     ));
                 }
-                let FuturesSettlement::Rate { accrual, .. } = &t.contract.settlement else {
+                t.contract
+                    .validate()
+                    .map_err(crate::futures::FuturesError::from)?;
+                let FuturesSettlement::Rate {
+                    accrual, convexity, ..
+                } = &t.contract.settlement
+                else {
                     return Err(unsupported(
                         "bond futures cannot calibrate a rate projection helper",
                     ));
                 };
-                let (index, end) = match accrual {
-                    RateAccrual::Term { index, end, .. }
-                    | RateAccrual::Overnight { index, end, .. } => (index, end.date()),
-                };
+                if convexity != &FuturesConvexityPolicy::NotAdmitted {
+                    return Err(invalid(
+                        "future convexity",
+                        "a helper's contract states no adjustment of its own: the helper's convexity is the curve's",
+                    ));
+                }
+                check_rate(t.convexity.decimal(), "convexity")?;
+                let end = accrual.window().1.date();
                 if end <= context.cashflows.fixings.valuation_date || end > helper.pillar {
                     return Err(invalid("future pillar", "future economic end and all quotation horizons must fit the supplied pillar"));
                 }
-                role_index(recipe, &t.projection_curve, index.as_str())?;
-                let inputs = future_inputs(t, resource, None, context)?;
-                requirements = rate_futures_requirements(&inputs, |i, d| {
-                    freeze(publications, i, d, callback)
-                })?;
-                if let RateHelperResources::RateFuture { fixings, .. } = resource {
-                    for chunk in requirements.chunks(MAX_FIXING_REQUIREMENTS) {
-                        for r in fixings
-                            .resolve_requirements(chunk, context.cashflows.fixings)?
-                            .missing()
-                        {
-                            missing.insert((r.index_id.clone(), r.observation_date), r.clone());
-                        }
-                    }
+                role_index(recipe, &t.projection_curve, accrual.index().as_str())?;
+                if calendar.pin.id != accrual.calendar().id {
+                    return Err(invalid(
+                        "future calendar",
+                        "the calendar the contract names is required",
+                    ));
                 }
+                let window = AccrualWindow::new(accrual, calendar.calendar)?;
+                requirements = window.requirements(|i, d| freeze(publications, i, d, callback))?;
                 dependencies.insert(t.projection_curve.clone());
-                Product::RateFuture
+                let fixings = history.resolve(&requirements, context.cashflows.fixings)?;
+                Product::RateFuture(window, fixings)
             }
             (
                 RateCalibrationTerms::BasisSwap {
@@ -417,27 +440,23 @@ where
                 dependencies.insert(supplied.clone());
                 Product::FxForward(spot)
             }
-            _ => return Err(invalid(
-                "resources",
-                "one exact product-matching calendar/history binding per original helper required",
-            )),
+            _ => {
+                return Err(invalid(
+                    "resources",
+                    "one exact product-matching calendar binding per original helper required",
+                ))
+            }
         };
-        if !matches!(product, Product::RateFuture) {
-            for chunk in requirements.chunks(MAX_FIXING_REQUIREMENTS) {
-                for r in history.resolve(chunk, context.cashflows.fixings)?.missing() {
-                    missing.insert((r.index_id.clone(), r.observation_date), r.clone());
-                }
+        for chunk in requirements.chunks(MAX_FIXING_REQUIREMENTS) {
+            for r in history.resolve(chunk, context.cashflows.fixings)?.missing() {
+                missing.insert((r.index_id.clone(), r.observation_date), r.clone());
             }
         }
         used_alias |= recipe
             .overnight_projection
             .as_ref()
             .is_some_and(|p| dependencies.contains(&p.key));
-        helpers.push(PreparedHelper {
-            helper,
-            resource,
-            product,
-        });
+        helpers.push(PreparedHelper { helper, product });
     }
     dependencies.remove(&recipe.curve.key);
     if let CalibrationMode::Ufr(settings) = &recipe.curve.calibration {
@@ -463,36 +482,42 @@ where
     Ok(Prepared { recipe, helpers })
 }
 
-fn future_inputs<'a>(
-    terms: &'a RateFutureCalibrationTerms,
-    resource: &'a RateHelperResources<'a>,
-    curves: Option<&'a CurveSet>,
-    context: RateCalibrationContext,
-) -> Result<RateFuturesInputs<'a>, RateCalibrationError> {
-    let RateHelperResources::RateFuture { calendar, fixings } = resource else {
-        return Err(invalid("resources", "missing exact futures resources"));
+/// A rate future's price at the rate its `observations` come to, and the convexity it is quoted
+/// with.
+fn rate_future_valuation(
+    helper: &RateCalibrationHelper,
+    terms: &RateFutureCalibrationTerms,
+    window: &AccrualWindow,
+    observations: &[FuturesRateObservation],
+    pricing: Pricing,
+) -> Result<RateFutureHelperValuation, RateCalibrationError> {
+    let totals = window.totals(observations)?;
+    let last_projected_end = observations
+        .iter()
+        .filter(|o| o.origin.is_projected())
+        .map(|o| o.rate_end)
+        .max();
+    let convexity = if last_projected_end.is_some() {
+        terms.convexity
+    } else {
+        ExactDecimal::new(Decimal::ZERO)
     };
-    let projection = match curves {
-        Some(c) => Some(FuturesCurve {
-            curve: c.get(&terms.projection_curve)?,
-            stamp: &terms.projection_stamp,
-        }),
-        None => None,
+    let futures_rate = totals.rate + convexity.decimal();
+    pricing.limit(futures_rate, "futures_rate")?;
+    let model = MarketQuote {
+        value: number(price_of_rate(futures_rate)?)?,
+        unit: helper.quote.unit,
     };
-    Ok(RateFuturesInputs {
-        contract: &terms.contract,
-        calendar: *calendar,
-        clearing: &terms.clearing,
-        fixings,
-        fixing_stamp: &terms.fixing_stamp,
-        projection,
-        convexity_model: terms.convexity_model.as_ref(),
-        context: EligibilityContext {
-            as_of: context.as_of,
-            known_at: context.cashflows.fixings.known_at,
+    Ok(RateFutureHelperValuation {
+        contract: InstrumentPin {
+            id: terms.contract.instrument_id.clone(),
+            version: terms.contract.stamp.version,
         },
-        unpublished: context.cashflows.fixings.unpublished,
-        final_only: context.cashflows.fixings.final_only,
+        quote: helper.quote,
+        model,
+        convexity,
+        days: totals.days,
+        last_projected_end,
     })
 }
 
@@ -503,6 +528,7 @@ pub(super) fn value(
     context: RateCalibrationContext,
     publications: &Publications,
     evaluations: &mut usize,
+    pricing: Pricing,
 ) -> Result<(MarketQuote, RateHelperValuation), RateCalibrationError> {
     if *evaluations >= MAX_RATE_PRICE_EVALUATIONS {
         return Err(CurveContractError::BoundExceeded("mixed rate helper valuations").into());
@@ -516,7 +542,7 @@ pub(super) fn value(
             let (start, end, dc) = t.terms.period();
             let mut origin = None;
             let mut query = None;
-            let mut forecast = || -> Result<rust_decimal::Decimal, CashflowError> {
+            let mut forecast = || -> Result<Decimal, CashflowError> {
                 let q = curves
                     .get(&t.curve)
                     .and_then(|c| {
@@ -531,9 +557,9 @@ pub(super) fn value(
                         field: "money-market projection",
                         reason: e.to_string(),
                     })?;
-                let value = rust_decimal::Decimal::from_f64_retain(q.value).ok_or(
-                    CashflowError::Arithmetic("money-market forecast conversion"),
-                )?;
+                let value = Decimal::from_f64_retain(q.value).ok_or(CashflowError::Arithmetic(
+                    "money-market forecast conversion",
+                ))?;
                 if q.value != 0.0 && value.is_zero() {
                     return Err(CashflowError::Arithmetic("money-market forecast underflow"));
                 }
@@ -599,21 +625,15 @@ pub(super) fn value(
                 RateHelperValuation::Swap(Box::new(v)),
             )
         }
-        (Product::RateFuture, RateCalibrationTerms::RateFuture(t)) => {
-            let v = price_rate_future(
-                &future_inputs(t, prepared.resource, Some(curves), context)?,
-                pubtime,
-            )?;
-            let model = MarketQuote {
-                value: v
-                    .model_price_points
-                    .decimal()
-                    .to_f64()
-                    .ok_or_else(|| invalid("future price", "Decimal conversion failed"))?,
-                unit: quote.unit,
-            };
-            model.validate()?;
-            (model, RateHelperValuation::RateFuture(Box::new(v)))
+        (Product::RateFuture(window, fixings), RateCalibrationTerms::RateFuture(t)) => {
+            let curve = curves.get(&t.projection_curve)?;
+            let observations = window.observations(fixings, |start, end| {
+                let (forward, _) = window.forward(curve, start, end)?;
+                pricing.limit(forward, "projection_rate")?;
+                Ok(forward)
+            })?;
+            let v = rate_future_valuation(helper, t, window, &observations, pricing)?;
+            (v.model, RateHelperValuation::RateFuture(Box::new(v)))
         }
         (Product::BasisSwap(contract), RateCalibrationTerms::BasisSwap { quoted_leg, .. }) => {
             let v = price_basis_swap(
@@ -714,14 +734,7 @@ pub(super) fn horizon(
             }
         }
         RateHelperValuation::RateFuture(v) => {
-            for r in &v.observations {
-                if !matches!(
-                    r.origin,
-                    crate::futures::FuturesRateOrigin::Published { .. }
-                ) {
-                    latest = latest.max(r.rate_end);
-                }
-            }
+            latest = v.last_projected_end.map_or(latest, |end| latest.max(end))
         }
         RateHelperValuation::BasisSwap(v) => {
             rates(&v.pay.rates);

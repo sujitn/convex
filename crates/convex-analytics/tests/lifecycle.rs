@@ -320,6 +320,18 @@ fn actual_term_fixing_revisions_and_prefix_exercise_never_require_future_coupon_
         at("2024-01-02")?,
         vec![f.observation(&index, d("2024-01-02")?, "0.03", 1)?],
     )?;
+    let mut carried = f.observation(&index, d("2024-01-03")?, "0.03", 1)?;
+    carried.status = FixingStatus::Carried {
+        from: d("2024-01-02")?,
+    };
+    let booked = apply(
+        &s,
+        "carried",
+        "2024-01-03",
+        LifecycleAction::Fixing(carried),
+        &Default::default(),
+    );
+    assert!(booked.unwrap_err().to_string().contains("published"));
     let revision = f.observation(&index, d("2024-01-02")?, "0.04", 2)?;
     s = apply(
         &s,

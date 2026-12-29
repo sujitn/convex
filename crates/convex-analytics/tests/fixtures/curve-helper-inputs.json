@@ -4,68 +4,6 @@
   "provenance": "Synthetic caller-supplied contracts; no admitted market pack or independent model certificate. Exact term roundtrip/validation only; complex product calibration is unsupported.",
   "helpers": [
     {
-      "id": "future",
-      "currency": "USD",
-      "terms": {
-        "RateFuture": {
-          "contract_id": "TEST.RATE.JUN24",
-          "contract_version": "contract-v1",
-          "accrual_start": "2024-04-01",
-          "accrual_end": "2024-07-01",
-          "last_trading_date": "2024-03-28",
-          "final_settlement_date": "2024-07-02",
-          "observation_calendar": {
-            "id": "WEEKEND",
-            "version": "supplied-v1"
-          },
-          "settlement_calendar": {
-            "id": "WEEKEND",
-            "version": "supplied-v1"
-          },
-          "day_count": "Act360",
-          "accrual": {
-            "Term": {
-              "index_id": "USD.TERM.3M",
-              "fixing_date": "2024-03-28"
-            }
-          },
-          "tick_size": "0.0025",
-          "price_multiplier": "1000",
-          "tick_value": "2.5000",
-          "convexity": {
-            "Supplied": {
-              "adjustment": {
-                "value": 0,
-                "unit": "BasisPoints"
-              },
-              "model_version": "supplied-zero-assumption-v1"
-            }
-          },
-          "fixing_requirements": [
-            {
-              "index_id": "USD.TERM.3M",
-              "observation_date": "2024-03-28",
-              "expected_publication": "2024-03-28T12:00:00Z"
-            }
-          ],
-          "fixing_context": {
-            "valuation_date": "2024-01-01",
-            "known_at": "2024-01-01T12:00:00Z",
-            "unpublished": "Forecast",
-            "final_only": true
-          }
-        }
-      },
-      "quote": {
-        "value": 94.5,
-        "unit": "FuturePrice100MinusRate"
-      },
-      "pillar": "LastRelevantDate",
-      "tolerance": 1e-10,
-      "weight": 2.0,
-      "residual_scale": 1.0
-    },
-    {
       "id": "bond",
       "currency": "USD",
       "terms": {

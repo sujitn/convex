@@ -491,7 +491,6 @@ pub(super) fn prepare(
                 let (recipe, versions) =
                     rate_recipe(curve, fit, projection, members, nodes, &mut calendars, request)?;
                 rates.push(RateCalibrationInput {
-                    futures_calendar_stamps: vec![None; recipe.helpers.len()],
                     recipe,
                     quote_versions: versions,
                 });
@@ -890,7 +889,10 @@ fn rate_recipe(
         let (helper_terms, last_date) = match &observable.kind {
             ObservableKind::Deposit { .. } | ObservableKind::Fra { .. } => {
                 let instrument = dates::money_market_terms(observable, curve.member, request)?;
-                let calendar = calendars.note(&instrument.leg.calendar_id, request)?.pin().clone();
+                let calendar = calendars
+                    .note(&instrument.leg.calendar_id, request)?
+                    .pin()
+                    .clone();
                 if let Some(index) = instrument.index {
                     calendars.observe(index, request)?;
                 }
@@ -990,12 +992,14 @@ fn rate_recipe(
                 let convention = dates::convention(observable, request)?;
                 let swap_dates = dates::swap_dates(observable, convention, request)?;
                 // A spot schedule starts at spot by construction.
-                let is_from_spot = matches!(observable.schedule, Some(ObservableSchedule::Spot { .. }))
-                    || swap_dates.start == dates::spot_date(convention, request)?;
+                let is_from_spot =
+                    matches!(observable.schedule, Some(ObservableSchedule::Spot { .. }))
+                        || swap_dates.start == dates::spot_date(convention, request)?;
                 if !is_from_spot {
                     return Err(CurveInstanceError::Unsupported {
                         kind: "forward-starting cross-currency basis swap",
-                        reason: "no source fixes the FX rate between its notionals at a forward start",
+                        reason:
+                            "no source fixes the FX rate between its notionals at a forward start",
                     });
                 }
                 let (pay, receive, quoted_leg) = basis_legs(
@@ -1085,12 +1089,15 @@ fn rate_recipe(
                     base_discount_curve: curves.discount(pair.base)?,
                     quote_discount_curve: curves.discount(pair.quote)?,
                 };
-                (RateCalibrationTerms::FxForward(Box::new(forward)), dates.end)
+                (
+                    RateCalibrationTerms::FxForward(Box::new(forward)),
+                    dates.end,
+                )
             }
             ObservableKind::OisFuture { .. } | ObservableKind::RateFuture { .. } => {
                 return Err(CurveInstanceError::Unsupported {
                     kind: "rate future node",
-                    reason: "a future's clearing rules, fixing history manifest and convexity source are held by no master yet",
+                    reason: "a future's convexity is held by no master yet",
                 })
             }
             kind => return Err(unsupported_kind(kind)),

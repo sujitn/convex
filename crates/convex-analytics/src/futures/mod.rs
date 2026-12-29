@@ -6,12 +6,15 @@
 #![forbid(unsafe_code)]
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+mod accrual;
 mod bond;
 mod cash;
 mod graph;
 mod rates;
 mod settlement;
 
+pub use accrual::AccrualDays;
+pub(crate) use accrual::{price_of_rate, AccrualTotals, AccrualWindow};
 pub use bond::*;
 pub use cash::*;
 pub use graph::*;
@@ -69,7 +72,7 @@ fn invalid(field: &'static str, reason: impl Into<String>) -> FuturesError {
 fn arithmetic<T>(value: Option<T>, field: &'static str) -> FuturesResult<T> {
     value.ok_or_else(|| invalid(field, "checked arithmetic overflow or division by zero"))
 }
-fn number(value: Decimal) -> FuturesResult<f64> {
+pub(crate) fn number(value: Decimal) -> FuturesResult<f64> {
     value
         .to_f64()
         .filter(|v| v.is_finite())
@@ -107,7 +110,7 @@ fn positive(value: Decimal, field: &'static str) -> FuturesResult<()> {
     }
     Ok(())
 }
-fn rate(value: Decimal, field: &'static str) -> FuturesResult<()> {
+pub(crate) fn check_rate(value: Decimal, field: &'static str) -> FuturesResult<()> {
     if value.abs() > Decimal::ONE {
         return Err(invalid(field, "decimal rate outside [-1,1]"));
     }

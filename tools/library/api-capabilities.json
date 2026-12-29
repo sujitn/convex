@@ -31198,8 +31198,8 @@
         "rate_helpers.rate_future.missing_calendar",
         "rate_helpers.rate_future.zero_tolerance",
         "rate_helpers.rate_future.missing_history",
-        "rate_helpers.rate_future.missing_stamp",
-        "rate_helpers.rate_future.bad_projection_stamp"
+        "rate_helpers.rate_future.two_calendar_revisions",
+        "rate_helpers.rate_future.own_adjustment"
       ],
       "entry_points": {
         "rust": "convex::library::execute",

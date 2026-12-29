@@ -1,7 +1,7 @@
 {
   "certified": false,
   "reference": "Original independent exact next earned coupon under full amended profiles.",
-  "source_sha256": "11ad651488d158154db2ee522b7f2c61600c9842d3cc653a55ea933bd541de6e",
+  "source_sha256": "007d9b5ce3677ebba4d45a96bfe8a3bf5519d70ce41fee0a9f8918fcf3d03b2b",
   "accrual_start": "2026-10-07",
   "accrual_end": "2027-04-07",
   "signed_currency_coupon": "-29.6933333333333333333333333333333333333333333333333333333332",

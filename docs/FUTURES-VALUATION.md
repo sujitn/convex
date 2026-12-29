@@ -112,7 +112,8 @@ due observations fail; a curve cannot invent a historical fixing. Published
 observations keep their rates, source, revision and timestamps, and the manifest
 source must match. Forecasts keep the distinction between `FutureProjection`,
 `AwaitingPublication` and, under `ForecastUntilHeld`, `NotHeld`, and the curve queries
-consumed.
+consumed. An observation supplied as `Carried`, an earlier date's rate standing in for one
+not held, counts as known, and its evidence names the date it is from.
 
 `FuturesFixings` explicitly selects `FirstPublished` or `LatestEligible`, matching
 the clearing rules. First publication requires revision 1; a correction cannot
@@ -130,20 +131,21 @@ fixed future needs no projection or convexity model.
 While projections remain, convexity is one of: absent (not accepted), explicitly
 zero, or supplied with a model revision. The reference convention is
 `forward = futures_rate + adjustment`, so the model futures rate is the window's
-curve-equivalent rate minus the adjustment. This is a whole-quote adjustment that
-you supply and that is held fixed under risk; no partial-period proration is
-inferred. Once fully fixed, the adjustment is zero. No stochastic convexity model
-is fitted here.
+curve-equivalent rate minus the adjustment. A
+[curve's futures helper](RATE-CALIBRATION.md) states its convexity with the
+opposite sign. This is a whole-quote adjustment that you supply and that is held
+fixed under risk; no partial-period proration is inferred. Once fully fixed, the
+adjustment is zero. No stochastic convexity model is fitted here.
 
 Model price is `100 - 100*quoted_decimal_rate`. Final rate precision and the tie
 rule are clearing facts, independent of order ticks. Expected final price is
-available only once all contracted observations are published. It is not a
-clearing event. Simple-forward risk bumps only the unfixed observations and
-reprices the weighted aggregation; no artificial 90-day duration replaces the
-remaining window. Fully fixed remaining exposure is zero. The inverse returns the
-equivalent simple accumulation rate over the unfixed weights, not a constant daily
-forward or a calibrated curve. It validates the cached aggregates; rebuild from the
-original inputs when accepting untrusted persisted results.
+available only once all contracted observations are published, none of them
+carried. It is not a clearing event. Simple-forward risk bumps only the unfixed
+observations and reprices the weighted aggregation; no artificial 90-day duration
+replaces the remaining window. Fully fixed remaining exposure is zero. The inverse
+returns the equivalent simple accumulation rate over the unfixed weights, not a
+constant daily forward or a calibrated curve. It validates the cached aggregates;
+rebuild from the original inputs when accepting untrusted persisted results.
 
 ## Cash, settlement and roll boundaries
 

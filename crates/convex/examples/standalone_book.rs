@@ -17,10 +17,7 @@ use convex::{
     portfolio::signed_risk::*, quote_risk::*, rate_calibration::*, workflow::*, Compounding,
     Currency, Date, DayCountConvention, ExtrapolationMethod, InterpolationMethod,
 };
-use convex_core::{
-    calendars::{DynamicCalendar, WeekendType},
-    futures::EligibilityContext,
-};
+use convex_core::calendars::{DynamicCalendar, WeekendType};
 use serde_json::{json, Value};
 type Error = Box<dyn std::error::Error>;
 fn text<'a>(value: &'a Value, key: &str) -> Result<&'a str, Error> {
@@ -315,27 +312,8 @@ pub fn run() -> Result<Value, Error> {
             }
         })
         .ok_or("full rate future missing")?;
-    let future_inputs = RateFuturesInputs {
-        contract: &future.contract,
-        calendar: FuturesCalendar {
-            calendar: &rates.calendar,
-            stamp: &rates.calendar_stamp,
-        },
-        clearing: &future.clearing,
-        fixings: &rates.futures_history,
-        fixing_stamp: &future.fixing_stamp,
-        projection: Some(FuturesCurve {
-            curve: market.curves.get(&future.projection_curve)?,
-            stamp: &future.projection_stamp,
-        }),
-        convexity_model: future.convexity_model.as_ref(),
-        context: EligibilityContext {
-            as_of: rates.context()?.as_of,
-            known_at: rates.context()?.cashflows.fixings.known_at,
-        },
-        unpublished: rates.context()?.cashflows.fixings.unpublished,
-        final_only: true,
-    };
+    let future = rates.valued_future(future)?;
+    let future_inputs = future.inputs(&rates, market.curves)?;
     let inputs = [
         ValuationInputs::Bond {
             cash: &bond,

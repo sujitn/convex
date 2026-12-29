@@ -167,10 +167,6 @@ fn undamped_identification_and_zero_weight_native_residuals_are_mandatory() {
         .as_array_mut()
         .unwrap()
         .push(json!(15));
-    rate["futures_calendar_stamps"]
-        .as_array_mut()
-        .unwrap()
-        .push(Value::Null);
     assert_eq!(
         fixture::pure(&inconsistent).unwrap_err().code,
         LibraryErrorCode::NoConvergence

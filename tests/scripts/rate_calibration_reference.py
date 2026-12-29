@@ -83,6 +83,16 @@ def cash_term(t,boundaries,zeros,discount,known):
         pv+=amount*disc;annuity+=ann*disc;spread_pv+=spread*disc
         rows.append(dict(start=str(a),end=str(b),fixing=str(obs),rate=str(rate),payment=str(pay),amount=str(amount),pv=str(amount*disc)))
     return pv,annuity,spread_pv,rows
+# Added to the futures rate to reach the forward, as a contract states its own adjustment.
+FORWARD_LESS_FUTURE=D('0.00015')
+def clearing(contract):
+    return dict(contract=dict(id=contract['instrument_id'],version=1),stamp=stamp('clearing-control'),
+        money_method='rounded_contract_values',final_rate_increment='0.000001',final_rate_rounding='nearest_up',fixing_selection='first_published')
+def with_own_adjustment(contract):
+    """The contract as a valued position states it: its adjustment in its own record."""
+    contract=copy.deepcopy(contract)
+    contract['settlement']['convexity']=dict(kind='supplied',decimal_rate=str(FORWARD_LESS_FUTURE),model=pin('convexity-control'),evidence='Explicit supplied whole-quote additive forward-minus-future rate adjustment')
+    return contract
 def build_case(name,discount,p3,p6,negative=False):
     old=ROOT/'tests/fixtures/futures/valuation.json'
     previous=json.loads(old.read_text())['rates']['cases']
@@ -97,8 +107,8 @@ def build_case(name,discount,p3,p6,negative=False):
         history.append(dict(index_id=idx,observation_date='2026-10-05',rate=str(r),published_at='2026-10-06T08:00:00Z',known_at='2026-10-06T08:00:00Z',revision=1,status='Final',source_id='engineering-CVX057'))
     contract=copy.deepcopy(json.loads((ROOT/'tests/fixtures/futures/cme-2026-09-24.json').read_text())['rate_contract'])
     contract['stamp']=stamp(contract['instrument_id'])
-    adjustment=D('0.00015')
-    contract['settlement']['convexity']=dict(kind='supplied',decimal_rate=str(adjustment),model=pin('convexity-control'),evidence='Explicit supplied whole-quote additive forward-minus-future rate adjustment')
+    contract['settlement']['convexity']=dict(kind='not_admitted')
+    adjustment=FORWARD_LESS_FUTURE
     factor=D(1);average=D(0);obsrows=[]
     for d,nxt,a,b in intervals(date(2026,9,16),date(2026,12,16)):
         r=known[d] if d in known else forward(d,nxt,discount)
@@ -144,10 +154,8 @@ def build_case(name,discount,p3,p6,negative=False):
     bq=(ppv-rpv)/ra
     receive['profiles']['spreads']=profile(a,b,f'{bq:.24f}')
     basis=dict(schema_version=1,trade_id='3M-6M-basis',version=1,currency='USD',effective_date=str(a),maturity_date=str(b),pay=pay,receive=receive,collateral=collateral)
-    clearing=dict(contract=dict(id=contract['instrument_id'],version=1),stamp=stamp('clearing-control'),
-        money_method='rounded_contract_values',final_rate_increment='0.000001',final_rate_rounding='nearest_up',fixing_selection='first_published')
-    fterms=dict(kind='rate_future',contract=contract,clearing=clearing,projection_curve=KEYS['P.SOFR'],
-        projection_stamp=stamp('P.SOFR'),fixing_stamp=stamp('fixings-control'),convexity_model=stamp('convexity-control'))
+    # The fit's convexity is the futures rate less the forward.
+    fterms=dict(kind='rate_future',contract=contract,projection_curve=KEYS['P.SOFR'],convexity=str(-adjustment))
     # A separate explicit synthetic single-term contract. Fixing, underlying
     # value interval and final settlement are distinct actual supplied dates.
     term_future=copy.deepcopy(fterms)
@@ -156,8 +164,7 @@ def build_case(name,discount,p3,p6,negative=False):
     tc['settlement']['final_settlement']='2026-10-29'
     tc['settlement']['accrual']=dict(kind='term',index='USD.TERM3M',fixing='2026-10-28',
         start=str(PILLARS[0]),end=str(PILLARS[1]),calendar=pin('CME-calendar-reference'),day_count='Act360')
-    term_future['clearing']['contract']=pin(tc['instrument_id'])
-    term_future['projection_curve']=KEYS['P.3M'];term_future['projection_stamp']=stamp('P.3M')
+    term_future['projection_curve']=KEYS['P.3M']
     term_price=D(100)*(1-(forward(PILLARS[0],PILLARS[1],p3)-adjustment))
     def helper(id_,pillar,terms,quote,unit='DecimalRate'):
         tolerance={'DecimalRate':1e-12,'PercentRate':1e-10,'BasisPoints':1e-8,'FuturePrice100MinusRate':1e-10}[unit]
