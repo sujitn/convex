@@ -80,7 +80,7 @@ fn published_at(mut fixings: Vec<PublishedFixing>, at: &str) -> Vec<PublishedFix
 
 /// Each fixing the capture names, and its revision.
 fn named_fixings(built: &CurveBuild) -> Vec<(String, u64)> {
-    named_inputs(built, "fixing")
+    named_inputs(&built.instances, "fixing")
 }
 
 /// The zero rates of the group's fitted curves.

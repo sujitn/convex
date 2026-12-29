@@ -1065,15 +1065,10 @@ async fn a_group_reads_its_calendar_at_the_lookup() {
             let start = Date::from(lookup.as_of.datetime().date_naive());
             let references = group.references(repository, lookup, start).await.unwrap();
             let usny = MasterKey::Calendar(ReferenceDataId::new("USNY").unwrap());
-            let read: Vec<Version> = references
-                .keys()
-                .filter(|(key, _)| *key == usny)
-                .map(|(_, version)| *version)
-                .collect();
-            read
+            references.by_id[&usny].as_ref().unwrap().version
         }
     };
-    let version = |v| vec![Version::new(v).unwrap()];
+    let version = |v| Version::new(v).unwrap();
     // Before the revision starts, and once it has.
     let winter = "2025-12-01T00:00:00Z";
     assert_eq!(read(winter, winter).await, version(1));

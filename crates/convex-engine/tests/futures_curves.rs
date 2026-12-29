@@ -10,6 +10,7 @@ use convex_core::contracts::{BusinessDate, DataQuality, ExactDecimal, ReferenceD
 use convex_core::ids::Tenor;
 use convex_core::Date;
 use convex_engine::curve_instances::{AwaitedFixing, CurveBuild, CurveInstanceError};
+use convex_engine::market_data_sets::GroupInForce;
 use convex_ports::curve_definition::{
     ClashDrop, ClashPolicy, CurveDefinition, NodeConvexity, NodeDefinition,
 };
@@ -17,12 +18,13 @@ use convex_ports::fixing::{FixingRepository, PublishedFixing};
 use convex_ports::market_data_keys::{MarketDataKey, ObservableKind, ObservableSchedule};
 use convex_ports::market_override::OverrideTarget;
 use convex_ports::quote_event::QuoteUnit;
-use convex_ports::reference_master::{MasterDefinition, MasterKey, RateIndexDefinition};
+use convex_ports::reference_master::{
+    MasterDefinition, MasterKey, RateIndexDefinition, ReferenceLookup,
+};
 use rates::*;
 use serde::Deserialize;
 use serde_json::{json, Value};
 
-const NOON: u32 = 12 * 3_600;
 /// Largest gap from the reference's zero rates: a millionth of a basis point.
 const ZERO_RATE_BOUND: f64 = 1e-10;
 
@@ -80,29 +82,6 @@ fn reference() -> Reference {
     serde_json::from_str(json).unwrap()
 }
 
-/// SOFR published at noon UTC the next business day.
-fn noon_rates() -> Rates {
-    let mut rates = Rates::new();
-    rates.rate_index_mut("USD.SOFR").publication_utc_seconds = NOON;
-    rates
-}
-
-/// SOFR observed on `date`, published when it is due.
-fn sofr(date: &str, rate: &str) -> PublishedFixing {
-    let observed = Date::parse(date).unwrap();
-    let published = add_business_days(observed, 1, &USGovernmentCalendar::new()).unwrap();
-    fixing("USD.SOFR", date, rate, &format!("{published}T12:00:00Z"))
-}
-
-/// The SOFR discount curve on `nodes`, with its zero-basis projection, waiting for a late rate
-/// under `ForecastUntilHeld`.
-fn sofr_group(nodes: Vec<NodeDefinition>) -> Vec<CurveDefinition> {
-    let mut group = usd_group();
-    group.truncate(2);
-    group[0].nodes = nodes;
-    with_unpublished_policy(group, "ForecastUntilHeld")
-}
-
 impl Case {
     /// The curve's nodes, their instruments defined and quoted in `rates`.
     fn nodes(&self, rates: &mut Rates) -> Vec<NodeDefinition> {
@@ -134,10 +113,10 @@ impl Case {
     }
 
     fn build(&self) -> Result<CurveBuild, CurveInstanceError> {
-        let mut rates = noon_rates();
+        let mut rates = rates_with_noon_sofr();
         let group = sofr_group(self.nodes(&mut rates));
         let held: Vec<_> = (self.published.iter())
-            .map(|(date, rate)| sofr(date, rate))
+            .map(|(date, rate)| sofr_fixing(date, rate))
             .collect();
         build_group_at(&rates, group, &self.known_at, &held)
     }
@@ -217,56 +196,14 @@ fn a_late_rate_refuses_the_curve_once_the_next_is_due() {
     }
 }
 
-/// SR3 windows from September 2026: each ends where the next starts.
-const QUARTERS: [&str; 10] = [
-    "2026-09-16",
-    "2026-12-16",
-    "2027-03-17",
-    "2027-06-16",
-    "2027-09-15",
-    "2027-12-15",
-    "2028-03-15",
-    "2028-06-21",
-    "2028-09-20",
-    "2028-12-20",
-];
 /// The convexity of the contract from September 2026.
 const FRONT_CONVEXITY: &str = "futures_convexity:USD.SOFR:imm.2026-09";
 const MORNING: &str = "2026-10-07T10:00:00Z";
 const AFTERNOON: &str = "2026-10-07T14:00:00Z";
 
-/// The nodes of the first `count` SR3 contracts, each at 96.38 with 0.1 bp of convexity.
-fn quarters(rates: &mut Rates, count: usize) -> Vec<NodeDefinition> {
-    let windows = QUARTERS.windows(2).take(count);
-    windows
-        .map(|window| {
-            rates.sofr_future(&SofrFuture {
-                product: "SR3",
-                start: window[0],
-                end: window[1],
-                price: "96.38",
-                convexity: "0.00001",
-            })
-        })
-        .collect()
-}
-
-/// SOFR at 3.6% on each business day from `from` to `to`.
-fn published(from: &str, to: &str) -> Vec<PublishedFixing> {
-    let calendar = USGovernmentCalendar::new();
-    let to = Date::parse(to).unwrap();
-    let mut day = Date::parse(from).unwrap();
-    let mut fixings = Vec::new();
-    while day <= to {
-        fixings.push(sofr(&day.to_string(), "0.036"));
-        day = add_business_days(day, 1, &calendar).unwrap();
-    }
-    fixings
-}
-
 /// The contracts the capture names.
 fn contracts(built: &CurveBuild) -> Vec<String> {
-    let futures = named_inputs(built, "futures").into_iter();
+    let futures = named_inputs(&built.instances, "futures").into_iter();
     futures.map(|(contract, _)| contract).collect()
 }
 
@@ -275,12 +212,12 @@ fn contracts(built: &CurveBuild) -> Vec<String> {
 /// days off before it, and near its end where the 1W swap stands in for it.
 #[test]
 fn a_strip_builds_on_every_day_of_a_year() {
-    let mut rates = noon_rates();
+    let mut rates = rates_with_noon_sofr();
     let clash = ClashPolicy {
         min_gap_days: 10,
         drop: ClashDrop::ThisNode,
     };
-    let quarterly = quarters(&mut rates, 9).into_iter().map(|node| {
+    let quarterly = sr3_nodes(&mut rates, 9).into_iter().map(|node| {
         let clash = Some(clash);
         NodeDefinition { clash, ..node }
     });
@@ -303,11 +240,11 @@ fn a_strip_builds_on_every_day_of_a_year() {
     let strips = [
         (
             sofr_group(quarterly),
-            QUARTERS.map(|end| Date::parse(end).unwrap())[1..].to_vec(),
+            SR3_QUARTER_STARTS.map(|end| Date::parse(end).unwrap())[1..].to_vec(),
         ),
         (sofr_group(monthly), months[1..].to_vec()),
     ];
-    let fixings = published("2026-09-01", "2027-10-01");
+    let fixings = daily_sofr_fixings("2026-09-01", "2027-10-01");
     let calendar = USGovernmentCalendar::new();
     let check = |date: Date| {
         for (strip, ends) in &strips {
@@ -339,10 +276,10 @@ fn a_strip_builds_on_every_day_of_a_year() {
 /// it is read, and names the curve's new rate.
 #[test]
 fn an_awaited_rate_is_carried_until_it_is_held() {
-    let mut rates = noon_rates();
-    let until_held = sofr_group(quarters(&mut rates, 2));
+    let mut rates = rates_with_noon_sofr();
+    let until_held = sofr_group(sr3_nodes(&mut rates, 2));
     let forecast = with_unpublished_policy(until_held.clone(), "Forecast");
-    let mut held = published("2026-09-16", "2026-10-05");
+    let mut held = daily_sofr_fixings("2026-09-16", "2026-10-05");
     let yesterday = [("2026-10-06".to_owned(), "2026-10-05".to_owned())];
 
     let build = |group: &[CurveDefinition], at, held: &[PublishedFixing]| {
@@ -380,7 +317,7 @@ fn an_awaited_rate_is_carried_until_it_is_held() {
     assert_eq!(carried(&late), yesterday);
     assert_eq!(late.awaited_fixings, awaited.awaited_fixings);
 
-    held.push(sofr("2026-10-06", "0.0372"));
+    held.push(sofr_fixing("2026-10-06", "0.0372"));
     for group in [&forecast, &until_held] {
         let posted = build(group, AFTERNOON, &held).unwrap();
         assert_eq!(quality(&posted), DataQuality::Valid);
@@ -400,9 +337,9 @@ fn an_awaited_rate_is_carried_until_it_is_held() {
 /// and never one the holder is not entitled to.
 #[test]
 fn a_carried_rate_is_one_the_curve_may_read() {
-    let mut rates = noon_rates();
-    let group = sofr_group(quarters(&mut rates, 2));
-    let mut held = published("2026-09-16", "2026-10-05");
+    let mut rates = rates_with_noon_sofr();
+    let group = sofr_group(sr3_nodes(&mut rates, 2));
+    let mut held = daily_sofr_fixings("2026-09-16", "2026-10-05");
     held.last_mut().unwrap().is_preliminary = true;
     // Only final rates are read: Monday's is late, and Friday's stands in for it too.
     let final_only = build_group_at(&rates, group.clone(), MORNING, &held).unwrap();
@@ -431,7 +368,7 @@ fn a_carried_rate_is_one_the_curve_may_read() {
 /// day before it started.
 #[test]
 fn an_overnight_swap_under_way_reads_a_carried_rate() {
-    let mut rates = noon_rates();
+    let mut rates = rates_with_noon_sofr();
     let kind = ObservableKind::Ois {
         rate_index_id: ReferenceDataId::new("USD.SOFR").unwrap(),
     };
@@ -442,16 +379,16 @@ fn an_overnight_swap_under_way_reads_a_carried_rate() {
     let unit = QuoteUnit::DecimalRate;
     let swap = rates.quote(kind, Some(schedule), Some("USD-SOFR-OIS"), unit, "0.036");
     let group = sofr_group(vec![calibrated_node(swap.as_str(), "1Y")]);
-    let held = [sofr("2026-10-05", "0.036")];
+    let held = [sofr_fixing("2026-10-05", "0.036")];
     let built = build_group_at(&rates, group.clone(), MORNING, &held).unwrap();
     assert_eq!(
         carried(&built),
         [("2026-10-06".into(), "2026-10-05".into())]
     );
     let monday = "USD.SOFR/2026-10-05/official-fixings".to_owned();
-    assert_eq!(named_inputs(&built, "fixing"), [(monday, 1)]);
+    assert_eq!(named_inputs(&built.instances, "fixing"), [(monday, 1)]);
     // Monday's, which no instrument observes, is late: Friday's is carried until it is held.
-    let friday = [sofr("2026-10-02", "0.0355")];
+    let friday = [sofr_fixing("2026-10-02", "0.0355")];
     let late = build_group_at(&rates, group.clone(), MORNING, &friday).unwrap();
     assert_eq!(quality(&late), DataQuality::Indicative);
     assert_eq!(carried(&late), [("2026-10-06".into(), "2026-10-02".into())]);
@@ -474,9 +411,9 @@ fn an_overnight_swap_under_way_reads_a_carried_rate() {
 /// and quality are the curve's.
 #[test]
 fn a_convexity_counts_as_its_nodes_quote_does() {
-    let mut rates = noon_rates();
-    let mut group = sofr_group(quarters(&mut rates, 2));
-    let held = published("2026-09-16", "2026-10-06");
+    let mut rates = rates_with_noon_sofr();
+    let mut group = sofr_group(sr3_nodes(&mut rates, 2));
+    let held = daily_sofr_fixings("2026-09-16", "2026-10-06");
     let key = MarketDataKey::new(FRONT_CONVEXITY).unwrap();
     let build = |rates: &Rates, group: &[CurveDefinition]| {
         build_group_at(rates, group.to_vec(), AFTERNOON, &held)
@@ -531,32 +468,35 @@ fn a_convexity_counts_as_its_nodes_quote_does() {
 /// before its price is asked for.
 #[test]
 fn an_ended_contract_is_left_out_whatever_is_held_of_it() {
-    let mut rates = noon_rates();
-    let group = sofr_group(quarters(&mut rates, 2));
+    let mut rates = rates_with_noon_sofr();
+    let group = sofr_group(sr3_nodes(&mut rates, 2));
     rates
         .values
         .retain(|key, _| !key.as_str().ends_with("imm.2026-09"));
-    let held = published("2026-09-16", "2026-12-15");
+    let held = daily_sofr_fixings("2026-09-16", "2026-12-15");
     let refused = build_group_at(&rates, group.clone(), "2026-12-15T10:00:00Z", &held);
     assert!(matches!(refused, Err(CurveInstanceError::Missing { .. })));
     let built = build_group_at(&rates, group, "2026-12-16T10:00:00Z", &held).unwrap();
     assert_eq!(contracts(&built), ["CME-SR3-2026-12"]);
     // Its capture names what it read by id: the contract kept, its index and that calendar.
     let first = |id: &str| vec![(id.to_owned(), 1)];
-    assert_eq!(named_inputs(&built, "rate_index"), first("USD.SOFR"));
-    assert_eq!(named_inputs(&built, "calendar"), first("USNY"));
+    assert_eq!(
+        named_inputs(&built.instances, "rate_index"),
+        first("USD.SOFR")
+    );
+    assert_eq!(named_inputs(&built.instances, "calendar"), first("USNY"));
 }
 
 /// The build checks a future's contract as its commit did, since either record may have been
 /// revised, and a group's curves would go with an end date on either.
 #[test]
 fn a_revised_contract_is_checked_again() {
-    let mut rates = noon_rates();
-    let group = sofr_group(quarters(&mut rates, 1));
+    let mut rates = rates_with_noon_sofr();
+    let group = sofr_group(sr3_nodes(&mut rates, 1));
     let key = MasterKey::Futures("CME-SR3-2026-09".to_owned().try_into().unwrap());
     let key = (key, Version::FIRST);
     let contract = serde_json::to_value(&rates.references[&key]).unwrap();
-    let held = published("2026-09-16", "2026-10-06");
+    let held = daily_sofr_fixings("2026-09-16", "2026-10-06");
     let refusal = |rates: &Rates| {
         let refused = build_group_at(rates, group.clone(), AFTERNOON, &held);
         refused.unwrap_err().to_string()
@@ -589,7 +529,7 @@ fn a_revised_contract_is_checked_again() {
     rates.references.remove(&key);
     assert_eq!(
         refusal(&rates),
-        "every futures contract a build reads is supplied"
+        "a curve's futures contract is in force when it is built"
     );
 }
 
@@ -598,12 +538,12 @@ fn a_revised_contract_is_checked_again() {
 /// was posted reads it. It reads an override of a convexity too.
 #[tokio::test]
 async fn a_frozen_set_carries_the_same_rate_whatever_is_published_later() {
-    let mut rates = noon_rates();
-    let group = sofr_group(quarters(&mut rates, 2));
+    let mut rates = rates_with_noon_sofr();
+    let group = sofr_group(sr3_nodes(&mut rates, 2));
     let dir = tempfile::tempdir().unwrap();
     let storage = convex_ext_redb::open_redb_storage(dir.path().join("fixings.redb")).unwrap();
     let fixings = storage.fixings;
-    let held = published("2026-09-16", "2026-10-05");
+    let held = daily_sofr_fixings("2026-09-16", "2026-10-05");
     fixings.publish(&held).await.unwrap();
     let build = |frozen_at, overrides| {
         let at = (AFTERNOON, frozen_at);
@@ -637,7 +577,10 @@ async fn a_frozen_set_carries_the_same_rate_whatever_is_published_later() {
     };
     let (_, wider) = in_force(target, "0.0001", QuoteUnit::DecimalRate);
     let overridden = build("2026-10-07T14:06:00Z", vec![wider]).await.unwrap();
-    assert_eq!(named_inputs(&overridden, "market_override").len(), 1);
+    assert_eq!(
+        named_inputs(&overridden.instances, "market_override").len(),
+        1
+    );
     // The forward is as much lower as the convexity is higher.
     let first_zero = |built: &CurveBuild| zero_rates(&built.instances, "D.OIS")[1];
     assert!(first_zero(&overridden) < first_zero(&later) - 0.00008);
@@ -647,12 +590,12 @@ async fn a_frozen_set_carries_the_same_rate_whatever_is_published_later() {
 /// one is observed after the curve starts.
 #[tokio::test]
 async fn a_curve_from_a_holiday_carries_a_late_rate_until_the_next_is_due() {
-    let mut rates = noon_rates();
-    let group = sofr_group(quarters(&mut rates, 2));
+    let mut rates = rates_with_noon_sofr();
+    let group = sofr_group(sr3_nodes(&mut rates, 2));
     let dir = tempfile::tempdir().unwrap();
     let storage = convex_ext_redb::open_redb_storage(dir.path().join("fixings.redb")).unwrap();
     let fixings = storage.fixings;
-    let held = published("2026-09-16", "2026-10-08");
+    let held = daily_sofr_fixings("2026-09-16", "2026-10-08");
     fixings.publish(&held).await.unwrap();
     let build = |frozen_at| {
         let at = ("2026-10-12T14:00:00Z", frozen_at);
@@ -675,35 +618,62 @@ async fn a_curve_from_a_holiday_carries_a_late_rate_until_the_next_is_due() {
     );
 }
 
-/// A future's rate index is the version in force at the build's instant, whichever version a
-/// swap's convention pins, and one index publishes by one rule in a fit.
+/// A future's rate index is the version in force, whichever version a swap's convention pins,
+/// and one index publishes by one rule in a fit.
 #[test]
 fn a_futures_index_is_read_in_force_beside_the_one_a_convention_pins() {
-    let mut rates = noon_rates();
-    let nodes = [
-        vec![ois(&mut rates, "1W", "0.036")],
-        quarters(&mut rates, 2),
-    ]
-    .concat();
-    let group = sofr_group(nodes);
-    let held = published("2026-09-16", "2026-10-06");
+    let mut rates = rates_with_noon_sofr();
+    let group = sofr_group(swap_and_strip(&mut rates));
+    let held = daily_sofr_fixings("2026-09-16", "2026-10-06");
     let mut revise = |change: fn(&mut RateIndexDefinition)| {
         rates.revise_rate_index("USD.SOFR", change);
         build_group_at(&rates, group.clone(), AFTERNOON, &held)
     };
-    let version_read = |built: &CurveBuild| {
-        let sofr = named_inputs(built, "rate_index");
-        sofr.into_iter()
-            .map(|(_, version)| version)
-            .collect::<Vec<_>>()
-    };
     let built = revise(|index| index.provenance.evidence_reference = "revised".into()).unwrap();
-    assert_eq!(version_read(&built), [2]);
-    let later = revise(|index| index.effective.from = time("2026-10-08T00:00:00Z")).unwrap();
-    assert_eq!(version_read(&later), [1]);
+    let sofr = named_inputs(&built.instances, "rate_index");
+    assert_eq!(sofr, [("USD.SOFR".to_owned(), 2)]);
     let refused = revise(|index| index.publication_utc_seconds = 0).unwrap_err();
     assert_eq!(
         refused.to_string(),
         "one index publishes by one rule, from one source, in a capture"
     );
+}
+
+/// A one-week swap, whose convention pins its rate index, and two contracts, which name it.
+fn swap_and_strip(rates: &mut Rates) -> Vec<NodeDefinition> {
+    let swap = ois(rates, "1W", "0.036");
+    [vec![swap], sr3_nodes(rates, 2)].concat()
+}
+
+/// A group reads the version of a rate index a convention pins, and beside it the one in force
+/// at its lookup for the contracts that name it.
+#[tokio::test]
+async fn a_group_reads_a_futures_index_at_its_lookup() {
+    let mut rates = rates_with_noon_sofr();
+    let group = sofr_group(swap_and_strip(&mut rates));
+    let later = rates.second_rate_index("USD.SOFR", |index| {
+        index.effective.from = time("2026-10-08T00:00:00Z");
+    });
+    let reference = convex_ext_file::MemoryReferenceRepository::default();
+    let first = first_versions(&rates, group);
+    commit_masters(&reference, "usd", first, "2026-10-01T00:00:00Z").await;
+    commit_masters(&reference, "sofr", vec![later], "2026-10-01T00:00:00Z").await;
+    let sofr = MasterKey::RateIndex(ReferenceDataId::new("USD.SOFR").unwrap());
+    let usd = ReferenceDataId::new("USD").unwrap();
+    for (date, in_force) in [("2026-10-07", 1), ("2026-10-08", 2)] {
+        let at = time(&format!("{date}T14:00:00Z"));
+        let lookup = ReferenceLookup {
+            as_of: at,
+            known_at: at,
+        };
+        let group = GroupInForce::read(&reference, &usd, lookup).await.unwrap();
+        let start = Date::parse(date).unwrap();
+        let group = group.unwrap();
+        let read = group.references(&reference, lookup, start).await.unwrap();
+        let pinned = read.pinned.keys().filter(|(key, _)| *key == sofr);
+        let pinned: Vec<_> = pinned.map(|(_, version)| *version).collect();
+        assert_eq!(pinned, [Version::FIRST]);
+        let named = read.by_id[&sofr].as_ref().unwrap();
+        assert_eq!(named.version.get(), in_force, "{date}");
+    }
 }

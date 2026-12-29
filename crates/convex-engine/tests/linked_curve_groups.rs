@@ -13,7 +13,6 @@ use convex_ports::linked_curve_groups::LinkedGroupError;
 use convex_ports::market_data_keys::*;
 use convex_ports::quote_event::QuoteUnit;
 use convex_ports::reference_master::{MasterChange, MasterDefinition};
-use convex_ports::reference_repository::{ReferenceCommand, ReferenceRepository};
 use convex_ports::snapshot::{SharedCalibration, SnapshotCurveRecipe};
 use rates::*;
 use serde_json::{json, Value};
@@ -347,13 +346,7 @@ async fn a_frozen_set_builds_a_group_only_with_those_it_depends_on() {
     spare.curve_id = CurveId::new("D.SPARE").unwrap();
     let reference = convex_ext_file::MemoryReferenceRepository::default();
     let commit = |key: &'static str, changes: Vec<MasterChange>, at: &'static str| {
-        let command = ReferenceCommand {
-            idempotency_key: RequestId::new(key).unwrap(),
-            changes: Vec::new(),
-            master_changes: changes,
-        };
-        let reference = &reference;
-        async move { reference.commit(&command, time(at)).await.unwrap() }
+        commit_masters(&reference, key, changes, at)
     };
     let change = |expected: Option<u64>, definition: MasterDefinition| MasterChange {
         expected_version: expected.map(|version| Version::new(version).unwrap()),

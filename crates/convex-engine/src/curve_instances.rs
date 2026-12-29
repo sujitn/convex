@@ -46,7 +46,7 @@ use convex_ports::market_data_set::{OverrideVersion, ResolvedObservation};
 use convex_ports::market_override::OverrideTarget;
 use convex_ports::quote_event::QuoteUnit;
 use convex_ports::reference_master::{
-    ConventionSettings, LegRate, MasterDefinition, MasterKey, ReferencePin,
+    ConventionSettings, LegRate, MasterDefinition, MasterKey, MasterRecord, ReferencePin,
 };
 use convex_ports::reference_repository::{ReferenceCommand, ReferenceError, ReferenceRepository};
 use convex_ports::snapshot::{SharedCalibration, SnapshotCurveRecipe};
@@ -208,6 +208,19 @@ pub struct InstanceStamp {
     pub max_age_ms: i64,
 }
 
+/// The stored records a group's curves are built from. A rate index may be in both maps, at
+/// two versions: the one a convention pins, and the one in force for the futures that name it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct GroupReferences {
+    /// Each convention an observable pins, and each rate index a convention pins, at its pinned
+    /// version.
+    pub pinned: BTreeMap<(MasterKey, Version), MasterDefinition>,
+    /// Each record named by id, at the version in force when it was read: calendars, inflation
+    /// indices and their levels, and futures contracts and their rate indices. `None` where no
+    /// version was: a build passes over a level not in force, and refuses for any other.
+    pub by_id: BTreeMap<MasterKey, Option<MasterRecord>>,
+}
+
 /// One build: a group's definitions, their observables and the values they read.
 #[derive(Debug, Clone, Copy)]
 pub struct InstanceRequest<'a> {
@@ -221,11 +234,8 @@ pub struct InstanceRequest<'a> {
     pub observations: &'a ResolvedObservations,
     /// The overrides that apply to them, by target. The caller reads those in force.
     pub overrides: &'a BTreeMap<OverrideTarget, OverrideVersion>,
-    /// Each resource a definition or observable reads, at the version read: rates
-    /// conventions and rate indices as pinned, and one version of each calendar, inflation
-    /// index, index level and futures contract, the one in effect at the build's cutoff. A
-    /// future's rate index is read in effect then too, beside any a convention pins.
-    pub references: &'a BTreeMap<(MasterKey, Version), MasterDefinition>,
+    /// The stored records they are built from.
+    pub references: &'a GroupReferences,
     /// The curves other groups built that these may read.
     pub upstream: &'a CapturedCurves<'a>,
     /// The curves' reference date.
@@ -362,10 +372,16 @@ impl<'a> InstanceRequest<'a> {
         pin: &ReferencePin,
     ) -> Result<&'a MasterDefinition, CurveInstanceError> {
         self.references
+            .pinned
             .get(&(key.clone(), pin.version))
             .ok_or(CurveInstanceError::Invalid(
-                "every resource a build reads is supplied at its pinned version",
+                "every pinned resource a build reads is supplied at its pinned version",
             ))
+    }
+
+    /// The record of `key`, named by id, at the version in force; none where none is.
+    fn in_force(&self, key: &MasterKey) -> Option<&'a MasterRecord> {
+        self.references.by_id.get(key)?.as_ref()
     }
 }
 
@@ -1203,7 +1219,7 @@ fn node_inputs(
         }
     }
     for calendar_id in calendars {
-        let (version, _) = dates::calendar_read(calendar_id, request)?;
+        let version = dates::calendar_read(calendar_id, request)?.version;
         let kind = crate::snapshot::CALENDAR_INPUT_KIND;
         read.insert((kind, calendar_id.to_string()), version);
     }

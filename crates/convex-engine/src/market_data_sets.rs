@@ -50,8 +50,8 @@ use convex_ports::TraitError;
 use crate::calibration_replay::CapturedCurves;
 use crate::curve_instances::{
     level_keys, prepare_curve_instances, CurveBuild, CurveInstanceError, CurveInstances,
-    DefinitionVersion, InstanceRequest, InstanceStamp, ObservationOrigin, PreparedCurves,
-    ResolvedObservations,
+    DefinitionVersion, GroupReferences, InstanceRequest, InstanceStamp, ObservationOrigin,
+    PreparedCurves, ResolvedObservations,
 };
 use crate::runtime::IO_BUDGET;
 use crate::snapshot::as_of_date;
@@ -78,11 +78,6 @@ pub(crate) fn defined_curves_stamp(
         max_age_ms: DEFINED_CURVES_MAX_AGE_MS,
     })
 }
-
-/// Each resource a group's observables read: conventions and rate indices at their pinned
-/// versions, and each futures contract with its rate index, calendar, inflation index and
-/// index level at the version in effect.
-pub type GroupReferences = BTreeMap<(MasterKey, Version), MasterDefinition>;
 
 /// One curve group in force at one lookup, with its curves and what they read.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -225,21 +220,18 @@ impl GroupInForce {
         }
     }
 
-    /// Every convention its observables pin, with the rate indices each pins and the
-    /// calendars and inflation index each names: an exact version as pinned, an id at the
-    /// version in force at `lookup`, the group's own. An overnight index future names its
+    /// The records its curves are built from: every convention its observables pin, with the
+    /// rate indices each pins, and at the version in force at `lookup`, the group's own, the
+    /// calendars and inflation index these name by id. An overnight index future names its
     /// contract and its rate index by id too, and that index its calendar. With an inflation
-    /// index come the levels in effect that a curve starting on `reference_date` may read. What
-    /// is named by id and in force at no version is not read, so the build that needs it
-    /// refuses.
+    /// index come the levels that a curve starting on `reference_date` may read.
     pub async fn references(
         &self,
         reference: &dyn ReferenceRepository,
         lookup: ReferenceLookup,
         reference_date: Date,
     ) -> Result<GroupReferences, ReferenceError> {
-        let mut read = BTreeMap::new();
-        let mut in_force = BTreeSet::new();
+        let mut named = BTreeSet::new();
         for observable in self.observables.values() {
             if let ObservableKind::OisFuture {
                 rate_index_id,
@@ -250,18 +242,19 @@ impl GroupInForce {
                 futures_id,
             } = &observable.kind
             {
-                in_force.insert(MasterKey::Futures(futures_id.clone()));
-                in_force.insert(MasterKey::RateIndex(rate_index_id.clone()));
+                named.insert(MasterKey::Futures(futures_id.clone()));
+                named.insert(MasterKey::RateIndex(rate_index_id.clone()));
             }
         }
-        let mut pinned: Vec<(MasterKey, Version)> = self
+        let mut pinned = BTreeMap::new();
+        let mut pending: Vec<(MasterKey, Version)> = self
             .observables
             .values()
             .filter_map(|observable| observable.convention.as_ref())
             .map(|pin| (MasterKey::Convention(pin.id.clone()), pin.version))
             .collect();
-        while let Some((key, version)) = pinned.pop() {
-            if read.contains_key(&(key.clone(), version)) {
+        while let Some((key, version)) = pending.pop() {
+            if pinned.contains_key(&(key.clone(), version)) {
                 continue;
             }
             let record = reference.get_master_version(&key, version).await?.ok_or(
@@ -273,31 +266,36 @@ impl GroupInForce {
                         for leg in &rates.legs {
                             if let LegRate::Floating { rate_index } = &leg.rate {
                                 let key = MasterKey::RateIndex(rate_index.id.clone());
-                                pinned.push((key, rate_index.version));
+                                pending.push((key, rate_index.version));
                             }
                         }
                     }
                     ConventionSettings::InflationSwap(swap) => {
-                        in_force.insert(MasterKey::InflationIndex(swap.index_id.clone()));
-                        in_force.extend(level_keys(swap, reference_date, lookup.as_of));
+                        named.insert(MasterKey::InflationIndex(swap.index_id.clone()));
+                        named.extend(level_keys(swap, reference_date, lookup.as_of));
                     }
                     ConventionSettings::Fx(_) | ConventionSettings::Bond(_) => {}
                 }
             }
-            let calendar_ids = record.definition.calendar_ids().into_iter().cloned();
-            in_force.extend(calendar_ids.map(MasterKey::Calendar));
-            read.insert((key, version), record.definition);
+            named.extend(calendars_named(&record.definition));
+            pinned.insert((key, version), record.definition);
         }
-        while let Some(key) = in_force.pop_last() {
-            let Some(record) = reference.get_master_at(&key, lookup).await? else {
-                continue;
-            };
-            let calendar_ids = record.definition.calendar_ids().into_iter().cloned();
-            in_force.extend(calendar_ids.map(MasterKey::Calendar));
-            read.insert((key, record.version), record.definition);
+        let mut by_id = BTreeMap::new();
+        while let Some(key) = named.pop_last() {
+            let record = reference.get_master_at(&key, lookup).await?;
+            if let Some(record) = &record {
+                named.extend(calendars_named(&record.definition));
+            }
+            by_id.insert(key, record);
         }
-        Ok(read)
+        Ok(GroupReferences { pinned, by_id })
     }
+}
+
+/// The key of each calendar `definition` names.
+fn calendars_named(definition: &MasterDefinition) -> impl Iterator<Item = MasterKey> + '_ {
+    let calendar_ids = definition.calendar_ids().into_iter().cloned();
+    calendar_ids.map(MasterKey::Calendar)
 }
 
 /// What a set reads its observations through at one instant: each curve group it selects
@@ -693,7 +691,7 @@ pub enum SetCurvesError {
 #[derive(Debug)]
 pub(crate) struct LinkedGroup {
     pub(crate) group: Arc<GroupInForce>,
-    /// What its observables pin.
+    /// The stored records it is built from.
     pub(crate) references: Arc<GroupReferences>,
     /// Its last build, for a group that is not built again: the groups that depend on it are
     /// built on this. `None` for a group to build.

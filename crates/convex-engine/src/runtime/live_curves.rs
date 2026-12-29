@@ -29,12 +29,11 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use chrono::{DateTime, Days, NaiveTime, TimeDelta, Utc};
-use convex_core::contracts::{CurveId, IndexId, ReferenceDataId, SourceId, UtcTimestamp, Version};
+use convex_core::contracts::{CurveId, ReferenceDataId, SourceId, UtcTimestamp, Version};
 use convex_core::Date;
 use convex_ports::config::UpdateFrequency;
 use convex_ports::configuration::SnapshotAssembly;
 use convex_ports::fixing::{FixingKey, FixingRepository, PublishedFixing};
-use convex_ports::inflation_reference::InflationIndexMonth;
 use convex_ports::linked_curve_groups::{order_linked_groups, LinkedGroupError};
 use convex_ports::market_data_keys::MarketDataKey;
 use convex_ports::market_data_rules::{ChainValues, ObservationNotice, ObservationSource};
@@ -52,12 +51,12 @@ use tokio::sync::mpsc;
 use super::{or_never, RuntimeError, IO_BUDGET};
 use crate::calibration_replay::check_kept_fits;
 use crate::curve_instances::{
-    AwaitedFixing, CurveBuild, CurveInstanceError, CurveInstances, InstanceStamp,
+    AwaitedFixing, CurveBuild, CurveInstanceError, CurveInstances, GroupReferences, InstanceStamp,
     ObservationOrigin, ResolvedObservations,
 };
 use crate::market_data_sets::{
     defined_curves_stamp, overrides_in_force, read_fixings, ChainSelection, GroupBuilds,
-    GroupInForce, GroupReferences, LinkedGroup, SetCurves, SetCurvesError,
+    GroupInForce, LinkedGroup, SetCurves, SetCurvesError,
 };
 use crate::snapshot::as_of_date;
 use crate::ReferenceCommitNotice;
@@ -73,8 +72,8 @@ const RETRY: TimeDelta = TimeDelta::seconds(1);
 #[derive(PartialEq)]
 struct Selection {
     chains: ChainSelection,
-    /// What the observables of each group the runtime builds pin, by group: those that
-    /// define a curve it requires, and every group beneath them.
+    /// What each group the runtime builds reads, by group: those that define a curve it
+    /// requires, and every group beneath them.
     references: BTreeMap<ReferenceDataId, Arc<GroupReferences>>,
     /// The set's overrides of the observables and curves its groups in force read, by target.
     overrides: BTreeMap<OverrideTarget, OverrideVersion>,
@@ -120,6 +119,12 @@ impl Selection {
             references,
             overrides,
         }))
+    }
+
+    /// Whether a record a group is built from names `key` by id.
+    fn names_by_id(&self, key: &MasterKey) -> bool {
+        let mut references = self.references.values();
+        references.any(|references| references.by_id.contains_key(key))
     }
 
     /// The first instant after `at` that an override comes into or out of force.
@@ -553,9 +558,9 @@ impl LiveCurves {
     }
 
     /// Whether the groups may be built from a record under `key`. A group not in force may
-    /// come into force with any curve or observable. A calendar or an inflation index a
-    /// group's records name is read by id, and so are the index's levels, so a commit of one
-    /// is read at once, even where none was in force when the group was read.
+    /// come into force with any curve or observable. What a group's records name by id is read
+    /// at the version in force, so a commit of one is read at once, even where none was in
+    /// force when the group was read.
     fn builds_from(&self, key: &MasterKey) -> bool {
         if let MasterKey::MarketDataSet(set_id) = key {
             return *set_id == self.plan.set_id;
@@ -576,16 +581,7 @@ impl LiveCurves {
             MasterKey::CurveDefinition(curve_id) => is_group_out || chains.builds(curve_id),
             MasterKey::Observable(key) => is_group_out || chains.reads(key),
             MasterKey::MarketDataRule(selector) => chains.is_aged_by(selector),
-            MasterKey::Calendar(calendar_id) => selection
-                .references
-                .values()
-                .any(|references| names_calendar(references, calendar_id)),
-            MasterKey::InflationIndex(index_id)
-            | MasterKey::InflationIndexLevel(InflationIndexMonth { index_id, .. }) => selection
-                .references
-                .values()
-                .any(|references| names_inflation_index(references, index_id)),
-            _ => false,
+            _ => selection.names_by_id(key),
         }
     }
 
@@ -1396,24 +1392,6 @@ fn next_time_of_day(time: UtcTimestamp, utc_seconds: u32) -> Option<UtcTimestamp
     UtcTimestamp::from_datetime(next).ok()
 }
 
-/// Whether a record among a group's `references` names calendar `calendar_id`, whether or
-/// not a version of it was in force when they were read.
-fn names_calendar(references: &GroupReferences, calendar_id: &ReferenceDataId) -> bool {
-    references
-        .values()
-        .flat_map(MasterDefinition::calendar_ids)
-        .any(|named| named == calendar_id)
-}
-
-/// Whether a record among a group's `references` names inflation index `index_id`, whether
-/// or not a version of it, or any of its levels, was in effect when they were read.
-fn names_inflation_index(references: &GroupReferences, index_id: &IndexId) -> bool {
-    references
-        .values()
-        .filter_map(MasterDefinition::inflation_index_id)
-        .any(|named| named == index_id)
-}
-
 // The library's calibration replay fixture, whose two-deposit graph a test fits.
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::panic)]
@@ -1435,13 +1413,15 @@ mod rates_fixture;
 mod tests {
     use super::inflation_fixture::{cpi_level, cpi_resources, usny, CPI_5Y, CPI_CURVE};
     use super::rates_fixture::{
-        build_group_at, captured_inputs, eurusd_group, eurusd_groups, fixing,
-        linked_first_versions, only_capture, usd_group, with_eurusd, with_unpublished_policy,
-        zero_rates, GroupOfCurves, Rates, SofrFuture,
+        build_group_at, captured_inputs, commit_masters, daily_sofr_fixings, eurusd_group,
+        eurusd_groups, fixing, linked_first_versions, named_inputs, only_capture,
+        rates_with_noon_sofr, second_version, sofr_group, sr3_nodes, usd_group, with_eurusd,
+        with_unpublished_policy, zero_rates, GroupOfCurves, Rates,
     };
     use super::*;
-    use convex_core::contracts::{DataQuality, ModelId, SourceId};
+    use convex_core::contracts::{DataQuality, IndexId, ModelId, SourceId};
     use convex_ports::market_data_rules::RulesInForce;
+    use convex_ports::reference_master::{MasterChange, RateIndexDefinition};
 
     fn time(text: &str) -> UtcTimestamp {
         UtcTimestamp::parse(text).unwrap()
@@ -1776,6 +1756,18 @@ mod tests {
         ReferenceDataId::new("EUR").unwrap()
     }
 
+    /// Commit `changes` as `id` at `at`: what the runtime is told of it.
+    async fn commit(
+        reference: &dyn ReferenceRepository,
+        id: &str,
+        changes: Vec<MasterChange>,
+        at: &str,
+    ) -> CurveSignal {
+        let committed = commit_masters(reference, id, changes, at).await;
+        let records = committed.master_records.iter();
+        CurveSignal::Committed(records.map(|record| record.definition.key()).collect())
+    }
+
     /// Add `group` as `group_id`, linked with no other.
     fn add_group(live: &mut LiveCurves, group_id: ReferenceDataId, group: Group) {
         live.linked.push(vec![group_id.clone()]);
@@ -2073,31 +2065,8 @@ mod tests {
     /// curve, and reads it within a minute of its being posted.
     #[tokio::test]
     async fn a_strip_follows_yesterdays_rate_through_its_publication() {
-        let mut rates = Rates::new();
-        rates.rate_index_mut("USD.SOFR").publication_utc_seconds = 12 * 3_600;
-        let mut curves = with_unpublished_policy(usd_group(), "ForecastUntilHeld");
-        curves.truncate(2);
-        curves[0].nodes = [("2026-10-01", "2026-11-01"), ("2026-11-01", "2026-12-01")]
-            .map(|(start, end)| {
-                rates.sofr_future(&SofrFuture {
-                    product: "SR1",
-                    start,
-                    end,
-                    price: "96.38",
-                    convexity: "0.00001",
-                })
-            })
-            .into();
         let settlement = Date::from_ymd(2026, 10, 7).unwrap();
-        let groups = vec![("USD", curves, &[][..])];
-        let mut strip = QuotedLive::new(settlement, rates, groups, &["D.OIS"]).await;
-        let held = [
-            ("2026-10-01", "2026-10-02"),
-            ("2026-10-02", "2026-10-05"),
-            ("2026-10-05", "2026-10-06"),
-        ]
-        .map(|(date, posted)| fixing("USD.SOFR", date, "0.036", &format!("{posted}T12:00:00Z")));
-        strip.live.fixings.publish(&held).await.unwrap();
+        let mut strip = QuotedLive::strip(settlement, rates_with_noon_sofr(), "2026-10-05").await;
         let read = |strip: &QuotedLive| {
             let curves = strip.curves(&usd()).unwrap();
             let fixings = captured_inputs(curves).fixings;
@@ -2116,6 +2085,88 @@ mod tests {
         strip.live.fixings.publish(&[posted]).await.unwrap();
         assert_eq!(strip.build(time("2026-10-07T12:02:00Z")).await, ["USD"]);
         assert_eq!(read(&strip), (DataQuality::Valid, false));
+    }
+
+    /// Each record of `kind` the strip's last build names, and its version.
+    fn strip_inputs(strip: &QuotedLive, kind: &str) -> Vec<(String, u64)> {
+        named_inputs(strip.curves(&usd()).unwrap(), kind)
+    }
+
+    /// A strip rolls at midnight UTC with no new definition: its curve starts after the front
+    /// contract's last rate, so it is built on the next alone, whatever is quoted of the front.
+    #[tokio::test]
+    async fn a_strip_rolls_to_the_next_contract_at_midnight() {
+        let settlement = Date::from_ymd(2026, 12, 17).unwrap();
+        let mut strip = QuotedLive::strip(settlement, rates_with_noon_sofr(), "2026-12-14").await;
+        let [front, next] = ["CME-SR3-2026-09", "CME-SR3-2026-12"].map(|id| (id.to_owned(), 1));
+        let evening = time("2026-12-15T23:59:30Z");
+        assert_eq!(strip.build(evening).await, ["USD"]);
+        assert_eq!(strip_inputs(&strip, "futures"), [front, next.clone()]);
+
+        let midnight = time("2026-12-16T00:00:00Z");
+        assert_eq!(strip.live.next_due(evening), midnight);
+        let selected = strip.live.selection_epoch;
+        let price = MarketDataKey::new("ois_future:USD.SOFR:imm.2026-09").unwrap();
+        strip.rates.values.remove(&price).unwrap();
+        assert_eq!(strip.build(midnight).await, ["USD"]);
+        assert_eq!(strip_inputs(&strip, "futures"), [next]);
+        assert_eq!(strip.live.selection_epoch, selected);
+        let capture = only_capture(strip.curves(&usd()).unwrap());
+        assert_eq!(capture.quality, DataQuality::Valid);
+    }
+
+    /// A strip is built again as soon as a contract, or the rate index its contracts name, is
+    /// committed.
+    #[tokio::test]
+    async fn a_committed_contract_or_index_builds_its_strip_again() {
+        let settlement = Date::from_ymd(2026, 10, 7).unwrap();
+        let rates = rates_with_noon_sofr();
+        let mut strip = QuotedLive::strip(settlement, rates, "2026-10-05").await;
+        assert_eq!(strip.build(time("2026-10-07T10:00:00Z")).await, ["USD"]);
+        let quality = |strip: &QuotedLive| only_capture(strip.curves(&usd()).unwrap()).quality;
+        assert_eq!(quality(&strip), DataQuality::Valid);
+
+        let [front, next] = ["CME-SR3-2026-09", "CME-SR3-2026-12"].map(str::to_owned);
+        let key = MasterKey::Futures(next.clone().try_into().unwrap());
+        let mut contract = strip.rates.references[&(key, Version::FIRST)].clone();
+        if let MasterDefinition::Futures(future) = &mut contract {
+            future.contract.stamp.version = Version::new(2).unwrap();
+        }
+        let revised = second_version(contract);
+        let at = "2026-10-07T10:00:05Z";
+        strip.build_on_commit("contract", revised, at).await;
+        assert_eq!(strip_inputs(&strip, "futures"), [(front, 1), (next, 2)]);
+
+        // Published at nine from now on, the rate it carries is late.
+        let at_nine = |index: &mut RateIndexDefinition| index.publication_utc_seconds = 9 * 3_600;
+        let revised = strip.rates.second_rate_index("USD.SOFR", at_nine);
+        let at = "2026-10-07T10:00:10Z";
+        strip.build_on_commit("index", revised, at).await;
+        assert_eq!(quality(&strip), DataQuality::Indicative);
+    }
+
+    /// A rate index whose version ends after the runtime read it is built on as read, until
+    /// the next read, within a minute.
+    #[tokio::test]
+    async fn an_index_that_ends_between_reads_is_built_on_until_the_next() {
+        let settlement = Date::from_ymd(2026, 10, 7).unwrap();
+        let rates = rates_with_noon_sofr();
+        let mut strip = QuotedLive::strip(settlement, rates, "2026-10-05").await;
+        let ending = strip.rates.second_rate_index("USD.SOFR", |index| {
+            index.effective.until = Some(time("2026-10-07T10:00:30Z"));
+        });
+        let reference = strip.live.reference.as_ref();
+        commit(reference, "index", vec![ending], "2026-10-02T00:00:00Z").await;
+        let sofr_at = |version| [("USD.SOFR".to_owned(), version)];
+        assert_eq!(strip.build(time("2026-10-07T10:00:00Z")).await, ["USD"]);
+        assert_eq!(strip_inputs(&strip, "rate_index"), sofr_at(2));
+
+        let ended = time("2026-10-07T10:00:45Z");
+        strip.quote("ois_future:USD.SOFR:imm.2026-12", Some("96.4"), ended);
+        assert_eq!(strip.build(ended).await, ["USD"]);
+        assert_eq!(strip_inputs(&strip, "rate_index"), sofr_at(2));
+        assert_eq!(strip.build(time("2026-10-07T10:01:00Z")).await, ["USD"]);
+        assert_eq!(strip_inputs(&strip, "rate_index"), sofr_at(1));
     }
 
     #[tokio::test]
@@ -2622,19 +2673,36 @@ mod tests {
             for value in rates.values.values_mut() {
                 value.source_time = time("2026-10-07T09:55:00Z");
             }
-            let command = convex_ports::reference_repository::ReferenceCommand {
-                idempotency_key: convex_core::contracts::RequestId::new("groups").unwrap(),
-                changes: Vec::new(),
-                master_changes: linked_first_versions(&rates, groups),
-            };
-            let committed_at = time("2026-10-01T00:00:00Z");
-            live.reference.commit(&command, committed_at).await.unwrap();
+            let changes = linked_first_versions(&rates, groups);
+            let reference = live.reference.as_ref();
+            commit(reference, "groups", changes, "2026-10-01T00:00:00Z").await;
             Self {
                 _dir: dir,
                 live,
                 signals,
                 rates,
             }
+        }
+
+        /// A runtime that settles on `settlement` and builds a SOFR curve on the two SR3 contracts
+        /// from September 2026. It reads the SOFR index in `rates`, and holds each daily rate
+        /// from the first contract's start to `held_to`.
+        async fn strip(settlement: Date, mut rates: Rates, held_to: &str) -> Self {
+            let curves = sofr_group(sr3_nodes(&mut rates, 2));
+            let strip = Self::new(settlement, rates, vec![("USD", curves, &[])], &["D.OIS"]).await;
+            let held = daily_sofr_fixings("2026-09-16", held_to);
+            strip.live.fixings.publish(&held).await.unwrap();
+            strip
+        }
+
+        /// Commit `change` as `id` at `at`, when nothing is due, and build what the runtime then
+        /// asks for: its one group.
+        async fn build_on_commit(&mut self, id: &str, change: MasterChange, at: &str) {
+            let now = time(at);
+            assert!(self.live.next_due(now) > now);
+            let committed = commit(self.live.reference.as_ref(), id, vec![change], at).await;
+            self.live.note(committed, now);
+            assert_eq!(self.build(now).await, ["USD"]);
         }
 
         /// Quote `key` at `value`, or take its quote away, and tell the runtime at `now`.
@@ -3130,25 +3198,50 @@ mod tests {
         assert_eq!(live.groups[&usd()].due, Some(time("2026-12-07T10:02:00Z")));
     }
 
-    /// A group reads again on a commit to a calendar a record it reads names, though no
-    /// version of the calendar was in force when it was read.
-    #[test]
-    fn a_group_reads_again_for_a_calendar_its_records_name() {
-        use crate::floating_valuation::tests::{index, sofr};
-        let index = index(sofr());
-        let named = index.calendar_id.clone();
-        let references: GroupReferences = BTreeMap::from([(
-            (
-                MasterKey::RateIndex(index.rate_index_id.clone()),
-                Version::FIRST,
-            ),
-            MasterDefinition::RateIndex(Box::new(index)),
-        )]);
-        assert!(names_calendar(&references, &named));
-        assert!(!names_calendar(
-            &references,
-            &ReferenceDataId::new("TARGET").unwrap()
-        ));
+    /// A commit is followed where a group's records name its key by id, and not where they pin
+    /// a version.
+    #[tokio::test]
+    async fn a_runtime_follows_the_records_its_groups_name_by_id() {
+        let settlement = Date::from_ymd(2026, 10, 7).unwrap();
+        let rates = rates_with_noon_sofr();
+        let mut strip = QuotedLive::strip(settlement, rates, "2026-10-05").await;
+        let swaps = vec![("USD", usd_group(), &[][..])];
+        let mut swaps = QuotedLive::new(settlement, Rates::new(), swaps, &["D.OIS"]).await;
+        for quoted in [&mut strip, &mut swaps] {
+            assert!(quoted.live.reread(time("2026-10-07T10:00:00Z")).await);
+        }
+        let index = |id| MasterKey::RateIndex(ReferenceDataId::new(id).unwrap());
+        let calendar = |id| MasterKey::Calendar(ReferenceDataId::new(id).unwrap());
+        let contract = |id: &str| MasterKey::Futures(id.to_owned().try_into().unwrap());
+        for (key, by_strip, by_swaps) in [
+            (contract("CME-SR3-2026-12"), true, false),
+            (contract("CME-SR3-2027-03"), false, false),
+            (index("USD.SOFR"), true, false),
+            (index("USD.TERM3M"), false, false),
+            (calendar("USNY"), true, true),
+            (calendar("TARGET"), false, false),
+        ] {
+            assert_eq!(strip.live.builds_from(&key), by_strip, "{key:?}");
+            assert_eq!(swaps.live.builds_from(&key), by_swaps, "{key:?}");
+        }
+    }
+
+    /// A strip refused while its rate index is not in force is built as soon as a version that
+    /// is in force is committed.
+    #[tokio::test]
+    async fn an_index_that_comes_into_force_by_a_commit_builds_its_strip() {
+        let settlement = Date::from_ymd(2026, 10, 7).unwrap();
+        let mut rates = rates_with_noon_sofr();
+        let in_force = rates.second_rate_index("USD.SOFR", |_| ());
+        rates.rate_index_mut("USD.SOFR").effective.from = time("2026-10-08T00:00:00Z");
+        let mut strip = QuotedLive::strip(settlement, rates, "2026-10-05").await;
+        assert_eq!(strip.build(time("2026-10-07T10:00:00Z")).await, ["USD"]);
+        assert!(strip.curves(&usd()).is_none());
+
+        let at = "2026-10-07T10:00:05Z";
+        strip.build_on_commit("index", in_force, at).await;
+        let sofr = ("USD.SOFR".to_owned(), 2);
+        assert_eq!(strip_inputs(&strip, "rate_index"), [sofr]);
     }
 
     /// An inflation curve builds again as soon as its index's next level is committed, and
@@ -3158,21 +3251,9 @@ mod tests {
         let (_dir, mut live) = live_curves(Date::from_ymd(2026, 12, 17).unwrap());
         let reference = live.reference.clone();
         let commit = |id: &'static str, changes: Vec<serde_json::Value>, at: &'static str| {
-            let reference = reference.clone();
-            let command = convex_ports::reference_repository::ReferenceCommand {
-                idempotency_key: convex_core::contracts::RequestId::new(id).unwrap(),
-                changes: Vec::new(),
-                master_changes: changes
-                    .into_iter()
-                    .map(|change| serde_json::from_value(change).unwrap())
-                    .collect(),
-            };
-            async move {
-                let committed = reference.commit(&command, time(at)).await.unwrap();
-                let keys = committed.master_records.iter();
-                keys.map(|record| record.definition.key())
-                    .collect::<Vec<_>>()
-            }
+            let changes = changes.into_iter();
+            let changes = changes.map(|change| serde_json::from_value(change).unwrap());
+            commit(reference.as_ref(), id, changes.collect(), at)
         };
         let mut resources = vec![usny()];
         resources.extend(cpi_resources("rates-feed", "monthly"));
@@ -3229,7 +3310,7 @@ mod tests {
         let retail_prices = MasterKey::InflationIndex(IndexId::new("UK.RPI").unwrap());
         live.note(CurveSignal::Committed(Arc::from([retail_prices])), now);
         assert!(live.next_due(now) > now, "another index's");
-        live.note(CurveSignal::Committed(Arc::from(committed)), now);
+        live.note(committed, now);
         assert_eq!(live.next_due(now), now);
         live.build_due(now).await.unwrap();
         assert_eq!(

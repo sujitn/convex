@@ -253,7 +253,7 @@ fn build(recipes: &[Value]) -> CurveInstances {
         observables: &observables,
         observations: &observations,
         overrides: &BTreeMap::new(),
-        references: &BTreeMap::new(),
+        references: &GroupReferences::default(),
         reference_date: first.reference_date,
         as_of: stamp.recorded_at,
         stamp: &stamp,
@@ -481,7 +481,7 @@ fn a_calibrated_curve_builds_the_inputs_its_capture_replays() {
         observables: &observables,
         observations: &observations,
         overrides: &BTreeMap::new(),
-        references: &references,
+        references: &group_references(references),
         reference_date: Date::parse("2026-10-02").unwrap(),
         as_of: stamp.recorded_at,
         stamp: &stamp,
@@ -572,7 +572,7 @@ fn a_multi_curve_rates_group_calibrates_from_its_definitions() {
         observables: &rates.observables,
         observations: &observations,
         overrides: &BTreeMap::new(),
-        references: &rates.references,
+        references: &rates.group_references(),
         reference_date: Date::parse("2026-10-07").unwrap(),
         as_of: stamp.recorded_at,
         stamp: &stamp,
@@ -775,7 +775,7 @@ fn optional_nodes_clashes_spreads_and_qualities_shape_a_native_curve() {
                 values: values.clone(),
             },
             overrides: &BTreeMap::new(),
-            references: &BTreeMap::new(),
+            references: &GroupReferences::default(),
             reference_date: Date::parse("2026-10-02").unwrap(),
             as_of: stamp.recorded_at,
             stamp: &stamp,
@@ -1076,7 +1076,7 @@ fn a_build_refuses_a_malformed_group_and_an_unadmitted_definition() {
             values,
         },
         overrides: &BTreeMap::new(),
-        references: &BTreeMap::new(),
+        references: &GroupReferences::default(),
         reference_date: Date::parse("2026-10-07").unwrap(),
         as_of: time("2026-10-07T12:00:00Z"),
         stamp: &InstanceStamp {
@@ -1551,7 +1551,7 @@ fn overrides_in_force_replace_values_and_shift_zero_rates() {
             observables: &curve.observables,
             observations,
             overrides: &overrides,
-            references: &BTreeMap::new(),
+            references: &GroupReferences::default(),
             reference_date: Date::parse("2026-10-07").unwrap(),
             as_of: instant,
             stamp: &InstanceStamp {
@@ -1690,7 +1690,7 @@ fn a_curve_reads_as_many_overrides_as_its_record_names() {
             observables: &curve.observables,
             observations: &observations,
             overrides: &overrides,
-            references: &BTreeMap::new(),
+            references: &GroupReferences::default(),
             reference_date: Date::parse("2026-10-07").unwrap(),
             as_of: stamp.recorded_at,
             stamp: &stamp,
@@ -1781,7 +1781,7 @@ fn an_optional_node_without_a_value_reads_no_calendar() {
     let mut group = usd_group();
     assert_eq!(
         invalid(build_group(&rates, group.clone())),
-        "every calendar a build reads is supplied"
+        "every calendar a build reads is in force"
     );
     let fra = MarketDataKey::new("fra:USD.TERM3M:3M3M").unwrap();
     let node = group
@@ -1800,23 +1800,6 @@ fn an_optional_node_without_a_value_reads_no_calendar() {
         .map(|input| input.id.as_str())
         .collect();
     assert_eq!(calendars, ["USNY"]);
-}
-
-/// A build reads one revision of each calendar.
-#[test]
-fn a_build_reads_one_revision_of_each_calendar() {
-    let mut two = Rates::new();
-    two.references.insert(
-        (
-            MasterKey::Calendar(ReferenceDataId::new("USNY").unwrap()),
-            Version::new(2).unwrap(),
-        ),
-        calendar("USNY", BondCalendar::Sifma),
-    );
-    assert_eq!(
-        invalid(build_group(&two, usd_group())),
-        "a build reads one version of each record named by id"
-    );
 }
 
 /// Each helper of a calibrated build and the pillar it reprices at.

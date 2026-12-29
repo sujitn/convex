@@ -1513,7 +1513,7 @@ mod curves {
             observables: &observables,
             observations: &observations,
             overrides: &BTreeMap::new(),
-            references: &references,
+            references: &group_references(references),
             reference_date: Date::parse("2026-10-02").unwrap(),
             as_of: stamp.recorded_at,
             stamp: &stamp,

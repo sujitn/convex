@@ -14,8 +14,8 @@ use convex_ports::futures_reference::FuturesDefinition;
 use convex_ports::inflation_reference::InflationSwapConvention;
 use convex_ports::market_data_keys::{ObservableDefinition, ObservableKind, ObservableSchedule};
 use convex_ports::reference_master::{
-    CalendarDefinition, ConventionSettings, FxConvention, LegConvention, LegRate, MasterDefinition,
-    MasterKey, RateIndexDefinition, RatesConvention, ReferencePin,
+    ConventionSettings, FxConvention, LegConvention, LegRate, MasterDefinition, MasterKey,
+    MasterRecord, RateIndexDefinition, RatesConvention, ReferencePin,
 };
 
 use crate::calendars::ResolvedCalendar;
@@ -101,26 +101,8 @@ pub(super) fn rate_index<'a>(
     }
 }
 
-/// Rate index `rate_index_id`, named by id, at the version in force at the build's instant:
-/// the newest supplied that is in effect then. A convention may pin another beside it.
-fn rate_index_in_force<'a>(
-    rate_index_id: &ReferenceDataId,
-    request: InstanceRequest<'a>,
-) -> Result<(Version, &'a RateIndexDefinition), CurveInstanceError> {
-    supplied_versions(&MasterKey::RateIndex(rate_index_id.clone()), request)
-        .filter_map(|(version, definition)| match definition {
-            MasterDefinition::RateIndex(index) => Some((version, index.as_ref())),
-            _ => None,
-        })
-        .filter(|(_, index)| index.effective.contains(request.as_of))
-        .last()
-        .ok_or(CurveInstanceError::Invalid(
-            "every rate index a build reads is supplied",
-        ))
-}
-
 /// The listed contract an overnight index future names, and its rate index: each named by id,
-/// at the version the build reads.
+/// at the version in force.
 #[derive(Debug, Clone, Copy)]
 pub(super) struct OvernightFuture<'a> {
     pub future: &'a FuturesDefinition,
@@ -153,13 +135,26 @@ pub(super) fn overnight_future<'a>(
     else {
         return Ok(None);
     };
-    let supplied = read_by_id(&MasterKey::Futures(futures_id.clone()), request)?;
-    let Some((future_version, MasterDefinition::Futures(future))) = supplied else {
+    let Some(MasterRecord {
+        version: future_version,
+        definition: MasterDefinition::Futures(future),
+        ..
+    }) = request.in_force(&MasterKey::Futures(futures_id.clone()))
+    else {
         return Err(CurveInstanceError::Invalid(
-            "every futures contract a build reads is supplied",
+            "a curve's futures contract is in force when it is built",
         ));
     };
-    let (index_version, index) = rate_index_in_force(rate_index_id, request)?;
+    let Some(MasterRecord {
+        version: index_version,
+        definition: MasterDefinition::RateIndex(index),
+        ..
+    }) = request.in_force(&MasterKey::RateIndex(rate_index_id.clone()))
+    else {
+        return Err(CurveInstanceError::Invalid(
+            "a future's rate index is in force when its curve is built",
+        ));
+    };
     observable
         .check_overnight_contract(future, index)
         .map_err(refused)?;
@@ -174,66 +169,33 @@ pub(super) fn overnight_future<'a>(
     })?;
     Ok(Some(OvernightFuture {
         future,
-        future_version,
+        future_version: *future_version,
         index,
-        index_version,
+        index_version: *index_version,
         last_rate,
     }))
 }
 
-/// The record `key`, named by id, at the one version the build reads: the one in effect at
-/// its cutoff. None where the build is supplied none.
-pub(super) fn read_by_id<'a>(
-    key: &MasterKey,
-    request: InstanceRequest<'a>,
-) -> Result<Option<(Version, &'a MasterDefinition)>, CurveInstanceError> {
-    let mut supplied = supplied_versions(key, request);
-    let read = supplied.next();
-    if supplied.next().is_some() {
-        return Err(CurveInstanceError::Invalid(
-            "a build reads one version of each record named by id",
-        ));
-    }
-    Ok(read)
-}
-
-/// Each version of the record `key` the build is supplied, the oldest first.
-fn supplied_versions<'a, 'k>(
-    key: &'k MasterKey,
-    request: InstanceRequest<'a>,
-) -> impl Iterator<Item = (Version, &'a MasterDefinition)> + use<'a, 'k> {
-    (request.references)
-        .range((key.clone(), Version::FIRST)..)
-        .take_while(move |((held, _), _)| held == key)
-        .map(|((_, version), definition)| (*version, definition))
-}
-
-/// Calendar `calendar_id` at the version the build reads.
+/// Calendar `calendar_id`, at the version in force.
 pub(super) fn calendar_read<'a>(
     calendar_id: &ReferenceDataId,
     request: InstanceRequest<'a>,
-) -> Result<(Version, &'a CalendarDefinition), CurveInstanceError> {
-    let key = MasterKey::Calendar(calendar_id.clone());
-    let (version, definition) = read_by_id(&key, request)?.ok_or(CurveInstanceError::Invalid(
-        "every calendar a build reads is supplied",
-    ))?;
-    match definition {
-        MasterDefinition::Calendar(definition) => Ok((version, definition)),
-        _ => Err(CurveInstanceError::Invalid(
-            "a calendar reference names a calendar",
-        )),
-    }
+) -> Result<&'a MasterRecord, CurveInstanceError> {
+    request
+        .in_force(&MasterKey::Calendar(calendar_id.clone()))
+        .ok_or(CurveInstanceError::Invalid(
+            "every calendar a build reads is in force",
+        ))
 }
 
-/// Calendar `calendar_id`, at the version the build reads, ready to take dates on. Its
+/// Calendar `calendar_id`, at the version in force, ready to take dates on. Its
 /// compiled rules must be the ones this build implements: a revision to other rules is
 /// never taken on this build's.
 pub(super) fn resolved_calendar(
     calendar_id: &ReferenceDataId,
     request: InstanceRequest<'_>,
 ) -> Result<ResolvedCalendar, CurveInstanceError> {
-    let (version, definition) = calendar_read(calendar_id, request)?;
-    ResolvedCalendar::new(version, definition).map_err(|reason| match reason {
+    ResolvedCalendar::of(calendar_read(calendar_id, request)?).map_err(|reason| match reason {
         crate::calendars::RULES_NOT_IMPLEMENTED => CurveInstanceError::Unsupported {
             kind: "calendar rule version",
             reason,
