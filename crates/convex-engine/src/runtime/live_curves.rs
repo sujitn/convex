@@ -1613,15 +1613,15 @@ mod tests {
         assert_eq!(ids_of(&read), ["D.GOV"]);
     }
 
-    /// The recipes a request that prices at `known_at` reads for `curve_id` from `builds`
+    /// The recipes a request that prices at `known_at` reads for `curve_ids` from `builds`
     /// and `live`'s store.
     async fn requested(
         live: &LiveCurves,
         builds: &CurveBuilds,
-        curve_id: &str,
+        curve_ids: &[&str],
         known_at: UtcTimestamp,
     ) -> Result<Vec<SnapshotCurveRecipe>, CurveResolutionError> {
-        let roots = [curve_id.into()];
+        let roots: Vec<_> = curve_ids.iter().map(|&id| id.into()).collect();
         let store = live.store.as_ref();
         crate::curve_resolution::resolve_held(store, builds, &roots, known_at, &mut Vec::new())
             .await
@@ -1655,7 +1655,7 @@ mod tests {
         // Until its group is built, a curve is read as stored.
         let builds = live.builds();
         assert_eq!(
-            version_of(requested(&live, &builds, "D.OIS", known_at).await),
+            version_of(requested(&live, &builds, &["D.OIS"], known_at).await),
             1
         );
 
@@ -1669,48 +1669,51 @@ mod tests {
         live.groups.get_mut(&gov).unwrap().built = Some(built(None));
         let builds = live.builds();
         assert_eq!(
-            version_of(requested(&live, &builds, "D.OIS", known_at).await),
+            version_of(requested(&live, &builds, &["D.OIS"], known_at).await),
             2
         );
-        let read = requested(&live, &builds, "P.SOFR", known_at).await;
+        let read = requested(&live, &builds, &["P.SOFR"], known_at).await;
         assert_eq!(ids_of(&read.unwrap()), ["P.SOFR", "D.OIS"]);
         // One whose group failed to build is refused, though the store holds a revision.
-        let failed = requested(&live, &builds, "D.GOV", known_at).await;
+        let failed = requested(&live, &builds, &["D.GOV"], known_at).await;
         assert!(
             matches!(failed, Err(CurveResolutionError::NotBuilt(id)) if id.as_str() == "D.GOV")
         );
         // The runtime does not build CHF, so a request that names a curve of it reads the store.
         assert_eq!(
-            version_of(requested(&live, &builds, "P.CHF", known_at).await),
+            version_of(requested(&live, &builds, &["P.CHF"], known_at).await),
             1
         );
         // As in a tick, a curve no group defines is not read on the stored revision of one that
         // a group does, whether or not the runtime builds it.
         for (stored, defined) in [("D.VIEW", "D.OIS"), ("D.CHF.CSA", "D.CHF")] {
-            let refused = requested(&live, &builds, stored, known_at).await;
-            assert!(matches!(
-                refused,
-                Err(CurveResolutionError::StoredOnDefined { curve_id, built_on })
-                    if curve_id.as_str() == stored && built_on.as_str() == defined
-            ));
+            // Nor where the request names both.
+            for named in [&[stored][..], &[stored, defined], &[defined, stored]] {
+                let refused = requested(&live, &builds, named, known_at).await;
+                assert!(matches!(
+                    refused,
+                    Err(CurveResolutionError::StoredOnDefined { curve_id, built_on })
+                        if curve_id.as_str() == stored && built_on.as_str() == defined
+                ));
+            }
         }
         // A build recorded after the cutoff, or over a day before it, is stale.
         for at in ["2026-12-07T09:59:59Z", "2026-12-08T10:00:01Z"] {
-            let stale = requested(&live, &builds, "D.OIS", time(at)).await;
+            let stale = requested(&live, &builds, &["D.OIS"], time(at)).await;
             assert!(matches!(stale, Err(CurveResolutionError::Stale(_))), "{at}");
         }
         // Once the runtime stops nothing keeps its builds current; the store still answers for
         // the curves it did not build.
         let stopped = builds.stopped();
-        let refused = requested(&live, &stopped, "D.OIS", known_at).await;
+        let refused = requested(&live, &stopped, &["D.OIS"], known_at).await;
         assert!(matches!(refused, Err(CurveResolutionError::NotBuilt(_))));
         assert_eq!(
-            version_of(requested(&live, &stopped, "D.CHF", known_at).await),
+            version_of(requested(&live, &stopped, &["D.CHF"], known_at).await),
             1
         );
         // A curve a second group of the set defines is ambiguous.
         assert!(live.select(Some(selection(&calibrated, &native)), known_at));
-        let ambiguous = requested(&live, &live.builds(), "P.SOFR", known_at).await;
+        let ambiguous = requested(&live, &live.builds(), &["P.SOFR"], known_at).await;
         assert!(matches!(ambiguous, Err(CurveResolutionError::NotBuilt(_))));
     }
 

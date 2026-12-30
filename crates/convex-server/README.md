@@ -387,12 +387,14 @@ re-mark therefore reaches the stream at the next quote, with no compile,
 activation or restart, and request-time pricing reads the same revision. A curve
 defined by a group of the set the runtime's `market_data_set_id` names is instead
 [built from the observations posted](../../docs/CURVE-DEFINITIONS.md#live-curves).
-A request that names no `known_at` prices on that build too, and is refused with
-`422 MISSING_INPUT` where there is none; one that names a `known_at` reads the stored
-revision. A build is held in memory, so the version a response or a request for quote
-names of it cannot be read back from `GET /api/v1/curves`. Each
-runtime result lists the revisions it consumed in `provenance.input_versions`. See
-[RUNTIME.md](../convex-engine/RUNTIME.md).
+A request that names no `known_at` prices on that build too. It is refused with
+`422 MISSING_INPUT` where the group failed to build or left force, where two groups
+define the curve, and once the runtime has stopped. It reads the stored revision of a
+curve whose group has not been built yet, or is one the runtime does not build, and so
+does a request that names a `known_at` of every curve. A build is held in memory, so the
+version a response or a request for quote names of it cannot be read back from
+`GET /api/v1/curves`. Each runtime result lists the revisions it consumed in
+`provenance.input_versions`. See [RUNTIME.md](../convex-engine/RUNTIME.md).
 
 `GET /api/v1/quotes/{id}?market_price=&settlement_date=&known_at=&configuration=`
 prices a stored bond under its valuation context. The context is the active

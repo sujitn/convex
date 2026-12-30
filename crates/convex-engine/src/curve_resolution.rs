@@ -336,9 +336,6 @@ async fn gather(
             .map(|(id, label)| (CurveId::new(id), label.map(str::to_owned)))
             .collect();
         for (id, label) in dependencies {
-            if records.iter().any(|r| r.curve_id.as_str() == id.as_str()) {
-                continue; // a different pinned version fails the native build below
-            }
             let stored = &records[next].curve_id;
             if !builds.is_stored_beneath(stored, &contract_id(&id)?) {
                 return Err(CurveResolutionError::StoredOnDefined {
@@ -346,6 +343,9 @@ async fn gather(
                     built_on: id,
                 }
                 .into());
+            }
+            if records.iter().any(|r| r.curve_id.as_str() == id.as_str()) {
+                continue; // a different pinned version fails the native build below
             }
             if records.len() >= MAX_SNAPSHOT_CURVES {
                 return Err(Gather::TooLarge);

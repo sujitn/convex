@@ -39,7 +39,7 @@ use convex_engine::level_pricing::{
 use convex_engine::ports::level_pricing::{is_quoted_two_way, SINKER_MID_ONLY};
 use convex_engine::ports::quote_event::{QuoteField, QuoteValue};
 use convex_engine::ports::reference_master::{
-    BookId, BookPosition, MasterKey, QuantityUnit, ReferenceLookup, ResolvedBondReference,
+    BookId, BookPosition, MasterKey, QuantityUnit, ResolvedBondReference,
 };
 use convex_engine::ports::reference_repository::{ReferenceError, ReferenceRepository};
 use convex_engine::ports::rfq::{
@@ -161,10 +161,11 @@ pub(crate) async fn ingest(
     if !desk.is_ready() {
         return unavailable("the RFQ desk is expiring the requests its last run left open");
     }
-    let Ok(cutoff) = state.engine.request_cutoff(None) else {
+    let (Ok(received_at), Ok(cutoff)) =
+        (crate::reference::now(), state.engine.request_cutoff(None))
+    else {
         return unavailable("the clock is outside the supported range");
     };
-    let received_at = cutoff.known_at();
     let Ok(context) = state.engine.request_context(None, cutoff).await else {
         return unavailable("no activated configuration prices requests for quote");
     };
@@ -418,16 +419,13 @@ impl Intake<'_> {
         .is_ok()
     }
 
-    /// The bond `request` names, as stored at receipt with the pin of its rule, and its
-    /// id. A bond named by an identifier must be one the caller may name.
+    /// The bond `request` names, as stored at the context's cutoff with the pin of its rule,
+    /// and its id. A bond named by an identifier must be one the caller may name.
     async fn resolve(
         &self,
         request: &RfqRequest,
     ) -> Result<(ResolvedBondReference, InstrumentId), IngestResult> {
-        let lookup = ReferenceLookup {
-            as_of: self.received_at,
-            known_at: self.received_at,
-        };
+        let lookup = self.context.lookup();
         let unreadable = || refused("RFQ_UNREADABLE", "the bond could not be read");
         let instrument_id = match (&request.instrument_id, &request.identifier) {
             (Some(id), _) => id.clone(),
@@ -510,7 +508,7 @@ impl Intake<'_> {
         let records = engine.runtime_results_of([instrument_id.as_str()]);
         let record = records.first().map(Arc::as_ref);
         let desk_side = request.side.desk_side();
-        let at = self.received_at;
+        let at = self.context.lookup().known_at;
         let live = |reason: &str| format!("the bond's Live level is unavailable: {reason}");
         if convex_engine::optional_valuation::is_runtime_product(bond) {
             let price =
