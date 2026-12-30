@@ -1891,7 +1891,7 @@ impl SnapshotValuator {
                 spec,
                 reference,
                 &calendar,
-                recipe_curves,
+                &recipe_curves.curves,
                 read_by,
                 mark,
                 quality,
@@ -1908,31 +1908,16 @@ impl SnapshotValuator {
                 spec,
                 reference,
                 &self.calendars,
-                recipe_curves,
+                &recipe_curves.curves,
                 read_by,
                 mark,
                 quality,
             )?
         } else {
             let curve = |id: &convex_core::ids::CurveId| {
-                if let Some(key) = recipe_curves
-                    .curves
-                    .keys()
-                    .find(|key| key.id == id.as_str())
-                {
-                    let selected = recipe_curves
-                        .curves
-                        .get(key)
-                        .map_err(|_| TraitError::InvalidInput("missing exact complete curve"))?;
-                    if !crate::curve_resolution::pricing_role_matches(
-                        selected.recipe(),
-                        id == &configuration.analytics_curves.discount_curve,
-                        bond.currency,
-                    ) {
-                        return Err(TraitError::InvalidInput(
-                            "snapshot pricing curve role/currency mismatch",
-                        ));
-                    }
+                let is_discount = id == &configuration.analytics_curves.discount_curve;
+                let built = built_curve(&recipe_curves.curves, id, is_discount, bond.currency);
+                if let Some(selected) = built.map_err(TraitError::InvalidInput)? {
                     let content = snapshot.content();
                     return BuiltCurve::from_held(
                         &content.curve_recipes,
@@ -2775,6 +2760,48 @@ fn captured_recipe<'c>(
     })
 }
 
+/// The curve `curve_id` of `curves`, those a snapshot builds from its stored recipes and its
+/// captures, for a bond in `currency`: its discount curve where `is_discount`, or a projection
+/// curve. None where the snapshot holds it only as sampled zero rates, and a reason where it
+/// has another role or currency.
+fn built_curve<'c>(
+    curves: &'c convex_curves::contracts::CurveSet,
+    curve_id: &convex_core::ids::CurveId,
+    is_discount: bool,
+    currency: convex_core::Currency,
+) -> Result<Option<&'c Arc<convex_curves::contracts::BuiltCurve>>, &'static str> {
+    let Some(curve) = curves.by_id(curve_id.as_str()) else {
+        return Ok(None);
+    };
+    if !crate::curve_resolution::pricing_role_matches(curve.recipe(), is_discount, currency) {
+        return Err("snapshot pricing curve role/currency mismatch");
+    }
+    Ok(Some(curve))
+}
+
+/// The recipe of the curve [`built_curve`] finds for a callable or a floating rate note.
+/// `convex::library` does not value either on sampled zero rates, so a curve held only as
+/// those is refused.
+fn library_curve_recipe<'c>(
+    curves: &'c convex_curves::contracts::CurveSet,
+    curve_id: &convex_core::ids::CurveId,
+    is_discount: bool,
+    currency: convex_core::Currency,
+) -> Result<&'c convex_curves::contracts::CurveRecipe, crate::optional_valuation::Failure> {
+    use crate::optional_valuation::failure;
+    let curve = built_curve(curves, curve_id, is_discount, currency)
+        .map_err(|reason| failure(ErrorCode::InvalidInput, reason))?;
+    let curve = curve.ok_or_else(|| {
+        failure(
+            ErrorCode::UnsupportedConvention,
+            format!(
+                "a callable or floating rate note needs {curve_id} as a stored recipe or fitted"
+            ),
+        )
+    })?;
+    Ok(curve.recipe())
+}
+
 /// Floating rate note measures from `convex::library`, at its `mark` quoted by `method`:
 /// a clean price, or a discount margin.
 #[allow(clippy::too_many_arguments)]
@@ -2783,7 +2810,7 @@ fn floating_measures(
     spec: &ValuationContextSpec,
     reference: &ResolvedBondReference,
     calendars: &ResolvedCalendars,
-    recipe_curves: &convex_curves::contracts::CurveBuildOutput,
+    curves: &convex_curves::contracts::CurveSet,
     method: &PricingMethod,
     mark: Option<rust_decimal::Decimal>,
     quality: DataQuality,
@@ -2805,78 +2832,33 @@ fn floating_measures(
     let valued = mark.ok_or_else(missing).and_then(|mark| {
         let quote = FloatingQuote::quoted_by(method, mark).map_err(level_failure)?;
         let note = FloatingNote::new(reference, calendars)?;
-        // The library builds curves from recipes: the discount role must be a collateral
-        // recipe and `frn_reference_curve` a projection recipe of the note's own index.
-        let recipe = |id: &str, discount: bool| -> Result<convex_curves::contracts::CurveKey, Failure> {
-            let unsupported = || {
-                failure(
-                    ErrorCode::UnsupportedConvention,
-                    "floating rate notes need their discount and projection curves as stored curve recipes",
-                )
-            };
-            if !snapshot
-                .content()
-                .curve_recipes
-                .iter()
-                .any(|r| r.curve_id.as_str() == id)
-            {
-                return Err(unsupported());
-            }
-            let key = recipe_curves
-                .curves
-                .keys()
-                .find(|key| key.id == id)
-                .ok_or_else(unsupported)?;
-            let built = recipe_curves
-                .curves
-                .get(key)
-                .map_err(|_| failure(ErrorCode::InvalidInput, "missing exact complete curve"))?;
-            let role = crate::curve_resolution::pricing_role_matches(
-                built.recipe(),
-                discount,
-                bond.currency,
-            ) && (discount
-                || matches!(
-                    &built.recipe().role,
-                    convex_curves::contracts::CurveRole::Projection { index_id }
-                        if index_id.as_str() == note.index_id().as_str()
-                ));
-            if !role {
-                return Err(failure(
-                    ErrorCode::InvalidInput,
-                    "snapshot pricing curve role/currency/index mismatch",
-                ));
-            }
-            Ok(key.clone())
-        };
-        let discount = recipe(configuration.analytics_curves.discount_curve.as_str(), true)?;
-        let projection = recipe(
-            configuration
-                .analytics_curves
-                .frn_reference_curve
-                .as_ref()
-                .ok_or_else(|| {
-                    failure(
-                        ErrorCode::UnsupportedConvention,
-                        "floating rate notes need the configuration's frn_reference_curve",
-                    )
-                })?
-                .as_str(),
-            false,
-        )?;
-        let recipes = snapshot
-            .content()
-            .curve_recipes
-            .iter()
-            .map(|r| serde_json::from_value(r.recipe.clone()))
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(|_| failure(ErrorCode::InvalidInput, "undecodable curve recipe"))?;
+        let analytics = &configuration.analytics_curves;
+        let discount =
+            library_curve_recipe(curves, &analytics.discount_curve, true, bond.currency)?;
+        let projection = analytics.frn_reference_curve.as_ref().ok_or_else(|| {
+            failure(
+                ErrorCode::UnsupportedConvention,
+                "floating rate notes need the configuration's frn_reference_curve",
+            )
+        })?;
+        let projection = library_curve_recipe(curves, projection, false, bond.currency)?;
+        let is_of_index = matches!(
+            &projection.role,
+            convex_curves::contracts::CurveRole::Projection { index_id }
+                if index_id.as_str() == note.index_id().as_str()
+        );
+        if !is_of_index {
+            return Err(failure(
+                ErrorCode::InvalidInput,
+                "the projection curve is not of the floating rate note's index",
+            ));
+        }
         crate::floating_valuation::value_floating(
             snapshot.id(),
             &note,
-            &recipes,
-            &discount,
-            &projection,
+            curves,
+            &discount.key,
+            projection,
             spec.settlement_date.date(),
             as_of_date(snapshot.content().as_of),
             snapshot.content().known_at,
@@ -2951,7 +2933,7 @@ fn callable_measures(
     spec: &ValuationContextSpec,
     reference: &ResolvedBondReference,
     calendar: &ResolvedCalendar,
-    recipe_curves: &convex_curves::contracts::CurveBuildOutput,
+    curves: &convex_curves::contracts::CurveSet,
     method: &PricingMethod,
     mark: Option<rust_decimal::Decimal>,
     quality: DataQuality,
@@ -2973,49 +2955,13 @@ fn callable_measures(
     };
     let valued = mark.ok_or_else(missing).and_then(|mark| {
         let quote = CallableQuote::quoted_by(method, mark).map_err(level_failure)?;
-        // The library builds curves from recipes, so the discount curve must be a stored recipe.
-        let id = configuration.analytics_curves.discount_curve.as_str();
-        let unsupported = || {
-            failure(
-                ErrorCode::UnsupportedConvention,
-                "callables need the discount curve as a stored curve recipe",
-            )
-        };
-        if !snapshot
-            .content()
-            .curve_recipes
-            .iter()
-            .any(|r| r.curve_id.as_str() == id)
-        {
-            return Err(unsupported());
-        }
-        let key = recipe_curves
-            .curves
-            .keys()
-            .find(|key| key.id == id)
-            .ok_or_else(unsupported)?;
-        let built = recipe_curves
-            .curves
-            .get(key)
-            .map_err(|_| failure(ErrorCode::InvalidInput, "missing exact complete curve"))?;
-        if !crate::curve_resolution::pricing_role_matches(built.recipe(), true, bond.currency) {
-            return Err(failure(
-                ErrorCode::InvalidInput,
-                "snapshot pricing curve role/currency mismatch",
-            ));
-        }
-        let recipes = snapshot
-            .content()
-            .curve_recipes
-            .iter()
-            .map(|r| serde_json::from_value(r.recipe.clone()))
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(|_| failure(ErrorCode::InvalidInput, "undecodable curve recipe"))?;
+        let discount_curve = &configuration.analytics_curves.discount_curve;
+        let discount = library_curve_recipe(curves, discount_curve, true, bond.currency)?;
         optional::value_callable(
             bond,
             calendar,
-            &recipes,
-            key,
+            curves,
+            &discount.key,
             configuration,
             spec.settlement_date.date(),
             snapshot.content().known_at,

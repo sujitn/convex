@@ -709,6 +709,73 @@ impl SofrFuture<'_> {
     }
 }
 
+/// An instrument a SOFR curve is fitted to, as a reference script states it.
+#[derive(serde::Deserialize)]
+#[serde(untagged)]
+pub enum SofrInstrument {
+    Future {
+        /// `SR3` or `SR1`.
+        #[serde(rename = "contract")]
+        product: String,
+        start: String,
+        end: String,
+        price: String,
+        convexity: String,
+    },
+    Swap {
+        /// From spot.
+        #[serde(rename = "swap")]
+        tenor: String,
+        rate: String,
+    },
+}
+
+impl SofrInstrument {
+    /// Its node, held closely enough to compare with a script's zero rate, with the
+    /// instrument defined and quoted in `rates`.
+    pub fn node(&self, rates: &mut Rates) -> NodeDefinition {
+        let (mut node, tolerance) = match self {
+            Self::Future {
+                product,
+                start,
+                end,
+                price,
+                convexity,
+            } => {
+                let future = SofrFuture {
+                    product,
+                    start,
+                    end,
+                    price,
+                    convexity,
+                };
+                (rates.sofr_future(&future), "0.0000000001")
+            }
+            Self::Swap { tenor, rate } => (ois(rates, tenor, rate), "0.000000000001"),
+        };
+        node.tolerance = Some(ExactDecimal::parse(tolerance).unwrap());
+        node
+    }
+}
+
+/// The node of the SOFR swap of `tenor` from spot, quoted at `rate`.
+pub fn ois(rates: &mut Rates, tenor: &str, rate: &str) -> NodeDefinition {
+    let kind = ObservableKind::Ois {
+        rate_index_id: ReferenceDataId::new("USD.SOFR").unwrap(),
+    };
+    let schedule = ObservableSchedule::Spot {
+        tenor: convex_core::ids::Tenor::parse(tenor).unwrap(),
+    };
+    let key = rates.quote(
+        kind,
+        Some(schedule),
+        Some("USD-SOFR-OIS"),
+        PortsUnit::DecimalRate,
+        rate,
+    );
+    calibrated_node(key.as_str(), tenor)
+}
+
 pub fn calibrated_node(key: &str, label: &str) -> NodeDefinition {
     NodeDefinition {
         label: ReferenceDataId::new(label).unwrap(),
@@ -1459,9 +1526,19 @@ pub fn rates_with_noon_sofr() -> Rates {
 
 /// SOFR observed on `date`, published when it is due.
 pub fn sofr_fixing(date: &str, rate: &str) -> PublishedFixing {
+    sofr_fixing_at(date, rate, "12:00:00")
+}
+
+/// SOFR observed on `date`, published the next business day at `publication` UTC.
+pub fn sofr_fixing_at(date: &str, rate: &str, publication: &str) -> PublishedFixing {
     let observed = Date::parse(date).unwrap();
     let published = add_business_days(observed, 1, &USGovernmentCalendar::new()).unwrap();
-    fixing("USD.SOFR", date, rate, &format!("{published}T12:00:00Z"))
+    fixing(
+        "USD.SOFR",
+        date,
+        rate,
+        &format!("{published}T{publication}Z"),
+    )
 }
 
 /// The SOFR discount curve on `nodes`, with its zero-basis projection, waiting for a late rate

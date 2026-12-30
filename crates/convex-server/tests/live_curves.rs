@@ -30,9 +30,13 @@ mod support;
 #[path = "support/term_rate_resources.rs"]
 mod term_rate_resources;
 
+use convex_core::contracts::{InstrumentId, RequestId, Version};
 use convex_engine::ports::{
-    quote_event::QuoteField,
+    configuration::InstrumentPin,
+    quote_event::{QuoteEvent, QuoteField},
+    reference_data::BondReferenceData,
     reference_master::{CallStyle, SUPPORTED_BOND_CALENDAR_RULES},
+    reference_repository::{ReferenceChange, ReferenceCommand},
 };
 use convex_engine::RuntimePlan;
 use convex_server::access::identity::{AccessMode, AccessSettings, TlsBoundary};
@@ -134,9 +138,12 @@ fn resources() -> Vec<Value> {
 
 /// The version of the bond's curve that `result` names, if it is the bond's.
 fn curve_version(result: &Value) -> Option<u64> {
-    if result["provenance"]["subject"]["instrument_id"] != BOND {
-        return None;
-    }
+    let is_bonds = result["provenance"]["subject"]["instrument_id"] == BOND;
+    is_bonds.then(|| fixture_curve_version(result)).flatten()
+}
+
+/// The version of `USD-FIXTURE` that `result` names, whichever bond it values.
+fn fixture_curve_version(result: &Value) -> Option<u64> {
     result["provenance"]["input_versions"]
         .as_array()?
         .iter()
@@ -1031,11 +1038,10 @@ async fn a_bond_on_an_approved_holiday_table_is_priced_on_it_and_on_its_revision
 /// read.
 #[tokio::test]
 async fn a_group_reads_its_calendar_at_the_lookup() {
-    use convex_core::contracts::{ReferenceDataId, RequestId, Version};
+    use convex_core::contracts::ReferenceDataId;
     use convex_core::Date;
     use convex_engine::market_data_sets::GroupInForce;
     use convex_engine::ports::reference_master::{MasterKey, ReferenceLookup};
-    use convex_engine::ports::reference_repository::ReferenceCommand;
     let setup = support::setup().await;
     let repository = setup.storage.bonds.as_ref();
     let commit = |key: &str, changes: Vec<Value>, at: &str| {
@@ -1115,24 +1121,98 @@ async fn store_curve(server: &Running, start: &str) {
     assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
 }
 
-/// Store [`CALLABLE`]: the fixture's bond with calls, at no notice, since these runtimes
-/// settle today and a call whose notice has passed is not valued.
-async fn store_callable(server: &Running) {
+/// The fixture's bond with calls, at no notice, since these runtimes settle today and a call
+/// whose notice has passed is not valued.
+fn callable() -> BondReferenceData {
     let mut callable = products::callable(support::fixture::bond(), CallStyle::Bermudan);
     callable.instrument_id = convex_core::ids::InstrumentId::new(CALLABLE);
     callable.isin = Some("fixture-isin-call".into());
     callable.cusip = Some("fixture-cusip-call".into());
     let terms = callable.contractual_terms.as_mut().unwrap();
     terms.call_terms.as_mut().unwrap().notice_days = 0;
-    let body = serde_json::to_value(&callable).unwrap();
+    callable
+}
+
+const CALLABLE: &str = "CALL-001";
+
+/// Store [`callable`].
+async fn store_callable(server: &Running) {
+    let body = serde_json::to_value(callable()).unwrap();
     let (status, body) = server
         .send_with(Method::POST, "/api/v1/bonds", CALLABLE, None, Some(&body))
         .await;
     assert!(status.is_success(), "{status} {body}");
 }
 
-/// The callable [`store_callable`] stores.
-const CALLABLE: &str = "CALL-001";
+/// The fixture's bond paying 45 bp over the SOFR of [`sofr_resources`].
+fn sofr_note() -> BondReferenceData {
+    let mut note = products::frn_on(support::fixture::bond(), "USD.SOFR");
+    note.instrument_id = convex_core::ids::InstrumentId::new(NOTE);
+    note.isin = Some("fixture-isin-note".into());
+    note.cusip = Some("fixture-cusip-note".into());
+    note
+}
+
+const NOTE: &str = "FRN-001";
+
+/// Add [`callable`] and [`sofr_note`] to the runtime of the server to start in `dir`: their
+/// quotes at 99.25.
+async fn add_callable_and_note(dir: &tempfile::TempDir) -> Vec<QuoteEvent> {
+    let bonds = [callable(), sofr_note()];
+    let create = |bond: &BondReferenceData| ReferenceChange::Create {
+        bond: Box::new(bond.clone()),
+    };
+    let command = ReferenceCommand {
+        idempotency_key: RequestId::new("callable-and-note").unwrap(),
+        changes: bonds.iter().map(create).collect(),
+        master_changes: vec![products::convention(&bonds[1])],
+    };
+    let database = dir.path().join("inputs.redb");
+    let storage = convex_ext_redb::open_redb_storage(&database)
+        .unwrap()
+        .storage;
+    let stored_at = support::fixture::time("2025-06-01T00:00:00Z");
+    storage.bonds.commit(&command, stored_at).await.unwrap();
+
+    let plan_path = dir.path().join("runtime.json");
+    let mut plan: RuntimePlan =
+        serde_json::from_slice(&std::fs::read(&plan_path).unwrap()).unwrap();
+    let mut keys = Vec::new();
+    for bond in bonds {
+        plan.assembly.instruments.push(InstrumentPin {
+            instrument_id: InstrumentId::new(bond.instrument_id.as_str()).unwrap(),
+            version: Version::FIRST,
+        });
+        let mut quote = plan.assembly.quotes[0].clone();
+        quote.key.instrument_id = bond.instrument_id;
+        keys.push(quote.key.clone());
+        plan.assembly.quotes.push(quote);
+    }
+    std::fs::write(&plan_path, serde_json::to_vec(&plan).unwrap()).unwrap();
+    live_server::images(&keys, 1, "99.25")
+}
+
+/// Post every rate of the SOFR of [`sofr_resources`] published in the last 130 days.
+async fn post_sofr(server: &Running) {
+    use convex_core::calendars::{Calendar, SIFMACalendar};
+    let calendar = SIFMACalendar::new();
+    let now = stamp(Duration::ZERO);
+    let today = convex_core::Date::parse(&now[..10]).unwrap();
+    let days = (1..=130).rev().map(|back| today.add_days(-back));
+    let published = days.filter_map(|day| {
+        let published_on = calendar.add_business_days(day, 1);
+        (calendar.is_business_day(day) && published_on <= today).then(|| {
+            let mut fixing = published_rate(&day.to_string())[0].take();
+            fixing["key"]["index_id"] = json!("USD.SOFR");
+            fixing["published_at"] = json!(format!("{published_on}T00:00:00Z"));
+            fixing
+        })
+    });
+    let published: Value = published.collect();
+    let path = "/api/v1/analytics/fixings";
+    let (status, body) = server.send(Method::POST, path, Some(&published)).await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+}
 
 /// `GET` the quote of `instrument_id` at 99.25, settling on `settlement`, with `query`
 /// appended: its status, the curve versions it names and its body.
@@ -1329,19 +1409,13 @@ async fn a_request_priced_now_reads_the_fits_of_linked_groups() {
 }
 
 /// A client's request on a bond quoted by its Z-spread is priced at its Live price, on the
-/// fitted curve its Live result names. A callable, which nothing values on a fitted curve, is
-/// not priced on the stored revision instead.
+/// fitted curve its Live result names.
 #[tokio::test]
 async fn a_clients_request_is_priced_on_the_fitted_curve() {
     let rule = json!({"instrument_id": BOND, "method": {"kind": "z_spread"}});
     let mut resources = calibrated_resources();
     resources.push(change(None, "pricing_rule", rule));
-    let (dir, config) = configured_curve_live_setup(
-        resources,
-        |pricing| pricing.option_model = Some(products::option_model()),
-        &["oas_mid"],
-    )
-    .await;
+    let (dir, config) = configured_curve_live_setup(resources, |_| (), &[]).await;
     let settlement = &runtime_settlement(&dir);
     // The bond's quote is its spread.
     let plan_path = dir.path().join("runtime.json");
@@ -1359,7 +1433,6 @@ async fn a_clients_request_is_priced_on_the_fitted_curve() {
     activate_client_tiers(&dir.path().join("inputs.redb"), tiers).await;
     let server = Running::start(config).await;
     store_curve(&server, settlement).await;
-    store_callable(&server).await;
     server
         .commit("read-the-group", vec![set(1, &["USD"])])
         .await;
@@ -1397,13 +1470,56 @@ async fn a_clients_request_is_priced_on_the_fitted_curve() {
         {"curve_id": "USD-FIXTURE", "version": version},
     ]);
     assert_eq!(price["curves"], fitted_together, "{price}");
+    server.stop().await;
+}
 
-    let (status, curves, callable) = quote(&server, CALLABLE, settlement, "").await;
-    assert_eq!(status, StatusCode::OK, "{callable}");
-    let fitted_together = format!("P.SOFR@{version},USD-FIXTURE@{version}");
-    assert_eq!(curves, fitted_together);
-    assert!(callable["oas_mid"].is_null(), "{callable}");
-    let refusal = &callable["measure_errors"][0]["code"];
-    assert_eq!(refusal, "UNSUPPORTED_CONVENTION", "{callable}");
+/// Live values a callable and a floating rate note on the curves fitted together, and a request
+/// for either gives the level of its Live result, on the same fit and not a stored revision.
+#[tokio::test]
+async fn a_callable_and_a_note_are_valued_on_the_fitted_curves_in_live_and_by_a_request() {
+    let (dir, config) = configured_curve_live_setup(
+        calibrated_resources(),
+        |pricing| {
+            pricing.option_model = Some(products::option_model());
+            pricing.analytics_curves.frn_reference_curve = Some("P.SOFR".into());
+        },
+        &["oas_mid", "discount_margin_mid"],
+    )
+    .await;
+    let settlement = &runtime_settlement(&dir);
+    let quotes = add_callable_and_note(&dir).await;
+    activate_client_tiers(&dir.path().join("inputs.redb"), json!([])).await;
+    let server = Running::start(config).await;
+    store_curve(&server, settlement).await;
+    post_sofr(&server).await;
+    server
+        .commit("read-the-group", vec![set(1, &["USD"])])
+        .await;
+    server.observe(SOURCE, 1, 0, &ois_at("0.04")).await;
+    server.post_all_quotes(&quotes).await;
+
+    let mut levels = Vec::new();
+    for (instrument_id, measure) in [(CALLABLE, "oas_mid"), (NOTE, "discount_margin_mid")] {
+        // Only the bond that has the measure publishes it.
+        let read = |record: &Value| {
+            let result = &record["result"];
+            let level = result["results"][measure]["value"]["value"].as_f64()?;
+            Some((level, fixture_curve_version(result)?))
+        };
+        let (live, version) = server.wait_for_result(read).await;
+        let (status, curves, quote) = quote(&server, instrument_id, settlement, "").await;
+        assert_eq!(status, StatusCode::OK, "{quote}");
+        assert_eq!(curves, format!("P.SOFR@{version},USD-FIXTURE@{version}"));
+        let requested = number(&quote[measure]);
+        assert!(
+            (requested - live).abs() < 1e-9,
+            "{instrument_id}: {live} in Live, {requested}"
+        );
+        levels.push(live);
+    }
+    let price = calculated_price(&server, CALLABLE, ("oas", levels[0]), settlement).await;
+    assert!((price - 99.25).abs() < 1e-6, "{price}");
+    // Below par, the note's margin is over the 45 bp it pays.
+    assert!(levels[1] > 45.0, "{levels:?}");
     server.stop().await;
 }

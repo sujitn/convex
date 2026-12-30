@@ -12,7 +12,7 @@ everywhere. Floating-point results can still differ slightly between hosts (see
 
 | Host | Entry point |
 | --- | --- |
-| Rust | `convex::library::{execute, execute_json, decode_request}` |
+| Rust | `convex::library::{execute, execute_on, execute_json, decode_request}` |
 | C | `convex_library(const char*)` |
 | Java | `Convex.library(String)` |
 | Excel | `CX.LIBRARY` and `CX.LIBRARY.RANGE` |
@@ -75,6 +75,10 @@ let envelope_json = convex::library::execute_json(request_json);
 contracts, validates the market data and checks the financial inputs. Serializing
 a complete typed request roundtrips its economic data. Do not replace this
 validated construction by deserializing cached Rust objects or lifecycle state.
+
+`execute_on` takes curves built already beside the request, as a `CurveSet`. The request
+names one by its ID and version, and its own recipes may be built on one. A request recipe
+with the ID of a supplied curve is refused. Only Rust has this entry point.
 
 ## Wire contract
 

@@ -1,4 +1,4 @@
-//! Callable valuation through `convex::library::execute`: the OAS at a clean price, or the
+//! Callable valuation through `convex::library::execute_on`: the OAS at a clean price, or the
 //! price at an OAS, then effective discount-curve risk at that OAS. Terms, calendars,
 //! curves and the model assumption come only from the pinned snapshot; nothing is
 //! defaulted or looked up.
@@ -17,7 +17,7 @@ use crate::ports::{
 use crate::pricing_router::PricingRouter;
 use crate::workout_valuation::{WORKOUT_MEASURES, WORKOUT_SNAPSHOT_MODEL};
 use convex::library::{
-    execute, BondCalendarPins, BondInput, LibraryError, LibraryErrorCode, LibraryInputs,
+    execute_on, BondCalendarPins, BondInput, LibraryError, LibraryErrorCode, LibraryInputs,
     LibraryOperation, LibraryRequest, OptionalInput, OptionalModelInput, OptionalOperation,
     LIBRARY_SCHEMA_VERSION,
 };
@@ -34,7 +34,7 @@ use convex_core::{
     fixings::{FixingContext, UnpublishedFixingPolicy},
     Date,
 };
-use convex_curves::contracts::{CurveKey, CurveRecipe};
+use convex_curves::contracts::{CurveKey, CurveSet};
 use rust_decimal::{prelude::ToPrimitive, Decimal};
 use serde_json::Value;
 
@@ -281,13 +281,13 @@ pub(crate) struct CallableValuation {
 }
 
 /// Value one callable at `quote`: from a clean price, the OAS that reprices it; from an
-/// OAS, the price at it. `discount` is the exact stored recipe key the configuration
-/// selects.
+/// OAS, the price at it. `discount` is the exact key, among `curves`, of the discount curve
+/// the configuration selects.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn value_callable(
     bond: &BondReferenceData,
     calendar: &ResolvedCalendar,
-    recipes: &[CurveRecipe],
+    curves: &CurveSet,
     discount: &CurveKey,
     configuration: &BondPricingConfig,
     settlement: Date,
@@ -373,21 +373,24 @@ pub(crate) fn value_callable(
     let inputs = LibraryInputs {
         calendars,
         helper_calendars: vec![],
-        curves: recipes.to_vec(),
+        curves: vec![],
         calibration: None,
         fixings: vec![],
         publications: vec![],
         publication_rules: vec![],
     };
     let request = |action| {
-        execute(&LibraryRequest {
-            schema_version: LIBRARY_SCHEMA_VERSION,
-            inputs: inputs.clone(),
-            operation: LibraryOperation::OptionalBond {
-                input: Box::new(input.clone()),
-                action,
+        execute_on(
+            &LibraryRequest {
+                schema_version: LIBRARY_SCHEMA_VERSION,
+                inputs: inputs.clone(),
+                operation: LibraryOperation::OptionalBond {
+                    input: Box::new(input.clone()),
+                    action,
+                },
             },
-        })
+            curves,
+        )
     };
     let run = |action| request(action).map_err(library_failure);
     let number = |value: &Value, path: &[&str]| {
@@ -574,7 +577,7 @@ mod tests {
     use super::*;
     use crate::calendars::fixture_sifma;
     use crate::ports::storage::OptionModelAssumption;
-    use convex_curves::contracts::{build_curve_set, CurveSet};
+    use convex_curves::contracts::{build_curve_set, CurveRecipe};
     use std::str::FromStr;
 
     fn callable(style: CallStyle) -> BondReferenceData {
@@ -629,12 +632,12 @@ mod tests {
         calendar: &ResolvedCalendar,
         quote: CallableQuote,
     ) -> Result<CallableValuation, Failure> {
-        let recipe = recipe();
+        let built = build_curve_set(&[recipe()], &CurveSet::new()).unwrap();
         value_callable(
             bond,
             calendar,
-            std::slice::from_ref(&recipe),
-            &recipe.key,
+            &built.curves,
+            &recipe().key,
             &config(),
             Date::parse("2026-10-06").unwrap(),
             UtcTimestamp::parse("2026-10-02T15:00:00Z").unwrap(),

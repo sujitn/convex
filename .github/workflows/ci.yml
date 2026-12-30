@@ -1420,6 +1420,9 @@ jobs:
       - name: Check independent callable bond price reference
         run: python3 tests/scripts/callable_bond_reference.py check
 
+      - name: Check independent fitted curve bond reference
+        run: python3 tests/scripts/fitted_curve_bond_reference.py check
+
       - name: Check independent make-whole call price reference
         run: python3 tests/scripts/make_whole_reference.py check
 

@@ -134,13 +134,19 @@ pub(super) fn value<T: Serialize>(v: T) -> LibraryResult<Value> {
 }
 /// Execute a complete versioned request against only its supplied values.
 pub fn execute(request: &LibraryRequest) -> LibraryResult<Value> {
+    execute_on(request, &CurveSet::new())
+}
+/// [`execute`] a request that also reads the curves of `upstream`, built already, each at the
+/// exact version its key names. A recipe of the request may be built on one, and may not take
+/// its ID.
+pub fn execute_on(request: &LibraryRequest, upstream: &CurveSet) -> LibraryResult<Value> {
     if request.schema_version != LIBRARY_SCHEMA_VERSION {
         return Err(LibraryError::invalid(
             "schema_version",
             "unsupported library schema version",
         ));
     }
-    let inputs = inputs::ResolvedInputs::new(&request.inputs)?;
+    let inputs = inputs::ResolvedInputs::new_on(&request.inputs, upstream)?;
     let data = products::execute(&inputs, &request.operation)?;
     Ok(serde_json::json!({"data":data,"market_calibration":inputs.calibration}))
 }

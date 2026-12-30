@@ -6,8 +6,7 @@ mod rates;
 use std::collections::BTreeMap;
 
 use convex_core::calendars::{checked::add_business_days, USGovernmentCalendar};
-use convex_core::contracts::{BusinessDate, DataQuality, ExactDecimal, ReferenceDataId, Version};
-use convex_core::ids::Tenor;
+use convex_core::contracts::{BusinessDate, DataQuality, ReferenceDataId, Version};
 use convex_core::Date;
 use convex_engine::curve_instances::{AwaitedFixing, CurveBuild, CurveInstanceError};
 use convex_engine::market_data_sets::GroupInForce;
@@ -57,24 +56,9 @@ struct CarriedRate {
 struct Node {
     zero_rate: Option<String>,
     #[serde(flatten)]
-    instrument: Instrument,
-}
-
-#[derive(Deserialize)]
-#[serde(untagged)]
-enum Instrument {
-    Future {
-        contract: String,
-        start: String,
-        end: String,
-        price: String,
-        convexity: String,
-        days: Option<Value>,
-    },
-    Swap {
-        swap: String,
-        rate: String,
-    },
+    instrument: SofrInstrument,
+    /// How many days of a contract's window each kind of rate counts.
+    days: Option<Value>,
 }
 
 fn reference() -> Reference {
@@ -85,31 +69,8 @@ fn reference() -> Reference {
 impl Case {
     /// The curve's nodes, their instruments defined and quoted in `rates`.
     fn nodes(&self, rates: &mut Rates) -> Vec<NodeDefinition> {
-        let nodes = self.nodes.iter().map(|node| {
-            let (mut node, tolerance) = match &node.instrument {
-                Instrument::Future {
-                    contract,
-                    start,
-                    end,
-                    price,
-                    convexity,
-                    ..
-                } => {
-                    let future = SofrFuture {
-                        product: contract,
-                        start,
-                        end,
-                        price,
-                        convexity,
-                    };
-                    (rates.sofr_future(&future), "0.0000000001")
-                }
-                Instrument::Swap { swap, rate } => (ois(rates, swap, rate), "0.000000000001"),
-            };
-            node.tolerance = Some(ExactDecimal::parse(tolerance).unwrap());
-            node
-        });
-        nodes.collect()
+        let nodes = self.nodes.iter();
+        nodes.map(|node| node.instrument.node(rates)).collect()
     }
 
     fn build(&self) -> Result<CurveBuild, CurveInstanceError> {
@@ -120,19 +81,6 @@ impl Case {
             .collect();
         build_group_at(&rates, group, &self.known_at, &held)
     }
-}
-
-/// The node of the SOFR swap of `tenor` from spot, quoted at `rate`.
-fn ois(rates: &mut Rates, tenor: &str, rate: &str) -> NodeDefinition {
-    let kind = ObservableKind::Ois {
-        rate_index_id: ReferenceDataId::new("USD.SOFR").unwrap(),
-    };
-    let schedule = ObservableSchedule::Spot {
-        tenor: Tenor::parse(tenor).unwrap(),
-    };
-    let unit = QuoteUnit::DecimalRate;
-    let key = rates.quote(kind, Some(schedule), Some("USD-SOFR-OIS"), unit, rate);
-    calibrated_node(key.as_str(), tenor)
 }
 
 /// The capture's carried rates: each date's, and the date it is from.
@@ -165,9 +113,9 @@ fn futures_and_swaps_fit_the_independent_curves() {
             let expected: f64 = node.zero_rate.as_ref().unwrap().parse().unwrap();
             let gap = (zero - expected).abs();
             assert!(gap <= ZERO_RATE_BOUND, "{id}: {zero} against {expected}");
-            if let Instrument::Future { days, .. } = &node.instrument {
+            if let SofrInstrument::Future { .. } = &node.instrument {
                 let valued = &helpers[index]["valuation"];
-                assert_eq!(Some(&valued["days"]), days.as_ref(), "{id}");
+                assert_eq!(Some(&valued["days"]), node.days.as_ref(), "{id}");
             }
         }
         let expected: Vec<_> = (case.carried.iter())
