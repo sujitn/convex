@@ -1011,6 +1011,15 @@ the changes that matter when you upgrade.
 
 ### convex-server
 
+- **A request that prices now reads the curves the Live runtime built.** A quote, a batch, the
+  calculator and a request for quote that name no `known_at` priced on the stored revision of
+  a curve the runtime builds, so an override of one of its nodes moved the Live spread and
+  not the price a client was quoted. They now read the build the runtime's results are valued
+  on, a calibrated group's last fit included, whichever configuration they name. Where Live
+  has no such curve the request is refused with `MISSING_INPUT`, and no stored revision stands
+  in for it. The version recorded names a build held in memory, which cannot be read back. A
+  request that names a `known_at`, and `GET /api/v1/curves`, still read the store. See
+  [Live curves](docs/CURVE-DEFINITIONS.md#live-curves).
 - **`GET /api/v1/market/sets/curves` builds the groups a group is built on too,** at the set's
   one instant, and returns all their curves. A set that did not select one of them when it was
   frozen is refused with `CURVE_GROUP_NOT_SELECTED`, naming it. The admin's Sets page shows each
@@ -1626,6 +1635,11 @@ the changes that matter when you upgrade.
 
 ### convex-engine
 
+- **`PricingEngine::request_cutoff` gives a request its cutoff and curves.** With no `known_at`
+  it takes the runtime's curve builds and the clock; with one, the store at that time.
+  `request_context` takes the `RequestCutoff`, where it took a `UtcTimestamp`:
+  `RequestCutoff::stored_at` reads the store. `CurveResolutionError` gains `NotBuilt` and
+  `StoredOnDefined`.
 - **A rate carried for one awaited is named as carried.** The rate a floating note is valued on
   until its own is published reaches the library as `FixingStatus::Carried`, with the date it is
   from. No value changes.

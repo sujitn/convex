@@ -18,6 +18,7 @@ use convex_ports::{
         RateIndexKind, ReferencePin,
     },
     snapshot::QuoteRequirement,
+    storage::OptionModelAssumption,
 };
 use rust_decimal::Decimal;
 use std::str::FromStr;
@@ -83,6 +84,15 @@ pub fn also_quote_in(
     value.value = mark;
     value.unit = field.unit();
     fields.push(added);
+}
+
+/// The assumption a callable's HW1F trees are built on.
+pub fn option_model() -> OptionModelAssumption {
+    OptionModelAssumption {
+        mean_reversion: 0.03,
+        volatility: 0.01,
+        reason: "fictional fixture assumption".into(),
+    }
 }
 
 /// `bond` with explicit annual calls from 2027, under call `style`.

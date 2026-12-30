@@ -161,10 +161,11 @@ pub(crate) async fn ingest(
     if !desk.is_ready() {
         return unavailable("the RFQ desk is expiring the requests its last run left open");
     }
-    let Ok(received_at) = crate::reference::now() else {
+    let Ok(cutoff) = state.engine.request_cutoff(None) else {
         return unavailable("the clock is outside the supported range");
     };
-    let Ok(context) = state.engine.request_context(None, received_at).await else {
+    let received_at = cutoff.known_at();
+    let Ok(context) = state.engine.request_context(None, cutoff).await else {
         return unavailable("no activated configuration prices requests for quote");
     };
     let mut intake = Intake {
@@ -280,7 +281,7 @@ struct Intake<'a> {
     ctx: &'a Option<Extension<AccessContext>>,
     desk: &'a RfqDesk,
     received_at: UtcTimestamp,
-    /// The active configuration, read once for the batch.
+    /// The active configuration and the curves its bonds price on, read once for the batch.
     context: RequestContext,
     /// Requests the desk can still open.
     room: usize,

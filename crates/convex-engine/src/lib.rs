@@ -159,19 +159,44 @@ const MAX_CURVE_SETS: usize = 4;
 type CurveRead =
     Result<Arc<curve_resolution::ResolvedCurves>, curve_resolution::CurveResolutionError>;
 
+/// The instant a request prices at, and what it reads there. One priced now
+/// ([`PricingEngine::request_cutoff`]) takes the curves the runtime builds from the builds its
+/// current results were valued on, all taken here at once.
+#[derive(Debug, Clone)]
+pub struct RequestCutoff {
+    known_at: convex_core::contracts::UtcTimestamp,
+    curve_builds: Arc<runtime::CurveBuilds>,
+}
+
+impl RequestCutoff {
+    /// The cutoff of a request that names `known_at`: it reads every curve as stored then.
+    pub fn stored_at(known_at: convex_core::contracts::UtcTimestamp) -> Self {
+        Self {
+            known_at,
+            curve_builds: Arc::default(),
+        }
+    }
+
+    /// The instant: the request reads nothing recorded later.
+    pub fn known_at(&self) -> convex_core::contracts::UtcTimestamp {
+        self.known_at
+    }
+}
+
 /// The approved valuation context of one request: an activated configuration's exact
 /// pricing version, at the request cutoff. Each product path reads the curves it needs
 /// at first use, and the context keeps every set it resolved, a failed one included, so
-/// a request resolves each set once. It also holds every curve record it read, and
-/// a later set takes a held curve from it, so a request prices each curve on one
-/// revision. The government role is not consumed here, as in snapshot valuation.
+/// a request resolves each set once. It holds the runtime's builds its cutoff took and every
+/// curve record it read from the store, and a later set takes a held curve from it, so a
+/// request prices each curve on one revision. The government role is not consumed here, as
+/// in snapshot valuation.
 pub struct RequestContext {
     id: convex_core::contracts::SourceId,
     configuration_version: convex_core::contracts::Version,
     activation_revision: convex_core::contracts::Version,
     config: ports::storage::BondPricingConfig,
     client_tiers: Vec<ports::configuration::ClientTierWidth>,
-    known_at: convex_core::contracts::UtcTimestamp,
+    cutoff: RequestCutoff,
     curves: Arc<dyn ports::storage::CurveStore>,
     /// Each curve set read, by its roots, in first-use order.
     reads: Vec<(Vec<convex_core::ids::CurveId>, CurveRead)>,
@@ -191,8 +216,8 @@ impl RequestContext {
     /// The reference cutoff: the request's `known_at`, as of the same instant.
     pub fn lookup(&self) -> ports::reference_master::ReferenceLookup {
         ports::reference_master::ReferenceLookup {
-            as_of: self.known_at,
-            known_at: self.known_at,
+            as_of: self.cutoff.known_at,
+            known_at: self.cutoff.known_at,
         }
     }
 
@@ -284,8 +309,8 @@ impl RequestContext {
     }
 
     /// The curves `roots` name, with their dependencies, at the cutoff. A set is
-    /// resolved at its first read and kept, failure included. A curve an earlier set
-    /// read is taken from the context, not the store.
+    /// resolved at its first read and kept, failure included. A curve the runtime builds is
+    /// taken from the builds the cutoff holds, and one an earlier set read from the context.
     pub(crate) async fn read(&mut self, roots: &[convex_core::ids::CurveId]) -> CurveRead {
         if let Some((_, read)) = self.reads.iter().find(|(set, _)| set.as_slice() == roots) {
             return read.clone();
@@ -295,8 +320,9 @@ impl RequestContext {
         }
         let read = curve_resolution::resolve_held(
             self.curves.as_ref(),
+            &self.cutoff.curve_builds,
             roots,
-            self.known_at,
+            self.cutoff.known_at,
             &mut self.held,
         )
         .await
@@ -643,7 +669,29 @@ impl PricingEngine {
         self.runtime.configuration_id()
     }
 
-    /// The approved valuation context of a request at `known_at`: the active
+    /// The cutoff of a request that names `known_at`, or of one priced now, which reads the
+    /// curves the runtime builds as its current results do.
+    ///
+    /// # Errors
+    ///
+    /// The runtime's clock is outside the supported range.
+    pub fn request_cutoff(
+        &self,
+        known_at: Option<convex_core::contracts::UtcTimestamp>,
+    ) -> Result<RequestCutoff, RuntimeError> {
+        if let Some(known_at) = known_at {
+            return Ok(RequestCutoff::stored_at(known_at));
+        }
+        // The builds first, so that none is recorded after the cutoff; the clock may step back.
+        let curve_builds = self.runtime.curve_builds();
+        let now = self.runtime.now()?;
+        Ok(RequestCutoff {
+            known_at: curve_builds.recorded_at().map_or(now, |at| at.max(now)),
+            curve_builds,
+        })
+    }
+
+    /// The approved valuation context of a request at `cutoff`: the active
     /// selection of `configuration` (or of the default). Only an activation approves a
     /// configuration; a staged version never prices. The configuration is the one
     /// active now, and the cutoff governs the curve reads, which each product path
@@ -651,10 +699,10 @@ impl PricingEngine {
     pub async fn request_context(
         &self,
         configuration: Option<&convex_core::contracts::SourceId>,
-        known_at: convex_core::contracts::UtcTimestamp,
+        cutoff: RequestCutoff,
     ) -> Result<RequestContext, curve_resolution::CurveResolutionError> {
         let started = std::time::Instant::now();
-        let context = self.resolve_request_context(configuration, known_at).await;
+        let context = self.resolve_request_context(configuration, cutoff).await;
         telemetry::observe(telemetry::REQUEST_CONTEXT_SECONDS, started);
         context
     }
@@ -662,7 +710,7 @@ impl PricingEngine {
     async fn resolve_request_context(
         &self,
         configuration: Option<&convex_core::contracts::SourceId>,
-        known_at: convex_core::contracts::UtcTimestamp,
+        cutoff: RequestCutoff,
     ) -> Result<RequestContext, curve_resolution::CurveResolutionError> {
         use curve_resolution::CurveResolutionError;
         let id = configuration
@@ -680,7 +728,7 @@ impl PricingEngine {
             activation_revision: active.activation.revision,
             config: active.staged.document.pricing,
             client_tiers: active.staged.document.client_tiers,
-            known_at,
+            cutoff,
             curves: self.storage.curves.clone(),
             reads: Vec::new(),
             held: Vec::new(),
@@ -962,7 +1010,7 @@ impl PricingEngine {
                 "a dated swap needs the configuration's swap curve",
             )
         })?;
-        let known_at = context.known_at;
+        let known_at = context.cutoff.known_at;
         let valuation_date = convex_core::Date::from(known_at.datetime().date_naive());
         let observed = swap.observed_by(settlement, maturity, valuation_date)?;
         let fixings = self
@@ -1025,11 +1073,9 @@ impl PricingEngine {
             .await
             .map_err(curve_failure)?;
         let inputs = context.basis_inputs.get_or_init(&context.config, |id| {
-            let record = curves.record(&CurveId::new(id)).map_err(curve_failure)?;
-            curve_builder::recipe_inputs_hash(record, curves.records())
-                .map_err(|e| curve_failure(curve_resolution::CurveResolutionError::Port(e)))
+            curves.inputs_hash(&CurveId::new(id)).map_err(curve_failure)
         })?;
-        let known_at = context.known_at;
+        let known_at = context.cutoff.known_at;
         let valuation_date = convex_core::Date::from(known_at.datetime().date_naive());
         let observed = basis.observed_by(settlement, maturity, valuation_date)?;
         let fixings = self

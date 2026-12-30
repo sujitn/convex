@@ -22,7 +22,7 @@ use convex_curves::{Compounding, RateCurveDyn};
 use convex_engine::curve_resolution::resolve_curves;
 use convex_engine::ports::snapshot::SnapshotCurveRecipe;
 use convex_engine::ports::storage::MAX_CURVE_LISTING;
-use convex_engine::BuiltCurve;
+use convex_engine::{BuiltCurve, PricingEngine, RequestCutoff};
 use serde::{Deserialize, Serialize};
 
 use crate::error::ApiError;
@@ -51,6 +51,17 @@ pub(crate) fn known_at_or_now(known_at: Option<UtcTimestamp>) -> Result<UtcTimes
         None => UtcTimestamp::from_datetime(chrono::Utc::now())
             .map_err(|_| ApiError::unavailable("clock unavailable")),
     }
+}
+
+/// The cutoff of a request that prices bonds: one that names no `known_at` prices now, on
+/// the curves the runtime's current results are valued on.
+pub(crate) fn request_cutoff(
+    engine: &PricingEngine,
+    known_at: Option<UtcTimestamp>,
+) -> Result<RequestCutoff, ApiError> {
+    engine
+        .request_cutoff(known_at)
+        .map_err(|_| ApiError::unavailable("clock unavailable"))
 }
 
 /// The wire form of a cutoff, as echoed in `x-convex-known-at`.

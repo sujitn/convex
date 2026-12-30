@@ -1453,7 +1453,10 @@ async fn a_client_tier_change_activates_hot_and_the_next_request_reads_it() {
             .width_factor(&tier(name))
             .map(|factor| factor.value())
     };
-    let context = engine.request_context(Some(&id), time(0)).await.unwrap();
+    let context = engine
+        .request_context(Some(&id), convex_engine::RequestCutoff::stored_at(time(0)))
+        .await
+        .unwrap();
     assert_eq!(factor(&context, "1"), Some("0.5".parse().unwrap()));
     assert_eq!(
         factor(&context, "3"),
@@ -1478,7 +1481,10 @@ async fn a_client_tier_change_activates_hot_and_the_next_request_reads_it() {
         .activate(&fixture::activate(2, 1, "tiers-hot"), &fixtures)
         .await
         .unwrap();
-    let context = engine.request_context(Some(&id), time(0)).await.unwrap();
+    let context = engine
+        .request_context(Some(&id), convex_engine::RequestCutoff::stored_at(time(0)))
+        .await
+        .unwrap();
     assert_eq!(factor(&context, "1"), Some("0.75".parse().unwrap()));
     assert_eq!(context.configuration_version().get(), 2);
     assert_eq!(context.activation_revision().get(), 2);

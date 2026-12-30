@@ -86,8 +86,9 @@ a port already in use. Each process logs to the work directory's `logs/`.
 - Bills: a bill cannot be in the benchmark set, and the spread measures asked of every
   bullet fail for one, so the seed holds none.
 - A restart: the database is the work directory's, and a launch begins it again.
-- Request-time pricing on the built curve: an RFQ's price and a curve query read the
-  stored revisions, which the feed moves with the same values.
+- A curve query on the built curve: `GET /api/v1/curves` reads the stored revisions,
+  which the feed moves with the same values. An RFQ and the calculator price on the built
+  curve.
 - A floater's indicative measures on the pricing sheet, which shows a result's quality,
   not a measure's.
 - Holidays: the seed settles on the next SIFMA business day and its SOFR fixings are for

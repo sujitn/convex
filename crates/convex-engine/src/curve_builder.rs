@@ -52,7 +52,7 @@ pub struct BuiltCurve {
 
 /// The hash of a stored recipe curve's inputs ([`BuiltCurve::inputs_hash`]): `record` and
 /// every record it is built on, which `records` must hold.
-pub(crate) fn recipe_inputs_hash(
+fn recipe_inputs_hash(
     record: &convex_ports::snapshot::SnapshotCurveRecipe,
     records: &[convex_ports::snapshot::SnapshotCurveRecipe],
 ) -> Result<String, convex_ports::TraitError> {
@@ -95,10 +95,21 @@ pub(crate) fn curve_inputs_hash(
     if let Some(record) = recipes.iter().find(|r| r.curve_id.as_str() == curve_id) {
         return recipe_inputs_hash(record, recipes).map(Some);
     }
-    convex_ports::snapshot::capture_of(calibrations, curve_id)
-        .and_then(|capture| Some((capture, capture.curve_pin(curve_id)?)))
+    captured_pin(calibrations, curve_id)
         .map(|(capture, pin)| calibration_inputs_hash(capture, pin))
         .transpose()
+}
+
+/// The capture of `calibrations` that fitted `curve_id`, and the curve's pin in it.
+fn captured_pin<'a>(
+    calibrations: &'a [convex_ports::snapshot::SharedCalibration],
+    curve_id: &str,
+) -> Option<(
+    &'a convex_ports::snapshot::SharedCalibration,
+    &'a convex_ports::calibration::CalibrationCurvePin,
+)> {
+    let capture = convex_ports::snapshot::capture_of(calibrations, curve_id)?;
+    Some((capture, capture.curve_pin(curve_id)?))
 }
 
 impl BuiltCurve {
@@ -162,6 +173,22 @@ impl BuiltCurve {
         }
     }
 
+    /// `curve`, built for `curve_id` from its record in `recipes` or its capture in
+    /// `calibrations`; `None` where neither holds it.
+    pub(crate) fn from_held(
+        recipes: &[convex_ports::snapshot::SnapshotCurveRecipe],
+        calibrations: &[convex_ports::snapshot::SharedCalibration],
+        curve_id: &str,
+        curve: Arc<convex_curves::contracts::BuiltCurve>,
+    ) -> Result<Option<Self>, convex_ports::TraitError> {
+        if let Some(record) = recipes.iter().find(|r| r.curve_id.as_str() == curve_id) {
+            return Self::from_recipe(record, recipes, curve).map(Some);
+        }
+        captured_pin(calibrations, curve_id)
+            .map(|(capture, pin)| Self::from_calibration(capture, pin, curve))
+            .transpose()
+    }
+
     /// Retain the original full checked curve without a fabricated sampled grid. `records`
     /// must hold every record `record` is built on; the inputs hash covers them all.
     pub fn from_recipe(
@@ -198,7 +225,7 @@ impl BuiltCurve {
     /// Only the verified snapshot path can bridge a complete product graph. The curve's
     /// inputs are named by the capture's digest, computed once per shared section, and
     /// its pin.
-    pub(crate) fn from_calibration(
+    fn from_calibration(
         record: &convex_ports::snapshot::SharedCalibration,
         pin: &convex_ports::calibration::CalibrationCurvePin,
         curve: Arc<convex_curves::contracts::BuiltCurve>,

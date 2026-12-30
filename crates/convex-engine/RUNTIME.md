@@ -161,11 +161,12 @@ curve store each time it builds a snapshot, at that snapshot's cutoff. A re-mark
 curve therefore reaches the stream at the next quote, or at the deadline when the
 previous revision expires. A curve that a group of the configured market data set defines is
 read from the group's last build instead, with every group that group is built on
-([Live curves](../../docs/CURVE-DEFINITIONS.md#live-curves)). A stale revision is still used and makes the snapshot
-`Stale`, and with it each instrument priced on that curve or on one built on it. An
-incomplete or oversized curve graph makes it `Invalid` (curve missing). Only a storage
-failure stops the runtime. Each result lists the curve revisions it consumed in
-`provenance.input_versions`.
+([Live curves](../../docs/CURVE-DEFINITIONS.md#live-curves)). A request that names no cutoff
+reads those builds as well, through `PricingEngine::request_cutoff`. A stale revision is
+still used and makes the snapshot `Stale`, and with it each instrument priced on that curve
+or on one built on it. An incomplete or oversized curve graph makes it `Invalid` (curve
+missing). Only a storage failure stops the runtime. Each result lists the curve revisions
+it consumed in `provenance.input_versions`.
 
 ## Construction and lifecycle
 

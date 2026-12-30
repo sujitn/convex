@@ -51,7 +51,7 @@ use rust_decimal::Decimal;
 use serde::Deserialize;
 use serde_json::{json, Value};
 
-use crate::curves::known_at_or_now;
+use crate::curves::request_cutoff;
 use crate::error::ApiError;
 use crate::handlers::{
     bond_quote_body, runtime_composed, value_stored, with_stored_quote_headers, AppState,
@@ -105,7 +105,8 @@ async fn calculate(
 ) -> Result<Response, ApiError> {
     let Json(request) = request?;
     let engine = &state.engine;
-    let known_at = known_at_or_now(request.known_at)?;
+    let cutoff = request_cutoff(engine, request.known_at)?;
+    let known_at = cutoff.known_at();
     let not_found = || ApiError::not_found(format!("Bond not found: {instrument_id}"));
     let mut reference = engine
         .reference_at_for_pricing(
@@ -151,7 +152,7 @@ async fn calculate(
         runtime_composed(engine)?;
     }
     let mut context = engine
-        .request_context(request.configuration.as_ref(), known_at)
+        .request_context(request.configuration.as_ref(), cutoff)
         .await?;
     // The runtime's valuation reads the rule's pin from the reference again.
     let pin = if is_by_runtime {

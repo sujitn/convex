@@ -319,7 +319,19 @@ impl Running {
     }
 }
 
-/// An image for the plan's quote key; the server replaces the supplied receipt time.
+/// A decimal a reply writes as a number or as text.
+pub fn number(value: &Value) -> f64 {
+    value
+        .as_f64()
+        .or_else(|| value.as_str()?.parse().ok())
+        .unwrap_or_else(|| panic!("not a number: {value}"))
+}
+
+/// The time `after` from now, as a request writes it.
+pub fn stamp(after: Duration) -> String {
+    (chrono::Utc::now() + after).to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+}
+
 /// A change to the reference master `kind`, to `definition`, in force from 2025, over
 /// `expected_version` (none for a new record).
 pub fn master_change(expected_version: Option<u64>, kind: &str, mut definition: Value) -> Value {
@@ -328,6 +340,7 @@ pub fn master_change(expected_version: Option<u64>, kind: &str, mut definition: 
     json!({"expected_version": expected_version, "definition": {"kind": kind, "definition": definition}})
 }
 
+/// An image for the plan's quote key; the server replaces the supplied receipt time.
 pub fn image(sequence: u64, price: &str) -> QuoteEvent {
     fixture::event(sequence, chrono::Utc::now().timestamp_millis(), 0, price)
 }
@@ -709,13 +722,14 @@ pub async fn activate_client_tiers(database: &Path, tiers: Value) {
     let storage = convex_ext_redb::open_redb_storage(database)
         .unwrap()
         .storage;
+    let version = plan.assembly.configuration.version.get();
     let config = storage
         .configs
-        .get_version("CONFIG-RESTORE", 1)
+        .get_version(plan.assembly.configuration.id.as_str(), version)
         .await
         .unwrap()
         .unwrap();
-    let mut staged = configuration_fixture::staged(1);
+    let mut staged = configuration_fixture::staged(version);
     let document = &mut staged.document;
     document.pricing = config;
     document.process.result_transport =
@@ -747,7 +761,7 @@ pub async fn activate_client_tiers(database: &Path, tiers: Value) {
     storage.configuration.stage(&staged).await.unwrap();
     storage
         .configuration
-        .activate(&configuration_fixture::activate(1, 0, "client-tiers"))
+        .activate(&configuration_fixture::activate(version, 0, "client-tiers"))
         .await
         .unwrap();
 }

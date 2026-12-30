@@ -155,7 +155,7 @@ impl RequestValuer {
         };
         let method = quoted_by.as_ref().or(rule_method);
         // The context reads its curves at its own cutoff, so the snapshot must share it.
-        if known_at != context.known_at {
+        if known_at != context.cutoff.known_at {
             return Err(
                 TraitError::InvalidInput("a request values at its context's cutoff").into(),
             );
@@ -239,7 +239,7 @@ impl RequestValuer {
                 .map_err(invalid)?,
             curves: vec![],
             curve_recipes: curves.records().to_vec(),
-            calibrations: vec![],
+            calibrations: curves.calibrations().to_vec(),
             max_source_skew_ms: self.max_source_skew_ms,
         };
         let events: Vec<_> = mark

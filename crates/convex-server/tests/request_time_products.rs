@@ -20,7 +20,6 @@ use convex_ports::{
     reference_data::BondReferenceData,
     reference_master::CallStyle,
     reference_repository::{ReferenceChange, ReferenceCommand},
-    storage::OptionModelAssumption,
 };
 use http_body_util::BodyExt;
 use serde_json::{json, Value};
@@ -96,11 +95,7 @@ async fn products_setup() -> (Setup, BondReferenceData, BondReferenceData) {
     setup.fixings.publish(&products::published()).await.unwrap();
     let mut config = fixture::config();
     config.version = 2;
-    config.option_model = Some(OptionModelAssumption {
-        mean_reversion: 0.03,
-        volatility: 0.01,
-        reason: "fictional fixture assumption".into(),
-    });
+    config.option_model = Some(products::option_model());
     config.analytics_curves.frn_reference_curve =
         Some(convex_core::ids::CurveId::new("USD-SOFR-PROJECTION"));
     setup.storage.configs.save(&config).await.unwrap();

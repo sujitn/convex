@@ -386,8 +386,11 @@ and reads the current revision of each one whenever it builds a snapshot. A
 re-mark therefore reaches the stream at the next quote, with no compile,
 activation or restart, and request-time pricing reads the same revision. A curve
 defined by a group of the set the runtime's `market_data_set_id` names is instead
-[built from the observations posted](../../docs/CURVE-DEFINITIONS.md#live-curves);
-request-time pricing still reads its stored revision. Each
+[built from the observations posted](../../docs/CURVE-DEFINITIONS.md#live-curves).
+A request that names no `known_at` prices on that build too, and is refused with
+`422 MISSING_INPUT` where there is none; one that names a `known_at` reads the stored
+revision. A build is held in memory, so the version a response or a request for quote
+names of it cannot be read back from `GET /api/v1/curves`. Each
 runtime result lists the revisions it consumed in `provenance.input_versions`. See
 [RUNTIME.md](../convex-engine/RUNTIME.md).
 
@@ -443,7 +446,8 @@ The response reports what it consumed:
 - `x-convex-reference-version`
 - `x-convex-pricing-config` (`id@version`)
 - `x-convex-activation` (the activation revision)
-- `x-convex-curve-versions` (`id@version,...`, including dependencies)
+- `x-convex-curve-versions` (`id@version,...`, including dependencies, and every curve fitted
+  together with one it read)
 - `x-convex-known-at`
 
 The settlement date defaults to the `known_at` date. `market_price` is required; a

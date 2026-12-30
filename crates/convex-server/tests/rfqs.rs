@@ -164,10 +164,6 @@ async fn priced_in_live(server: &Running, instrument_id: &str) {
     .unwrap();
 }
 
-fn stamp(after: Duration) -> String {
-    (chrono::Utc::now() + after).to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
-}
-
 /// A request from tier `tier` for the client to `side` `face` of the bond, open for
 /// `open`.
 fn rfq(rfq_id: &str, side: &str, face: &str, tier: &str, open: Duration) -> Value {
@@ -242,14 +238,6 @@ fn states(entries: &[Value]) -> Vec<&str> {
         .iter()
         .map(|entry| entry["state"].as_str().unwrap())
         .collect()
-}
-
-fn number(value: &Value) -> f64 {
-    value
-        .as_str()
-        .and_then(|text| text.parse().ok())
-        .or_else(|| value.as_f64())
-        .unwrap_or_else(|| panic!("not a number: {value}"))
 }
 
 fn limit<'a>(check: &'a Value, id: &str) -> &'a Value {

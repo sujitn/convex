@@ -49,7 +49,7 @@ use convex_ports::reference_master::{
     ConventionSettings, LegRate, MasterDefinition, MasterKey, MasterRecord, ReferencePin,
 };
 use convex_ports::reference_repository::{ReferenceCommand, ReferenceError, ReferenceRepository};
-use convex_ports::snapshot::{SharedCalibration, SnapshotCurveRecipe};
+use convex_ports::snapshot::{capture_of, SharedCalibration, SnapshotCurveRecipe};
 use convex_ports::TraitError;
 use rust_decimal::Decimal;
 use serde::Serialize;
@@ -401,6 +401,35 @@ impl CurveInstances {
     pub(crate) fn extend(&mut self, other: Self) {
         self.recipes.extend(other.recipes);
         self.calibrations.extend(other.calibrations);
+    }
+
+    /// Whether they hold `curve_id`, as a recipe or in a capture.
+    pub(crate) fn holds(&self, curve_id: &CurveId) -> bool {
+        (self.recipes.iter()).any(|record| record.curve_id == *curve_id)
+            || capture_of(&self.calibrations, curve_id.as_str()).is_some()
+    }
+
+    /// Add each recipe and capture of `other` these do not hold.
+    pub(crate) fn extend_missing(&mut self, other: Self) {
+        extend_missing_records(&mut self.recipes, &other.recipes);
+        for capture in other.calibrations {
+            if !(self.calibrations.iter()).any(|held| held.graph_id == capture.graph_id) {
+                self.calibrations.push(capture);
+            }
+        }
+    }
+}
+
+/// Add to `records` each of `found` whose curve they do not hold: a snapshot holds a curve
+/// once.
+pub(crate) fn extend_missing_records<'a>(
+    records: &mut Vec<SnapshotCurveRecipe>,
+    found: impl IntoIterator<Item = &'a SnapshotCurveRecipe>,
+) {
+    for record in found {
+        if !records.iter().any(|held| held.curve_id == record.curve_id) {
+            records.push(record.clone());
+        }
     }
 }
 

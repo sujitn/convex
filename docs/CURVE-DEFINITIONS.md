@@ -650,10 +650,27 @@ stored one at request time too.
   worse of its inputs' and `Indicative`. The result keeps its inputs' quality, so books,
   limits and RFQs, which take a `Valid` result, keep a note whose inputs are valid.
 
-Built curves are held in memory, not stored, so a restart builds them again.
-Request-time pricing and `GET /api/v1/curves` read the stored recipes. A Live result's
-curves are therefore not those a supplied snapshot is checked against under an
-activation.
+A request that prices now, naming no `known_at`, reads the builds the runtime's results are
+valued on: a quote, a batch, the calculator and a client's request for quote. An override
+of a node therefore moves the Live spread and the price a client is quoted together.
+
+- **The rule is by curve,** whichever configuration the request names. A curve the runtime
+  builds comes from its last build. Any other comes from the store: one no group defines,
+  one whose group has not been built yet, and one of a group none of whose curves the
+  runtime requires.
+- **Nothing stands in for a build that is not there.** The request is refused with
+  `MISSING_INPUT` for a curve Live is missing, for a stored curve no group defines built on
+  one a group does, and for every built curve once the runtime has stopped.
+- **Nothing is fitted for a request.** It reads a calibrated group's last fit. A callable or
+  floating rate note is valued on directly supplied curves only, by a request as in Live,
+  so neither is priced where a curve it reads is fitted.
+- **A request that names a `known_at`** reads the store at that cutoff, as
+  `GET /api/v1/curves` always does.
+
+Built curves are held in memory, not stored, so a restart builds them again. The version a
+quote or a request for quote records of one names a build that cannot be read back later. A
+Live result's curves are for the same reason not those a supplied snapshot is checked
+against under an activation.
 
 ### Calibrated groups
 
@@ -832,7 +849,7 @@ identities in its access scope, so a 1,024-node definition commits and lists.
 
 ## Not covered yet
 
-Request-time pricing on built curves, and the definition editor, come later.
+Storing the curves the runtime builds, and the definition editor, come later.
 
 Risk on a capture fitted on another group's curves is refused, since it does not hold those
 curves' quotes. See [calibration snapshots](CALIBRATION-SNAPSHOT-REPLAY.md#curves-from-another-capture).

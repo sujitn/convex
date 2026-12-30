@@ -2,6 +2,7 @@
 #![forbid(unsafe_code)]
 
 mod actor;
+mod curve_builds;
 mod live_curves;
 mod summary;
 mod worker;
@@ -23,6 +24,7 @@ use convex_ports::{
     snapshot::{content_digest, MarketSnapshot, SnapshotRepository},
     TraitError,
 };
+pub(crate) use curve_builds::CurveBuilds;
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, sync::Arc, time::Duration};
 use thiserror::Error;
@@ -400,6 +402,8 @@ pub(crate) struct RuntimeController {
     lifecycle: Mutex<Lifecycle>,
     health: Arc<parking_lot::RwLock<RuntimeHealth>>,
     results: Arc<parking_lot::RwLock<Arc<[Arc<PublishedValuation>]>>>,
+    /// The curve builds `results` were valued on, where the runtime builds curves.
+    curve_builds: Arc<parking_lot::RwLock<Arc<CurveBuilds>>>,
     /// The plan's instruments in ID order, each with its place in the results table,
     /// which is in pin order.
     by_instrument: Box<[(String, usize)]>,
@@ -479,6 +483,7 @@ impl RuntimeController {
             }),
             health: Arc::new(parking_lot::RwLock::new(RuntimeHealth::default())),
             results: Arc::new(parking_lot::RwLock::new(Arc::default())),
+            curve_builds: Arc::default(),
             by_instrument: by_instrument.into(),
             quote_sources,
             updates,
@@ -632,6 +637,22 @@ impl RuntimeController {
             more,
         }
     }
+    /// The curve builds the current results were valued on. Once the runtime has stopped
+    /// nothing keeps them current, and each is missing.
+    pub(crate) fn curve_builds(&self) -> Arc<CurveBuilds> {
+        let builds = self.curve_builds.read().clone();
+        let phase = self.health.read().phase;
+        match phase {
+            RuntimePhase::Draining | RuntimePhase::Stopped | RuntimePhase::Failed => {
+                Arc::new(builds.stopped())
+            }
+            _ => builds,
+        }
+    }
+    /// The time the runtime reads now.
+    pub(crate) fn now(&self) -> Result<UtcTimestamp, RuntimeError> {
+        time_of(self.clock.as_ref())
+    }
     pub(crate) fn quote_sources(&self) -> &BTreeMap<String, SourceId> {
         &self.quote_sources
     }
@@ -671,6 +692,7 @@ impl RuntimeController {
             engine,
             self.health.clone(),
             self.results.clone(),
+            self.curve_builds.clone(),
             self.updates.clone(),
         )
         .await;

@@ -56,6 +56,8 @@ pub(super) struct Actor {
     live: Option<StreamReceiver<QuoteEvent>>,
     health: Arc<parking_lot::RwLock<RuntimeHealth>>,
     results: Arc<parking_lot::RwLock<Arc<[Arc<PublishedValuation>]>>>,
+    /// The curve builds `results` are valued on, for the requests priced beside them.
+    curve_builds: Arc<parking_lot::RwLock<Arc<super::CurveBuilds>>>,
     updates: broadcast::Sender<Arc<PublishedValuation>>,
     live_source: Option<Arc<dyn convex_ports::market_data::QuoteSource>>,
     /// When a Live runtime ticks if nothing else makes it: at its baseline's next change.
@@ -108,6 +110,7 @@ impl Actor {
         engine: &crate::PricingEngine,
         health: Arc<parking_lot::RwLock<RuntimeHealth>>,
         results: Arc<parking_lot::RwLock<Arc<[Arc<PublishedValuation>]>>>,
+        curve_builds: Arc<parking_lot::RwLock<Arc<super::CurveBuilds>>>,
         updates: broadcast::Sender<Arc<PublishedValuation>>,
     ) -> Result<Self, RuntimeError> {
         let digest = services.plan.digest()?;
@@ -343,6 +346,7 @@ impl Actor {
             data_deadline: None,
             health,
             results,
+            curve_builds,
             updates,
             needs_images,
             quote_keys,
@@ -862,6 +866,10 @@ impl Actor {
             }
             _ => super::summary::ResultSummary::new(results, self.demo()),
         });
+        // The curves first: a reader that sees a result can price on the curves it names.
+        if let Some(curves) = &self.live_curves {
+            *self.curve_builds.write() = curves.last_read();
+        }
         *self.results.write() = self.checkpoint.results.clone();
         Ok(())
     }

@@ -1,5 +1,6 @@
-//! Resolve stored curve recipes for one request at an explicit information
-//! cutoff. The curve store is the only curve owner; nothing here is cached.
+//! Resolve the curves one request prices on at its cutoff: from the runtime's last builds,
+//! for a request priced now, the curves it builds, and from the curve store every other.
+//! Nothing here is cached.
 #![forbid(unsafe_code)]
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
@@ -10,11 +11,13 @@ use convex_core::ids::CurveId;
 use convex_core::Currency;
 use convex_curves::contracts::{CurveBuildOutput, CurveRecipe, CurveRole};
 use convex_ports::configuration::{RuntimeMode, SnapshotAssembly};
-use convex_ports::snapshot::{SnapshotCurveRecipe, MAX_SNAPSHOT_CURVES};
+use convex_ports::snapshot::{SharedCalibration, SnapshotCurveRecipe, MAX_SNAPSHOT_CURVES};
 use convex_ports::storage::CurveStore;
 use convex_ports::TraitError;
 
-use crate::curve_builder::BuiltCurve;
+use crate::curve_builder::{curve_inputs_hash, BuiltCurve};
+use crate::curve_instances::CurveInstances;
+use crate::runtime::CurveBuilds;
 use crate::telemetry::{observe_curve_build, CurvePath};
 
 /// Why a request could not obtain a curve it needs. Nothing is substituted.
@@ -35,6 +38,19 @@ pub enum CurveResolutionError {
     /// The revision at the cutoff is marked stale/invalid or outside its freshness budget.
     #[error("stale curve {0}")]
     Stale(CurveId),
+    /// The runtime builds the curve from its market data set and holds no build a request
+    /// can read: its group failed to build or left force, or the runtime stopped.
+    #[error("the runtime has no current build of curve {0}, which its market data set defines")]
+    NotBuilt(CurveId),
+    /// A stored curve is built on a stored revision of a curve the runtime's market data set
+    /// defines, which is not the runtime's value of that curve.
+    #[error("stored curve {curve_id} is built on curve {built_on}, which the runtime's market data set defines")]
+    StoredOnDefined {
+        /// The stored curve.
+        curve_id: CurveId,
+        /// The curve the set defines.
+        built_on: CurveId,
+    },
     /// The curve exists but its role or currency does not fit the configured use.
     #[error("curve {0} does not fit its configured role or currency")]
     Role(CurveId),
@@ -43,26 +59,42 @@ pub enum CurveResolutionError {
     Port(#[from] TraitError),
 }
 
-/// Stored recipes consumed by one request, with their built native graph.
+/// The curves one request prices on, built: stored recipes, and the recipes and captures of
+/// the runtime's last builds.
 pub struct ResolvedCurves {
     records: Vec<SnapshotCurveRecipe>,
+    calibrations: Vec<SharedCalibration>,
     built: CurveBuildOutput,
 }
 
 impl ResolvedCurves {
-    /// Every consumed (curve, version) pin, roots and dependencies.
+    /// Every consumed (curve, version) pin, roots and dependencies. A capture is fitted as
+    /// one, so each of its curves is consumed.
     pub fn pins(&self) -> impl Iterator<Item = (&str, Version)> {
+        let captured = self.calibrations.iter().flat_map(|capture| &capture.curves);
         self.records
             .iter()
             .map(|r| (r.curve_id.as_str(), r.version))
+            .chain(captured.map(|pin| (pin.curve_id.as_str(), pin.version)))
     }
 
-    /// Every consumed stored record, roots first.
+    /// Every consumed recipe record, stored ones first, roots before what they are built on.
     pub fn records(&self) -> &[SnapshotCurveRecipe] {
         &self.records
     }
 
-    /// The stored record consumed for `id`.
+    /// The captures of the fitted curves consumed.
+    pub(crate) fn calibrations(&self) -> &[SharedCalibration] {
+        &self.calibrations
+    }
+
+    /// The hash of the inputs `id` is built from ([`BuiltCurve::inputs_hash`]).
+    pub(crate) fn inputs_hash(&self, id: &CurveId) -> Result<String, CurveResolutionError> {
+        curve_inputs_hash(&self.records, &self.calibrations, id.as_str())?
+            .ok_or_else(|| CurveResolutionError::Missing(id.clone()))
+    }
+
+    /// The recipe record consumed for `id`.
     pub fn record(&self, id: &CurveId) -> Result<&SnapshotCurveRecipe, CurveResolutionError> {
         self.records
             .iter()
@@ -94,15 +126,13 @@ impl ResolvedCurves {
 
     /// The priceable representation of `id`.
     pub fn curve(&self, id: &CurveId) -> Result<BuiltCurve, CurveResolutionError> {
-        Ok(BuiltCurve::from_recipe(
-            self.record(id)?,
-            &self.records,
-            self.native(id)?.clone(),
-        )?)
+        let native = self.native(id)?.clone();
+        BuiltCurve::from_held(&self.records, &self.calibrations, id.as_str(), native)?
+            .ok_or_else(|| CurveResolutionError::Missing(id.clone()))
     }
 }
 
-/// Resolve `roots` at `known_at`. Each root is the highest revision recorded by
+/// Resolve `roots` at `known_at` from the store. Each root is the highest revision recorded by
 /// the cutoff; each dependency is a revision whose native key is exactly the
 /// one its recipe names, also recorded by the cutoff. Every consumed record must
 /// be fresh at it.
@@ -111,33 +141,83 @@ pub async fn resolve_curves(
     roots: &[CurveId],
     known_at: UtcTimestamp,
 ) -> Result<ResolvedCurves, CurveResolutionError> {
-    resolve_held(store, roots, known_at, &mut Vec::new()).await
+    resolve_held(
+        store,
+        &CurveBuilds::default(),
+        roots,
+        known_at,
+        &mut Vec::new(),
+    )
+    .await
 }
 
-/// [`resolve_curves`] for one request context. A curve `held` already holds is
-/// taken from it, as a root or as a dependency, and each record read from the store is
-/// added to it, a failed resolution's included. So every set the context resolves
-/// prices a curve on the same revision. `held` holds at most `MAX_SNAPSHOT_CURVES`.
+/// [`resolve_curves`] for one request context, which reads each curve `builds` holds from
+/// it, with every curve that one is built or fitted on. Nothing stands in for a curve the
+/// runtime builds: it is refused where its group has no current build, and so is a stored
+/// curve built on one the runtime's set defines, which no tick reads either. A curve `held`
+/// already holds is taken from it, as a root or as a dependency, and each record read from
+/// the store is added to it, a failed resolution's included. So every set the context
+/// resolves prices a curve on the same revision. `held` holds at most
+/// `MAX_SNAPSHOT_CURVES`.
 pub(crate) async fn resolve_held(
     store: &dyn CurveStore,
+    builds: &CurveBuilds,
     roots: &[CurveId],
     known_at: UtcTimestamp,
     held: &mut Vec<SnapshotCurveRecipe>,
 ) -> Result<ResolvedCurves, CurveResolutionError> {
-    let records = gather(store, roots, known_at, held)
+    let mut stored_roots = Vec::with_capacity(roots.len());
+    let mut built = CurveInstances::default();
+    for id in roots {
+        let curve_id = contract_id(id)?;
+        if builds.is_stored(&curve_id) {
+            stored_roots.push(id.clone());
+            continue;
+        }
+        if built.holds(&curve_id) {
+            continue;
+        }
+        let read = builds
+            .built_with_dependencies(&curve_id, known_at)
+            .ok_or_else(|| CurveResolutionError::NotBuilt(id.clone()))?;
+        if !(read.recipes.iter()).all(|record| is_record_fresh(record, known_at))
+            || !(read.calibrations.iter()).all(|capture| is_capture_fresh(capture, known_at))
+        {
+            return Err(CurveResolutionError::Stale(id.clone()));
+        }
+        built.extend_missing(read);
+    }
+    let mut records = gather(store, builds, &stored_roots, known_at, held)
         .await
         .map_err(|error| match error {
             Gather::Failed(error) => error,
             Gather::TooLarge => TraitError::CapacityExceeded.into(),
         })?;
-    for record in &records {
-        check_fresh(record, known_at)?;
+    if let Some(stale) = records.iter().find(|r| !is_record_fresh(r, known_at)) {
+        return Err(CurveResolutionError::Stale(stale.curve_id.clone().into()));
     }
+    records.extend(built.recipes);
+    let calibrations = built.calibrations;
     let started = std::time::Instant::now();
-    let built = crate::curve_replay::rebuild_curve_recipes(&records);
+    let built = crate::calibration_replay::rebuild_captured_curves(
+        &records,
+        &calibrations,
+        known_at,
+        known_at,
+    );
     observe_curve_build(CurvePath::Request, started);
     let built = built.map_err(TraitError::from)?;
-    Ok(ResolvedCurves { records, built })
+    Ok(ResolvedCurves {
+        records,
+        calibrations,
+        built,
+    })
+}
+
+/// `id` as the snapshot contracts name a curve.
+fn contract_id(id: &CurveId) -> Result<convex_core::contracts::CurveId, TraitError> {
+    convex_core::contracts::CurveId::new(id.as_str())
+        .map_err(|_| TraitError::InvalidInput("invalid curve ID"))
 }
 
 /// Whether a runtime reads its curves from the curve store at each snapshot's
@@ -164,7 +244,8 @@ pub async fn live_curve_records(
         .iter()
         .map(|id| CurveId::new(id.as_str()))
         .collect();
-    match gather(store, &roots, known_at, &mut Vec::new()).await {
+    let builds = CurveBuilds::default();
+    match gather(store, &builds, &roots, known_at, &mut Vec::new()).await {
         Ok(records) => {
             let started = std::time::Instant::now();
             let built = crate::curve_replay::rebuild_curve_recipes(&records);
@@ -216,11 +297,13 @@ impl From<TraitError> for Gather {
     }
 }
 
-/// Each root at the cutoff, then its dependency closure; nothing is checked for
-/// freshness or built. A curve `held` holds is taken from it, and each record read
-/// from the store is added to it.
+/// Each root at the cutoff, then its dependency closure, all from the store; nothing is
+/// checked for freshness or built. A curve built on one that `builds` does not leave stored
+/// beneath it is refused. A curve `held` holds is taken from it, and each record read from the
+/// store is added to it.
 async fn gather(
     store: &dyn CurveStore,
+    builds: &CurveBuilds,
     roots: &[CurveId],
     known_at: UtcTimestamp,
     held: &mut Vec<SnapshotCurveRecipe>,
@@ -255,6 +338,14 @@ async fn gather(
         for (id, label) in dependencies {
             if records.iter().any(|r| r.curve_id.as_str() == id.as_str()) {
                 continue; // a different pinned version fails the native build below
+            }
+            let stored = &records[next].curve_id;
+            if !builds.is_stored_beneath(stored, &contract_id(&id)?) {
+                return Err(CurveResolutionError::StoredOnDefined {
+                    curve_id: stored.clone().into(),
+                    built_on: id,
+                }
+                .into());
             }
             if records.len() >= MAX_SNAPSHOT_CURVES {
                 return Err(Gather::TooLarge);
@@ -310,21 +401,45 @@ pub(crate) fn pricing_role_matches(
     role && recipe.currency == currency
 }
 
-/// The same freshness rule as current core snapshot assembly, at one cutoff.
-fn check_fresh(
-    record: &SnapshotCurveRecipe,
+/// Whether a curve of `quality`, built from values no later than `source_time` and recorded
+/// at `recorded_at`, is priced on at `known_at`: the same freshness rule as current core
+/// snapshot assembly, at one cutoff.
+fn is_fresh(
+    quality: DataQuality,
+    source_time: UtcTimestamp,
+    recorded_at: UtcTimestamp,
+    max_age_ms: i64,
     known_at: UtcTimestamp,
-) -> Result<(), CurveResolutionError> {
-    let age = |at: UtcTimestamp| (known_at.datetime() - at.datetime()).num_milliseconds();
-    if matches!(record.quality, DataQuality::Invalid | DataQuality::Stale)
-        || record.source_time > known_at
-        || record.recorded_at > known_at
-        || age(record.source_time) > record.max_age_ms
-        || age(record.recorded_at) > record.max_age_ms
-    {
-        return Err(CurveResolutionError::Stale(record.curve_id.clone().into()));
-    }
-    Ok(())
+) -> bool {
+    let is_within = |at: UtcTimestamp| {
+        let age_ms = (known_at.datetime() - at.datetime()).num_milliseconds();
+        at <= known_at && age_ms <= max_age_ms
+    };
+    !matches!(quality, DataQuality::Invalid | DataQuality::Stale)
+        && is_within(source_time)
+        && is_within(recorded_at)
+}
+
+/// [`is_fresh`] of a recipe record.
+fn is_record_fresh(record: &SnapshotCurveRecipe, known_at: UtcTimestamp) -> bool {
+    is_fresh(
+        record.quality,
+        record.source_time,
+        record.recorded_at,
+        record.max_age_ms,
+        known_at,
+    )
+}
+
+/// [`is_fresh`] of a capture.
+fn is_capture_fresh(capture: &SharedCalibration, known_at: UtcTimestamp) -> bool {
+    is_fresh(
+        capture.quality,
+        capture.source_time,
+        capture.recorded_at,
+        capture.max_age_ms,
+        known_at,
+    )
 }
 
 /// The stored revision of `id` whose native key version is exactly `label`,

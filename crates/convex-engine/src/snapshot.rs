@@ -1933,17 +1933,15 @@ impl SnapshotValuator {
                             "snapshot pricing curve role/currency mismatch",
                         ));
                     }
-                    let records = &snapshot.content().curve_recipes;
-                    if let Some(record) =
-                        records.iter().find(|r| r.curve_id.as_str() == id.as_str())
-                    {
-                        return BuiltCurve::from_recipe(record, records, selected.clone())
-                            .map(Some);
-                    }
-                    let (capture, pin) = capture_of(&snapshot.content().calibrations, id.as_str())
-                        .and_then(|capture| Some((capture, capture.curve_pin(id.as_str())?)))
-                        .ok_or(TraitError::InvalidInput("missing calibration curve pin"))?;
-                    return BuiltCurve::from_calibration(capture, pin, selected.clone()).map(Some);
+                    let content = snapshot.content();
+                    return BuiltCurve::from_held(
+                        &content.curve_recipes,
+                        &content.calibrations,
+                        id.as_str(),
+                        selected.clone(),
+                    )?
+                    .ok_or(TraitError::InvalidInput("missing calibration curve pin"))
+                    .map(Some);
                 }
                 snapshot
                     .content()

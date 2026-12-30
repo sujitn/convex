@@ -416,7 +416,10 @@ async fn a_revised_curve_that_a_projection_is_built_on_reprices_a_requests_swaps
     let configuration_id = SourceId::new(&config.config_id).unwrap();
     // The dated swap's par rate and the basis.
     let swap_rates = async |engine: &PricingEngine| {
-        let context = engine.request_context(Some(&configuration_id), known_at);
+        let context = engine.request_context(
+            Some(&configuration_id),
+            convex_engine::RequestCutoff::stored_at(known_at),
+        );
         let mut context = context.await.unwrap();
         let curves = context.curves_for(&bond).await.unwrap();
         let swap = engine.dated_swap(&mut context, &curves, &bond, settlement);
@@ -471,7 +474,10 @@ async fn a_request_without_a_funding_curve_refuses_only_the_basis_swap() {
     // Two business days on, neither index has observed a rate that is due.
     let settlement = Date::parse("2026-10-06").unwrap();
     let priced = || async {
-        let mut context = engine.request_context(None, known_at).await.unwrap();
+        let mut context = engine
+            .request_context(None, convex_engine::RequestCutoff::stored_at(known_at))
+            .await
+            .unwrap();
         let curves = context.curves_for(&bond).await.unwrap();
         let swap = engine
             .dated_swap(&mut context, &curves, &bond, settlement)
@@ -503,7 +509,10 @@ async fn a_request_without_a_funding_curve_refuses_only_the_basis_swap() {
     discount.version = fixture::version(8);
     setup.storage.curves.save_recipe(&discount).await.unwrap();
     // A context shared by several levels lists each level's own curves.
-    let mut context = engine.request_context(None, known_at).await.unwrap();
+    let mut context = engine
+        .request_context(None, convex_engine::RequestCutoff::stored_at(known_at))
+        .await
+        .unwrap();
     context.curves_for(&bond).await.unwrap();
     let basis = engine
         .cross_currency_basis(&mut context, &bond, settlement)
