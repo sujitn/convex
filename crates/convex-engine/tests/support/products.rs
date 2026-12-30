@@ -145,6 +145,26 @@ pub fn frn(mut bond: BondReferenceData) -> BondReferenceData {
     bond
 }
 
+/// [`frn`] over version 1 of the overnight index `rate_index_id`, compounded at the rate of two
+/// business days before each day.
+pub fn frn_on(bond: BondReferenceData, rate_index_id: &str) -> BondReferenceData {
+    let mut note = frn(bond);
+    let terms = note.contractual_terms.as_mut().unwrap();
+    terms.floating_mechanics = Some(FloatingMechanics {
+        index: ReferencePin {
+            id: ReferenceDataId::new(rate_index_id).unwrap(),
+            version: version(1),
+        },
+        overrides: FloatingConventions {
+            lookback_business_days: Some(2),
+            observation_shift: Some(false),
+            lockout_business_days: Some(0),
+            ..FloatingConventions::default()
+        },
+    });
+    note
+}
+
 /// `bond` as the sinking-fund bond of the independent reference
 /// `tests/scripts/sinking_fund_quote_reference.py`: 6% semiannual 30/360 US, unadjusted,
 /// from 15 March 2020 to 15 March 2032, with its five mandatory sinks, under a convention

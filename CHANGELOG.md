@@ -181,6 +181,8 @@ the changes that matter when you upgrade.
 
 ### convex
 
+- **`library::execute_on`** executes a request that also reads curves built already, each by its
+  ID and version. A recipe of the request may be built on one, and may not take its ID.
 - **Breaking: a library calibration input loses `futures_calendar_stamps`.** A rate futures helper
   states its `contract`, `projection_curve` and `convexity`, and is valued on the calendar its
   contract names by ID, at the one revision supplied: none is a missing input, and two are
@@ -1020,6 +1022,9 @@ the changes that matter when you upgrade.
   in for it. The version recorded names a build held in memory, which cannot be read back. A
   request that names a `known_at`, and `GET /api/v1/curves`, still read the store. See
   [Live curves](docs/CURVE-DEFINITIONS.md#live-curves).
+- **A callable or floating rate note is priced on fitted curves,** in Live and by a request.
+  It was refused with `UNSUPPORTED_CONVENTION` where a curve it reads was calibrated. See
+  [Live curves](docs/CURVE-DEFINITIONS.md#live-curves).
 - **`GET /api/v1/market/sets/curves` builds the groups a group is built on too,** at the set's
   one instant, and returns all their curves. A set that did not select one of them when it was
   frozen is refused with `CURVE_GROUP_NOT_SELECTED`, naming it. The admin's Sets page shows each
@@ -1635,6 +1640,12 @@ the changes that matter when you upgrade.
 
 ### convex-engine
 
+- **A callable on HW1F trees and a floating rate note are valued on a calibrated curve,** which
+  was refused. They read each curve as the snapshot built it, from a stored recipe or a
+  capture, so stored curves give the values they did. A curve held only as sampled zero rates
+  is still refused. A note's margin and risk, and a callable's OAS and risk, on a curve fitted
+  to a swap, futures and longer swaps agree with
+  `tests/scripts/fitted_curve_bond_reference.py`.
 - **`PricingEngine::request_cutoff` gives a request its cutoff and curves.** With no `known_at`
   it takes the runtime's curve builds and the clock; with one, the store at that time.
   `request_context` takes the `RequestCutoff`, where it took a `UtcTimestamp`:

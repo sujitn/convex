@@ -202,6 +202,25 @@ async fn callables_without_a_model_assumption_or_with_american_calls_publish_the
     }
 }
 
+/// A callable's model builds on its curve's recipe, which a curve held as sampled zero rates
+/// does not have.
+#[tokio::test]
+async fn a_callable_on_a_sampled_curve_publishes_the_reason() {
+    let sampled = setup().await.plan.assembly.curves;
+    let mut setup = callable_setup(CallStyle::Bermudan, true).await;
+    setup.plan.assembly.curve_recipes.clear();
+    setup.plan.assembly.curves = sampled;
+    let published = captured_results(&setup).await;
+    let result = &published[0].result;
+    assert_eq!(result.status(), ResultStatus::Failed);
+    assert_eq!(result.errors().len(), OPTIONAL_MEASURES.len());
+    for error in result.errors() {
+        assert_eq!(error.code(), ErrorCode::UnsupportedConvention);
+        let reason = "needs USD-FIXTURE as a stored recipe or fitted";
+        assert!(error.message().contains(reason), "{}", error.message());
+    }
+}
+
 #[tokio::test]
 async fn configuration_validation_reports_a_callable_no_requested_measure_applies_to() {
     let setup = callable_setup(CallStyle::Bermudan, true).await;

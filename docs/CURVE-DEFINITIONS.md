@@ -661,9 +661,10 @@ of a node therefore moves the Live spread and the price a client is quoted toget
 - **Nothing stands in for a build that is not there.** The request is refused with
   `MISSING_INPUT` for a curve Live is missing, for a stored curve no group defines built on
   one a group does, and for every built curve once the runtime has stopped.
-- **Nothing is fitted for a request.** It reads a calibrated group's last fit. A callable or
-  floating rate note is valued on directly supplied curves only, by a request as in Live,
-  so neither is priced where a curve it reads is fitted.
+- **Nothing is fitted for a request.** It reads a calibrated group's last fit.
+- **A callable or floating rate note is valued on the same curves,** fitted ones included, by
+  a request as in Live. A curve supplied only as sampled zero rates does not value one. The
+  rate risk of either moves the curve's zero rates together, not the quotes it is fitted to.
 - **A request that names a `known_at`** reads the store at that cutoff, as
   `GET /api/v1/curves` always does.
 

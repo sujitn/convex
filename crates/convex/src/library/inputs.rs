@@ -135,7 +135,7 @@ pub(super) struct ResolvedInputs<'a> {
     input: &'a LibraryInputs,
     calendars: CalendarTables<'a>,
     pub curves: CurveSet,
-    /// Those of `curves` another graph fitted, which no output describes again.
+    /// Those of `curves` that were supplied already built, which no output describes again.
     upstream: CurveSet,
     pub calibration: Option<Value>,
     pub history: FixingSeries,
@@ -145,12 +145,16 @@ impl<'a> ResolvedInputs<'a> {
     pub(super) fn original(&self) -> &LibraryInputs {
         self.input
     }
-    /// The curves of `built` that no other graph fitted.
+    /// The curves of `built` that were not supplied already built.
     pub(super) fn own(&self, built: &CurveSet) -> CurveSet {
         built.without(&self.upstream)
     }
     pub fn new(input: &'a LibraryInputs) -> LibraryResult<Self> {
-        let mut resolved = Self::resources(input)?;
+        Self::new_on(input, &CurveSet::new())
+    }
+    /// [`Self::new`] of inputs that also read the curves of `upstream`, built already.
+    pub(super) fn new_on(input: &'a LibraryInputs, upstream: &CurveSet) -> LibraryResult<Self> {
+        let mut resolved = Self::resources_on(input, upstream)?;
         if let Some(calibration) = &input.calibration {
             let (curves, diagnostics) = super::curves::calibration_market(calibration, &resolved)?;
             resolved.curves = curves;
@@ -162,8 +166,7 @@ impl<'a> ResolvedInputs<'a> {
     pub(super) fn resources(input: &'a LibraryInputs) -> LibraryResult<Self> {
         Self::resources_on(input, &CurveSet::new())
     }
-    /// [`Self::resources`] of inputs that also read the curves of `upstream`, which other
-    /// graphs fitted.
+    /// [`Self::resources`] of inputs that also read the curves of `upstream`, built already.
     pub(super) fn resources_on(
         input: &'a LibraryInputs,
         upstream: &CurveSet,

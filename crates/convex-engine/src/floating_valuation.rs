@@ -1,8 +1,8 @@
-//! Floating rate notes through `convex::library::execute`: the frozen-projection discount
+//! Floating rate notes through `convex::library::execute_on`: the frozen-projection discount
 //! margin at a clean price, or the price at a discount margin. Each coupon mechanic comes
-//! from the bond's explicit
-//! terms, then its rate index's declared conventions, then the bond's own fields; a value
-//! none of them supplies is refused with the field's name. Nothing is defaulted in code.
+//! from the bond's explicit terms, then its rate index's declared conventions, then the
+//! bond's own fields; a value none of them supplies is refused with the field's name.
+//! Nothing is defaulted in code.
 #![forbid(unsafe_code)]
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
@@ -22,7 +22,7 @@ use crate::ports::{
 };
 use crate::pricing_router::PricingRouter;
 use convex::library::{
-    execute, BondCalendarPins, BondInput, BondMethod, BondOperation, BondReferenceRole,
+    execute_on, BondCalendarPins, BondInput, BondMethod, BondOperation, BondReferenceRole,
     CalendarInput, LibraryInputs, LibraryOperation, LibraryRequest, LIBRARY_SCHEMA_VERSION,
 };
 use convex_analytics::quote_risk::{
@@ -45,7 +45,7 @@ use convex_core::{
     fixings::{FixingContext, FixingRequirement, UnpublishedFixingPolicy},
     Date,
 };
-use convex_curves::contracts::{CurveKey, CurveRecipe, QuoteUnit};
+use convex_curves::contracts::{CurveKey, CurveRecipe, CurveSet, QuoteUnit};
 use rust_decimal::Decimal;
 use serde_json::Value;
 use std::sync::Arc;
@@ -543,18 +543,18 @@ fn holiday_tables(
 
 /// Value one floating rate note at `quote`: from a clean price, the discount margin over
 /// `projection`, discounted on the collateral curve `discount`, that reprices it; from a
-/// discount margin, the price at that margin over the same curves. Each risk `requested`
-/// is the library's quote risk at the margin, in `snapshot_id`, all in one request with
-/// the price at a quoted margin, or in one more after a price's margin is solved. A risk
-/// refused there fails its own measures alone: each risk is asked alone ([`risks_at`]),
-/// and the price on its own when none of them prices the note.
+/// discount margin, the price at that margin over the same curves. Both are curves of
+/// `curves`. Each risk `requested` is the library's quote risk at the margin, in
+/// `snapshot_id`, all in one request with the price at a quoted margin, or in one more after
+/// a price's margin is solved. A risk refused there fails its own measures alone: each risk
+/// is asked alone ([`risks_at`]), and the price on its own when none of them prices the note.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn value_floating(
     snapshot_id: &SnapshotId,
     note: &FloatingNote,
-    recipes: &[CurveRecipe],
+    curves: &CurveSet,
     discount: &CurveKey,
-    projection: &CurveKey,
+    projection: &CurveRecipe,
     settlement: Date,
     valuation_date: Date,
     known_at: UtcTimestamp,
@@ -569,10 +569,7 @@ pub(crate) fn value_floating(
         decimal_spread,
     };
     let requirements = note.requirements(settlement)?;
-    let projection_start = recipes
-        .iter()
-        .find(|recipe| &recipe.key == projection)
-        .map(|recipe| recipe.reference_date);
+    let projection_start = Some(projection.reference_date);
     let carry = note.carry(&requirements, valuation_date, known_at, projection_start)?;
     let (observations, is_fixing_carried) =
         note.fixings
@@ -586,7 +583,7 @@ pub(crate) fn value_floating(
         inputs: LibraryInputs {
             calendars,
             helper_calendars: vec![],
-            curves: recipes.to_vec(),
+            curves: vec![],
             calibration: None,
             fixings: observations,
             publications: requirements,
@@ -608,7 +605,7 @@ pub(crate) fn value_floating(
                 },
                 overnight_accrual_cutoffs: vec![],
             },
-            projection: Some(projection.clone()),
+            projection: Some(projection.key.clone()),
             // At the quote: the margin solved from a clean price, or the price at a margin.
             action: match quote {
                 FloatingQuote::CleanPrice(clean) => BondOperation::SpreadInverse {
@@ -630,7 +627,7 @@ pub(crate) fn value_floating(
     for &risk in requested {
         let key = match risk {
             FloatingRisk::Margin => margin_key(note),
-            FloatingRisk::Rate => rate_key(note.terms.currency, discount, projection),
+            FloatingRisk::Rate => rate_key(note.terms.currency, discount, &projection.key),
         };
         match (key, risk) {
             (Ok(key), _) => {
@@ -643,10 +640,11 @@ pub(crate) fn value_floating(
     }
     let (clean, dirty, accrued, discount_margin_bps, losses) = match quote {
         FloatingQuote::CleanPrice(clean) => {
-            let solved = execute(&request).map_err(library_failure)?;
+            let solved = execute_on(&request, curves).map_err(library_failure)?;
             let margin = number(&solved, "/data/decimal_parameter")?;
             let (_, losses) = risks_at(
                 &mut request,
+                curves,
                 |keys| price_with_quote_risk(note, snapshot_id, at_margin(margin), keys),
                 &keys,
             );
@@ -663,12 +661,13 @@ pub(crate) fn value_floating(
             let method = at_margin(margin_bps * 1e-4);
             let (priced, losses) = risks_at(
                 &mut request,
+                curves,
                 |keys| price_with_quote_risk(note, snapshot_id, method.clone(), keys),
                 &keys,
             );
             let priced = match priced {
                 Some(priced) => priced,
-                None => run(&mut request, BondOperation::Price { method })?,
+                None => run(&mut request, curves, BondOperation::Price { method })?,
             };
             (
                 Decimal::from_f64_retain(number(&priced, "/data/clean_per100")?)
@@ -697,12 +696,16 @@ pub(crate) fn value_floating(
     })
 }
 
-/// `request` with `action`, executed.
-fn run(request: &mut LibraryRequest, action: BondOperation) -> Result<Value, Failure> {
+/// `request` with `action`, executed on `curves`.
+fn run(
+    request: &mut LibraryRequest,
+    curves: &CurveSet,
+    action: BondOperation,
+) -> Result<Value, Failure> {
     if let LibraryOperation::Bond { action: slot, .. } = &mut request.operation {
         *slot = action;
     }
-    execute(request).map_err(library_failure)
+    execute_on(request, curves).map_err(library_failure)
 }
 
 /// The finite number at `pointer` in a library response.
@@ -720,6 +723,7 @@ fn number(response: &Value, pointer: &str) -> Result<f64, Failure> {
 /// other key prices alone.
 fn risks_at(
     request: &mut LibraryRequest,
+    curves: &CurveSet,
     with_risks: impl Fn(Vec<QuoteRiskKey>) -> Result<BondOperation, Failure>,
     keys: &[QuoteRiskKey],
 ) -> (Option<Value>, Vec<Result<f64, Failure>>) {
@@ -731,7 +735,7 @@ fn risks_at(
         return (None, vec![]);
     };
     let mut ask =
-        |keys: Vec<QuoteRiskKey>| with_risks(keys).and_then(|action| run(request, action));
+        |keys: Vec<QuoteRiskKey>| with_risks(keys).and_then(|action| run(request, curves, action));
     let refused = match ask(keys.to_vec()) {
         Ok(response) => {
             let losses = (0..keys.len()).map(|i| loss(&response, i)).collect();
@@ -901,7 +905,7 @@ pub(crate) mod tests {
         fixings::FixingSeries,
         ids::FloatingRateIndex,
     };
-    use convex_curves::contracts::{build_curve_set, CurveSet};
+    use convex_curves::contracts::build_curve_set;
     use rust_decimal::prelude::ToPrimitive;
     use std::str::FromStr;
 
@@ -1148,12 +1152,13 @@ pub(crate) mod tests {
         quote: FloatingQuote,
         requested: &[FloatingRisk],
     ) -> Result<FloatingValuation, Failure> {
+        let built = build_curve_set(recipes, &CurveSet::new()).unwrap();
         value_floating(
             &SnapshotId::new("floating-test").unwrap(),
             note,
-            recipes,
+            &built.curves,
             &recipes[0].key,
-            &recipes[1].key,
+            &recipes[1],
             settlement,
             valuation_date,
             known_at,

@@ -200,7 +200,8 @@ impl BondQuoteRiskInputs<'_> {
                 projection,
                 decimal_spread,
             } => {
-                let curves = q::joint_zero_curves(&self.resources.curves, key, delta)?;
+                let read = self.resources.curves.closure_of([discount, projection])?;
+                let curves = q::joint_zero_curves(&read, key, delta)?;
                 Ok(w::ValuationInputs::FloatingBond {
                     contract: self.cash.contract(),
                     context: self.projection_context,

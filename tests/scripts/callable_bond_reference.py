@@ -102,15 +102,18 @@ def evaluate(row):
     return row | {name: round(price, 9) for name, price in base.items()} | risk
 
 
-def prices(row, oas_bps):
-    """The straight, callable and puttable dirty prices of the row's bond at `oas_bps`."""
+def prices(row, oas_bps, curve=None):
+    """The straight, callable and puttable dirty prices of the row's bond at `oas_bps`, on the
+    row's curve or on `curve`, the discount factor to a date."""
     settlement, curve_date, exercise_date, maturity = (
         date.fromisoformat(row[key])
         for key in ('settlement', 'curve_date', 'exercise_date', 'maturity'))
 
-    def curve(day):
+    def linear_zeros(day):
         t = (day - curve_date).days / 365
         return exp(-(row['rate'] + row['slope'] * t) * t)
+
+    curve = curve or linear_zeros
 
     def years(day):
         return (day - settlement).days / 365
