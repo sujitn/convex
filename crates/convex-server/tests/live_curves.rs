@@ -10,7 +10,9 @@
 //! leaves the others' captures and their bonds alone. A EUR curve under USD collateral is
 //! fitted in the calibrated group, and fitted again when the EURUSD spot ticks. A group that
 //! observes the day's own term rate is indicative until its fixing is posted, and its next
-//! fit reads it.
+//! fit reads it. A request priced now, by any route, prices on the curves the runtime built,
+//! native or fitted, and is refused where they cannot be built; one that names its cutoff
+//! reads the store.
 #[allow(dead_code)] // This suite grants through it, and calls a running server.
 #[path = "support/approval_routes.rs"]
 mod approval_routes;
@@ -21,12 +23,18 @@ mod cross_currency_resources;
 mod fixture;
 #[path = "support/live_server.rs"]
 mod live_server;
+#[path = "../../convex-engine/tests/support/products.rs"]
+mod products;
 #[path = "../../convex-engine/tests/support/runtime_setup.rs"]
 mod support;
 #[path = "support/term_rate_resources.rs"]
 mod term_rate_resources;
 
-use convex_engine::ports::reference_master::SUPPORTED_BOND_CALENDAR_RULES;
+use convex_engine::ports::{
+    quote_event::QuoteField,
+    reference_master::{CallStyle, SUPPORTED_BOND_CALENDAR_RULES},
+};
+use convex_engine::RuntimePlan;
 use convex_server::access::identity::{AccessMode, AccessSettings, TlsBoundary};
 use convex_server::access::*;
 use convex_server::ServerConfig;
@@ -35,15 +43,17 @@ use cross_currency_resources::{
     EUR_UNDER_USD, FX_SPOT, LINKED_GROUPS,
 };
 use live_server::{
-    built_curve_live_setup, calibrated_curve_live_setup, configured_curve_live_setup,
-    master_change as change, Running, OVERRIDE_SET,
+    activate_client_tiers, built_curve_live_setup, calibrated_curve_live_setup,
+    configured_curve_live_setup, master_change as change, number, stamp, Running, OVERRIDE_SET,
 };
 use reqwest::{Method, StatusCode};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
+use std::time::Duration;
 use term_rate_resources::{published_rate, term_rate_resources, QUOTES};
 
 const BOND: &str = "BOND-001";
+const HOUR: Duration = Duration::from_secs(3_600);
 const SOURCE: &str = "rates-feed";
 const ONE_YEAR: &str = "curve_value:USD-FIXTURE/zero_rate:t1";
 const TEN_YEAR: &str = "curve_value:USD-FIXTURE/zero_rate:t10";
@@ -208,8 +218,7 @@ async fn a_posted_observation_moves_the_bond_on_a_new_curve_version() {
         "set_id": OVERRIDE_SET, "target": {"kind": "curve_shift", "curve_id": "D.ELSEWHERE"},
         "value": {"value": "10", "unit": "spread_basis_points"},
         "reason": "price_verification", "note": "no group builds it",
-        "expires_at": (chrono::Utc::now() + chrono::Duration::hours(1))
-            .to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+        "expires_at": stamp(HOUR),
     });
     server.put("/api/v1/market/overrides", &shift).await;
     let prices = live_server::images(&[support::fixture::quote_requirement().key], 2, "99.5");
@@ -228,7 +237,7 @@ async fn a_posted_observation_moves_the_bond_on_a_new_curve_version() {
 
     // Once no group the set selects is in force, nothing builds, yet the bond is valued again
     // at once: its curve is not read.
-    let until = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+    let until = stamp(Duration::ZERO);
     let retired: Vec<Value> = resources()
         .into_iter()
         .filter(|change| change["definition"]["kind"] == "curve_group")
@@ -667,6 +676,7 @@ async fn eur_funded_bond(resources: Vec<Value>, groups: &[&str]) -> (tempfile::T
         ],
     )
     .await;
+    activate_client_tiers(&dir.path().join("inputs.redb"), json!([])).await;
     let server = Running::start(config).await;
     server.commit("read-the-groups", vec![set(1, groups)]).await;
     let prices = live_server::images(&[support::fixture::quote_requirement().key], 1, "99.25");
@@ -1076,4 +1086,324 @@ async fn a_group_reads_its_calendar_at_the_lookup() {
     assert_eq!(read(summer, summer).await, version(2));
     // A cutoff before the revision was recorded, as a set frozen then reads.
     assert_eq!(read(summer, "2025-08-01T00:00:00Z").await, version(1));
+}
+
+/// Store the bond's curve at version 3, recorded now: 2% flat from `start`. No request priced
+/// now may read it.
+async fn store_curve(server: &Running, start: &str) {
+    let now = stamp(Duration::ZERO);
+    let rate = json!({"unit": "DecimalRate", "value": 0.02});
+    let node = |date: &str| json!({"pillar": {"Date": date}, "quote": rate});
+    let curve = json!({
+        "schema_version": 1, "curve_id": "USD-FIXTURE", "version": 3,
+        "source_time": now, "recorded_at": now, "source": "stored-marks",
+        "model_id": "stored-marks-v1", "input_versions": [], "quality": "Valid",
+        "max_age_ms": 600_000,
+        "recipe": {
+            "key": {"id": "USD-FIXTURE", "version": "3"},
+            "reference_date": start, "currency": "USD", "time_basis": "Act360",
+            "role": {"kind": "Discount", "collateral_currency": "USD"},
+            "representation": {"ZeroRates": {"compounding": "Continuous"}},
+            "interpolation": "FlatForward", "extrapolation": "FlatForward",
+            "dependencies": [], "calibration": "Direct",
+            "source": {"FlatForward": {"nodes": [node(start), node("2060-01-01")]}},
+        },
+    });
+    let (status, body) = server
+        .send(Method::POST, "/api/v1/curves", Some(&curve))
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+}
+
+/// Store [`CALLABLE`]: the fixture's bond with calls, at no notice, since these runtimes
+/// settle today and a call whose notice has passed is not valued.
+async fn store_callable(server: &Running) {
+    let mut callable = products::callable(support::fixture::bond(), CallStyle::Bermudan);
+    callable.instrument_id = convex_core::ids::InstrumentId::new(CALLABLE);
+    callable.isin = Some("fixture-isin-call".into());
+    callable.cusip = Some("fixture-cusip-call".into());
+    let terms = callable.contractual_terms.as_mut().unwrap();
+    terms.call_terms.as_mut().unwrap().notice_days = 0;
+    let body = serde_json::to_value(&callable).unwrap();
+    let (status, body) = server
+        .send_with(Method::POST, "/api/v1/bonds", CALLABLE, None, Some(&body))
+        .await;
+    assert!(status.is_success(), "{status} {body}");
+}
+
+/// The callable [`store_callable`] stores.
+const CALLABLE: &str = "CALL-001";
+
+/// `GET` the quote of `instrument_id` at 99.25, settling on `settlement`, with `query`
+/// appended: its status, the curve versions it names and its body.
+async fn quote(
+    server: &Running,
+    instrument_id: &str,
+    settlement: &str,
+    query: &str,
+) -> (StatusCode, String, Value) {
+    let path = format!(
+        "{}/api/v1/quotes/{instrument_id}?market_price=99.25&settlement_date={settlement}{query}",
+        server.base
+    );
+    let response = server.client.get(path).send().await.unwrap();
+    let status = response.status();
+    let curves = response.headers().get("x-convex-curve-versions");
+    let curves = curves
+        .map_or("", |value| value.to_str().unwrap())
+        .to_owned();
+    (status, curves, response.json().await.unwrap())
+}
+
+/// The clean price the calculator gives `instrument_id` from `level` of `method`, settling on
+/// `settlement`.
+async fn calculated_price(
+    server: &Running,
+    instrument_id: &str,
+    (method, level): (&str, f64),
+    settlement: &str,
+) -> f64 {
+    let (method, level) = (json!({"kind": method}), level.to_string());
+    let body = json!({"method": method, "level": level, "settlement_date": settlement});
+    let path = format!("/api/v1/bonds/{instrument_id}/calculate");
+    let (status, body) = server.send(Method::POST, &path, Some(&body)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    number(&body["clean_price_mid"])
+}
+
+/// The date the runtime of the server in `dir` settles on.
+fn runtime_settlement(dir: &tempfile::TempDir) -> String {
+    let plan = std::fs::read(dir.path().join("runtime.json")).unwrap();
+    let plan: RuntimePlan = serde_json::from_slice(&plan).unwrap();
+    plan.settlement_date.date().to_string()
+}
+
+/// Every route that prices a bond prices it, and a callable by its OAS, on the curve the bond's
+/// Live result names, before and after an override of one of its nodes moves it. A request
+/// that names its cutoff reads the stored revision, and once the curve can no longer be built
+/// a request priced now is refused.
+#[tokio::test]
+async fn a_request_priced_now_reads_the_curve_the_runtime_built() {
+    let (dir, config) = configured_curve_live_setup(
+        Vec::new(),
+        |pricing| {
+            pricing.analytics_curves.government_curve = Some("D.OTHER".into());
+            pricing.option_model = Some(products::option_model());
+        },
+        &["oas_mid"],
+    )
+    .await;
+    let settlement = &runtime_settlement(&dir);
+    activate_client_tiers(&dir.path().join("inputs.redb"), json!([])).await;
+    let server = Running::start(config).await;
+    store_curve(&server, settlement).await;
+    store_callable(&server).await;
+    server.commit("live-curves", resources()).await;
+    let observed = [(ONE_YEAR, "0.04"), (TEN_YEAR, "0.04")];
+    server.observe(SOURCE, 1, 0, &observed).await;
+    // The curve is read once it is built, though Live has no price to value the bond on yet.
+    let is_built = async {
+        while !matches!(quote(&server, BOND, settlement, "").await,
+            (StatusCode::OK, curves, _) if curves != "USD-FIXTURE@3")
+        {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(10), is_built)
+        .await
+        .expect("no request read the build");
+    server
+        .post_all_quotes(&[live_server::image(1, "99.25")])
+        .await;
+    let (live_spread, first_version) = priced_after(&server, None).await;
+    // What a request gives of each bond on the curve of the Live result `live`: the bond's
+    // Z-spread, which is Live's, and the callable's OAS, which it returns.
+    let as_live = async |(live_spread, version): (f64, u64)| {
+        let mut levels = Vec::new();
+        for (instrument_id, measure, method) in [
+            (BOND, "z_spread_mid", "z_spread"),
+            (CALLABLE, "oas_mid", "oas"),
+        ] {
+            let (status, curves, quote) = quote(&server, instrument_id, settlement, "").await;
+            assert_eq!(status, StatusCode::OK, "{quote}");
+            assert_eq!(curves, format!("USD-FIXTURE@{version}"));
+            let level = number(&quote[measure]);
+            let price = calculated_price(&server, instrument_id, (method, level), settlement).await;
+            assert!((price - 99.25).abs() < 1e-6, "{instrument_id}: {price}");
+            levels.push(level);
+        }
+        assert!((levels[0] - live_spread).abs() < 1e-9, "{levels:?}");
+        levels[1]
+    };
+    let oas = as_live((live_spread, first_version)).await;
+
+    // The desk overrides the ten-year node: what Live and a request value move together.
+    let node = json!({
+        "set_id": OVERRIDE_SET,
+        "target": {"kind": "observation", "market_data_key": TEN_YEAR},
+        "value": {"value": "0.05", "unit": "decimal_rate"},
+        "reason": "price_verification", "note": "the ten-year is off",
+        "expires_at": stamp(HOUR),
+    });
+    server.put("/api/v1/market/overrides", &node).await;
+    let moved = priced_after(&server, Some(first_version)).await;
+    assert!(moved.0 < live_spread - 1.0, "{moved:?}");
+    let moved_oas = as_live(moved).await;
+    assert!(moved_oas < oas - 1.0, "{oas} to {moved_oas}");
+    // So do a bond sent with its terms and a batch.
+    let sent = json!({"bond": support::fixture::bond(), "market_price": "99.25"});
+    let mut one = sent.clone();
+    one["settlement_date"] = json!(settlement);
+    let batch = json!({"bonds": [sent], "settlement_date": settlement});
+    for (path, body) in [("/api/v1/quote", one), ("/api/v1/batch/price", batch)] {
+        let (status, reply) = server.send(Method::POST, path, Some(&body)).await;
+        assert_eq!(status, StatusCode::OK, "{reply}");
+        let quote = reply["quotes"].get(0).unwrap_or(&reply);
+        assert!(
+            (number(&quote["z_spread_mid"]) - moved.0).abs() < 1e-9,
+            "{reply}"
+        );
+        let read = json!([format!("USD-FIXTURE@{}", moved.1)]);
+        assert_eq!(reply["context"]["curves"], read, "{path}");
+    }
+
+    // A named cutoff reads the store.
+    let known_at = stamp(Duration::ZERO);
+    let at_cutoff = format!("&known_at={known_at}");
+    let (status, curves, stored) = quote(&server, BOND, settlement, &at_cutoff).await;
+    assert_eq!(status, StatusCode::OK, "{stored}");
+    assert_eq!(curves, "USD-FIXTURE@3");
+
+    // Once the group leaves force its curve cannot be built. The stored revision does not
+    // stand in for it.
+    let until = stamp(Duration::ZERO);
+    let is_bonds_group = |change: &Value| change["definition"]["definition"]["group_id"] == "USD";
+    let mut retired = resources().into_iter().find(is_bonds_group).unwrap();
+    retired["expected_version"] = json!(1);
+    retired["definition"]["definition"]["effective"]["until"] = json!(until);
+    server.commit("retired", vec![retired]).await;
+    server
+        .wait_for_result(|record| {
+            let measures = &record["result"]["results"];
+            measures["z_spread_mid"].is_null().then_some(())
+        })
+        .await;
+    let (status, _, refused) = quote(&server, BOND, settlement, "").await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{refused}");
+    assert_eq!(refused["code"], "MISSING_INPUT");
+    assert_eq!(
+        refused["error"],
+        "the runtime has no current build of curve USD-FIXTURE, which its market data set defines"
+    );
+    server.stop().await;
+}
+
+/// A quote of a bond on fitted curves, three linked groups' here, gives the spreads its Live
+/// result has: each group's fit is read with those beneath it, and nothing is stored to read
+/// in their place.
+#[tokio::test]
+async fn a_request_priced_now_reads_the_fits_of_linked_groups() {
+    let resources = linked_eur_under_usd_resources(SOURCE, "USD-FIXTURE");
+    let (dir, server) = eur_funded_bond(resources, &LINKED_GROUPS).await;
+    server
+        .observe_in_units(SOURCE, 1, 0, &quotes_with_spot("1.10"))
+        .await;
+    let ((yield_yield, basis, spread), version) = read_after(&server, None, spreads).await;
+    let settlement = runtime_settlement(&dir);
+    let (status, curves, quote) = quote(&server, BOND, &settlement, "").await;
+    assert_eq!(status, StatusCode::OK, "{quote}");
+    let fitted = format!("USD-FIXTURE@{version}");
+    assert!(curves.contains(&fitted), "{curves}");
+    for (measure, live) in [
+        ("asw_yield_yield_mid", yield_yield),
+        ("xccy_funding_leg_basis_mid", basis),
+        ("xccy_asw_yield_yield_mid", spread),
+    ] {
+        let requested = number(&quote[measure]);
+        assert!(
+            (requested - live).abs() < 1e-9,
+            "{measure}: {live} in Live, {requested}"
+        );
+    }
+    server.stop().await;
+}
+
+/// A client's request on a bond quoted by its Z-spread is priced at its Live price, on the
+/// fitted curve its Live result names. A callable, which nothing values on a fitted curve, is
+/// not priced on the stored revision instead.
+#[tokio::test]
+async fn a_clients_request_is_priced_on_the_fitted_curve() {
+    let rule = json!({"instrument_id": BOND, "method": {"kind": "z_spread"}});
+    let mut resources = calibrated_resources();
+    resources.push(change(None, "pricing_rule", rule));
+    let (dir, config) = configured_curve_live_setup(
+        resources,
+        |pricing| pricing.option_model = Some(products::option_model()),
+        &["oas_mid"],
+    )
+    .await;
+    let settlement = &runtime_settlement(&dir);
+    // The bond's quote is its spread.
+    let plan_path = dir.path().join("runtime.json");
+    let mut plan: RuntimePlan =
+        serde_json::from_slice(&std::fs::read(&plan_path).unwrap()).unwrap();
+    let mut spread = live_server::image(1, "0");
+    products::quote_in(
+        &mut plan.assembly.quotes[0],
+        &mut spread,
+        QuoteField::MidSpread,
+        rust_decimal::Decimal::from(150),
+    );
+    std::fs::write(&plan_path, serde_json::to_vec(&plan).unwrap()).unwrap();
+    let tiers = json!([{"client_tier": "1", "width_factor": "1"}]);
+    activate_client_tiers(&dir.path().join("inputs.redb"), tiers).await;
+    let server = Running::start(config).await;
+    store_curve(&server, settlement).await;
+    store_callable(&server).await;
+    server
+        .commit("read-the-group", vec![set(1, &["USD"])])
+        .await;
+    server.observe(SOURCE, 1, 0, &ois_at("0.04")).await;
+    server.post_all_quotes(&[spread]).await;
+    let read = |result: &Value| {
+        let price = &result["results"]["clean_price_mid"]["value"]["value"];
+        (!price.is_null()).then(|| number(price))
+    };
+    let (live_price, version) = read_after(&server, None, read).await;
+
+    let book = json!({"currency": "USD", "positions": []});
+    server.put("/api/v1/books/BOOK-IG", &book).await;
+    let request = json!({"rfqs": [{
+        "source_id": "venue-sim", "rfq_id": "RFQ-1", "client_id": "CLIENT-17",
+        "client_tier": "1", "instrument_id": BOND, "side": "buy", "face": "1000000",
+        "settlement_date": settlement, "book_id": "BOOK-IG",
+        "deadline": stamp(Duration::from_secs(60)),
+    }]});
+    let (status, reply) = server
+        .send(Method::POST, "/api/v1/rfqs", Some(&request))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    let rfq_key = reply["rfqs"][0]["rfq_key"].as_str().unwrap();
+    let (_, rfq) = server
+        .send(Method::GET, &format!("/api/v1/rfqs/{rfq_key}"), None)
+        .await;
+    let price = &rfq["records"][1]["auto_price"];
+    assert!(
+        (number(&price["clean_price_mid"]) - live_price).abs() < 1e-6,
+        "{live_price} in Live, {price}"
+    );
+    let fitted_together = json!([
+        {"curve_id": "P.SOFR", "version": version},
+        {"curve_id": "USD-FIXTURE", "version": version},
+    ]);
+    assert_eq!(price["curves"], fitted_together, "{price}");
+
+    let (status, curves, callable) = quote(&server, CALLABLE, settlement, "").await;
+    assert_eq!(status, StatusCode::OK, "{callable}");
+    let fitted_together = format!("P.SOFR@{version},USD-FIXTURE@{version}");
+    assert_eq!(curves, fitted_together);
+    assert!(callable["oas_mid"].is_null(), "{callable}");
+    let refusal = &callable["measure_errors"][0]["code"];
+    assert_eq!(refusal, "UNSUPPORTED_CONVENTION", "{callable}");
+    server.stop().await;
 }

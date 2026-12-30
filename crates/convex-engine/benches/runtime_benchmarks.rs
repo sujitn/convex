@@ -164,15 +164,22 @@ fn bench_request_time(c: &mut Criterion) {
     let mut group = c.benchmark_group("request_time");
     group.bench_function("request_context", |b| {
         b.iter(|| {
-            rt.block_on(engine.request_context(Some(&id), time(0)))
-                .unwrap()
+            rt.block_on(
+                engine.request_context(Some(&id), convex_engine::RequestCutoff::stored_at(time(0))),
+            )
+            .unwrap()
         })
     });
     group.bench_function("context_curves_price", |b| {
         b.iter(|| {
             let curves = rt
                 .block_on(async {
-                    let mut context = engine.request_context(Some(&id), time(0)).await?;
+                    let mut context = engine
+                        .request_context(
+                            Some(&id),
+                            convex_engine::RequestCutoff::stored_at(time(0)),
+                        )
+                        .await?;
                     context.curves_for(&bond).await
                 })
                 .unwrap();

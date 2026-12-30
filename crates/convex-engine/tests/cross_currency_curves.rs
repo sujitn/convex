@@ -859,7 +859,10 @@ async fn eur_bond_curves_on(
     configuration::activate_pricing(&setup, &config).await;
     let mut bond = fixture::bond();
     bond.currency = Currency::EUR;
-    let mut context = engine.request_context(None, known_at).await.unwrap();
+    let mut context = engine
+        .request_context(None, convex_engine::RequestCutoff::stored_at(known_at))
+        .await
+        .unwrap();
     let read = context.curves_for(&bond).await.map(|_| ());
     engine.shutdown().await.unwrap();
     read

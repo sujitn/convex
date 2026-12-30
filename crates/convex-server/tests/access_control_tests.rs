@@ -1084,7 +1084,10 @@ async fn metrics_need_the_operator_role_and_the_operations_grant() {
     assert!(convex_server::telemetry::install().is_some());
     // A refused request-time context still records its timing.
     assert!(engine
-        .request_context(None, support::time(0))
+        .request_context(
+            None,
+            convex_engine::RequestCutoff::stored_at(support::time(0))
+        )
         .await
         .is_err());
     let router = convex_server::routes::create_router_with_access(engine, true, access);

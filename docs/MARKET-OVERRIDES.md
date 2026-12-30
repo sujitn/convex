@@ -72,8 +72,10 @@ fails, the runtime stops, as it does when a curve read fails.
   `Unsupported` until the shift ends.
 - The curve's `input_versions` name each override applied, as `market_override`.
 
-The Live runtime prices from stored curves, so these apply only to curves built from
-definitions.
+These apply only to curves built from definitions. A curve the Live runtime has built prices
+its results and every request that prices now. A stored curve is not moved, and a request
+reads one where the runtime has not built the curve's group yet or does not build it
+([Live curves](CURVE-DEFINITIONS.md#live-curves)).
 
 ## Desk marks
 

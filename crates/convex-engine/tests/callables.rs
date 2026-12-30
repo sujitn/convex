@@ -20,7 +20,6 @@ use convex_ports::{
     reference_master::CallStyle,
     reference_repository::{ReferenceChange, ReferenceCommand},
     snapshot::SnapshotRepository,
-    storage::OptionModelAssumption,
 };
 use rust_decimal::Decimal;
 use std::str::FromStr;
@@ -47,11 +46,7 @@ async fn callable_setup(style: CallStyle, assumption: bool) -> Setup {
         .unwrap();
     let mut config = fixture::config();
     config.version = 2;
-    config.option_model = assumption.then(|| OptionModelAssumption {
-        mean_reversion: 0.03,
-        volatility: 0.01,
-        reason: "fictional fixture assumption".into(),
-    });
+    config.option_model = assumption.then(products::option_model);
     setup.storage.configs.save(&config).await.unwrap();
     let plan = &mut setup.plan;
     plan.assembly.instruments[0].version = fixture::version(2);
@@ -708,7 +703,10 @@ async fn a_request_context_prices_each_curve_on_one_revision() {
         .unwrap()
         .unwrap();
 
-    let mut context = engine.request_context(None, known_at).await.unwrap();
+    let mut context = engine
+        .request_context(None, convex_engine::RequestCutoff::stored_at(known_at))
+        .await
+        .unwrap();
     context.curves_for(&fixture::bond()).await.unwrap();
     let mut newer = discount;
     newer.version = fixture::version(8);
@@ -739,7 +737,10 @@ async fn a_request_context_prices_each_curve_on_one_revision() {
         ]
     );
     // Revision 8 is recorded by the cutoff: a new context reads it.
-    let mut fresh = engine.request_context(None, known_at).await.unwrap();
+    let mut fresh = engine
+        .request_context(None, convex_engine::RequestCutoff::stored_at(known_at))
+        .await
+        .unwrap();
     fresh.curves_for(&fixture::bond()).await.unwrap();
     assert_eq!(fresh.pins()[0], ("USD-FIXTURE", fixture::version(8)));
     engine.shutdown().await.unwrap();

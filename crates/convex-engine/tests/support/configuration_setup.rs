@@ -248,7 +248,10 @@ pub async fn value_known_at(
     convex_engine::request_valuation::RequestValuation,
     convex_engine::request_valuation::RequestValuationError,
 > {
-    let mut context = engine.request_context(None, known_at).await.unwrap();
+    let mut context = engine
+        .request_context(None, convex_engine::RequestCutoff::stored_at(known_at))
+        .await
+        .unwrap();
     let reference = engine
         .reference_at_for_pricing(
             &instrument_id.clone().into(),

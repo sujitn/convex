@@ -342,10 +342,10 @@ fn context_json(
 async fn optional_context(
     engine: &PricingEngine,
     configuration: Option<&convex_core::contracts::SourceId>,
-    known_at: convex_core::contracts::UtcTimestamp,
+    cutoff: convex_engine::RequestCutoff,
 ) -> Result<Option<convex_engine::RequestContext>, crate::error::ApiError> {
     use convex_engine::curve_resolution::CurveResolutionError;
-    match engine.request_context(configuration, known_at).await {
+    match engine.request_context(configuration, cutoff).await {
         Ok(context) => Ok(Some(context)),
         Err(CurveResolutionError::NoConfiguration) => Ok(None),
         Err(error) => Err(error.into()),
@@ -477,13 +477,13 @@ pub async fn get_bond_quote(
     Path(instrument_id): Path<String>,
     query: Result<axum::extract::Query<BondQuoteQuery>, axum::extract::rejection::QueryRejection>,
 ) -> Result<axum::response::Response, crate::error::ApiError> {
-    use crate::curves::known_at_or_now;
     use crate::error::ApiError;
     use crate::level_pricing::quoted_input;
     use convex_engine::ports::reference_master::ReferenceLookup;
 
     let axum::extract::Query(query) = query.map_err(|e| ApiError::invalid(e.body_text()))?;
-    let known_at = known_at_or_now(query.known_at)?;
+    let cutoff = crate::curves::request_cutoff(&state.engine, query.known_at)?;
+    let known_at = cutoff.known_at();
     let lookup = ReferenceLookup {
         as_of: known_at,
         known_at,
@@ -512,7 +512,7 @@ pub async fn get_bond_quote(
     }
     let mut context = state
         .engine
-        .request_context(query.configuration.as_ref(), known_at)
+        .request_context(query.configuration.as_ref(), cutoff)
         .await?;
     let version = reference.record.version;
     if is_runtime_product(&bond) {
@@ -851,10 +851,11 @@ async fn price_one_bond(
         Ok(quoted) => quoted,
         Err(error) => return error.into_response(),
     };
-    let known_at = match crate::curves::known_at_or_now(request.known_at) {
-        Ok(known_at) => known_at,
+    let cutoff = match crate::curves::request_cutoff(&state.engine, request.known_at) {
+        Ok(cutoff) => cutoff,
         Err(error) => return error.into_response(),
     };
+    let known_at = cutoff.known_at();
     let calendar =
         match state
             .engine
@@ -879,7 +880,7 @@ async fn price_one_bond(
     let mut context = if supplied {
         None
     } else {
-        match optional_context(&state.engine, request.configuration.as_ref(), known_at).await {
+        match optional_context(&state.engine, request.configuration.as_ref(), cutoff).await {
             Ok(context) => context,
             Err(error) => return error.into_response(),
         }
@@ -1242,12 +1243,13 @@ pub async fn batch_price(
         )
             .into_response();
     }
-    let known_at = match crate::curves::known_at_or_now(request.known_at) {
-        Ok(known_at) => known_at,
+    let cutoff = match crate::curves::request_cutoff(&state.engine, request.known_at) {
+        Ok(cutoff) => cutoff,
         Err(error) => return error.into_response(),
     };
+    let known_at = cutoff.known_at();
     let mut context =
-        match optional_context(&state.engine, request.configuration.as_ref(), known_at).await {
+        match optional_context(&state.engine, request.configuration.as_ref(), cutoff).await {
             Ok(context) => context,
             Err(error) => return error.into_response(),
         };

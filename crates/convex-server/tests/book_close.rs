@@ -15,7 +15,7 @@ mod support;
 use chrono::{Datelike, Weekday};
 use convex_engine::ports::quote_event::QuoteKey;
 use convex_server::ServerConfig;
-use live_server::{images, Running};
+use live_server::{images, number, Running};
 use reqwest::{Method, StatusCode};
 use rust_decimal::Decimal;
 use serde_json::{json, Value};
@@ -141,13 +141,6 @@ async fn pnl(server: &Running, book: &str) -> Value {
     let (status, reply) = get(server, &format!("/api/v1/books/{book}/pnl")).await;
     assert_eq!(status, StatusCode::OK, "{reply}");
     reply
-}
-
-fn number(value: &Value) -> f64 {
-    value
-        .as_f64()
-        .or_else(|| value.as_str().and_then(|s| s.parse().ok()))
-        .unwrap_or_else(|| panic!("not a number: {value}"))
 }
 
 /// Each instrument's Live clean price mid and accrued per 100, and its record's revision.

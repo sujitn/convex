@@ -48,11 +48,11 @@ use tokio::sync::broadcast::error::{RecvError, TryRecvError};
 use tokio::sync::broadcast::Receiver;
 use tokio::sync::mpsc;
 
+use super::curve_builds::{add_with_dependencies, CaptureOmission, CurveBuilds, CurveSource};
 use super::{or_never, RuntimeError, IO_BUDGET};
-use crate::calibration_replay::check_kept_fits;
 use crate::curve_instances::{
-    AwaitedFixing, CurveBuild, CurveInstanceError, CurveInstances, GroupReferences, InstanceStamp,
-    ObservationOrigin, ResolvedObservations,
+    extend_missing_records, AwaitedFixing, CurveBuild, CurveInstanceError, CurveInstances,
+    GroupReferences, InstanceStamp, ObservationOrigin, ResolvedObservations,
 };
 use crate::market_data_sets::{
     defined_curves_stamp, overrides_in_force, read_fixings, ChainSelection, GroupBuilds,
@@ -168,7 +168,7 @@ struct Built {
     /// The instant its values were read at.
     at: UtcTimestamp,
     /// Its curves; none where the build failed.
-    curves: Option<CurveInstances>,
+    curves: Option<Arc<CurveInstances>>,
 }
 
 /// One group the set selects.
@@ -214,7 +214,7 @@ impl Group {
         build: Result<CurveBuild, SetCurvesError>,
     ) {
         let (curves, awaited) = match build {
-            Ok(build) => (Some(build.instances), build.awaited_fixings),
+            Ok(build) => (Some(Arc::new(build.instances)), build.awaited_fixings),
             Err(error) => {
                 tracing::warn!("Live curve group {group_id} was not built: {error}");
                 let refused_for = match error {
@@ -411,6 +411,8 @@ pub(super) struct LiveCurves {
     /// The captures the last tick left out, by group ID: each is logged when ticks start to
     /// leave it out, not at every tick.
     omitted_captures: BTreeMap<SourceId, CaptureOmission>,
+    /// The builds the last tick read.
+    last_read: Arc<CurveBuilds>,
 }
 
 impl LiveCurves {
@@ -449,6 +451,7 @@ impl LiveCurves {
             job_sender,
             landed_at: None,
             omitted_captures: BTreeMap::new(),
+            last_read: Arc::default(),
         };
         (curves, signals)
     }
@@ -714,8 +717,12 @@ impl LiveCurves {
                 stale_at.insert(group_id.clone(), first_stale);
                 None
             } else {
-                match group.built.as_ref().and_then(|built| built.curves.clone()) {
-                    Some(curves) => Some(curves),
+                match group
+                    .built
+                    .as_ref()
+                    .and_then(|built| built.curves.as_deref())
+                {
+                    Some(curves) => Some(curves.clone()),
                     None => continue,
                 }
             };
@@ -987,21 +994,37 @@ impl LiveCurves {
                 .is_some()
     }
 
-    /// Where a tick reads `curve_id` from.
-    fn source(&self, curve_id: &CurveId) -> CurveSource<'_> {
-        if self.is_contested(curve_id) {
-            return CurveSource::Missing;
+    /// Where a tick now reads each curve the groups define from.
+    fn builds(&self) -> CurveBuilds {
+        let built_for = self.selection.as_ref().map(|s| &s.references);
+        let mut sources = BTreeMap::new();
+        for (group_id, group) in &self.groups {
+            let is_required = built_for.is_none_or(|groups| groups.contains_key(group_id));
+            for curve_id in &group.curves {
+                let source = match &group.built {
+                    _ if !is_required => CurveSource::NotRequired,
+                    // Until its first build, a group's curves are read as stored.
+                    None => CurveSource::Stored,
+                    Some(built) => match &built.curves {
+                        Some(curves) => CurveSource::Built(Arc::clone(curves)),
+                        None => CurveSource::Missing,
+                    },
+                };
+                // One that two groups define is neither's.
+                (sources.entry(curve_id.clone()))
+                    .and_modify(|source| *source = CurveSource::Missing)
+                    .or_insert(source);
+            }
         }
-        let holder = self
-            .groups
-            .values()
-            .find(|group| group.curves.contains(curve_id));
-        match holder.map(|group| group.built.as_ref().map(|built| &built.curves)) {
-            // Until its first build, a group's curves are read as stored.
-            None | Some(None) => CurveSource::Stored,
-            Some(Some(Some(curves))) => CurveSource::Built(curves),
-            Some(Some(None)) => CurveSource::Missing,
+        for curve_id in self.out_of_force.values().flatten() {
+            sources.insert(curve_id.clone(), CurveSource::Missing);
         }
+        CurveBuilds::new(sources)
+    }
+
+    /// The builds the last tick read, which its results are valued on.
+    pub(super) fn last_read(&self) -> Arc<CurveBuilds> {
+        Arc::clone(&self.last_read)
     }
 
     /// Read the curves the tick of `request` requires into it, at its cutoffs, and log each
@@ -1012,6 +1035,7 @@ impl LiveCurves {
     ) -> Result<(), TraitError> {
         let (as_of, known_at) = (request.as_of, request.known_at);
         let tick = self.read(&request.required_curves, as_of, known_at).await?;
+        self.last_read = Arc::clone(&tick.builds);
         let omitted = tick.assemble(request);
         for (group_id, reason) in &omitted {
             if self.omitted_captures.get(group_id) != Some(reason) {
@@ -1034,12 +1058,16 @@ impl LiveCurves {
         as_of: UtcTimestamp,
         known_at: UtcTimestamp,
     ) -> Result<TickCurves, TraitError> {
-        let mut tick = TickCurves::default();
+        let builds = Arc::new(self.builds());
+        let mut tick = TickCurves {
+            builds: Arc::clone(&builds),
+            ..TickCurves::default()
+        };
         let mut stored = Vec::new();
         for id in required {
-            match self.source(id) {
+            match builds.source(id) {
                 CurveSource::Stored => stored.push(id.clone()),
-                CurveSource::Missing => {}
+                CurveSource::Missing | CurveSource::NotRequired => {}
                 CurveSource::Built(curves) => match capture_of(&curves.calibrations, id.as_str()) {
                     Some(capture) => {
                         // Each capture is read once, however many of its curves the tick reads.
@@ -1049,7 +1077,7 @@ impl LiveCurves {
                         {
                             continue;
                         }
-                        match self.with_those_beneath(capture, as_of, known_at) {
+                        match builds.with_those_beneath(capture, as_of, known_at) {
                             Ok(curves) => {
                                 tick.captures.insert(group_id.clone(), curves);
                             }
@@ -1059,7 +1087,7 @@ impl LiveCurves {
                         }
                     }
                     None => {
-                        add_with_dependencies(&mut tick.recipes, id, |id| self.built_recipe(id))
+                        add_with_dependencies(&mut tick.recipes, id, |id| builds.built_recipe(id))
                     }
                 },
             }
@@ -1069,65 +1097,13 @@ impl LiveCurves {
                 crate::curve_resolution::live_curve_records(self.store.as_ref(), &stored, known_at)
                     .await?;
             for id in &stored {
-                add_with_dependencies(&mut tick.recipes, id, |id| match self.source(id) {
+                add_with_dependencies(&mut tick.recipes, id, |id| match builds.source(id) {
                     CurveSource::Stored => read.iter().find(|record| record.curve_id == *id),
-                    CurveSource::Built(_) | CurveSource::Missing => None,
+                    _ => None,
                 });
             }
         }
         Ok(tick)
-    }
-
-    /// The record of native curve `curve_id` in its group's last build, if it has one.
-    fn built_recipe(&self, curve_id: &CurveId) -> Option<&SnapshotCurveRecipe> {
-        match self.source(curve_id) {
-            CurveSource::Built(curves) => {
-                (curves.recipes.iter()).find(|record| record.curve_id == *curve_id)
-            }
-            CurveSource::Stored | CurveSource::Missing => None,
-        }
-    }
-
-    /// `capture` with every curve beneath it, where a tick at `as_of` that knows what was
-    /// recorded by `known_at` may read them all, each as `capture` was fitted on it. One it
-    /// may not read is left out, so only the bonds priced on its curves fail, not the tick.
-    fn with_those_beneath(
-        &self,
-        capture: &SharedCalibration,
-        as_of: UtcTimestamp,
-        known_at: UtcTimestamp,
-    ) -> Result<CurveInstances, CaptureOmission> {
-        if !is_of_date(capture, as_of) {
-            return Err(CaptureOmission::Unreadable);
-        }
-        let mut read = CurveInstances {
-            recipes: Vec::new(),
-            calibrations: vec![capture.clone()],
-        };
-        let mut pending: Vec<&CurveId> = upstream_ids(capture).collect();
-        while let Some(id) = pending.pop() {
-            let missing = || CaptureOmission::UpstreamUnreadable(id.clone());
-            let CurveSource::Built(curves) = self.source(id) else {
-                return Err(missing());
-            };
-            let Some(held) = capture_of(&curves.calibrations, id.as_str()) else {
-                add_with_dependencies(&mut read.recipes, id, |id| self.built_recipe(id));
-                continue;
-            };
-            let mut captures = read.calibrations.iter();
-            if captures.any(|capture| capture.graph_id == held.graph_id) {
-                continue;
-            }
-            if !is_of_date(held, as_of) {
-                return Err(missing());
-            }
-            read.calibrations.push(held.clone());
-            pending.extend(upstream_ids(held));
-        }
-        match check_kept_fits(&read.recipes, &read.calibrations, as_of, known_at) {
-            Ok(()) => Ok(read),
-            Err(_) => Err(CaptureOmission::Unreadable),
-        }
     }
 }
 
@@ -1135,42 +1111,12 @@ impl LiveCurves {
 /// the group's capture with every capture and record beneath it, by group ID.
 #[derive(Default)]
 struct TickCurves {
+    /// The builds they are read from.
+    builds: Arc<CurveBuilds>,
     recipes: Vec<SnapshotCurveRecipe>,
     captures: BTreeMap<SourceId, CurveInstances>,
     /// The captures it leaves out, by group ID.
     omitted: BTreeMap<SourceId, CaptureOmission>,
-}
-
-/// Why a tick leaves a group's capture out, so only the bonds priced on its curves fail.
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum CaptureOmission {
-    /// It was fitted on another UTC date than the tick's, on values read after its cutoff, or
-    /// on another build of a curve than the one held.
-    Unreadable,
-    /// The tick cannot read this curve of another group, which it was fitted on.
-    UpstreamUnreadable(CurveId),
-    /// With it, the snapshot holds more than one may.
-    PastBounds,
-}
-
-impl std::fmt::Display for CaptureOmission {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Unreadable => f.write_str(
-                "it was fitted on another UTC date, on later values, or on another build of a \
-                 curve it reads",
-            ),
-            Self::UpstreamUnreadable(curve_id) => {
-                write!(
-                    f,
-                    "it was fitted on curve {curve_id}, which the tick cannot read"
-                )
-            }
-            Self::PastBounds => {
-                f.write_str("with it, a snapshot holds more curves, inputs or bytes than it may")
-            }
-        }
-    }
 }
 
 impl TickCurves {
@@ -1180,6 +1126,7 @@ impl TickCurves {
     /// group ID before the others. The captures left out.
     fn assemble(self, request: &mut SnapshotAssembly) -> BTreeMap<SourceId, CaptureOmission> {
         let Self {
+            builds: _,
             recipes,
             mut captures,
             mut omitted,
@@ -1189,11 +1136,7 @@ impl TickCurves {
         loop {
             let records = &mut request.curve_recipes;
             records.truncate(native);
-            for record in captures.values().flat_map(|read| &read.recipes) {
-                if !records.iter().any(|held| held.curve_id == record.curve_id) {
-                    records.push(record.clone());
-                }
-            }
+            extend_missing_records(records, captures.values().flat_map(|read| &read.recipes));
             let calibrations: BTreeMap<&SourceId, &SharedCalibration> = (captures.values())
                 .flat_map(|read| &read.calibrations)
                 .map(|capture| (&capture.graph_id, capture))
@@ -1222,51 +1165,12 @@ impl TickCurves {
     }
 }
 
-/// Whether `capture`'s values were read on `as_of`'s UTC date, which a Live capture records,
-/// whatever curves it fits: a tick reads none of another date.
-fn is_of_date(capture: &SharedCalibration, as_of: UtcTimestamp) -> bool {
-    capture.recorded_at.datetime().date_naive() == as_of.datetime().date_naive()
-}
-
-/// The curves of other groups `capture` was fitted on.
-fn upstream_ids(capture: &SharedCalibration) -> impl Iterator<Item = &CurveId> {
-    (capture.upstream_curves.iter()).map(|upstream| &upstream.curve_id)
-}
-
 fn observe_capture_age(capture: &SharedCalibration, as_of: UtcTimestamp) {
     let age = as_of.datetime() - capture.source_time.datetime();
     crate::telemetry::record(
         crate::telemetry::LIVE_CAPTURE_AGE_SECONDS,
         age.as_seconds_f64(),
     );
-}
-
-/// Add to `records` `root`'s record and those of every curve it depends on, each found by
-/// `find`, where every one is found; otherwise add none.
-fn add_with_dependencies<'a>(
-    records: &mut Vec<SnapshotCurveRecipe>,
-    root: &CurveId,
-    find: impl Fn(&CurveId) -> Option<&'a SnapshotCurveRecipe>,
-) {
-    let by_id = |id: &str| find(&CurveId::new(id).ok()?);
-    let Some(found) = find(root).and_then(|record| record.self_and_dependencies(by_id)) else {
-        return;
-    };
-    for record in found {
-        if !records.iter().any(|held| held.curve_id == record.curve_id) {
-            records.push(record.clone());
-        }
-    }
-}
-
-/// Where a tick reads one curve from.
-enum CurveSource<'a> {
-    /// The store: no group defines it, or its one group has not been built yet.
-    Stored,
-    /// Its group's last build.
-    Built(&'a CurveInstances),
-    /// Nowhere: its group's last build failed, or two groups define it.
-    Missing,
 }
 
 /// The first instant after `read_at` that one of `keys`' values goes stale, by each key's
@@ -1419,6 +1323,7 @@ mod tests {
         with_unpublished_policy, zero_rates, GroupOfCurves, Rates,
     };
     use super::*;
+    use crate::curve_resolution::CurveResolutionError;
     use convex_core::contracts::{DataQuality, IndexId, ModelId, SourceId};
     use convex_ports::market_data_rules::RulesInForce;
     use convex_ports::reference_master::{MasterChange, RateIndexDefinition};
@@ -1444,9 +1349,11 @@ mod tests {
     fn built(recipes: Option<Vec<SnapshotCurveRecipe>>) -> Built {
         Built {
             at: time("2026-12-07T10:00:00Z"),
-            curves: recipes.map(|recipes| CurveInstances {
-                recipes,
-                calibrations: vec![],
+            curves: recipes.map(|recipes| {
+                Arc::new(CurveInstances {
+                    recipes,
+                    calibrations: vec![],
+                })
             }),
         }
     }
@@ -1704,6 +1611,110 @@ mod tests {
             .insert(ReferenceDataId::new("TWICE").unwrap(), twice);
         let read = read_recipes(&live, &ids(&["P.SOFR", "D.GOV"]), known_at).await;
         assert_eq!(ids_of(&read), ["D.GOV"]);
+    }
+
+    /// The recipes a request that prices at `known_at` reads for `curve_ids` from `builds`
+    /// and `live`'s store.
+    async fn requested(
+        live: &LiveCurves,
+        builds: &CurveBuilds,
+        curve_ids: &[&str],
+        known_at: UtcTimestamp,
+    ) -> Result<Vec<SnapshotCurveRecipe>, CurveResolutionError> {
+        let roots: Vec<_> = curve_ids.iter().map(|&id| id.into()).collect();
+        let store = live.store.as_ref();
+        crate::curve_resolution::resolve_held(store, builds, &roots, known_at, &mut Vec::new())
+            .await
+            .map(|read| read.records().to_vec())
+    }
+
+    /// A request reads each curve a group builds as a tick does, with what it is built on, and
+    /// is refused where no build is current, whatever the store holds.
+    #[tokio::test]
+    async fn a_request_reads_the_builds_a_tick_reads_and_no_stored_curve_in_their_place() {
+        let (_dir, mut live) = live_curves(Date::from_ymd(2026, 12, 7).unwrap());
+        let known_at = time("2026-12-07T11:00:00Z");
+        let calibrated: [(&str, &[&str]); 1] = [("CHF", &["D.CHF", "P.CHF"])];
+        let native: [(&str, &[&str]); 3] = [
+            ("USD", &["D.OIS", "P.SOFR"]),
+            ("GOV", &["D.GOV"]),
+            ("ALSO", &["P.SOFR"]),
+        ];
+        assert!(live.select(Some(selection(&calibrated, &native[..2])), known_at));
+        for record in [
+            record("D.OIS", 1, &[]),
+            record("D.GOV", 1, &[]),
+            record("D.VIEW", 1, &["D.OIS"]),
+            record("D.CHF", 1, &[]),
+            record("P.CHF", 1, &["D.CHF"]),
+            record("D.CHF.CSA", 1, &["D.CHF"]),
+        ] {
+            live.store.save_recipe(&record).await.unwrap();
+        }
+        let version_of = |read: Result<Vec<SnapshotCurveRecipe>, _>| read.unwrap()[0].version.get();
+        // Until its group is built, a curve is read as stored.
+        let builds = live.builds();
+        assert_eq!(
+            version_of(requested(&live, &builds, &["D.OIS"], known_at).await),
+            1
+        );
+
+        let mut on_ois = record("P.SOFR", 2, &["D.OIS"]);
+        let base = serde_json::json!({"id": "D.OIS", "version": "v2"});
+        on_ois.recipe["dependencies"][0] = base.clone();
+        on_ois.recipe["source"]["DiscountEquivalent"]["base"] = base;
+        let usd_build = vec![record("D.OIS", 2, &[]), on_ois];
+        live.groups.get_mut(&usd()).unwrap().built = Some(built(Some(usd_build)));
+        let gov = ReferenceDataId::new("GOV").unwrap();
+        live.groups.get_mut(&gov).unwrap().built = Some(built(None));
+        let builds = live.builds();
+        assert_eq!(
+            version_of(requested(&live, &builds, &["D.OIS"], known_at).await),
+            2
+        );
+        let read = requested(&live, &builds, &["P.SOFR"], known_at).await;
+        assert_eq!(ids_of(&read.unwrap()), ["P.SOFR", "D.OIS"]);
+        // One whose group failed to build is refused, though the store holds a revision.
+        let failed = requested(&live, &builds, &["D.GOV"], known_at).await;
+        assert!(
+            matches!(failed, Err(CurveResolutionError::NotBuilt(id)) if id.as_str() == "D.GOV")
+        );
+        // The runtime does not build CHF, so a request that names a curve of it reads the store.
+        assert_eq!(
+            version_of(requested(&live, &builds, &["P.CHF"], known_at).await),
+            1
+        );
+        // As in a tick, a curve no group defines is not read on the stored revision of one that
+        // a group does, whether or not the runtime builds it.
+        for (stored, defined) in [("D.VIEW", "D.OIS"), ("D.CHF.CSA", "D.CHF")] {
+            // Nor where the request names both.
+            for named in [&[stored][..], &[stored, defined], &[defined, stored]] {
+                let refused = requested(&live, &builds, named, known_at).await;
+                assert!(matches!(
+                    refused,
+                    Err(CurveResolutionError::StoredOnDefined { curve_id, built_on })
+                        if curve_id.as_str() == stored && built_on.as_str() == defined
+                ));
+            }
+        }
+        // A build recorded after the cutoff, or over a day before it, is stale.
+        for at in ["2026-12-07T09:59:59Z", "2026-12-08T10:00:01Z"] {
+            let stale = requested(&live, &builds, &["D.OIS"], time(at)).await;
+            assert!(matches!(stale, Err(CurveResolutionError::Stale(_))), "{at}");
+        }
+        // Once the runtime stops nothing keeps its builds current; the store still answers for
+        // the curves it did not build.
+        let stopped = builds.stopped();
+        let refused = requested(&live, &stopped, &["D.OIS"], known_at).await;
+        assert!(matches!(refused, Err(CurveResolutionError::NotBuilt(_))));
+        assert_eq!(
+            version_of(requested(&live, &stopped, &["D.CHF"], known_at).await),
+            1
+        );
+        // A curve a second group of the set defines is ambiguous.
+        assert!(live.select(Some(selection(&calibrated, &native)), known_at));
+        let ambiguous = requested(&live, &live.builds(), &["P.SOFR"], known_at).await;
+        assert!(matches!(ambiguous, Err(CurveResolutionError::NotBuilt(_))));
     }
 
     /// Live curves over no reference data and an empty curve store in a directory the
@@ -2321,7 +2332,7 @@ mod tests {
         assert_eq!(live.groups[&eur()].due, None);
         assert!(is_fitted(&live, &usd()));
         assert!(matches!(
-            live.source(&CurveId::new("EUR-FIXTURE").unwrap()),
+            live.builds().source(&CurveId::new("EUR-FIXTURE").unwrap()),
             CurveSource::Missing
         ));
     }
@@ -2359,7 +2370,10 @@ mod tests {
         assert!(live.select(Some(selection(&calibrated, &native)), now));
         assert_eq!(due(&live), ["GOV"]);
         for curve_id in ids(&["D.OIS", "P.SOFR"]) {
-            assert!(matches!(live.source(&curve_id), CurveSource::Missing));
+            assert!(matches!(
+                live.builds().source(&curve_id),
+                CurveSource::Missing
+            ));
         }
     }
 
@@ -2478,7 +2492,7 @@ mod tests {
         let mut fitted = group(UpdateFrequency::Immediate {}, curves);
         fitted.built = Some(Built {
             at: capture.source_time,
-            curves: Some(captured(capture)),
+            curves: Some(Arc::new(captured(capture))),
         });
         fitted
     }
@@ -2744,7 +2758,7 @@ mod tests {
         }
 
         fn curves(&self, group_id: &ReferenceDataId) -> Option<&CurveInstances> {
-            self.live.groups[group_id].built.as_ref()?.curves.as_ref()
+            self.live.groups[group_id].built.as_ref()?.curves.as_deref()
         }
 
         /// The captures of `USD`, `EUR` and `EURUSD`.
@@ -2896,7 +2910,7 @@ mod tests {
         linked.build(now).await;
         let mut read = async |usd_curves: Option<CurveInstances>| {
             let group = linked.live.groups.get_mut(&usd()).unwrap();
-            group.built.as_mut().unwrap().curves = usd_curves;
+            group.built.as_mut().unwrap().curves = usd_curves.map(Arc::new);
             let tick = linked.live.read(&required, now, now).await.unwrap();
             let read: Vec<_> = tick.captures.keys().map(ToString::to_string).collect();
             (read, tick.omitted.into_values().collect::<Vec<_>>())

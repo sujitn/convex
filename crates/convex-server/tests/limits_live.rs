@@ -17,7 +17,7 @@ use convex_engine::ports::reference_repository::{
 };
 use convex_engine::RuntimeMode;
 use convex_server::{ServerConfig, ServerProfile};
-use live_server::{config, image, Running};
+use live_server::{config, image, number, Running};
 use reqwest::StatusCode;
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
@@ -150,13 +150,6 @@ async fn send(
 async fn put(server: &Running, path: &str, key: &str, body: Value) {
     let (status, response) = send(server, reqwest::Method::PUT, path, Some(key), Some(body)).await;
     assert!(status.is_success(), "{path}: {status} {response}");
-}
-
-fn number(value: &Value) -> f64 {
-    value
-        .as_f64()
-        .or_else(|| value.as_str().and_then(|s| s.parse().ok()))
-        .unwrap_or_else(|| panic!("not a number: {value}"))
 }
 
 fn by_id(status: &Value) -> BTreeMap<String, Value> {
