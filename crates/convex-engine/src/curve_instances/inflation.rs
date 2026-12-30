@@ -1,4 +1,4 @@
-//! Inflation curve instances: an index's published levels in effect at the build's cutoff,
+//! Inflation curve instances: an index's published levels, as in force when they were read,
 //! and dated zero-coupon inflation swaps. Nothing is estimated: a swap that starts on a month
 //! with no level is refused by the library, which names the month.
 
@@ -14,7 +14,7 @@ use convex_ports::inflation_reference::{
     IndexReading, InflationIndexLevel, InflationIndexMonth, InflationSwapConvention,
 };
 use convex_ports::market_data_keys::{ObservableDefinition, ObservableSchedule};
-use convex_ports::reference_master::{MasterDefinition, MasterKey};
+use convex_ports::reference_master::{MasterDefinition, MasterKey, MasterRecord};
 use serde::Serialize;
 
 use super::dates::InstrumentDates;
@@ -44,7 +44,7 @@ pub(crate) fn level_keys(
 }
 
 /// The reference records an inflation curve reads: its swaps' convention, and its index and
-/// the index's published levels at the versions in effect at the build's cutoff.
+/// the index's published levels, each at the version in force.
 pub(super) struct InflationReferences<'a> {
     convention: &'a InflationSwapConvention,
     index_version: Version,
@@ -65,8 +65,11 @@ impl<'a> InflationReferences<'a> {
         let first = nodes.first().ok_or(CurveInstanceError::Invalid(NO_VALUE))?;
         let convention = dates::inflation_swap_convention(first.observable, request)?;
         let index_key = MasterKey::InflationIndex(convention.index_id.clone());
-        let Some((index_version, MasterDefinition::InflationIndex(index))) =
-            dates::read_by_id(&index_key, request)?
+        let Some(MasterRecord {
+            version: index_version,
+            definition: MasterDefinition::InflationIndex(index),
+            ..
+        }) = request.in_force(&index_key)
         else {
             return Err(CurveInstanceError::Invalid(
                 "an inflation curve's index is in force when it is built",
@@ -79,8 +82,11 @@ impl<'a> InflationReferences<'a> {
         }
         let mut levels = Vec::new();
         for key in level_keys(convention, request.reference_date, request.as_of) {
-            let Some((version, MasterDefinition::InflationIndexLevel(level))) =
-                dates::read_by_id(&key, request)?
+            let Some(MasterRecord {
+                version,
+                definition: MasterDefinition::InflationIndexLevel(level),
+                ..
+            }) = request.in_force(&key)
             else {
                 continue;
             };
@@ -97,11 +103,11 @@ impl<'a> InflationReferences<'a> {
                     index_base_period: index.base_period.clone(),
                 });
             }
-            levels.push((version, level.as_ref()));
+            levels.push((*version, level.as_ref()));
         }
         Ok(Self {
             convention,
-            index_version,
+            index_version: *index_version,
             levels,
             latest_due_month: index.latest_due_month(as_of_date(request.as_of)),
         })

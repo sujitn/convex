@@ -503,7 +503,7 @@ definition it imported, or an observable changed since, is refused then.
 - the definition of every key a node reads;
 - each resource a definition or observable pins (conventions, rate indices), at its pinned
   version, and each one named by id (calendars, inflation indices and their levels, futures
-  contracts and a future's rate index), at the version in effect;
+  contracts and a future's rate index), at the version in force;
 - one resolved value per key, with its source, quality, source time and revision, and
   where the values came from: a market data set version, the Live snapshot, or values
   supplied directly;
@@ -588,16 +588,17 @@ A group is built:
   the millisecond after its oldest field outlives the rule's limit. A heartbeat in
   sequence changes no value;
 - when what its set's groups are built from changes: the set, one of its groups, their
-  definitions or observables, a calendar they read, an inflation index of theirs
-  or one of its levels, a rule for an observable or source its chains read, or the
-  set's override of an observable or curve a group in force reads, committed or coming
-  into or out of force. Any such change builds every group the runtime builds, since one
-  group's change can change what another reads.
+  definitions or observables, a calendar they read, an inflation index of theirs or a level of
+  it their curves may read, a futures contract of theirs or the rate index it settles on, a
+  rule for an observable or source its chains read, or the set's override of an observable or
+  curve a group in force reads, committed or coming into or out of force. Any such change
+  builds every group the runtime builds, since one group's change can change what another
+  reads.
 
 An override coming into or out of force is seen at that instant. Any other record that
 comes into or out of force without a commit, such as a group whose interval ends or an index
-level committed ahead of its publication, is seen within a minute. So is a futures contract, or
-the rate index a future names, when it is committed.
+level committed ahead of its publication, is seen within a minute. Until then a group is built
+on what was in force when it was last read.
 
 A read that fails, of the set or of the observations, is tried again each second, and the
 curves built last keep pricing until one succeeds; the bounds above hold from that read.
@@ -615,6 +616,10 @@ values again at once, at the instant the values were read.
 A curve starts on the date its values were read, or on the runtime's settlement date where
 that is earlier: a runtime prices for one settlement date, so its curves never start after
 it.
+
+A [futures strip](#overnight-index-futures) rolls with the date its curve starts on, so at
+midnight UTC. A runtime that has reached its settlement date does not roll past it: a
+calibrated group is not fitted on a later date.
 
 A group that cannot be built has no curves until it builds again: a node without a value,
 for example. Neither has a group built on it, whose reason names it. Only the bonds priced on
@@ -805,6 +810,10 @@ fixings, and `convex_live_capture_age_seconds` records how old each tick's captu
   - A group is fitted at the hour its date's rates are due, is indicative while they are late,
     and is fitted once more within a minute of their being posted. A fixing posted to the
     server is read by its next fit.
+  - A futures strip carries yesterday's rate through its publication, and rolls to its next
+    contract at midnight UTC with no quote of the one that ended. A committed contract, or a
+    new version of its rate index, builds it again at once. A rate index whose version ends
+    between two reads is built on until the next.
 
 ## Bounds
 

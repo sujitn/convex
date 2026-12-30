@@ -1764,9 +1764,15 @@ the changes that matter when you upgrade.
     before the curve starts is left out, required or not, so a strip rolls with no new definition.
   - Fifteen curves have the zero rates of `tests/scripts/futures_curve_reference.py` to a
     millionth of a basis point, and a strip builds morning and afternoon on every day of a year.
-  - `InstanceRequest::references` holds each contract, its rate index in effect and that index's
-    calendar. A capture names them, the contract as `futures` and the index as `rate_index`.
+  - A capture names each contract, as `futures`, its rate index, as `rate_index`, and that
+    index's calendar.
+  - Live builds a group again as soon as a contract of it, or the rate index the contract settles
+    on, is committed. A strip rolls at midnight UTC.
   - A term rate future, `rate_future`, is still refused at build.
+- **Breaking:** `InstanceRequest::references` is a `GroupReferences`, now a struct in
+  `curve_instances`: `pinned`, by version, and `by_id`, each record at the version in force or
+  `None`. `GroupInForce::references` returns it. A build no longer refuses two versions of a
+  record named by id, since it holds one.
 - **A calibrated curve carries an overnight rate it awaits from before its start.** A future in its
   window, or an overnight swap under way, reads yesterday's rate, which is published this morning;
   such a curve could not be built until then. It now takes the index's latest rate due, at no cost

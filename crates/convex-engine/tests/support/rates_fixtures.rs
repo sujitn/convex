@@ -7,6 +7,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use convex::library::LibraryInputs;
 use convex::rate_calibration::RateCurveRecipe;
+use convex_core::calendars::{checked::add_business_days, USGovernmentCalendar};
 use convex_core::contracts::*;
 use convex_core::ids::YearMonth;
 use convex_core::Date;
@@ -22,7 +23,7 @@ use convex_ports::market_data_set::{
 use convex_ports::market_override::*;
 use convex_ports::quote_event::{QuoteUnit as PortsUnit, QuoteValue};
 use convex_ports::reference_master::*;
-use convex_ports::reference_repository::{ReferenceCommand, ReferenceRepository};
+use convex_ports::reference_repository::{ReferenceCommand, ReferenceCommit, ReferenceRepository};
 use convex_ports::snapshot::SharedCalibration;
 use serde_json::{json, Value};
 
@@ -152,6 +153,7 @@ pub fn deposit_values() -> BTreeMap<MarketDataKey, ResolvedObservation> {
 /// Reference resources for a USD multi-curve group on a SIFMA calendar.
 #[derive(Clone)]
 pub struct Rates {
+    /// Each version of each stored record.
     pub references: BTreeMap<(MasterKey, Version), MasterDefinition>,
     pub observables: BTreeMap<MarketDataKey, ObservableDefinition>,
     pub values: BTreeMap<MarketDataKey, ResolvedObservation>,
@@ -211,6 +213,25 @@ pub fn leg(
 pub fn floating(index: &str) -> LegRate {
     LegRate::Floating {
         rate_index: pin(index),
+    }
+}
+
+/// What a group reads of `records`: any version pinned, and the last of each named by id.
+pub fn group_references(
+    records: BTreeMap<(MasterKey, Version), MasterDefinition>,
+) -> GroupReferences {
+    let by_id = records.iter().map(|((key, version), definition)| {
+        let record = MasterRecord {
+            schema_version: SchemaVersion::V2,
+            version: *version,
+            recorded_at: effective().from,
+            definition: definition.clone(),
+        };
+        (key.clone(), Some(record))
+    });
+    GroupReferences {
+        by_id: by_id.collect(),
+        pinned: records,
     }
 }
 
@@ -422,6 +443,11 @@ impl Rates {
         rates
     }
 
+    /// What a group reads of these: [`group_references`].
+    pub fn group_references(&self) -> GroupReferences {
+        group_references(self.references.clone())
+    }
+
     /// Define an observable and its day's mid, and return its key. An explicit-dated key
     /// is in force until its end date.
     pub fn quote(
@@ -586,14 +612,22 @@ impl Rates {
         index
     }
 
-    /// Store a second version of rate index `id`: the first with `change` made to it.
+    /// A second version of rate index `id`: the first with `change` made to it.
+    pub fn second_rate_index(
+        &mut self,
+        id: &str,
+        change: impl FnOnce(&mut RateIndexDefinition),
+    ) -> MasterChange {
+        let mut index = self.rate_index_mut(id).clone();
+        change(&mut index);
+        second_version(MasterDefinition::RateIndex(Box::new(index)))
+    }
+
+    /// Store [`Self::second_rate_index`].
     pub fn revise_rate_index(&mut self, id: &str, change: fn(&mut RateIndexDefinition)) {
-        let mut second = self.rate_index_mut(id).clone();
-        change(&mut second);
-        let key = MasterKey::RateIndex(second.rate_index_id.clone());
-        let second = MasterDefinition::RateIndex(Box::new(second));
+        let second = self.second_rate_index(id, change).definition;
         self.references
-            .insert((key, Version::new(2).unwrap()), second);
+            .insert((second.key(), Version::new(2).unwrap()), second);
     }
 
     /// Calendar `id`, version 1, to change.
@@ -887,7 +921,7 @@ impl GroupBuild<'_> {
             observables: &rates.observables,
             observations: &observations,
             overrides: &BTreeMap::new(),
-            references: &rates.references,
+            references: &rates.group_references(),
             upstream: &captured,
             reference_date: Date::from(at.datetime().date_naive()),
             as_of: at,
@@ -941,6 +975,29 @@ pub fn with_unpublished_policy(
         }
     }
     definitions
+}
+
+/// `definition` as its record's second version.
+pub fn second_version(definition: MasterDefinition) -> MasterChange {
+    MasterChange {
+        expected_version: Some(Version::FIRST),
+        definition,
+    }
+}
+
+/// Commit `changes` at `at`, under idempotency key `key`.
+pub async fn commit_masters(
+    reference: &dyn ReferenceRepository,
+    key: &str,
+    changes: Vec<MasterChange>,
+    at: &str,
+) -> ReferenceCommit {
+    let command = ReferenceCommand {
+        idempotency_key: RequestId::new(key).unwrap(),
+        changes: Vec::new(),
+        master_changes: changes,
+    };
+    reference.commit(&command, time(at)).await.unwrap()
 }
 
 /// A curve group's ID, its curves and the groups it depends on.
@@ -1047,13 +1104,8 @@ pub async fn build_frozen(
     fixings: Option<&dyn FixingRepository>,
 ) -> Result<CurveBuild, SetCurvesError> {
     let reference = convex_ext_file::MemoryReferenceRepository::default();
-    let command = ReferenceCommand {
-        idempotency_key: RequestId::new("usd").unwrap(),
-        changes: Vec::new(),
-        master_changes: first_versions(rates, definitions),
-    };
-    let committed_at = time("2026-10-01T00:00:00Z");
-    reference.commit(&command, committed_at).await.unwrap();
+    let changes = first_versions(rates, definitions);
+    commit_masters(&reference, "usd", changes, "2026-10-01T00:00:00Z").await;
     let (set, mut image) = frozen_desk_set(rates, as_of, frozen_at);
     image.overrides = overrides;
     let group_id = ReferenceDataId::new("USD").unwrap();
@@ -1352,8 +1404,8 @@ pub fn quality(built: &CurveBuild) -> DataQuality {
 }
 
 /// Each input of `kind` a build's one capture names, and its version.
-pub fn named_inputs(built: &CurveBuild, kind: &str) -> Vec<(String, u64)> {
-    let inputs = only_capture(&built.instances).input_versions.iter();
+pub fn named_inputs(built: &CurveInstances, kind: &str) -> Vec<(String, u64)> {
+    let inputs = only_capture(built).input_versions.iter();
     inputs
         .filter(|input| input.kind.as_str() == kind)
         .map(|input| (input.id.to_string(), input.version.get()))
@@ -1396,4 +1448,71 @@ pub fn zero_rates(built: &CurveInstances, curve_id: &str) -> Vec<f64> {
         .iter()
         .map(|value| value.as_f64().unwrap())
         .collect()
+}
+
+/// SOFR published at noon UTC the next business day.
+pub fn rates_with_noon_sofr() -> Rates {
+    let mut rates = Rates::new();
+    rates.rate_index_mut("USD.SOFR").publication_utc_seconds = 12 * 3_600;
+    rates
+}
+
+/// SOFR observed on `date`, published when it is due.
+pub fn sofr_fixing(date: &str, rate: &str) -> PublishedFixing {
+    let observed = Date::parse(date).unwrap();
+    let published = add_business_days(observed, 1, &USGovernmentCalendar::new()).unwrap();
+    fixing("USD.SOFR", date, rate, &format!("{published}T12:00:00Z"))
+}
+
+/// The SOFR discount curve on `nodes`, with its zero-basis projection, waiting for a late rate
+/// under `ForecastUntilHeld`.
+pub fn sofr_group(nodes: Vec<NodeDefinition>) -> Vec<CurveDefinition> {
+    let mut group = usd_group();
+    group.truncate(2);
+    group[0].nodes = nodes;
+    with_unpublished_policy(group, "ForecastUntilHeld")
+}
+
+/// The IMM dates SR3 reference quarters start on, from September 2026: each ends where the next
+/// starts.
+pub const SR3_QUARTER_STARTS: [&str; 10] = [
+    "2026-09-16",
+    "2026-12-16",
+    "2027-03-17",
+    "2027-06-16",
+    "2027-09-15",
+    "2027-12-15",
+    "2028-03-15",
+    "2028-06-21",
+    "2028-09-20",
+    "2028-12-20",
+];
+
+/// The nodes of the first `count` SR3 contracts, each at 96.38 with 0.1 bp of convexity.
+pub fn sr3_nodes(rates: &mut Rates, count: usize) -> Vec<NodeDefinition> {
+    let windows = SR3_QUARTER_STARTS.windows(2).take(count);
+    windows
+        .map(|window| {
+            rates.sofr_future(&SofrFuture {
+                product: "SR3",
+                start: window[0],
+                end: window[1],
+                price: "96.38",
+                convexity: "0.00001",
+            })
+        })
+        .collect()
+}
+
+/// SOFR at 3.6% on each business day from `from` to `to`.
+pub fn daily_sofr_fixings(from: &str, to: &str) -> Vec<PublishedFixing> {
+    let calendar = USGovernmentCalendar::new();
+    let to = Date::parse(to).unwrap();
+    let mut day = Date::parse(from).unwrap();
+    let mut fixings = Vec::new();
+    while day <= to {
+        fixings.push(sofr_fixing(&day.to_string(), "0.036"));
+        day = add_business_days(day, 1, &calendar).unwrap();
+    }
+    fixings
 }
