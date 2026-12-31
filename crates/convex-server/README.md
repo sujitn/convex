@@ -1946,15 +1946,15 @@ BMS simulators `following` first once they follow their books, the feed `started
   Once a tick it moves rates and credit, two mean-reverting walks in basis points with
   credit correlated to rates, and posts each priced bond's mid (its opening price moved by
   its modified duration over the rates move and its credit beta times the credit move) as
-  a `live` image on the feed's source. Every tenth tick it posts a revision of each curve
-  the feed file names, moved in parallel by the rates move, and at the first tick and each
-  rates move it posts each observed curve node's moved value to
-  `POST /api/v1/market/observations`, from which a Live runtime
-  [builds its curves](../../docs/CURVE-DEFINITIONS.md#live-curves). It leaves the desk's marks alone, and publishes
-  each SIFMA business day's fixing as its rate index says (the business days later and the
-  hour, UTC, the feed file gives) through `POST /api/v1/analytics/fixings`. The feed file
-  names the instruments, their opening prices, durations and credit betas, the curves and
-  their observed nodes, and the index;
+  a `live` image on the feed's source. At the first tick and every tenth it posts each curve
+  quote the feed file names, such as a future's price or a swap's rate, to
+  `POST /api/v1/market/observations`, moved from its opening value by what the file says a
+  basis point moves it. A Live runtime
+  [builds its curves](../../docs/CURVE-DEFINITIONS.md#live-curves) from them. It leaves the
+  desk's marks alone, and publishes each SIFMA business day's fixing, the business days later
+  and at the hour (UTC) the feed file gives, through `POST /api/v1/analytics/fixings`. The feed file
+  names the instruments, their opening prices, durations and credit betas, the curve quotes
+  and the index;
   [the desk demo](../../deploy/desk/README.md) writes one. A refused post ends the run; a
   server too busy for one skips the tick, and a tick missed after a stall is not caught up.
 

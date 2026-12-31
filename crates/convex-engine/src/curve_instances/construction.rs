@@ -56,7 +56,7 @@ impl Construction {
 }
 
 /// The library unit a ports unit maps to, or none for a unit no curve takes.
-pub fn library_unit(unit: QuoteUnit) -> Option<convex_curves::contracts::QuoteUnit> {
+pub(super) fn library_unit(unit: QuoteUnit) -> Option<convex_curves::contracts::QuoteUnit> {
     use convex_curves::contracts::QuoteUnit as Library;
     match unit {
         QuoteUnit::PricePer100 => Some(Library::PricePer100),

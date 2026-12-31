@@ -1,6 +1,6 @@
 //! A synthetic market for a desk demo. Once a tick it moves credit spreads, and every tenth
-//! tick Treasury yields and the curves with them; it posts each priced bond's new mid as a
-//! quote, observes the curves' nodes, and publishes each SOFR fixing once it falls due.
+//! tick rates; it posts each priced bond's new mid as a quote, observes the quotes the curves
+//! are fitted to, and publishes each SOFR fixing.
 //!
 //! ```text
 //! convex-feed-sim --server http://127.0.0.1:8080 --feed feed.json [--interval-ms 1000] \
@@ -8,23 +8,20 @@
 //! ```
 //!
 //! The market is two mean-reverting random walks in basis points: rates, and credit
-//! correlated with it. Credit is posted each tick; rates every tenth, when each curve the
-//! feed file names is posted as a new revision moved in parallel by the rates move since the
-//! open (a discount factor at tenor `t` by `exp(-move * t)`, a rate by the move), so a
-//! bond's spread over the curve moves with credit, not rates. Moving rates every tenth tick,
-//! not each, keeps the store to one revision of a curve in ten ticks. Each curve node the
-//! feed file names is posted as a `live` observation of its moved value on the feed's source,
-//! at the first tick and with each rates move: a Live runtime builds its curves from these,
-//! while request-time pricing reads the revisions stored. A priced bond's mid is
-//! its opening price moved by its modified duration times the rates move plus its credit
-//! beta times the credit move, posted as a `live` image on the feed's source. The desk's marks
-//! are the traders' to move. A fixing for each SIFMA business day is published as its rate
-//! index says, the business days later and the hour (UTC) the feed file gives. `--ticks` stops
-//! after that many; 0 runs until stopped. Each stdout line is one JSON event: `started`,
-//! `moved` each minute of ticks, `fixing`, and `stopped`.
+//! correlated with it. Credit is posted each tick; rates every tenth, when each curve quote
+//! the feed file names is posted as a `live` observation on the feed's source, moved from its
+//! opening value by what the file says a basis point moves it. They are posted at the first
+//! tick too: a Live runtime builds its curves from them, again after each post. So a bond's
+//! spread over the curve moves with credit, not rates. A priced bond's mid is its opening price
+//! moved by its modified duration times the rates move plus its credit beta times the credit
+//! move, posted as a `live` image on the feed's source. The desk's marks are the traders' to
+//! move. A fixing for each SIFMA business day is published the business days later and at the
+//! hour (UTC) the feed file gives. `--ticks` stops after that many; 0 runs until stopped. Each
+//! stdout line is one JSON event: `started`, `moved` each minute of ticks, `fixing`, and
+//! `stopped`.
 //!
 //! Under required access the identity, whose token is read from `CONVEX_SIM_TOKEN`, needs
-//! to post quotes and observations on the feed's source, write curves, and publish fixings.
+//! to post quotes and observations on the feed's source and publish fixings.
 #![forbid(unsafe_code)]
 
 #[path = "simulation/draws.rs"]
@@ -44,15 +41,12 @@ use convex_core::contracts::{
 };
 use convex_core::ids::InstrumentId;
 use convex_core::Date;
-use convex_curves::contracts::{CurvePoint, CurveRecipe, CurveSource, MarketQuote, QuoteUnit};
-use convex_engine::curve_instances::library_unit;
 use convex_engine::ports::fixing::{FixingKey, PublishedFixing};
 use convex_engine::ports::market_data_keys::{MarketDataKey, ObservationKey, ObservationSide};
 use convex_engine::ports::quote_event::{
     FieldUpdate, ObservationEvent, QuoteChange, QuoteEvent, QuoteEventKind, QuoteField, QuoteKey,
-    QuoteQuality, QuoteUnit as ObservedUnit, QuoteValue,
+    QuoteQuality, QuoteUnit, QuoteValue,
 };
-use convex_engine::ports::snapshot::SnapshotCurveRecipe;
 use draws::Draws;
 use reqwest::{Method, StatusCode};
 use rust_decimal::prelude::FromPrimitive;
@@ -70,7 +64,7 @@ const CREDIT_VOLATILITY_BP: f64 = 0.25;
 const CORRELATION: f64 = -0.3;
 /// The share of its distance from the open each walk gives back a tick.
 const REVERSION: f64 = 0.01;
-/// Ticks between rates moves, each of which posts a revision of each curve.
+/// Ticks between rates moves, each of which moves the curves.
 const RATES_EVERY_TICKS: u64 = 10;
 /// Ticks between `moved` events at the default interval: one a minute.
 const REPORT_EVERY: u64 = 60;
@@ -83,22 +77,21 @@ struct FeedPlan {
     /// The source its quotes are posted on.
     source: String,
     prices: Vec<PricedBond>,
-    /// The curves the rates move shifts, as the seed recorded them.
-    curves: Vec<SnapshotCurveRecipe>,
-    /// The nodes of those curves observed on the feed's source.
-    observed_nodes: Vec<ObservedNode>,
+    /// The quotes the curves are built from, observed on the feed's source.
+    curve_quotes: Vec<CurveQuote>,
     fixings: FixingPlan,
 }
 
-/// A curve node observed on the feed's source: its observable, the curve and tenor whose
-/// moved value it takes, the unit it is posted in, and the binding it is normalized with.
+/// A quote a curve is built from, such as a swap's rate or a future's price.
 #[derive(Deserialize)]
-struct ObservedNode {
+struct CurveQuote {
     market_data_key: MarketDataKey,
-    curve_id: String,
-    /// The tenor of the curve's node, in years.
-    tenor: f64,
-    unit: ObservedUnit,
+    unit: QuoteUnit,
+    /// Its opening value.
+    value: Decimal,
+    /// How far a rise of a basis point in rates moves it, in its own unit.
+    move_per_basis_point: f64,
+    /// The binding its posts are normalized with.
     binding_version: Version,
 }
 
@@ -129,41 +122,6 @@ struct FixingPlan {
 struct RatesAndCredit {
     rates: f64,
     credit: f64,
-}
-
-/// A curve the rates move shifts: its recipe at the open, and the revision last posted.
-struct MovedCurve {
-    open_recipe: CurveRecipe,
-    posted: SnapshotCurveRecipe,
-}
-
-impl MovedCurve {
-    /// `open`, refused unless its recipe is a grid of discount factors or rates at tenors,
-    /// which a parallel move shifts.
-    fn new(open: SnapshotCurveRecipe) -> Result<Self, String> {
-        let open_recipe = CurveRecipe::deserialize(&open.recipe)
-            .map_err(|error| format!("curve {} is not a recipe: {error}", open.curve_id))?;
-        moved_recipe(&open_recipe, 0.0)
-            .map_err(|error| format!("curve {}: {error}", open.curve_id))?;
-        Ok(Self {
-            open_recipe,
-            posted: open,
-        })
-    }
-
-    /// The revision after the one last posted, recorded at `at`, its recipe moved `rates_bp`
-    /// from the open.
-    fn revision(&self, rates_bp: f64, at: UtcTimestamp) -> Result<SnapshotCurveRecipe, String> {
-        Ok(SnapshotCurveRecipe {
-            version: Version::new(self.posted.version.get() + 1)
-                .map_err(|error| error.to_string())?,
-            source_time: at,
-            recorded_at: at,
-            recipe: serde_json::to_value(moved_recipe(&self.open_recipe, rates_bp)?)
-                .map_err(|error| error.to_string())?,
-            ..self.posted.clone()
-        })
-    }
 }
 
 /// Where the market stands from the open.
@@ -206,12 +164,6 @@ async fn run() -> Result<(), String> {
     let ticks: u64 = arguments.optional("ticks", 0)?;
     let session = format!("feed-{}", Utc::now().timestamp_millis());
     let mut market = Market::default();
-    let mut curves = plan
-        .curves
-        .iter()
-        .cloned()
-        .map(MovedCurve::new)
-        .collect::<Result<Vec<_>, _>>()?;
     // The level last posted: credit each tick, rates each tenth.
     let mut posted = RatesAndCredit::default();
     let mut last_fixing = plan.fixings.last_observation;
@@ -231,10 +183,9 @@ async fn run() -> Result<(), String> {
         posted.credit = market.level.credit;
         if is_rates_tick {
             posted.rates = market.level.rates;
-            post_curves(&server, &mut curves, posted.rates).await?;
         }
         if is_rates_tick || tick == 1 {
-            post_observations(&server, &plan, &curves, &session, tick, posted.rates).await?;
+            post_curve_quotes(&server, &plan, &session, tick, posted.rates).await?;
         }
         post_prices(&server, &plan, &session, tick, posted).await?;
         last_fixing = publish_due_fixings(&server, &plan.fixings, last_fixing).await?;
@@ -314,11 +265,10 @@ async fn post_events(
     Ok(())
 }
 
-/// Post each observed node's value, its curve moved `rates_bp` from the open, as `sequence`.
-async fn post_observations(
+/// Post each curve quote's value, rates moved `rates_bp` from the open, as `sequence`.
+async fn post_curve_quotes(
     server: &ServerClient,
     plan: &FeedPlan,
-    curves: &[MovedCurve],
     session: &str,
     sequence: u64,
     rates_bp: f64,
@@ -326,15 +276,14 @@ async fn post_observations(
     let source = SourceId::new(&plan.source).map_err(|error| error.to_string())?;
     let now = Utc::now().timestamp_millis();
     let events = plan
-        .observed_nodes
+        .curve_quotes
         .iter()
-        .map(|node| {
-            let value = observed_value(node, curves, rates_bp)?;
+        .map(|quote| {
             Ok(ObservationEvent {
-                binding_version: Some(node.binding_version),
+                binding_version: Some(quote.binding_version),
                 schema_version: 2,
                 key: ObservationKey {
-                    market_data_key: node.market_data_key.clone(),
+                    market_data_key: quote.market_data_key.clone(),
                     source: source.clone(),
                 },
                 session: session.to_owned(),
@@ -348,7 +297,10 @@ async fn post_observations(
                 event: QuoteEventKind::Image {
                     fields: vec![QuoteChange {
                         field: ObservationSide::Mid,
-                        update: FieldUpdate::Set(value),
+                        update: FieldUpdate::Set(QuoteValue {
+                            value: moved_quote(quote, rates_bp)?,
+                            unit: quote.unit,
+                        }),
                     }],
                 },
             })
@@ -361,60 +313,6 @@ async fn post_observations(
         &events,
     )
     .await
-}
-
-/// `node`'s value: its curve's node at its tenor, moved `rates_bp` from the open.
-fn observed_value(
-    node: &ObservedNode,
-    curves: &[MovedCurve],
-    rates_bp: f64,
-) -> Result<QuoteValue, String> {
-    let curve = curves
-        .iter()
-        .find(|curve| curve.posted.curve_id.as_str() == node.curve_id)
-        .ok_or_else(|| format!("observed curve {} is not moved", node.curve_id))?;
-    let CurveSource::Nodes(nodes) = moved_recipe(&curve.open_recipe, rates_bp)?.source else {
-        return Err(format!("curve {} is not a grid of nodes", node.curve_id));
-    };
-    let moved = nodes
-        .iter()
-        .find(|moved| moved.pillar == CurvePoint::Tenor(node.tenor))
-        .ok_or_else(|| format!("curve {} has no node at {}", node.curve_id, node.tenor))?;
-    if library_unit(node.unit) != Some(moved.quote.unit) {
-        return Err(format!(
-            "curve {} quotes its node at {} as {:?}, not {:?}",
-            node.curve_id, node.tenor, moved.quote.unit, node.unit
-        ));
-    }
-    Ok(QuoteValue {
-        value: decimal(moved.quote.value)?,
-        unit: node.unit,
-    })
-}
-
-/// Post the next revision of each curve, moved `rates_bp` from the open; a revision the
-/// server is too busy for is posted again, moved afresh, at the next rates move.
-async fn post_curves(
-    server: &ServerClient,
-    curves: &mut [MovedCurve],
-    rates_bp: f64,
-) -> Result<(), String> {
-    let at = UtcTimestamp::from_datetime(Utc::now()).map_err(|error| error.to_string())?;
-    for curve in curves {
-        let revision = curve.revision(rates_bp, at)?;
-        let response = send_until_answered(
-            server
-                .request(Method::POST, "/api/v1/curves")
-                .json(&revision),
-        )
-        .await?;
-        let is_stored = response.status().is_success();
-        answered(response, "a curve").await?;
-        if is_stored {
-            curve.posted = revision;
-        }
-    }
-    Ok(())
 }
 
 /// Publish each business day's fixing after `last` that is due; the last one published.
@@ -469,43 +367,13 @@ fn moved_price(bond: &PricedBond, level: RatesAndCredit) -> Result<Decimal, Stri
     Ok((bond.price * scale).round_dp(6))
 }
 
-/// `recipe` moved in parallel `rates_bp` from the open: each discount factor at tenor `t` by
-/// `exp(-move * t)`, and each rate by the move, in its own unit. Any other source or node is
-/// refused.
-fn moved_recipe(recipe: &CurveRecipe, rates_bp: f64) -> Result<CurveRecipe, String> {
-    let CurveSource::Nodes(nodes) = &recipe.source else {
-        return Err("only a grid of nodes is moved".into());
-    };
-    let rates = rates_bp / 10_000.0;
-    let nodes = nodes
-        .iter()
-        .map(|node| {
-            let CurvePoint::Tenor(tenor) = node.pillar else {
-                return Err("only a node at a tenor is moved".to_owned());
-            };
-            let quote = &node.quote;
-            let mut moved = node.clone();
-            moved.quote = if quote.unit == QuoteUnit::DiscountFactor {
-                MarketQuote {
-                    value: quote.value * (-rates * tenor).exp(),
-                    unit: quote.unit,
-                }
-            } else {
-                quote
-                    .decimal_rate()
-                    .and_then(|rate| quote.model_rate_quote(rate + rates))
-                    .map_err(|error| format!("a node in {:?} is not moved: {error}", quote.unit))?
-            };
-            Ok(moved)
-        })
-        .collect::<Result<Vec<_>, String>>()?;
-    Ok(CurveRecipe {
-        source: CurveSource::Nodes(nodes),
-        ..recipe.clone()
-    })
+/// A curve quote's value with rates `rates_bp` from the open, to the decimals it opened with.
+fn moved_quote(quote: &CurveQuote, rates_bp: f64) -> Result<Decimal, String> {
+    let moved = quote.value + decimal(quote.move_per_basis_point * rates_bp)?;
+    Ok(moved.round_dp(quote.value.scale()))
 }
 
-/// The business day's fixing after `last`, and when it is published: its rate index's
+/// The business day's fixing after `last`, and when it is published: the feed file's
 /// business days later, at its hour (UTC).
 fn next_fixing(last: Date, fixings: &FixingPlan) -> Result<(Date, chrono::DateTime<Utc>), String> {
     let calendar = SIFMACalendar::global();
@@ -623,121 +491,26 @@ mod tests {
         );
     }
 
-    /// The demo's discount curve as its seed records it: discount factors at 0 and 50 years.
-    fn discount_curve() -> SnapshotCurveRecipe {
-        serde_json::from_value(json!({
-            "schema_version": 1, "curve_id": "D.OIS", "version": 1,
-            "source_time": "2026-11-30T13:08:45Z", "recorded_at": "2026-11-30T13:08:45Z",
-            "source": "core.synthetic.curves", "model_id": "native.supplied.recipes",
-            "input_versions": [], "quality": "Demo", "max_age_ms": 86_400_000,
-            "recipe": {
-                "key": {"id": "D.OIS", "version": "1"},
-                "role": {"kind": "Discount", "collateral_currency": "USD"},
-                "currency": "USD", "reference_date": "2026-10-07", "time_basis": "Act365Fixed",
-                "representation": "DiscountFactors", "interpolation": "LogLinear",
-                "extrapolation": "None", "dependencies": [], "calibration": "Direct",
-                "source": {"Nodes": [
-                    {"pillar": {"Tenor": 0}, "quote": {"value": 1.0, "unit": "DiscountFactor"}},
-                    {"pillar": {"Tenor": 50}, "quote": {"value": 0.2, "unit": "DiscountFactor"}}
-                ]}
-            }
-        }))
-        .unwrap()
-    }
-
-    /// The discount curve's recipe with its nodes replaced by `nodes`.
-    fn with_nodes(nodes: serde_json::Value) -> CurveRecipe {
-        let mut recipe = discount_curve().recipe;
-        recipe["source"] = json!({ "Nodes": nodes });
-        CurveRecipe::deserialize(&recipe).unwrap()
-    }
-
-    fn node_values(recipe: &CurveRecipe) -> Vec<f64> {
-        let CurveSource::Nodes(nodes) = &recipe.source else {
-            panic!("a grid of nodes");
-        };
-        nodes.iter().map(|node| node.quote.value).collect()
-    }
-
     #[test]
-    fn a_curve_moves_in_parallel_with_rates() {
-        let discount = MovedCurve::new(discount_curve()).unwrap();
-        // A discount factor at 50 years by exp(-0.001 × 50); the one at 0 years stays 1.
-        let moved = moved_recipe(&discount.open_recipe, 10.0).unwrap();
-        assert_eq!(node_values(&moved), vec![1.0, 0.2 * (-0.05_f64).exp()]);
-        assert_eq!(
-            moved_recipe(&discount.open_recipe, 0.0).unwrap(),
-            discount.open_recipe
-        );
-        // A rate by the move, in its own unit.
-        let rates = with_nodes(json!([
-            {"pillar": {"Tenor": 0}, "quote": {"value": 0.037, "unit": "DecimalRate"}},
-            {"pillar": {"Tenor": 50}, "quote": {"value": 3.7, "unit": "PercentRate"}}
-        ]));
-        let moved = node_values(&moved_recipe(&rates, -10.0).unwrap());
-        assert!(
-            (moved[0] - 0.036).abs() < 1e-15 && (moved[1] - 3.6).abs() < 1e-12,
-            "{moved:?}"
-        );
-    }
-
-    #[test]
-    fn an_observed_node_takes_its_curves_moved_value() {
-        let curves = [MovedCurve::new(discount_curve()).unwrap()];
-        let node = |curve_id: &str, tenor: f64, unit: &str| -> ObservedNode {
+    fn a_curve_quote_moves_with_rates_to_its_opening_decimals() {
+        let quote = |value: &str, unit: &str, move_per_basis_point: f64| -> CurveQuote {
             serde_json::from_value(json!({
-                "market_data_key": format!("curve_value:{curve_id}/discount_factor:t{tenor}"),
-                "curve_id": curve_id, "tenor": tenor, "unit": unit,
-                "binding_version": 1,
+                "market_data_key": "ois:USD.SOFR:5Y", "unit": unit, "value": value,
+                "move_per_basis_point": move_per_basis_point, "binding_version": 1,
             }))
             .unwrap()
         };
-        let value = observed_value(&node("D.OIS", 50.0, "discount_factor"), &curves, 10.0).unwrap();
-        assert_eq!(value.value, decimal(0.2 * (-0.05_f64).exp()).unwrap());
-        assert_eq!(value.unit, ObservedUnit::DiscountFactor);
-        assert!(observed_value(&node("D.OIS", 10.0, "discount_factor"), &curves, 10.0).is_err());
-        assert!(observed_value(&node("P.SOFR", 50.0, "discount_factor"), &curves, 10.0).is_err());
-        // A node is posted in its curve's own unit, never relabelled.
-        assert!(observed_value(&node("D.OIS", 50.0, "decimal_rate"), &curves, 10.0).is_err());
-    }
-
-    #[test]
-    fn a_curve_a_parallel_move_cannot_shift_is_refused() {
-        let survival = json!([{"pillar": {"Tenor": 1}, "quote": {"value": 0.98, "unit": "SurvivalProbability"}}]);
-        assert!(moved_recipe(&with_nodes(survival.clone()), 1.0)
-            .unwrap_err()
-            .contains("SurvivalProbability"));
-        let dated = with_nodes(json!([
-            {"pillar": {"Date": "2027-10-07"}, "quote": {"value": 0.96, "unit": "DiscountFactor"}}
-        ]));
-        assert!(moved_recipe(&dated, 1.0).unwrap_err().contains("tenor"));
-        let mut refused = discount_curve();
-        refused.recipe["source"] = json!({ "Nodes": survival });
-        assert!(MovedCurve::new(refused).is_err());
-    }
-
-    #[test]
-    fn a_revision_follows_the_one_last_posted_at_its_time() {
-        let mut curve = MovedCurve::new(discount_curve()).unwrap();
-        let at = UtcTimestamp::from_datetime(Utc.with_ymd_and_hms(2026, 11, 30, 14, 0, 0).unwrap())
-            .unwrap();
-        let revision = curve.revision(10.0, at).unwrap();
-        assert_eq!(revision.version.get(), 2);
-        assert_eq!((revision.source_time, revision.recorded_at), (at, at));
-        assert_eq!(
-            CurveRecipe::deserialize(&revision.recipe).unwrap(),
-            moved_recipe(&curve.open_recipe, 10.0).unwrap()
-        );
-        let opened = discount_curve();
-        assert_eq!(
-            (&revision.curve_id, &revision.source, revision.max_age_ms),
-            (&opened.curve_id, &opened.source, opened.max_age_ms)
-        );
-        // Each revision moves from the open, not from the one before.
-        curve.posted = revision;
-        let next = curve.revision(10.0, at).unwrap();
-        assert_eq!(next.version.get(), 3);
-        assert_eq!(next.recipe, curve.posted.recipe);
+        let moved = |quote: &CurveQuote, rates_bp| moved_quote(quote, rates_bp).unwrap();
+        // A swap's rate rises with rates, and a future's price falls.
+        let swap = quote("0.0384446", "decimal_rate", 0.000_102_5);
+        assert_eq!(moved(&swap, 10.0).to_string(), "0.0394696");
+        let future = quote("96.0214", "future_price100_minus_rate", -0.009_962_3);
+        assert_eq!(moved(&future, 10.0).to_string(), "95.9218");
+        assert_eq!(moved(&future, -2.5).to_string(), "96.0463");
+        // Each moves from its open, which is where no move leaves it. A convexity is held.
+        assert_eq!(moved(&future, 0.0), future.value);
+        let convexity = quote("0.0000132", "decimal_rate", 0.0);
+        assert_eq!(moved(&convexity, 10.0), convexity.value);
     }
 
     #[test]
