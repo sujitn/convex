@@ -10,7 +10,7 @@ use crate::{
     calendars::ResolvedCalendars,
     context::NumericalSettings,
     snapshot::{SnapshotAssembler, SnapshotAssembly},
-    CalculationGraph, EngineError,
+    CalculationGraph, EngineError, LateFixing,
 };
 use actor::Actor;
 use convex_core::contracts::*;
@@ -331,6 +331,10 @@ pub struct RuntimeHealth {
     pub revision: u64,
     /// Number of undelivered result records.
     pub pending_publications: usize,
+    /// Rate fixings past their publication time and not held, which the curves the runtime
+    /// builds, its floating rate notes or its configured swaps observe, by index and date.
+    /// Only the Live runtime lists them, and readiness does not depend on them.
+    pub late_fixings: Vec<LateFixing>,
     /// Finite replay reached its end. Historical context remains inspectable.
     pub replay_complete: bool,
     /// Stable failure classification without source text.
@@ -358,6 +362,7 @@ impl Default for RuntimeHealth {
             generation: 0,
             revision: 0,
             pending_publications: 0,
+            late_fixings: Vec::new(),
             replay_complete: false,
             failure: None,
             configuration_id: None,

@@ -9,19 +9,16 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use convex::rates::{
-    CalendarBinding, CashflowContext, FixingPolicy, FloatingLegTerms, LegCalendarPins,
-    LegCalendars, LegTerms, ProjectionRequest, ReferencePin, SwapError, SwapSide,
+    CalendarBinding, CashflowContext, FloatingLegTerms, LegCalendarPins, LegCalendars, LegTerms,
+    ProjectionRequest, ReferencePin, SwapError, SwapSide,
 };
 use convex_core::cashflows::{
     CashRounding, CashflowError, NegativeCouponPolicy, PaymentDateEntitlement,
 };
 use convex_core::contracts::{ErrorCode, ExactDecimal, ReferenceDataId, UtcTimestamp};
-use convex_core::fixings::{
-    FixingContext, FixingObservation, FixingRequirement, UnpublishedFixingPolicy,
-};
+use convex_core::fixings::FixingObservation;
 use convex_core::Date;
 use convex_curves::contracts::{CurveKey, CurveSet};
-use convex_ports::fixing::FixingKey;
 use convex_ports::level_pricing::{ResolvedCrossCurrencyBasis, ResolvedDatedSwap};
 use convex_ports::reference_master::{self, MasterRecord};
 use convex_ports::snapshot::SnapshotFixing;
@@ -34,7 +31,9 @@ use crate::convention_swap::{
 };
 use crate::cross_currency_basis::{CrossCurrencyBases, CrossCurrencyBasis};
 use crate::dated_swap::{DatedSwap, DatedSwaps};
-use crate::index_fixings::{is_awaiting_publication, FixingCarry, IndexFixings};
+use crate::index_fixings::{
+    product_fixing_context, IndexFixings, IndexObservations, RateObservation, PRODUCT_FIXING_POLICY,
+};
 use crate::optional_valuation::{failure, Failure};
 
 pub(crate) fn invalid(reason: impl Into<String>) -> Failure {
@@ -124,13 +123,6 @@ impl SwapCalendarSet {
     }
 }
 
-/// Which fixings a configured swap reads: final ones only, an observation awaiting
-/// publication forecast. Its legs and the context it is valued in hold the same policy.
-const FIXING_POLICY: FixingPolicy = FixingPolicy {
-    unpublished: UnpublishedFixingPolicy::Forecast,
-    final_only: true,
-};
-
 /// The terms no rates convention holds, as a configured swap fixes them: notional 100,
 /// unrounded cash and negative coupons allowed, as a par quote needs, with the given
 /// `collateral_agreement` and `term_resets`.
@@ -151,24 +143,21 @@ pub(crate) fn helper_terms(
     }
 }
 
-/// A configured swap's floating leg over `leg`, its coupon terms, on `index` at no spread.
+/// A configured swap's floating leg over `leg`, its coupon terms, on `index` at no spread. It
+/// holds the fixing policy its valuations' context does.
 pub(crate) fn floating_terms(
     leg: LegTerms,
     index: FloatingIndex<'_>,
     terms: &SwapHelperTerms,
 ) -> Result<FloatingLegTerms, SwapTermsError> {
-    convention_swap::floating_terms(leg, index, &terms.term_resets, FIXING_POLICY, Decimal::ZERO)
+    let resets = &terms.term_resets;
+    convention_swap::floating_terms(leg, index, resets, PRODUCT_FIXING_POLICY, Decimal::ZERO)
 }
 
 /// The context a configured swap is valued in on `valuation_date` at `known_at`.
 pub(crate) fn cashflow_context(valuation_date: Date, known_at: UtcTimestamp) -> CashflowContext {
     CashflowContext {
-        fixings: FixingContext {
-            valuation_date,
-            known_at,
-            unpublished: FIXING_POLICY.unpublished,
-            final_only: FIXING_POLICY.final_only,
-        },
+        fixings: product_fixing_context(valuation_date, known_at),
         on_payment: PaymentDateEntitlement::Include,
     }
 }
@@ -377,13 +366,9 @@ impl BuiltSwaps {
 /// spread over that swap reads the index's fixings by on each of that date's snapshots.
 #[derive(Clone)]
 pub(crate) struct SwapFixings {
-    index: Arc<IndexFixings>,
     /// The curve that projects the index.
     projection_curve: Arc<str>,
-    valuation_date: Date,
-    requirements: Arc<[FixingRequirement]>,
-    /// The start of the rate each requirement fixes, in turn.
-    rate_starts: Arc<[Date]>,
+    observations: IndexObservations,
 }
 
 impl SwapFixings {
@@ -395,16 +380,13 @@ impl SwapFixings {
         valuation_date: Date,
         observed: Vec<ProjectionRequest>,
     ) -> Self {
-        let (requirements, rate_starts): (Vec<_>, Vec<_>) = observed
-            .into_iter()
-            .map(|request| (request.requirement, request.rate_start))
-            .unzip();
+        let observed = observed.into_iter().map(|request| RateObservation {
+            requirement: request.requirement,
+            rate_start: request.rate_start,
+        });
         Self {
-            index,
             projection_curve,
-            valuation_date,
-            requirements: requirements.into(),
-            rate_starts: rate_starts.into(),
+            observations: IndexObservations::new(index, valuation_date, observed),
         }
     }
 
@@ -413,60 +395,20 @@ impl SwapFixings {
         &self.projection_curve
     }
 
+    /// The observations.
+    pub(crate) fn observations(&self) -> &IndexObservations {
+        &self.observations
+    }
+
     /// Whether `other`, of the same configured swaps and valuation date, reads what this
-    /// does: the same index's requirements, each from the same rate start, which is all
-    /// [`Self::due_fixings`] and [`Self::carry`] read.
+    /// does: the same index's observations.
     pub(crate) fn is_observed_alike(&self, other: &Self) -> bool {
         self.projection_curve == other.projection_curve
-            && self.requirements == other.requirements
-            && self.rate_starts == other.rate_starts
-    }
-
-    /// The fixings due by `known_at`: each one published by then, which a valuation at
-    /// `known_at` reads ([`IndexFixings::due`]).
-    pub(crate) fn due_fixings(&self, known_at: UtcTimestamp) -> Result<Vec<FixingKey>, Failure> {
-        self.index.due(&self.requirements, known_at)
-    }
-
-    /// The carry of a snapshot at `known_at` over a projection curve starting on
-    /// `projection_start`, if any: for each observation awaiting publication whose rate
-    /// starts before the curve does.
-    pub(crate) fn carry(
-        &self,
-        known_at: UtcTimestamp,
-        projection_start: Option<Date>,
-    ) -> Result<Option<FixingCarry>, Failure> {
-        let Some(projection_start) = projection_start else {
-            return Ok(None);
-        };
-        let awaiting = self
-            .requirements
-            .iter()
-            .zip(self.rate_starts.iter())
-            .filter(|(requirement, rate_start)| {
-                is_awaiting_publication(requirement, self.valuation_date, known_at)
-                    && **rate_start < projection_start
-            })
-            .map(|(requirement, _)| requirement.clone())
-            .collect();
-        self.index.carry(awaiting, known_at)
-    }
-
-    /// The fixings a valuation on a snapshot at `known_at` holding `fixings` reads, with
-    /// `carry` its carry over them, as a floating rate note's are read.
-    pub(crate) fn read_fixings(
-        &self,
-        known_at: UtcTimestamp,
-        carry: Option<&FixingCarry>,
-        fixings: &[SnapshotFixing],
-    ) -> Vec<FixingKey> {
-        self.index
-            .read(&self.requirements, known_at, carry, fixings)
+            && self.observations.is_observed_alike(&other.observations)
     }
 
     /// The rates a valuation at `known_at` takes from `fixings` on `curves`, which hold the
-    /// index's projection. Each final fixing of the index is read, and the one its carry
-    /// stands in with. A fixing it reads that the holder is not entitled to refuses it: a
+    /// index's projection. A fixing it reads that the holder is not entitled to refuses it: a
     /// swap's fixings are followed, not judged, so no valuation's quality marks one.
     pub(crate) fn rates(
         &self,
@@ -480,7 +422,7 @@ impl SwapFixings {
             .map_err(|e| invalid(e.to_string()))?
             .recipe()
             .reference_date;
-        let carry = self.carry(known_at, Some(projection_start))?;
+        let observed_at = self.observations.at(known_at, Some(projection_start))?;
         let unentitled = || {
             fixings
                 .iter()
@@ -489,7 +431,7 @@ impl SwapFixings {
         };
         // Rare: only then is what the swap reads worked out.
         if unentitled().next().is_some() {
-            let read = self.read_fixings(known_at, carry.as_ref(), fixings);
+            let read = observed_at.read_keys(fixings);
             if let Some(denied) = unentitled().find(|f| read.contains(&f.key)) {
                 return Err(failure(
                     ErrorCode::EntitlementDenied,
@@ -500,11 +442,10 @@ impl SwapFixings {
                 ));
             }
         }
-        let (observations, is_fixing_carried) =
-            self.index.observations(fixings, carry.as_ref(), known_at)?;
+        let observations = observed_at.library_fixings(fixings)?;
         let observed = self
-            .requirements
-            .iter()
+            .observations
+            .requirements()
             .map(|requirement| {
                 let date = requirement.observation_date;
                 ObservedRate {
@@ -518,9 +459,9 @@ impl SwapFixings {
             })
             .collect();
         Ok(ObservedRates {
+            is_fixing_carried: observations.iter().any(FixingObservation::is_carried),
             observations,
             observed,
-            is_fixing_carried,
         })
     }
 }
@@ -531,13 +472,12 @@ pub(crate) struct ObservedRates {
     pub observations: Vec<FixingObservation>,
     /// How each date observed by the valuation date is valued.
     pub observed: Vec<ObservedRate>,
-    /// Whether an observation awaiting publication was valued on the fixing a
-    /// [`FixingCarry`] carries.
+    /// Whether an observation whose own fixing is not held was valued on an earlier rate.
     pub is_fixing_carried: bool,
 }
 
 /// How one observed date is valued: on the rate published or carried for it, if any, else
-/// forecast while it awaits publication and refused once it is due.
+/// forecast while it awaits publication or is the valuation date, and refused once it is due.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(crate) struct ObservedRate {
     date: Date,

@@ -189,10 +189,11 @@ impl RecordedCalendars {
 
     /// The version of `calendar_id` recorded.
     pub fn get(&self, calendar_id: &ReferenceDataId) -> Option<&ResolvedCalendar> {
-        self.0
-            .iter()
-            .find(|calendar| &calendar.pin().id == calendar_id)
-            .map(Arc::as_ref)
+        self.shared(calendar_id).map(Arc::as_ref)
+    }
+
+    fn shared(&self, calendar_id: &ReferenceDataId) -> Option<&Arc<ResolvedCalendar>> {
+        (self.0.iter()).find(|calendar| &calendar.pin().id == calendar_id)
     }
 
     /// Each calendar version recorded.
@@ -489,7 +490,7 @@ impl crate::PricingEngine {
             .pinned_rate_index(bond)
             .await
             .map_err(|error| refused(error.to_string()))?;
-        FloatingNote::on_calendars(&record, &index, |calendar_id| calendars.get(calendar_id))
+        FloatingNote::on_calendars(&record, &index, |calendar_id| calendars.shared(calendar_id))
             .map_err(|failure| refused(failure.message))
     }
 }

@@ -10,6 +10,7 @@ use convex_core::contracts::{BusinessDate, DataQuality, ReferenceDataId, Version
 use convex_core::Date;
 use convex_engine::curve_instances::{AwaitedFixing, CurveBuild, CurveInstanceError};
 use convex_engine::market_data_sets::GroupInForce;
+use convex_engine::FixingStandIn;
 use convex_ports::curve_definition::{
     ClashDrop, ClashPolicy, CurveDefinition, NodeConvexity, NodeDefinition,
 };
@@ -264,6 +265,14 @@ fn an_awaited_rate_is_carried_until_it_is_held() {
     assert_eq!(quality(&late), DataQuality::Indicative);
     assert_eq!(carried(&late), yesterday);
     assert_eq!(late.awaited_fixings, awaited.awaited_fixings);
+    let from = BusinessDate::parse("2026-10-05").unwrap();
+    let stand_ins: Vec<_> = late.awaited_fixings.iter().map(|f| f.stand_in).collect();
+    let expected = [FixingStandIn::Carried { from }, FixingStandIn::Projected];
+    assert_eq!(stand_ins, expected.map(Some));
+    assert_eq!(
+        zero_rates(&late.instances, "D.OIS"),
+        zero_rates(&awaited.instances, "D.OIS")
+    );
 
     held.push(sofr_fixing("2026-10-06", "0.0372"));
     for group in [&forecast, &until_held] {

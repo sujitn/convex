@@ -54,7 +54,7 @@ use reqwest::{Method, StatusCode};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::time::Duration;
-use term_rate_resources::{published_rate, term_rate_resources, QUOTES};
+use term_rate_resources::{published_rate, term_rate_resources, QUOTES, TERM_RATE};
 
 const BOND: &str = "BOND-001";
 const HOUR: Duration = Duration::from_secs(3_600);
@@ -625,9 +625,9 @@ async fn a_eur_curve_under_usd_collateral_is_fitted_live_and_again_on_a_spot_tic
     server.stop().await;
 }
 
-/// A group whose swap observes the day's own term rate is fitted while its fixing is not held,
-/// and the bond is indicative. The fixing is posted through its route, and the next fit reads
-/// it.
+/// A group whose swap observes the day's own term rate is fitted while its fixing is late, and
+/// the bond is as good as before it was due. The runtime's health lists the fixing until it is
+/// posted through its route and the next fit reads it, and is ready throughout.
 #[tokio::test]
 async fn a_posted_fixing_is_read_by_the_next_live_fit() {
     let (_dir, config) = calibrated_curve_live_setup().await;
@@ -643,9 +643,16 @@ async fn a_posted_fixing_is_read_by_the_next_live_fit() {
     let quality = |result: &Value| Some(result["quality"].clone());
     server.observe(SOURCE, 1, 0, &QUOTES).await;
     let (quality_before, version) = read_after(&server, None, quality).await;
-    assert_eq!(quality_before, "Indicative");
+    assert_eq!(quality_before, "Valid");
+    let is_late = |runtime: &Value| runtime["late_fixings"] != json!([]);
+    let runtime = server.wait_for_runtime(is_late).await;
+    assert_eq!(runtime["ready"], true);
+    let late = &runtime["late_fixings"][0];
+    assert_eq!(late["index_id"], TERM_RATE);
+    assert_eq!(late["stand_in"], "projected");
 
-    let published = published_rate(&chrono::Utc::now().date_naive().to_string());
+    let observed_on = late["observation_date"].as_str().unwrap();
+    let published = published_rate(observed_on);
     let path = "/api/v1/analytics/fixings";
     let (status, body) = server.send(Method::POST, path, Some(&published)).await;
     assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
@@ -653,6 +660,8 @@ async fn a_posted_fixing_is_read_by_the_next_live_fit() {
     let (quality_after, later) = read_after(&server, Some(version), quality).await;
     assert_eq!(quality_after, "Valid");
     assert!(later > version);
+    let runtime = server.wait_for_runtime(|runtime| !is_late(runtime)).await;
+    assert_eq!(runtime["ready"], true);
     server.stop().await;
 }
 

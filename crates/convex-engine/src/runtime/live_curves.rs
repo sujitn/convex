@@ -54,6 +54,7 @@ use crate::curve_instances::{
     extend_missing_records, AwaitedFixing, CurveBuild, CurveInstanceError, CurveInstances,
     GroupReferences, InstanceStamp, ObservationOrigin, ResolvedObservations,
 };
+use crate::index_fixings::LateFixing;
 use crate::market_data_sets::{
     defined_curves_stamp, overrides_in_force, read_fixings, ChainSelection, GroupBuilds,
     GroupInForce, LinkedGroup, SetCurves, SetCurvesError,
@@ -169,6 +170,20 @@ struct Built {
     at: UtcTimestamp,
     /// Its curves; none where the build failed.
     curves: Option<Arc<CurveInstances>>,
+    /// The fixings it did without: not held, and observed by its instruments or passed over
+    /// for the one they carry.
+    unheld_fixings: Vec<AwaitedFixing>,
+}
+
+impl Built {
+    /// A build that failed at `at`, for no fixing.
+    fn failed(at: UtcTimestamp) -> Self {
+        Self {
+            at,
+            curves: None,
+            unheld_fixings: Vec::new(),
+        }
+    }
 }
 
 /// One group the set selects.
@@ -197,7 +212,7 @@ impl Group {
     /// tick reads its curves as missing from `at`.
     fn refuse(&mut self, group_id: &ReferenceDataId, at: UtcTimestamp, reason: &str) {
         tracing::warn!("Live curve group {group_id} was not built: {reason}");
-        self.built = Some(Built { at, curves: None });
+        self.built = Some(Built::failed(at));
         self.due = None;
         self.awaited_fixings.clear();
         self.is_idle = true;
@@ -213,22 +228,31 @@ impl Group {
         stale_at: Option<UtcTimestamp>,
         build: Result<CurveBuild, SetCurvesError>,
     ) {
-        let (curves, awaited) = match build {
-            Ok(build) => (Some(Arc::new(build.instances)), build.awaited_fixings),
+        let (curves, unheld, not_entitled) = match build {
+            Ok(build) => {
+                let curves = Arc::new(build.instances);
+                (Some(curves), build.awaited_fixings, Vec::new())
+            }
             Err(error) => {
                 tracing::warn!("Live curve group {group_id} was not built: {error}");
-                let refused_for = match error {
-                    SetCurvesError::Build(
-                        CurveInstanceError::MissingFixings(fixings)
-                        | CurveInstanceError::FixingsNotEntitled(fixings),
-                    ) => fixings,
-                    _ => Vec::new(),
-                };
-                (None, refused_for)
+                match error {
+                    SetCurvesError::Build(CurveInstanceError::MissingFixings(fixings)) => {
+                        (None, fixings, Vec::new())
+                    }
+                    SetCurvesError::Build(CurveInstanceError::FixingsNotEntitled(fixings)) => {
+                        (None, Vec::new(), fixings)
+                    }
+                    _ => (None, Vec::new(), Vec::new()),
+                }
             }
         };
         let is_refused = curves.is_none();
-        self.built = Some(Built { at, curves });
+        let awaited: Vec<_> = unheld.iter().cloned().chain(not_entitled).collect();
+        self.built = Some(Built {
+            at,
+            curves,
+            unheld_fixings: unheld,
+        });
         let next_publication = awaited
             .iter()
             .map(|f| f.due_at)
@@ -867,10 +891,7 @@ impl LiveCurves {
             let built = if is_built {
                 previous.and_then(|previous| previous.kept_build(in_force))
             } else {
-                Some(Built {
-                    at: now,
-                    curves: None,
-                })
+                Some(Built::failed(now))
             };
             let group = Group {
                 rebuild: in_force.rebuild().clone(),
@@ -1020,6 +1041,18 @@ impl LiveCurves {
             sources.insert(curve_id.clone(), CurveSource::Missing);
         }
         CurveBuilds::new(sources)
+    }
+
+    /// The fixings the groups' last builds did without that are due by `known_at`.
+    pub(super) fn late_fixings(
+        &self,
+        known_at: UtcTimestamp,
+    ) -> impl Iterator<Item = LateFixing> + '_ {
+        self.groups
+            .values()
+            .filter_map(|group| group.built.as_ref())
+            .flat_map(|built| &built.unheld_fixings)
+            .filter_map(move |fixing| fixing.late_at(known_at))
     }
 
     /// The builds the last tick read, which its results are valued on.
@@ -1324,7 +1357,7 @@ mod tests {
     };
     use super::*;
     use crate::curve_resolution::CurveResolutionError;
-    use convex_core::contracts::{DataQuality, IndexId, ModelId, SourceId};
+    use convex_core::contracts::{BusinessDate, DataQuality, IndexId, ModelId, SourceId};
     use convex_ports::market_data_rules::RulesInForce;
     use convex_ports::reference_master::{MasterChange, RateIndexDefinition};
 
@@ -1355,6 +1388,7 @@ mod tests {
                     calibrations: vec![],
                 })
             }),
+            unheld_fixings: vec![],
         }
     }
 
@@ -1890,6 +1924,7 @@ mod tests {
             key: published(1, TERM_SOFR_DUE_AT, false).key,
             due_at: time(TERM_SOFR_DUE_AT),
             final_only: true,
+            stand_in: Some(crate::FixingStandIn::Projected),
         }
     }
 
@@ -2009,7 +2044,8 @@ mod tests {
     }
 
     /// The day's own term rates are projected until they are due, projected again while they
-    /// are late, on indicative curves, and read by one fit within a minute of being posted.
+    /// are late, on the same curves, and read by one fit within a minute of being posted. The
+    /// group lists them while they are late.
     #[tokio::test]
     async fn a_group_follows_its_days_rates_through_their_publication() {
         let mut rates = Rates::new();
@@ -2041,8 +2077,13 @@ mod tests {
 
         let due_at = time("2026-10-07T12:00:00Z");
         assert_eq!(quoted.build(due_at).await, ["USD"]);
-        let late = read(&quoted);
-        assert_eq!(late, (DataQuality::Indicative, 0, open.2));
+        assert_eq!(read(&quoted), open);
+        assert_eq!(quoted.late_fixings("2026-10-07T11:59:59Z"), []);
+        let projected = Some(crate::FixingStandIn::Projected);
+        assert_eq!(
+            quoted.late_fixings("2026-10-07T12:01:00Z"),
+            ["USD.TERM3M", "USD.TERM6M"].map(|index_id| late(index_id, "2026-10-07", projected))
+        );
         assert_eq!(
             quoted
                 .live
@@ -2060,7 +2101,8 @@ mod tests {
         assert_eq!(quoted.build(read_at).await, ["USD"]);
         let settled = read(&quoted);
         assert_eq!((settled.0, settled.1), (DataQuality::Valid, 2));
-        assert_ne!(settled.2, late.2);
+        assert_ne!(settled.2, open.2);
+        assert_eq!(quoted.late_fixings("2026-10-07T12:02:00Z"), []);
         assert_eq!(
             quoted
                 .live
@@ -2072,8 +2114,8 @@ mod tests {
         assert!(quoted.live.in_job.is_empty());
     }
 
-    /// A strip under way carries the day before's SOFR until noon, and past it on an indicative
-    /// curve, and reads it within a minute of its being posted.
+    /// A strip under way carries the day before's SOFR until noon and past it, and reads
+    /// yesterday's within a minute of its being posted.
     #[tokio::test]
     async fn a_strip_follows_yesterdays_rate_through_its_publication() {
         let settlement = Date::from_ymd(2026, 10, 7).unwrap();
@@ -2090,12 +2132,35 @@ mod tests {
         let due_at = time("2026-10-07T12:00:00Z");
         assert_eq!(strip.live.groups[&usd()].due, Some(due_at));
         assert_eq!(strip.build(due_at).await, ["USD"]);
-        assert_eq!(read(&strip), (DataQuality::Indicative, true));
+        assert_eq!(read(&strip), (DataQuality::Valid, true));
 
         let posted = fixing("USD.SOFR", "2026-10-06", "0.0372", "2026-10-07T12:01:30Z");
         strip.live.fixings.publish(&[posted]).await.unwrap();
         assert_eq!(strip.build(time("2026-10-07T12:02:00Z")).await, ["USD"]);
         assert_eq!(read(&strip), (DataQuality::Valid, false));
+    }
+
+    /// Monday's SOFR, due on Tuesday at noon, is still not held on Wednesday: a strip carries
+    /// Friday's in its place until Tuesday's own falls due at noon. Then the strip is refused,
+    /// and lists both with nothing in their place.
+    #[tokio::test]
+    async fn a_rate_still_late_when_the_next_falls_due_refuses_the_strip() {
+        let settlement = Date::from_ymd(2026, 10, 7).unwrap();
+        let mut strip = QuotedLive::strip(settlement, rates_with_noon_sofr(), "2026-10-02").await;
+        let morning = "2026-10-07T10:00:00Z";
+        assert_eq!(strip.build(time(morning)).await, ["USD"]);
+        let quality = only_capture(strip.curves(&usd()).unwrap()).quality;
+        assert_eq!(quality, DataQuality::Valid);
+        let from = BusinessDate::parse("2026-10-02").unwrap();
+        let carried = Some(crate::FixingStandIn::Carried { from });
+        let monday = |stand_in| late("USD.SOFR", "2026-10-05", stand_in);
+        assert_eq!(strip.late_fixings(morning), [monday(carried)]);
+
+        let next_due = "2026-10-07T12:00:00Z";
+        assert_eq!(strip.build(time(next_due)).await, ["USD"]);
+        assert!(strip.curves(&usd()).is_none());
+        let tuesday = late("USD.SOFR", "2026-10-06", None);
+        assert_eq!(strip.late_fixings(next_due), [monday(None), tuesday]);
     }
 
     /// Each record of `kind` the strip's last build names, and its version.
@@ -2148,12 +2213,13 @@ mod tests {
         strip.build_on_commit("contract", revised, at).await;
         assert_eq!(strip_inputs(&strip, "futures"), [(front, 1), (next, 2)]);
 
-        // Published at nine from now on, the rate it carries is late.
+        // Published at nine from now on, the rate it awaits is late.
         let at_nine = |index: &mut RateIndexDefinition| index.publication_utc_seconds = 9 * 3_600;
         let revised = strip.rates.second_rate_index("USD.SOFR", at_nine);
         let at = "2026-10-07T10:00:10Z";
+        assert_eq!(strip.late_fixings(at), []);
         strip.build_on_commit("index", revised, at).await;
-        assert_eq!(quality(&strip), DataQuality::Indicative);
+        assert_eq!(strip.late_fixings(at).len(), 1);
     }
 
     /// A rate index whose version ends after the runtime read it is built on as read, until
@@ -2493,6 +2559,7 @@ mod tests {
         fitted.built = Some(Built {
             at: capture.source_time,
             curves: Some(Arc::new(captured(capture))),
+            unheld_fixings: vec![],
         });
         fitted
     }
@@ -2657,6 +2724,14 @@ mod tests {
         ReferenceDataId::new("EURUSD").unwrap()
     }
 
+    /// A late fixing's index and date, and what stands in for it.
+    type ListedFixing = (String, String, Option<crate::FixingStandIn>);
+
+    /// The fixing of `index_id` on `date` as a group lists it.
+    fn late(index_id: &str, date: &str, stand_in: Option<crate::FixingStandIn>) -> ListedFixing {
+        (index_id.to_owned(), date.to_owned(), stand_in)
+    }
+
     /// Curve groups in a Live set, quoted at 09:55 on 7 October 2026.
     struct QuotedLive {
         _dir: tempfile::TempDir,
@@ -2755,6 +2830,16 @@ mod tests {
             self.live.note(CurveSignal::Landed(Box::new(job)), now);
             assert_eq!(self.live.build_due(now).await.unwrap(), Some(now));
             built
+        }
+
+        /// The late fixings the groups list at `known_at`.
+        fn late_fixings(&self, known_at: &str) -> Vec<ListedFixing> {
+            let late = self.live.late_fixings(time(known_at));
+            late.map(|f| {
+                let date = f.observation_date.date().to_string();
+                (f.index_id.as_str().to_owned(), date, f.stand_in)
+            })
+            .collect()
         }
 
         fn curves(&self, group_id: &ReferenceDataId) -> Option<&CurveInstances> {

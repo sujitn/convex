@@ -3,6 +3,7 @@ use super::live_curves::{CurveSignal, CurveSignals};
 use super::*;
 use crate::market_overrides::LevelOverrideReader;
 use convex_core::contracts::InstrumentId;
+use std::collections::BTreeSet;
 /// Revisions and generations reserved per durable Live write.
 const LIVE_RESERVATION: u64 = 1 << 20;
 /// Live quotes one tick admits: the capacity of the server's HTTP ingress queue.
@@ -1098,6 +1099,18 @@ impl Actor {
             _ => walk(),
         }
     }
+    /// The fixings past their publication time that the Live curves, floating rate notes and
+    /// configured swaps do without, each once for what it is valued on.
+    fn late_fixings(&self) -> Vec<LateFixing> {
+        let known_at = self.checkpoint.known_at;
+        let curves = self.live_curves.iter();
+        let inputs = (self.live_state.iter()).filter_map(|live| live.pinned.as_ref());
+        let late: BTreeSet<LateFixing> = curves
+            .flat_map(|curves| curves.late_fixings(known_at))
+            .chain(inputs.flat_map(|inputs| inputs.late_fixings().cloned()))
+            .collect();
+        late.into_iter().collect()
+    }
     fn refresh_health(&self) {
         let expired = self
             .data_deadline
@@ -1142,6 +1155,17 @@ impl Actor {
         health.generation = self.checkpoint.generation.get();
         health.revision = self.checkpoint.result_revision;
         health.pending_publications = self.checkpoint.outbox.len();
+        let late_fixings = self.late_fixings();
+        let is_same = |a: &LateFixing, b: &LateFixing| {
+            (&a.index_id, a.observation_date) == (&b.index_id, b.observation_date)
+        };
+        // A fixing that a curve and a note do without on different rates is listed for each.
+        for late in late_fixings.chunk_by(is_same).map(|late| &late[0]) {
+            if !(health.late_fixings.iter()).any(|known| is_same(known, late)) {
+                tracing::warn!("{late}");
+            }
+        }
+        health.late_fixings = late_fixings;
         health.configuration_version = Some(
             self.checkpoint
                 .configuration_activation

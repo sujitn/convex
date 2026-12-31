@@ -101,6 +101,7 @@ pub use calc_graph::{
 pub use curve_builder::BuiltCurve;
 pub use error::EngineError;
 pub use etf_pricing::EtfPricer;
+pub use index_fixings::{FixingStandIn, LateFixing};
 pub use portfolio_analytics::{
     request_bond_quote, runtime_bond_quote, Portfolio, PortfolioAnalyzer, Position,
 };
@@ -1161,8 +1162,8 @@ impl PricingEngine {
         Ok(resolved)
     }
 
-    /// The fixings `observed` read at `known_at`: each due by then, and each one its index
-    /// carries for an observation whose rate starts before its projection curve in `curves`.
+    /// The fixings the swaps' `observed` read or miss at `known_at`, over their projection
+    /// curves in `curves`.
     async fn swap_fixings(
         &self,
         observed: &[configured_swap::SwapFixings],
@@ -1171,8 +1172,7 @@ impl PricingEngine {
     ) -> Result<Vec<ports::snapshot::SnapshotFixing>, optional_valuation::Failure> {
         use convex_core::contracts::ErrorCode;
         use optional_valuation::failure;
-        let mut due = Vec::new();
-        let mut carries = Vec::new();
+        let mut observed_at = Vec::with_capacity(observed.len());
         for observed in observed {
             let projection = convex_core::ids::CurveId::new(observed.projection_curve());
             let start = curves
@@ -1180,20 +1180,20 @@ impl PricingEngine {
                 .map_err(curve_failure)?
                 .recipe()
                 .reference_date;
-            due.extend(observed.due_fixings(known_at)?);
-            carries.extend(observed.carry(known_at, Some(start))?);
+            observed_at.push(observed.observations().at(known_at, Some(start))?);
         }
-        if due.is_empty() && carries.is_empty() {
-            return Ok(Vec::new());
-        }
-        let reader = self.request.as_ref().ok_or_else(|| {
-            failure(
+        let Some(reader) = self.request.as_ref() else {
+            // A swap whose observations are all projected needs no fixing.
+            if observed_at.iter().all(|at| at.read_keys(&[]).is_empty()) {
+                return Ok(Vec::new());
+            }
+            return Err(failure(
                 ErrorCode::MissingMarketData,
                 "a configured swap reads its indices' fixings, which only a runtime reads",
-            )
-        })?;
+            ));
+        };
         reader
-            .read_with_carries(due, &carries, known_at)
+            .read_observed(&observed_at, known_at)
             .await
             .map_err(|e| failure(ErrorCode::MissingMarketData, e.to_string()))
     }

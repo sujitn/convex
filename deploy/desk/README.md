@@ -99,10 +99,13 @@ refuses a port already in use. Each process logs to the work directory's `logs/`
   their margin, with the curves' effect in the residual.
 - **The floaters' fixings.** The SOFR curve built Live starts on the UTC date, so it cannot
   forecast a fixing observed before then and not yet published: the previous business
-  day's, or Friday's until Monday. The feed publishes it at 13:00 UTC, and the rate index has
-  it due at 13:05, since Live prices no bond on a curve whose fixing is late. The floaters
-  carry the latest SOFR due until the awaited one falls due, and each of their measures is `Indicative` meanwhile in
-  `GET /api/v1/runtime/results` (the result itself stays `Valid`, so the books keep them).
+  day's, or Friday's until Monday. The feed publishes it at 13:00 UTC. Until it is held the
+  curve and the floaters carry the latest SOFR due before it, and each of the floaters'
+  measures is `Indicative` in `GET /api/v1/runtime/results` (the result itself stays `Valid`,
+  so the books keep them).
+- **A late SOFR.** One not published at 13:00 UTC changes no price at the hour: `late_fixings`
+  in `GET /api/v1/runtime` lists it and the fixing standing in for it. Every bond with a
+  measure on the SOFR curve would lose its price only when the next business day's falls due.
 
 ## Not covered
 

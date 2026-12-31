@@ -22,7 +22,7 @@ The Live runtime fits the discount curve to the SOFR futures and swaps the feed 
 `sofr_curve.py` makes up, through the desk's market data set. The SOFR curve is read off the
 fit. Curves that start on the day cannot forecast a fixing observed before then and not yet
 published, such as Friday's over a weekend, so the floaters carry the latest SOFR due until
-it falls due, and their measures are indicative meanwhile. Activation prices on the curves
+it is held, and their measures are indicative meanwhile. Activation prices on the curves
 stored at the launch, which are the fit of the opening quotes.
 
 The activation fixture asserts each bond's quote back (a clean price, a yield to worst, a
@@ -59,8 +59,7 @@ INDEX_ID = 'USD.SOFR'
 SWAP_CONVENTION = 'USD-SOFR-OIS'
 FIXING_SOURCE = 'demo-administrator'
 FIXING_LAG_DAYS = 1  # published the next business day,
-FIXING_HOUR_UTC = 13  # at 13:00 UTC,
-FIXING_ALLOWANCE_S = 300  # and due five minutes after: Live prices no bond on a curve awaiting a fixing that is due
+FIXING_HOUR_UTC = 13  # at 13:00 UTC
 CALENDAR = 'cal-sifma'
 EFFECTIVE = {'from': '2020-01-01T00:00:00Z', 'until': None}
 PROVENANCE = {'source': 'desk-demo', 'evidence_reference': 'synthetic'}
@@ -526,7 +525,7 @@ def references(universe: Universe, recorded: str, curve_masters: list, cutoff_ut
     rate_index = master('rate_index', {
         'rate_index_id': INDEX_ID, 'index_id': INDEX_ID, 'currency': 'USD', 'kind': 'overnight',
         'fixing_source': FIXING_SOURCE, 'calendar': CALENDAR,
-        'publication_lag_business_days': FIXING_LAG_DAYS, 'publication_utc_seconds': FIXING_HOUR_UTC * 3600 + FIXING_ALLOWANCE_S,
+        'publication_lag_business_days': FIXING_LAG_DAYS, 'publication_utc_seconds': FIXING_HOUR_UTC * 3600,
         # The curves' swaps would read a lookback stated here, so each floater states its own.
         'conventions': {}, 'effective': EFFECTIVE, 'provenance': PROVENANCE})
     conventions = [master('convention', {'convention_id': convention_id, 'settings': convention, 'effective': EFFECTIVE,

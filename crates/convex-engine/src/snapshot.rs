@@ -25,8 +25,8 @@ use crate::{
     configured_swap::{BuiltSwaps, ConfiguredSwaps, ResolvedSwaps, SwapFixings, SwapReads},
     context::*,
     cross_currency_basis::{BasisCurveInputs, BasisCurves, CrossCurrencyBasisMarket},
-    floating_valuation::{FloatingNote, NoteFixings},
-    index_fixings::FixingCarry,
+    floating_valuation::FloatingNote,
+    index_fixings::{IndexObservations, LateFixing, ObservationsAt},
     market_ingestion::{IngestionOutcome, IngestionPolicy, MarketDataAssembler},
     market_overrides::LevelOverride,
     optional_valuation::{failure, Failure},
@@ -361,7 +361,7 @@ pub(crate) fn valued_fixings(
         settlement,
         &valuator.calendars,
     ) {
-        return Some(ObservedFixings::Note(Box::new(note)));
+        return Some(ObservedFixings::Note(note));
     }
     let (bond, reads) = subject_swap_reads(snapshot, spec)?;
     let content = snapshot.content();
@@ -375,7 +375,7 @@ pub(crate) fn valued_fixings(
 /// the configured swaps its plain bullet is valued against.
 #[cfg_attr(test, derive(Clone))]
 pub(crate) enum ObservedFixings {
-    Note(Box<NoteFixings>),
+    Note(IndexObservations),
     Swaps(Vec<SwapFixings>),
 }
 /// Why each measure of one valuation context fails whatever its market data: the bond's
@@ -656,7 +656,7 @@ impl SnapshotAssembler {
             references,
             calendars: calendars.into_keys().collect(),
             next_calendar_revision,
-            notes: FixingReaders::default(),
+            readers: FixingReaders::default(),
             epoch: None,
             last: None,
         })
@@ -745,7 +745,7 @@ impl SnapshotAssembler {
                 pinned.configuration.clone(),
                 pinned.references.clone(),
                 quotes.live_quotes(&request.quotes, epoch, capture_ms(request)),
-                &mut pinned.notes,
+                &mut pinned.readers,
             )
             .await?;
         let snapshot = Arc::new(match &pinned.last {
@@ -776,15 +776,15 @@ impl SnapshotAssembler {
         )
     }
     /// A snapshot's content: the request's frame, the given inputs and quote entries, and
-    /// the fixings its references require, read at its cutoff. `notes` holds the floating
-    /// rate notes of `resolved`'s references.
+    /// the fixings its references require, read at its cutoff. `readers` holds the floating
+    /// rate notes and swaps of `resolved` that read them.
     async fn content(
         &self,
         request: &SnapshotAssembly,
         configuration: convex_ports::storage::BondPricingConfig,
         resolved: ResolvedReferences,
         quotes: Vec<SharedQuote>,
-        notes: &mut FixingReaders,
+        readers: &mut FixingReaders,
     ) -> Result<SnapshotContent, TraitError> {
         let ResolvedReferences {
             references,
@@ -797,11 +797,12 @@ impl SnapshotAssembler {
             dated_swap: dated_swap.as_ref(),
             cross_currency_basis: cross_currency_basis.as_ref(),
         };
-        let RequiredFixings { keys, carries } =
-            required_fixings(request, swaps, &references, notes)?;
+        let observed = readers.observed_at(request, swaps, &references)?;
         let fixings = self
-            .read_with_carries(keys, &carries, request.known_at)
+            .read_observed(&request.fixings, &observed, request.known_at)
             .await?;
+        let late = observed.iter().flat_map(|at| at.late_fixings(&fixings));
+        readers.late_fixings = late.collect();
         Ok(SnapshotContent {
             schema_version: SNAPSHOT_SCHEMA,
             as_of: request.as_of,
@@ -823,29 +824,31 @@ impl SnapshotAssembler {
         })
     }
 
-    /// `keys`' fixings known at `known_at`, then the fixing each of `carries` carries for
-    /// a date they hold no final fixing of. Each carried one is its index's latest
-    /// published by the cutoff, so none stands in for another carry's date.
-    pub(crate) async fn read_with_carries(
+    /// The fixings known at `known_at` that a snapshot holds: each of `required`, held or
+    /// missing, and each that one of `observed` reads or misses. One read answers for them
+    /// all: what is read of an observation not yet due, or late, turns on what is held.
+    pub(crate) async fn read_observed(
         &self,
-        keys: Vec<FixingKey>,
-        carries: &[FixingCarry],
+        required: &[FixingKey],
+        observed: &[ObservationsAt<'_>],
         known_at: UtcTimestamp,
     ) -> Result<Vec<SnapshotFixing>, TraitError> {
-        let mut fixings = self.read_fixings(keys, known_at).await?;
-        let carried: BTreeSet<FixingKey> = carries
-            .iter()
-            .filter_map(|carry| carry.carried_to_pin(&fixings).cloned())
-            .collect();
-        // The bound on the keys read leaves out the carried ones.
-        if fixings.len() + carried.len() > convex_ports::snapshot::MAX_SNAPSHOT_FIXINGS {
-            return Err(TraitError::CapacityExceeded);
+        let mut held: BTreeSet<FixingKey> = required.iter().cloned().collect();
+        let mut keys = held.clone();
+        for at in observed {
+            let candidates = at.candidate_keys();
+            keys.extend(candidates.map_err(|_| TraitError::InvalidInput("observation date"))?);
         }
-        if !carried.is_empty() {
-            let carried = self
-                .read_fixings(carried.into_iter().collect(), known_at)
-                .await?;
-            fixings.extend(carried);
+        if keys.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut fixings = self
+            .read_fixings(keys.into_iter().collect(), known_at)
+            .await?;
+        held.extend(observed.iter().flat_map(|at| at.read_keys(&fixings)));
+        fixings.retain(|selected| held.contains(&selected.key));
+        if fixings.len() > MAX_SNAPSHOT_FIXINGS {
+            return Err(TraitError::CapacityExceeded);
         }
         Ok(fixings)
     }
@@ -1246,9 +1249,9 @@ pub(crate) struct PinnedInputs {
     /// The first instant after the pin's cutoff that a later version of one of `calendars`,
     /// known at the pin, takes effect: these inputs serve no tick from then.
     next_calendar_revision: Option<UtcTimestamp>,
-    /// The floating rate notes of `references`, by the date and settlement of the last
+    /// What reads fixings among `references`, by the date and settlement of the last
     /// snapshot these inputs resolved: each tick on that date reads the same ones.
-    notes: FixingReaders,
+    readers: FixingReaders,
     /// The Live selection epoch these inputs last served.
     epoch: Option<u64>,
     /// The last Live snapshot these inputs resolved; the next is derived from it.
@@ -1281,6 +1284,11 @@ impl PinnedInputs {
     pub(crate) fn is_calendar_revised_by(&self, as_of: UtcTimestamp) -> bool {
         self.next_calendar_revision
             .is_some_and(|from| from <= as_of)
+    }
+    /// The fixings the last snapshot's floating rate notes and swaps read that were due at its
+    /// cutoff and not held.
+    pub(crate) fn late_fixings(&self) -> impl Iterator<Item = &LateFixing> {
+        self.readers.late_fixings.iter()
     }
     /// The first instant a later version of a calendar these inputs read takes effect.
     pub(crate) fn next_calendar_revision(&self) -> Option<UtcTimestamp> {
@@ -1985,7 +1993,7 @@ impl SnapshotValuator {
                 cross_currency_basis: cross_currency_basis.is_some(),
             };
             // A measure read from a swap valued on a carried fixing is no better than
-            // indicative until the swap's own falls due.
+            // indicative.
             let carried = |is_carried: bool| {
                 if is_carried {
                     DataQuality::Indicative
@@ -2410,16 +2418,6 @@ fn outside_valuation_slice() -> crate::optional_valuation::Failure {
     )
 }
 
-/// The fixings an assembly reads, and the carries that may add to them.
-struct RequiredFixings {
-    /// The plan's explicit fixings plus each floating rate note's observations that are due
-    /// by the cutoff, derived from its built contract.
-    keys: Vec<FixingKey>,
-    /// The fixing each note carries over the configuration's projection curve, read only
-    /// while one of its dates has no final fixing among those read.
-    carries: Vec<FixingCarry>,
-}
-
 /// The settlement `request` is valued for, which every request names.
 fn settlement_date(request: &SnapshotAssembly) -> Result<convex_core::Date, TraitError> {
     request
@@ -2440,31 +2438,35 @@ pub(crate) struct FixingReaders {
     built_for: Option<(convex_core::Date, convex_core::Date)>,
     /// The calendar versions the notes and the swaps read, each resolved once.
     calendars: ResolvedCalendars,
-    /// The floating references' notes, in reference order, leaving out any whose terms
-    /// cannot be built.
-    notes: Vec<NoteFixings>,
+    /// What the floating references' notes observe, those of one index taken together, leaving
+    /// out any note whose terms cannot be built.
+    notes: Vec<IndexObservations>,
     /// The configuration's swaps.
     swaps: ConfiguredSwaps,
     /// The swaps' observations by the valuation date to the plain bullets' maturities, each
     /// set kept once, and the swaps, valuation date and settlement they are of.
     observed: Vec<SwapFixings>,
     observed_for: Option<(BuiltSwaps, convex_core::Date, convex_core::Date)>,
+    /// The fixings they read that were due and not held at the last cutoff.
+    late_fixings: BTreeSet<LateFixing>,
 }
 
 impl FixingReaders {
-    /// `references`' floating notes by `as_of` for a holder settling on `settlement`, built
-    /// again only for another date or settlement. The references are always the same set.
+    /// What `references`' floating notes observe by `as_of` for a holder settling on
+    /// `settlement`, built again only for another date or settlement. The references are always
+    /// the same set. Notes of one index observe mostly the same days, so a tick walks each day
+    /// once, not each note.
     pub(crate) fn of(
         &mut self,
         references: &SnapshotReferences,
         as_of: convex_core::Date,
         settlement: convex_core::Date,
-    ) -> &[NoteFixings] {
+    ) -> &[IndexObservations] {
         if self.built_for != Some((as_of, settlement)) {
-            self.notes = references
+            let notes = references
                 .floating()
-                .filter_map(|reference| note_at(reference, as_of, settlement, &self.calendars))
-                .collect();
+                .filter_map(|reference| note_at(reference, as_of, settlement, &self.calendars));
+            self.notes = IndexObservations::merged(notes);
             self.built_for = Some((as_of, settlement));
         }
         &self.notes
@@ -2512,61 +2514,33 @@ impl FixingReaders {
         }
         &self.observed
     }
-}
 
-/// The fixings `request` reads for its floating rate notes, among `readers`, those of
-/// `references`, and for the configuration's swaps `swaps` to each plain bullet's maturity.
-/// A note or swap the adapter cannot build adds none; its valuation reports why.
-fn required_fixings(
-    request: &SnapshotAssembly,
-    swaps: ResolvedSwaps<'_>,
-    references: &SnapshotReferences,
-    readers: &mut FixingReaders,
-) -> Result<RequiredFixings, TraitError> {
-    let curves = StoredCurves {
-        recipes: &request.curve_recipes,
-        calibrations: &request.calibrations,
-    };
-    let projection_start = curves.projection_start(swaps.configuration);
-    // The observations of the coupons owed at the request's settlement, as the valuation
-    // reads them.
-    let as_of = as_of_date(request.as_of);
-    let settlement = settlement_date(request)?;
-    let mut keys = request.fixings.iter().cloned().collect::<BTreeSet<_>>();
-    let mut carries = Vec::new();
-    for note in readers.of(references, as_of, settlement) {
-        if let Ok(due) = note.due_fixings(request.known_at) {
-            keys.extend(due);
-        }
-        if let Ok(Some(carry)) = note.carry(request.known_at, projection_start) {
-            carries.push(carry);
-        }
-        if keys.len() > convex_ports::snapshot::MAX_SNAPSHOT_FIXINGS {
-            return Err(TraitError::CapacityExceeded);
-        }
+    /// What `request` reads fixings by: the floating rate notes of `references`, and the
+    /// configuration's swaps `swaps` to each plain bullet's maturity. The coupons are those
+    /// owed at the request's settlement, as the valuation reads them. A note or swap the
+    /// adapter cannot build adds none; its valuation reports why.
+    fn observed_at(
+        &mut self,
+        request: &SnapshotAssembly,
+        swaps: ResolvedSwaps<'_>,
+        references: &SnapshotReferences,
+    ) -> Result<Vec<ObservationsAt<'_>>, TraitError> {
+        let curves = StoredCurves {
+            recipes: &request.curve_recipes,
+            calibrations: &request.calibrations,
+        };
+        let (configuration, known_at) = (swaps.configuration, request.known_at);
+        let as_of = as_of_date(request.as_of);
+        let settlement = settlement_date(request)?;
+        self.of(references, as_of, settlement);
+        let swaps = self.swaps.built(swaps, SwapReads::ALL, &self.calendars);
+        self.observed_by(references, swaps, as_of, settlement);
+        let notes = (self.notes.iter())
+            .filter_map(|note| curves.note_observed_at(configuration, note, known_at));
+        let swaps =
+            (self.observed.iter()).filter_map(|swap| curves.swap_observed_at(swap, known_at));
+        Ok(notes.chain(swaps).collect())
     }
-    let swaps = readers
-        .swaps
-        .built(swaps, SwapReads::ALL, &readers.calendars);
-    // Sets that differ may still carry alike: each carry is kept once.
-    for observed in readers.observed_by(references, swaps, as_of, settlement) {
-        if let Ok(due) = observed.due_fixings(request.known_at) {
-            keys.extend(due);
-        }
-        let start = curves.start_of(observed.projection_curve());
-        if let Ok(Some(carry)) = observed.carry(request.known_at, start) {
-            if !carries.contains(&carry) {
-                carries.push(carry);
-            }
-        }
-        if keys.len() > convex_ports::snapshot::MAX_SNAPSHOT_FIXINGS {
-            return Err(TraitError::CapacityExceeded);
-        }
-    }
-    Ok(RequiredFixings {
-        keys: keys.into_iter().collect(),
-        carries,
-    })
 }
 
 /// The floating rate note `instrument_id`'s observations by `snapshot`'s date, for a
@@ -2577,7 +2551,7 @@ pub(crate) fn note_fixings(
     instrument_id: &str,
     settlement: convex_core::Date,
     calendars: &ResolvedCalendars,
-) -> Option<NoteFixings> {
+) -> Option<IndexObservations> {
     let reference = snapshot
         .reference(instrument_id)
         .filter(|reference| reference.floating.is_some())?;
@@ -2597,9 +2571,9 @@ fn note_at(
     as_of: convex_core::Date,
     settlement: convex_core::Date,
     calendars: &ResolvedCalendars,
-) -> Option<NoteFixings> {
+) -> Option<IndexObservations> {
     FloatingNote::new(reference, calendars)
-        .and_then(|note| NoteFixings::new(note, as_of, settlement))
+        .and_then(|note| note.observed_by(settlement, as_of))
         .ok()
 }
 
@@ -2608,33 +2582,19 @@ pub(crate) fn as_of_date(as_of: UtcTimestamp) -> convex_core::Date {
     convex_core::Date::from(as_of.datetime().date_naive())
 }
 
-/// `note`'s carry on `snapshot`, over the configuration's projection curve.
-fn note_carry(snapshot: &MarketSnapshot, note: &NoteFixings) -> Option<FixingCarry> {
-    let content = snapshot.content();
-    note.carry(
-        content.known_at,
-        StoredCurves::of(content).projection_start(&content.configuration),
-    )
-    .ok()
-    .flatten()
-}
-
-/// The fixings a valuation reads on one snapshot, and when the first carry among them ends.
+/// The fixings a valuation reads on one snapshot, and when they next move.
 #[derive(Default)]
 #[cfg_attr(test, derive(Clone))]
 pub(crate) struct FixingReads {
-    /// Its index's fixings on the dates it has observed, and the one it carries: a floating
-    /// rate note's ([`NoteFixings::read_fixings`]), or those of each index of the swaps it is
-    /// valued against ([`SwapFixings::read_fixings`]). A fixing it both observed and carries
-    /// is named for each, so that the list differs once it carries another.
+    /// Those its floating rate note, or each configured swap it is valued against, reads or
+    /// misses ([`ObservationsAt::read_keys`]).
     keys: Vec<FixingKey>,
     /// Whether they are judged with its other inputs, as a note's are. A configured swap's are
     /// followed, so a change values the bond again, and not judged.
     is_judged: bool,
-    /// When its carry ends ([`FixingCarry::ends_at`]): the fixing it carries moves then,
-    /// with no change to the snapshot. A Live result expires then, and is valued again. The
-    /// carry is the one assembly found ([`required_fixings`]), from the same inputs.
-    pub(crate) carry_ends_at: Option<UtcTimestamp>,
+    /// When they next move with no change to the snapshot ([`ObservationsAt::moves_at`]), as
+    /// when a carry ends. A Live result expires then, and is valued again.
+    pub(crate) moves_at: Option<UtcTimestamp>,
 }
 
 impl FixingReads {
@@ -2660,34 +2620,24 @@ pub(crate) fn fixing_reads(
     observed: Option<&ObservedFixings>,
 ) -> FixingReads {
     let content = snapshot.content();
-    let fixings = &content.fixings;
-    match observed {
-        None => FixingReads::default(),
+    let curves = StoredCurves::of(content);
+    let (observed, is_judged): (Vec<_>, bool) = match observed {
+        None => return FixingReads::default(),
         Some(ObservedFixings::Note(note)) => {
-            let carry = note_carry(snapshot, note);
-            FixingReads {
-                keys: note.read_fixings(content.known_at, carry.as_ref(), fixings),
-                is_judged: true,
-                carry_ends_at: carry.and_then(|carry| carry.ends_at(fixings)),
-            }
+            let note = curves.note_observed_at(&content.configuration, note, content.known_at);
+            (note.into_iter().collect(), true)
         }
         Some(ObservedFixings::Swaps(swaps)) => {
-            let curves = StoredCurves::of(content);
-            let mut keys = Vec::new();
-            let mut carry_ends_at = None;
-            for swap in swaps {
-                let start = curves.start_of(swap.projection_curve());
-                let carry = swap.carry(content.known_at, start).ok().flatten();
-                keys.extend(swap.read_fixings(content.known_at, carry.as_ref(), fixings));
-                let ends_at = carry.and_then(|carry| carry.ends_at(fixings));
-                carry_ends_at = carry_ends_at.into_iter().chain(ends_at).min();
-            }
-            FixingReads {
-                keys,
-                is_judged: false,
-                carry_ends_at,
-            }
+            let observed_at = |swap| curves.swap_observed_at(swap, content.known_at);
+            (swaps.iter().filter_map(observed_at).collect(), false)
         }
+    };
+    let fixings = &content.fixings;
+    let keys = observed.iter().flat_map(|at| at.read_keys(fixings));
+    FixingReads {
+        keys: keys.collect(),
+        is_judged,
+        moves_at: observed.iter().filter_map(|at| at.moves_at(fixings)).min(),
     }
 }
 
@@ -2731,6 +2681,26 @@ impl<'a> StoredCurves<'a> {
             .frn_reference_curve
             .as_ref()?;
         self.start_of(curve_id.as_str())
+    }
+
+    /// `note` as a valuation at `known_at` over `configuration`'s projection curve reads it.
+    fn note_observed_at<'o>(
+        &self,
+        configuration: &convex_ports::storage::BondPricingConfig,
+        note: &'o IndexObservations,
+        known_at: UtcTimestamp,
+    ) -> Option<ObservationsAt<'o>> {
+        note.at(known_at, self.projection_start(configuration)).ok()
+    }
+
+    /// `swap`'s observations as a valuation at `known_at` over its projection curve reads them.
+    fn swap_observed_at<'o>(
+        &self,
+        swap: &'o SwapFixings,
+        known_at: UtcTimestamp,
+    ) -> Option<ObservationsAt<'o>> {
+        let start = self.start_of(swap.projection_curve());
+        swap.observations().at(known_at, start).ok()
     }
 }
 
@@ -2873,8 +2843,8 @@ fn floating_measures(
         FiniteF64::new(value)
             .map_err(|_| failure(ErrorCode::InvalidInput, "nonfinite floating measure"))
     };
-    // A note valued on a carried fixing is no better than indicative until its own falls
-    // due; the envelope keeps its inputs' quality.
+    // A note valued on a carried fixing is no better than indicative; the envelope keeps its
+    // inputs' quality.
     let quality = match &valued {
         Ok(valued) if valued.is_fixing_carried => {
             crate::curve_instances::worse(quality, DataQuality::Indicative)
