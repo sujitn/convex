@@ -1309,7 +1309,8 @@ async fn a_request_priced_now_reads_the_curve_the_runtime_built() {
             assert_eq!(curves, format!("USD-FIXTURE@{version}"));
             let level = number(&quote[measure]);
             let price = calculated_price(&server, instrument_id, (method, level), settlement).await;
-            assert!((price - 99.25).abs() < 1e-6, "{instrument_id}: {price}");
+            // A spread is given to a ten-thousandth of a basis point.
+            assert!((price - 99.25).abs() < 1e-5, "{instrument_id}: {price}");
             levels.push(level);
         }
         assert!((levels[0] - live_spread).abs() < 1e-9, "{levels:?}");

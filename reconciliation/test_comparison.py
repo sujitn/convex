@@ -15,7 +15,7 @@ from unittest.mock import patch
 import comparison as cmp
 
 ROOT = Path(__file__).resolve().parents[1]
-TODAY = dt.date(2026, 10, 4)
+TODAY = dt.datetime.now(dt.timezone.utc).date()
 
 
 class ComparisonTests(unittest.TestCase):
@@ -67,7 +67,7 @@ class ComparisonTests(unittest.TestCase):
         return {"id": "TEST-CONVENTION", "case_id": self.pack["cases"][0]["id"], "differing_fields": ["day_count"],
                 "reference_values": {"day_count": "Act360"}, "candidate_values": {"day_count": "Act365Fixed"},
                 "owner": "comparison test", "reason": "Independent arithmetic identifies the differing denominator.",
-                "reviewed_on": "2026-10-04", "expires_on": "2026-12-31", "tracking_task": "CVX-040",
+                "reviewed_on": TODAY.isoformat(), "expires_on": (TODAY + dt.timedelta(days=90)).isoformat(), "tracking_task": "CVX-040",
                 "evidence": {"kind": "analytic_invariant", "artifact": {"path": artifact.name,
                     "role": "independent arithmetic"}, "explanation": "Exact elapsed-day invariant; not an external-engine certificate."}}
 
@@ -94,7 +94,8 @@ class ComparisonTests(unittest.TestCase):
         cases = {row["id"]: row for row in self.pack["cases"]}
         row = self.convention_exception()
         cmp.check_exception(self.root, row, cases, TODAY)
-        for field, value in [("expires_on", "2026-10-04"), ("expires_on", "2027-01-04"),
+        for field, value in [("expires_on", TODAY.isoformat()),
+                             ("expires_on", (TODAY + dt.timedelta(days=91)).isoformat()),
                              ("owner", ""), ("case_id", "unknown")]:
             candidate = copy.deepcopy(row)
             candidate[field] = value
