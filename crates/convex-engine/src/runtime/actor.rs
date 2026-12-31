@@ -2,7 +2,7 @@
 use super::live_curves::{CurveSignal, CurveSignals};
 use super::*;
 use crate::market_overrides::LevelOverrideReader;
-use convex_core::contracts::InstrumentId;
+use convex_core::contracts::{IndexId, InstrumentId};
 use std::collections::BTreeSet;
 /// Revisions and generations reserved per durable Live write.
 const LIVE_RESERVATION: u64 = 1 << 20;
@@ -76,6 +76,9 @@ pub(super) struct Actor {
     /// What health reads from the results, kept up by the ticks that change them. It applies
     /// only while it describes the checkpoint's results.
     summary: Option<super::summary::ResultSummary>,
+    /// The late fixings the log has warned of, by index and observation date: one the runtime
+    /// stops observing and observes again is not warned of twice.
+    warned_fixings: BTreeSet<(IndexId, BusinessDate)>,
     /// A Live plan that pins no curve data reads its curves here at each snapshot's
     /// cutoff: the store request-time pricing reads.
     stored_curves: Option<Arc<dyn convex_ports::storage::CurveStore>>,
@@ -357,6 +360,7 @@ impl Actor {
             live_state,
             baseline: None,
             summary: None,
+            warned_fixings: BTreeSet::new(),
             stored_curves,
             overrides,
             live_curves,
@@ -1111,7 +1115,7 @@ impl Actor {
             .collect();
         late.into_iter().collect()
     }
-    fn refresh_health(&self) {
+    fn refresh_health(&mut self) {
         let expired = self
             .data_deadline
             .is_some_and(|deadline| tokio::time::Instant::now() >= deadline);
@@ -1156,16 +1160,15 @@ impl Actor {
         health.revision = self.checkpoint.result_revision;
         health.pending_publications = self.checkpoint.outbox.len();
         let late_fixings = self.late_fixings();
-        let is_same = |a: &LateFixing, b: &LateFixing| {
-            (&a.index_id, a.observation_date) == (&b.index_id, b.observation_date)
-        };
-        // A fixing that a curve and a note do without on different rates is listed for each.
-        for late in late_fixings.chunk_by(is_same).map(|late| &late[0]) {
-            if !(health.late_fixings.iter()).any(|known| is_same(known, late)) {
-                tracing::warn!("{late}");
+        if health.late_fixings != late_fixings {
+            for late in &late_fixings {
+                let fixing = (late.index_id.clone(), late.observation_date);
+                if self.warned_fixings.insert(fixing) {
+                    tracing::warn!("{late}");
+                }
             }
+            health.late_fixings = late_fixings;
         }
-        health.late_fixings = late_fixings;
         health.configuration_version = Some(
             self.checkpoint
                 .configuration_activation

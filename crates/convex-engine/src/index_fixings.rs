@@ -158,12 +158,14 @@ impl IndexFixings {
             let date = add_business_days(latest_due, days, calendar).map_err(invalid)?;
             self.requirement(date)
         };
+        let ends_at = beside(1)?.expected_publication;
+        let is_carried_while_late = is_late_carried && context.known_at < ends_at;
         Ok(Some(RateCarry {
             context,
             projection_start,
             latest_due: self.requirement(latest_due)?,
-            while_late: is_late_carried.then(|| beside(-1)).transpose()?,
-            ends_at: beside(1)?.expected_publication,
+            while_late: is_carried_while_late.then(|| beside(-1)).transpose()?,
+            ends_at,
         }))
     }
 
@@ -200,7 +202,8 @@ pub(crate) struct RateCarry {
     /// The index's latest observation due by the cutoff, of those up to its first on or after
     /// the valuation date.
     latest_due: FixingRequirement,
-    /// The observation before it, where the history policy waits for a late fixing.
+    /// The observation before it, where the history policy waits for a late fixing. None once
+    /// the carry has ended, as it may have where the valuation date is before the cutoff's date.
     while_late: Option<FixingRequirement>,
     /// When the index's next observation falls due: the latest due moves to it then, whether
     /// or not it is held.
@@ -488,7 +491,7 @@ impl ObservationsAt<'_> {
             failure(
                 ErrorCode::MissingMarketData,
                 format!(
-                    "no final fixing of {} is held of {}, one of which is carried for the \
+                    "no final fixing of {} is held of {}, so none is carried for the \
                      observation of {first}",
                     self.observations.index.index_id,
                     dates.join(" or "),

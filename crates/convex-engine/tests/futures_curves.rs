@@ -137,7 +137,7 @@ fn futures_and_swaps_fit_the_independent_curves() {
 #[test]
 fn a_late_rate_refuses_the_curve_once_the_next_is_due() {
     for case in reference().refusals {
-        let Err(CurveInstanceError::MissingFixings(missing)) = case.build() else {
+        let Err(CurveInstanceError::MissingFixings { missing, .. }) = case.build() else {
             panic!("{}", case.id);
         };
         let first = missing[0].key.observation_date.date().to_string();

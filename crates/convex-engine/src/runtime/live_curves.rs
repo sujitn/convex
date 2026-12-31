@@ -236,9 +236,10 @@ impl Group {
             Err(error) => {
                 tracing::warn!("Live curve group {group_id} was not built: {error}");
                 match error {
-                    SetCurvesError::Build(CurveInstanceError::MissingFixings(fixings)) => {
-                        (None, fixings, Vec::new())
-                    }
+                    SetCurvesError::Build(CurveInstanceError::MissingFixings {
+                        missing,
+                        also_late,
+                    }) => (None, [missing, also_late].concat(), Vec::new()),
                     SetCurvesError::Build(CurveInstanceError::FixingsNotEntitled(fixings)) => {
                         (None, Vec::new(), fixings)
                     }
@@ -266,7 +267,7 @@ impl Group {
         }
         self.awaited_fixings = match self.rebuild {
             UpdateFrequency::Immediate {} | UpdateFrequency::Throttled { .. } => {
-                let is_awaited = |f: &AwaitedFixing| is_refused || f.due_at <= at;
+                let is_awaited = |f: &AwaitedFixing| is_refused || f.is_due_by(at);
                 awaited.into_iter().filter(is_awaited).collect()
             }
             _ => Vec::new(),
@@ -2163,6 +2164,30 @@ mod tests {
         assert_eq!(strip.late_fixings(next_due), [monday(None), tuesday]);
     }
 
+    /// A strip refused for a rate it may not carry lists every late rate, the one an earlier
+    /// rate could stand in for included, until that one is held.
+    #[tokio::test]
+    async fn a_refused_strip_lists_each_late_rate() {
+        let settlement = Date::from_ymd(2026, 10, 7).unwrap();
+        let mut strip = QuotedLive::strip(settlement, rates_with_noon_sofr(), "2026-09-30").await;
+        let held = daily_sofr_fixings("2026-10-02", "2026-10-05");
+        strip.live.fixings.publish(&held).await.unwrap();
+        let afternoon = "2026-10-07T14:00:00Z";
+        assert_eq!(strip.build(time(afternoon)).await, ["USD"]);
+        assert!(strip.curves(&usd()).is_none());
+        let [refusing, other] =
+            ["2026-10-01", "2026-10-06"].map(|date| late("USD.SOFR", date, None));
+        assert_eq!(strip.late_fixings(afternoon), [refusing.clone(), other]);
+
+        let posted = daily_sofr_fixings("2026-10-06", "2026-10-06");
+        strip.live.fixings.publish(&posted).await.unwrap();
+        let next_look = "2026-10-07T14:01:00Z";
+        strip.live.note_held_fixings(time(next_look)).await;
+        assert_eq!(strip.build(time(next_look)).await, ["USD"]);
+        assert!(strip.curves(&usd()).is_none());
+        assert_eq!(strip.late_fixings(next_look), [refusing]);
+    }
+
     /// Each record of `kind` the strip's last build names, and its version.
     fn strip_inputs(strip: &QuotedLive, kind: &str) -> Vec<(String, u64)> {
         named_inputs(strip.curves(&usd()).unwrap(), kind)
@@ -2277,7 +2302,10 @@ mod tests {
 
     #[tokio::test]
     async fn a_fit_refused_for_a_fixing_is_made_again_once_one_it_may_read_is_held() {
-        let missing = || CurveInstanceError::MissingFixings(vec![term_sofr()]);
+        let missing = || CurveInstanceError::MissingFixings {
+            missing: vec![term_sofr()],
+            also_late: vec![],
+        };
         let not_entitled = || CurveInstanceError::FixingsNotEntitled(vec![term_sofr()]);
         for (refusal, read_at, held_at) in [
             (missing(), "2026-12-07T12:00:00Z", "2026-12-07T12:01:00Z"),

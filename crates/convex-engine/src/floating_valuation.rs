@@ -1713,6 +1713,41 @@ pub(crate) mod tests {
         );
     }
 
+    /// Valued on Tuesday 13 October as known later, over a curve from the 14th: Tuesday's own
+    /// fixing, due on Wednesday, is late, and Friday 9 October's stands in for it only until
+    /// Wednesday's falls due on Thursday at 13:00. From then the note is refused.
+    #[test]
+    fn a_rate_still_late_when_the_next_falls_due_is_carried_no_longer() {
+        let note =
+            FloatingNote::new(&reference(frn(), index(sofr())), &Default::default()).unwrap();
+        let time = |text: &str| UtcTimestamp::parse(text).unwrap();
+        let (friday, tuesday) = (date("2026-10-09"), date("2026-10-13"));
+        let (settlement, start) = (date("2026-10-20"), date("2026-10-14"));
+        let friday_due = time("2026-10-13T13:00:00Z");
+        let held = [fixing_of(&note, friday, "0.043", friday_due)];
+        let observed = note.observed_by(settlement, tuesday).unwrap();
+        for (known_at, stand_in, valued) in [
+            (
+                "2026-10-15T12:59:59.999999999Z",
+                carried_from(friday),
+                Ok(2),
+            ),
+            (
+                "2026-10-15T13:00:00Z",
+                None,
+                Err(ErrorCode::MissingMarketData),
+            ),
+        ] {
+            let cutoff = (settlement, tuesday, time(known_at));
+            assert_eq!(late(&note, start, cutoff, &held), [(tuesday, stand_in)]);
+            let read = observed
+                .at(cutoff.2, Some(start))
+                .unwrap()
+                .library_fixings(&held);
+            assert_eq!(read.map(|f| f.len()).map_err(|e| e.code), valued);
+        }
+    }
+
     /// A checked section's cutoff checks, read from its bounds, read a floating
     /// note's rate index and index calendar as a new section's full checks do. The index
     /// is recorded a second after the fixture's cutoff and ends a minute after it.

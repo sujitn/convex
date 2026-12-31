@@ -162,8 +162,8 @@ pub(super) struct Baseline {
     qualities: Vec<PinQuality>,
     windows: Vec<QualityWindow>,
     /// The fixings a floating note reads move with the cutoff, from one held fixing to
-    /// another when its carry ends, so a pin's are compared with those it last read, not only
-    /// by value.
+    /// another when its carry ends, or to the same one carried until later. So a pin's are
+    /// compared with those it last read, not only by value.
     fixings: Vec<FixingReads>,
     /// When each pin's fixings next move by the time alone, by plan index and ordered by that
     /// time, so a tick finds the pins whose fixings moved without walking every pin.
@@ -464,11 +464,11 @@ impl Baseline {
     /// [`MarketSnapshot::changed_quotes`], only their pins, the pins whose quality window
     /// the snapshot's time has left and the pins whose fixings moved by its cutoff are judged.
     /// Without it, every pin is. A new reference section judges every pin. A judged pin is
-    /// valued when its inputs, the fixings it reads or its quality differ, or it is a
-    /// callable that moved across the HW1F bound ([`moved_across_callable_bound`]), and
-    /// keeps the new quality, window and fixings. `check`
-    /// runs on every judged pin first. Returns the pins to value, by plan index in plan
-    /// order.
+    /// valued when its inputs, its quality, the fixings it reads or the time they next move,
+    /// when its result expires, differ, or when it is a callable that moved across the HW1F
+    /// bound ([`moved_across_callable_bound`]). It keeps the new quality, window and fixings.
+    /// `check` runs on every judged pin first. Returns the pins to value, by plan index in
+    /// plan order.
     fn advance(
         &mut self,
         snapshot: &Arc<MarketSnapshot>,
@@ -531,7 +531,7 @@ impl Baseline {
             let (quality, window) = self.reads.judge(index, instrument, snapshot, &fixings);
             if self.qualities[index] != quality
                 || moved.contains(&index)
-                || self.fixings[index].keys() != fixings.keys()
+                || self.fixings[index] != fixings
                 || !snapshot.same_inputs(&self.snapshot, instrument, &curves, fixings.keys())
             {
                 valued.push(index);
@@ -1533,6 +1533,14 @@ mod tests {
         some
     }
 
+    /// `content` with each of Wednesday's and Thursday's fixings held, and with Thursday's not,
+    /// so that Wednesday's is still carried once Thursday's is late.
+    fn with_and_without_thursday(content: SnapshotContent) -> [Arc<MarketSnapshot>; 2] {
+        let mut without = content.clone();
+        without.fixings[1].fixing = None;
+        [content, without].map(|content| Arc::new(MarketSnapshot::new(content).unwrap()))
+    }
+
     /// `plan`'s one bond, carrying for Friday's fixing Wednesday's until Thursday's falls
     /// due at 16:00, has its result expire then, and that is the next change; the tick at
     /// that time values it again, as judging every pin does, and no tick before or after does.
@@ -1570,7 +1578,8 @@ mod tests {
     /// curve from Saturday, it carries for Friday's fixing the latest one due: Wednesday's
     /// until Thursday's falls due at 16:00, though Thursday's was published early. Its
     /// result expires then, and the tick at that time judges and values it, as judging
-    /// every pin does.
+    /// every pin does. It does too where Thursday's is late and Wednesday's is still carried:
+    /// there only the carry's end moves, and with it the result's expiry.
     #[test]
     fn a_note_whose_carry_moves_is_valued_again() {
         use crate::floating_valuation::tests::{frn, index, reference, sofr};
@@ -1581,12 +1590,13 @@ mod tests {
         content.references = SnapshotReferences::new(vec![note]);
         content.configuration.analytics_curves.frn_reference_curve =
             Some(friday_sofr_market(&mut content));
-        let first = Arc::new(MarketSnapshot::new(content).unwrap());
-        let pins = reversed_pins(first.content());
-        let plan = live_plan(first.content(), &pins, &["clean_price_mid"]);
-        let valuator = SnapshotValuator::new(plan.build_id.clone(), 1).unwrap();
-        let reads = Reads::new(&plan, &first, &valuator).unwrap();
-        assert_valued_again_when_thursday_falls_due(&plan, &first, &pins, reads);
+        for first in with_and_without_thursday(content) {
+            let pins = reversed_pins(first.content());
+            let plan = live_plan(first.content(), &pins, &["clean_price_mid"]);
+            let valuator = SnapshotValuator::new(plan.build_id.clone(), 1).unwrap();
+            let reads = Reads::new(&plan, &first, &valuator).unwrap();
+            assert_valued_again_when_thursday_falls_due(&plan, &first, &pins, reads);
+        }
     }
 
     /// A fixed bullet whose yield-yield measures are asked is valued again when the fixings
@@ -1594,7 +1604,7 @@ mod tests {
     /// Wednesday, Thursday and Friday; over a swap curve from Saturday it carries the
     /// latest fixing due for Thursday's and Friday's, Wednesday's until Thursday's falls
     /// due at 16:00. The tick at that time values it, as judging every pin does, and no
-    /// other tick does.
+    /// other tick does, whether or not Thursday's is held by then.
     #[test]
     fn a_bullet_whose_dated_swap_fixing_moves_is_valued_again() {
         let mut content = fixture::content();
@@ -1607,24 +1617,22 @@ mod tests {
         content.configuration.analytics_curves.swap_curve = Some(friday_sofr_market(&mut content));
         content.configuration.dated_swap = crate::dated_swap::tests::configuration().dated_swap;
         content.dated_swap = Some(Arc::new(swap));
-        let first = Arc::new(MarketSnapshot::new(content).unwrap());
-        let pins = reversed_pins(first.content());
-        let plan = live_plan(
-            first.content(),
-            &pins,
-            &[
-                "clean_price_mid",
-                "asw_yield_yield_mid",
-                "dated_swap_rate_mid",
-            ],
-        );
-        let valuator = SnapshotValuator::new(plan.build_id.clone(), 1).unwrap();
-        let reads = Reads::new(&plan, &first, &valuator).unwrap();
-        assert!(matches!(
-            reads.by_pin[0].observed,
-            Some(ObservedFixings::Swaps(_))
-        ));
-        assert_valued_again_when_thursday_falls_due(&plan, &first, &pins, reads);
+        let measures = [
+            "clean_price_mid",
+            "asw_yield_yield_mid",
+            "dated_swap_rate_mid",
+        ];
+        for first in with_and_without_thursday(content) {
+            let pins = reversed_pins(first.content());
+            let plan = live_plan(first.content(), &pins, &measures);
+            let valuator = SnapshotValuator::new(plan.build_id.clone(), 1).unwrap();
+            let reads = Reads::new(&plan, &first, &valuator).unwrap();
+            assert!(matches!(
+                reads.by_pin[0].observed,
+                Some(ObservedFixings::Swaps(_))
+            ));
+            assert_valued_again_when_thursday_falls_due(&plan, &first, &pins, reads);
+        }
     }
 
     /// [`fixture::content`]'s bond, asked for its price and its cross-currency spread, over

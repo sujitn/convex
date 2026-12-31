@@ -515,9 +515,16 @@ impl UnfittedCapture {
             rates.insert(&observed.key, (observed, carried));
             rates.insert(&source.key, (source, rate));
         }
+        let is_late = |fixing: &AwaitedFixing| fixing.is_due_by(context.known_at);
         if !missing.is_empty() {
-            let missing = missing.into_iter().collect();
-            return Err(CurveInstanceError::MissingFixings(missing));
+            let unvalued = |fixing| AwaitedFixing {
+                stand_in: None,
+                ..fixing
+            };
+            return Err(CurveInstanceError::MissingFixings {
+                missing: missing.into_iter().collect(),
+                also_late: (awaited.into_iter().filter(is_late).map(unvalued)).collect(),
+            });
         }
         let published = || rates.values().filter(|(_, rate)| !rate.is_carried());
         let not_entitled: Vec<AwaitedFixing> = published()
@@ -528,8 +535,7 @@ impl UnfittedCapture {
             return Err(CurveInstanceError::FixingsNotEntitled(not_entitled));
         }
         let is_preliminary = published().any(|(_, rate)| rate.status == FixingStatus::Preliminary);
-        let is_late = || (awaited.iter()).any(|fixing| fixing.due_at <= context.known_at);
-        if is_preliminary || !self.is_live && is_late() {
+        if is_preliminary || !self.is_live && awaited.iter().any(is_late) {
             self.record.quality = worse(self.record.quality, DataQuality::Indicative);
         }
         for (fixing, rate) in published() {

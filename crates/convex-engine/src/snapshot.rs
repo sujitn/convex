@@ -2583,7 +2583,7 @@ pub(crate) fn as_of_date(as_of: UtcTimestamp) -> convex_core::Date {
 }
 
 /// The fixings a valuation reads on one snapshot, and when they next move.
-#[derive(Default)]
+#[derive(Default, PartialEq)]
 #[cfg_attr(test, derive(Clone))]
 pub(crate) struct FixingReads {
     /// Those its floating rate note, or each configured swap it is valued against, reads or

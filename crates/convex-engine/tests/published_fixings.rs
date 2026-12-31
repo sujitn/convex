@@ -206,7 +206,7 @@ fn a_rate_due_and_not_held_is_refused_unless_the_policy_projects_it() {
     );
     let one = &held_on(DATE)[..1];
     let refused = build_group_at(&rates, usd_group(), AFTER, one).unwrap_err();
-    let CurveInstanceError::MissingFixings(missing) = refused else {
+    let CurveInstanceError::MissingFixings { missing, .. } = refused else {
         panic!("{refused}");
     };
     assert_eq!(indices(&missing), ["USD.TERM6M"]);
