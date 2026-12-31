@@ -1013,6 +1013,15 @@ the changes that matter when you upgrade.
 
 ### convex-server
 
+- **The desk demo's curves are fitted to SOFR futures and swaps.** Its discount curve is built
+  Live from a one-week swap, twelve three-month futures and swaps from 4 to 30 years, and its
+  SOFR curve is read off it. Three investment grade bonds are on a Z-spread to it, so an
+  override of a future or a swap moves them, their clients' prices and P&L at once.
+  - It settles the next business day, so a run keeps its curves past midnight UTC, and it opens
+    with the SOFR fixings published by its launch.
+  - `convex-feed-sim` posts the futures' prices, their convexities and the swaps' rates, each named
+    in its feed file's `curve_quotes` with its opening value and what a basis point of rates moves
+    it. It posts no curve revisions, so `GET /api/v1/curves` gives the curves stored at the launch.
 - **A request that prices now reads the curves the Live runtime built.** A quote, a batch, the
   calculator and a request for quote that name no `known_at` priced on the stored revision of
   a curve the runtime builds, so an override of one of its nodes moved the Live spread and
@@ -1156,8 +1165,7 @@ the changes that matter when you upgrade.
   from, from the observations posted to `POST /api/v1/market/observations`, again on the
   group's `rebuild` trigger, and prices on them. Each result names the version of each
   curve it read. A group that cannot be built fails only the bonds on its curves.
-  `convex-feed-sim` observes the curves' nodes, and the desk demo prices Live on a
-  discount curve built from them. See
+  `convex-feed-sim` posts the quotes the desk demo's curves are built from. See
   [Live curves](docs/CURVE-DEFINITIONS.md#live-curves).
 - **Market data rules and source fallback.** A `market_data_rule` says how old an observable's
   values may be, for one source, every source or every observable, before they are stale. A
@@ -1215,8 +1223,8 @@ the changes that matter when you upgrade.
   and the command exits 1. The stream adapter lists them on the frame's `streaming` event
   by their place in the frame. A stream subscription may list `observations`; an image
   must cover each.
-- **The showcase and desk demo seeds hold their curves' market data keys:** a
-  `curve_value` observable for each supplied node, bound to the curves' synthetic source.
+- **The showcase seed holds its curves' market data keys:** a `curve_value` observable for each
+  supplied node, bound to the curves' synthetic source.
 - **Callables on their workouts, perpetuals and floating rate notes now explain on `/pnl`.**
   A close records each position's risk in the level it is quoted on: `risk` is
   `{"kind": "yield", "yield_type": "to_maturity" | "to_worst", "yield_mid", …}`,
@@ -1228,11 +1236,9 @@ the changes that matter when you upgrade.
   maturity has a rolled price. A book's DV01 and duration limits now read its workout
   callables and perpetuals, and its CS01 limit its notes.
 - **The desk demo's curves move with rates.** Every 10 seconds the feed moves Treasury
-  yields and posts a new revision of the discount and SOFR curves, shifted in parallel by
-  the same move; credit still moves each second. A bond's Z-spread now moves with credit
+  yields and the curves by the same move; credit still moves each second. A bond's Z-spread now moves with credit
   rather than taking the whole yield move, so the book screen's P&L splits into rates and
-  spread. A run still stops after 23 hours, now because the runtime settles on the
-  launch's date.
+  spread. A run still stops after 23 hours, now because the runtime settles on one date.
 - **The desk demo runs on Windows.** Its server settings name the database and the desk
   app with forward slashes (a backslash path was a bad TOML escape, so the server refused
   them), and its build finds `npm` as `npm.cmd`.

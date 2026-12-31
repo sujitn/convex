@@ -318,10 +318,10 @@ frame must cover each. At a stream session's start the connector sends each pair
 
 ## Fixtures
 
-The showcase and desk demo seeds hold the first keys: one `curve_value` key for each
-supplied node of their synthetic curves, bound to the curves' synthetic source. A
-discount factor or survival probability of 1 at time 0 is a curve's definitional origin
-and has no key. No public-data fixture is read by any tested path, so none was moved.
+The showcase seed holds one `curve_value` key for each supplied node of its synthetic curves,
+bound to their synthetic source. A discount factor or survival probability of 1 at time 0 is a
+curve's definitional origin and has no key. The [desk demo's](../deploy/desk/README.md) holds
+the futures' prices, their convexities and the swaps' rates its curves are fitted to. No public-data fixture is read by any tested path, so none was moved.
 
 ## Bounds
 

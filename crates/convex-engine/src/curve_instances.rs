@@ -17,7 +17,8 @@ mod dates;
 mod inflation;
 
 pub use calibrated::FitSettings;
-pub use construction::{admit_curve_definition, library_unit, Construction};
+use construction::library_unit;
+pub use construction::{admit_curve_definition, Construction};
 pub(crate) use inflation::level_keys;
 pub use inflation::{IndexLevelStatus, InflationCurveLevels, MonthlyIndexLevel};
 

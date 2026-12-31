@@ -68,6 +68,9 @@ jobs:
       - name: Prove library coverage rejects incomplete and declaration-only support
         run: python3 -m unittest discover -s tools/library -p "test_*.py"
 
+      - name: Check the desk demo's launch dates and curve quotes
+        run: python3 -m unittest discover -s deploy/desk -p "test_*.py"
+
       - name: Check independent fixed-365 short-bill reference bytes
         run: python3 tests/scripts/simple_bill_reference.py check
 

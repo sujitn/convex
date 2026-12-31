@@ -4,57 +4,63 @@ Everything here is fictional and labelled demo: the issuers, the bonds, the book
 curves and the fixings. `generate` writes, into a work directory:
 
   seed.json       the `convex-core-inputs` file: reference data (bonds and their masters,
-                  pricing rules, the Treasury benchmark set, the books, the curves'
-                  definitions and the desk's market data set), curve recipes, SOFR fixings
-                  through the last weekday and the pricing configuration
+                  pricing rules, the Treasury benchmark set, the books, the futures, quotes
+                  and definitions of the curves, and the desk's market data set), the curves
+                  as they open, the SOFR fixings published by the launch and the pricing
+                  configuration
   selection.json  the `convex-config compile` selection: the books, quote sources, measures
-                  and client tiers, settling on the launch's settlement date
+                  and client tiers, settling the business day after the launch
   fixtures.json   one activation fixture: a quote for every bond and the value each must
   events.jsonl    give exactly; and its events as the replay file
-  feed.json       the feed's instruments, opening prices, sensitivities, curves, the
-                  observed curve nodes and fixings
+  feed.json       the feed's instruments, opening prices, sensitivities, curve quotes and
+                  fixings
 
 and returns what the launcher sets up once the server runs: the desk's opening marks and
 the bonds the RFQ simulator trades.
 
-The Live runtime builds the discount and SOFR curves from the feed's observations of their
-nodes, through the desk's market data set; each definition is read off the stored recipe.
-A SOFR curve built on the day cannot forecast a fixing observed before it starts and not
-yet published, such as Friday's over a weekend, so the floaters carry the latest SOFR due
-until it falls due, and their measures are indicative meanwhile. Request-time pricing
-and curve queries read the stored recipes, which the feed moves with the observations.
+The Live runtime fits the discount curve to the SOFR futures and swaps the feed quotes, which
+`sofr_curve.py` makes up, through the desk's market data set. The SOFR curve is read off the
+fit. Curves that start on the day cannot forecast a fixing observed before then and not yet
+published, such as Friday's over a weekend, so the floaters carry the latest SOFR due until
+it falls due, and their measures are indicative meanwhile. Activation prices on the curves
+stored at the launch, which are the fit of the opening quotes.
 
 The activation fixture asserts each bond's quote back (a clean price, a yield to worst, a
-discount margin, a sinker's price times its factor), except a bond on a spread to a
-Treasury, whose yield is the Treasury's street yield plus the spread. That yield comes from
+discount margin, a Z-spread, a sinker's price times its factor), except a bond on a spread to
+a Treasury, whose yield is the Treasury's street yield plus the spread. That yield comes from
 `street_clean_price` below, an independent street-convention price for a Treasury paying
 unadjusted on its regular semiannual schedule, accruing ACT/ACT ICMA.
 """
 from __future__ import annotations
 
-import copy
 import json
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from datetime import date, datetime, timedelta, timezone
 from decimal import ROUND_HALF_EVEN, Decimal, getcontext
 from pathlib import Path
 from typing import NamedTuple
 
+import sifma
+from sifma import add_months
+from sofr_curve import (CONTRACT_MIN_GAP_DAYS, PAYMENT_LAG_DAYS, PRICE_DECIMALS, RATE_DECIMALS, SOFR,
+                        SPOT_LAG_DAYS, SWAP_YEARS, SofrFuture, SofrMarket)
+
 getcontext().prec = 50
 
-ROOT = Path(__file__).resolve().parents[2]
 CONFIG_ID = 'DESK-USD'
 FEED_SOURCE = 'desk-feed'
 LEVEL_SOURCE = 'desk'
-SET_ID = 'UST-OTR'
-OVERRIDE_SET = 'DESK-CLOSE'  # the market data set the desk's marks are saved in, and its curves built from
+BENCHMARK_SET_ID = 'UST-OTR'
+MARKET_DATA_SET_ID = 'DESK-CLOSE'  # holds the desk's marks, and the quotes its curves are built from
 CURVE_GROUP = 'USD'  # the group of the curves the Live runtime builds
-BUILT_CURVES = ('D.OIS', 'P.SOFR')
-INDEX_ID = 'USD.SOFR'  # the projection recipe's index, which the rate index names
+DISCOUNT_CURVE = 'D.OIS'  # fitted to SOFR futures and swaps
+PROJECTION_CURVE = 'P.SOFR'  # SOFR as the discount curve has it, for the floaters
+INDEX_ID = 'USD.SOFR'
+SWAP_CONVENTION = 'USD-SOFR-OIS'
 FIXING_SOURCE = 'demo-administrator'
 FIXING_LAG_DAYS = 1  # published the next business day,
-FIXING_HOUR_UTC = 13  # at 13:00 UTC
-SOFR = Decimal('0.0430')
+FIXING_HOUR_UTC = 13  # at 13:00 UTC,
+FIXING_ALLOWANCE_S = 300  # and due five minutes after: Live prices no bond on a curve awaiting a fixing that is due
 CALENDAR = 'cal-sifma'
 EFFECTIVE = {'from': '2020-01-01T00:00:00Z', 'until': None}
 PROVENANCE = {'source': 'desk-demo', 'evidence_reference': 'synthetic'}
@@ -68,68 +74,6 @@ MEASURES = [
 # A Treasury pays twice a year.
 TREASURY_FREQUENCY = 2
 TREASURY_PERIOD_MONTHS = 12 // TREASURY_FREQUENCY
-
-
-# ---------------------------------------------------------------------------------------
-# Dates
-# ---------------------------------------------------------------------------------------
-
-def add_months(day: date, months: int) -> date:
-    """`day` moved by whole months; the day of month is at most 28 here, so it always exists."""
-    index = day.year * 12 + day.month - 1 + months
-    return date(index // 12, index % 12 + 1, day.day)
-
-
-def observed(day: date, saturday_to_friday: bool = False) -> date:
-    """A fixed holiday on a Sunday is observed on the Monday after; one on a Saturday, on the
-    Friday before if `saturday_to_friday`."""
-    if day.weekday() == 5 and saturday_to_friday:
-        return day - timedelta(days=1)
-    return day + timedelta(days=1) if day.weekday() == 6 else day
-
-
-def nth_weekday(year: int, month: int, weekday: int, nth: int) -> date:
-    first = date(year, month, 1)
-    return first + timedelta(days=(weekday - first.weekday()) % 7 + 7 * (nth - 1))
-
-
-def last_weekday(year: int, month: int, weekday: int) -> date:
-    last = add_months(date(year, month, 1), 1) - timedelta(days=1)
-    return last - timedelta(days=(last.weekday() - weekday) % 7)
-
-
-def easter(year: int) -> date:
-    """Western Easter Sunday (the anonymous Gregorian computus)."""
-    a, b, c = year % 19, year // 100, year % 100
-    d, e = divmod(b, 4)
-    g = (8 * b + 13) // 25
-    h = (19 * a + b - d - g + 15) % 30
-    i, k = divmod(c, 4)
-    m = (32 + 2 * e + 2 * i - h - k) % 7
-    days = h + m - 7 * ((a + 11 * h + 19 * m) // 433)
-    month = (days + 90) // 25
-    return date(year, month, (days + 33 * month + 19) % 32)
-
-
-def sifma_holidays(year: int) -> set[date]:
-    """The SIFMA holidays of `year`, as the server's calendar holds them."""
-    monday, thursday = 0, 3
-    holidays = {observed(date(year, 1, 1)), nth_weekday(year, 1, monday, 3), nth_weekday(year, 2, monday, 3),
-                easter(year) - timedelta(days=2), last_weekday(year, 5, monday),
-                observed(date(year, 7, 4), saturday_to_friday=True),
-                nth_weekday(year, 9, monday, 1), nth_weekday(year, 10, monday, 2), observed(date(year, 11, 11)),
-                nth_weekday(year, 11, thursday, 4), observed(date(year, 12, 25), saturday_to_friday=True)}
-    if year >= 2022:
-        holidays.add(observed(date(year, 6, 19), saturday_to_friday=True))
-    return holidays
-
-
-def business_day_on_or_after(day: date) -> date:
-    """`day`, or the next SIFMA business day after it."""
-    holidays = sifma_holidays(day.year) | sifma_holidays(day.year + 1)
-    while day.weekday() >= 5 or day in holidays:
-        day += timedelta(days=1)
-    return day
 
 
 def stamp(at: datetime) -> str:
@@ -362,7 +306,7 @@ def add_treasuries(universe: Universe) -> dict[str, Decimal]:
                                      modified_duration=modified_duration(coupon, issue, maturity, settlement, ytm, price)))
         opening_yields[treasury.tenor] = ytm
         securities.append({'tenor': treasury.tenor, 'instrument_id': instrument_id, 'version': 1})
-    universe.benchmark_set = master('benchmark_set', {'benchmark_set_id': SET_ID, 'currency': 'USD',
+    universe.benchmark_set = master('benchmark_set', {'benchmark_set_id': BENCHMARK_SET_ID, 'currency': 'USD',
                                                       'securities': securities, 'effective': EFFECTIVE,
                                                       'provenance': PROVENANCE})
     universe.benchmark_ids = [security['instrument_id'] for security in securities]
@@ -380,8 +324,9 @@ def corporate_issue(settlement: date, years_ago: int) -> date:
 
 
 def add_investment_grade(universe: Universe, opening_yields: dict[str, Decimal]) -> None:
-    """Bullets on a spread to the Treasury of their tenor, each expected at that Treasury's
-    street yield plus its spread."""
+    """Bullets on a spread, most to the Treasury of their tenor, each expected at that
+    Treasury's street yield plus its spread. Those with no tenor are on a Z-spread to the
+    discount curve, expected back, so they move with the futures and swaps it is fitted to."""
     for instrument_id, issuer_id, coupon, years_ago, term, tenor, spread in [
         ('IG-HPU-30', 'HARBOR-UTIL', '0.0465', 1, 5, '5Y', '92'),
         ('IG-HPU-35', 'HARBOR-UTIL', '0.0510', 1, 10, '10Y', '118'),
@@ -390,19 +335,25 @@ def add_investment_grade(universe: Universe, opening_yields: dict[str, Decimal])
         ('IG-BWT-31', 'BLUEWATER-TEL', '0.0475', 1, 6, '5Y', '128'),
         ('IG-BWT-55', 'BLUEWATER-TEL', '0.0560', 1, 30, '30Y', '162'),
         ('IG-SRL-33', 'SUMMIT-RAIL', '0.0490', 1, 8, '7Y', '84'),
-        ('IG-SRL-45', 'SUMMIT-RAIL', '0.0540', 1, 20, '20Y', '110'),
-        ('IG-MER-29', 'MERIDIAN-BANK', '0.0440', 0, 3, '2Y', '72'),
-        ('IG-MER-36', 'MERIDIAN-BANK', '0.0515', 0, 10, '10Y', '138'),
+        ('IG-SRL-45', 'SUMMIT-RAIL', '0.0540', 1, 20, None, '175'),
+        ('IG-MER-29', 'MERIDIAN-BANK', '0.0440', 0, 3, None, '95'),
+        ('IG-MER-36', 'MERIDIAN-BANK', '0.0515', 0, 10, None, '165'),
     ]:
         issue = corporate_issue(universe.settlement, years_ago)
         maturity = add_months(issue, 12 * term)
         universe.bonds.append(bond(instrument_id, issuer_id, issue=issue,
                                    maturity=maturity, coupon=Decimal(coupon), frequency=2,
                                    convention='convention-corporate', bond_type='FixedBullet'))
-        universe.rules.append(rule(instrument_id, {'kind': 'benchmark_spread', 'tenor': tenor},
-                                   benchmark_set=SET_ID, width=widths('basis_points', '2', '4', '8')))
-        universe.quotes.append(Quote(instrument_id, LEVEL_SOURCE, 'mid_spread', spread,
-                                     'ytm_mid', opening_yields[tenor] + Decimal(spread) / 10000))
+        if tenor:
+            method = {'kind': 'benchmark_spread', 'tenor': tenor}
+            expected = 'ytm_mid', opening_yields[tenor] + Decimal(spread) / 10000
+        else:
+            method = {'kind': 'z_spread'}
+            expected = 'z_spread_mid', Decimal(spread)
+        # On a Z-spread too, the set gives the bond's G-spread.
+        universe.rules.append(rule(instrument_id, method,
+                                   benchmark_set=BENCHMARK_SET_ID, width=widths('basis_points', '2', '4', '8')))
+        universe.quotes.append(Quote(instrument_id, LEVEL_SOURCE, 'mid_spread', spread, *expected))
 
 
 def add_high_yield(universe: Universe) -> None:
@@ -435,7 +386,8 @@ def add_high_yield(universe: Universe) -> None:
 
 
 def add_floaters(universe: Universe) -> None:
-    """SOFR notes quoted by discount margin."""
+    """SOFR notes quoted by discount margin, each day's SOFR read two business days back."""
+    lookback = {'lookback_business_days': 2, 'observation_shift': False, 'lockout_business_days': 0}
     for instrument_id, issuer_id, quoted_margin, term, margin in [
         ('FRN-MER-29', 'MERIDIAN-BANK', '65', 3, '58'),
         ('FRN-HPU-30', 'HARBOR-UTIL', '80', 4, '74'),
@@ -445,7 +397,7 @@ def add_floaters(universe: Universe) -> None:
         universe.bonds.append(bond(instrument_id, issuer_id, suffix=f' SOFR+{quoted_margin}',
                                    issue=issue, maturity=maturity, coupon=None, frequency=4, convention='convention-frn',
                                    bond_type='FloatingRate', payment_lag=2,
-                                   contractual={'floating_mechanics': {'index': {'id': 'usd-sofr', 'version': 1}, 'overrides': {}}},
+                                   contractual={'floating_mechanics': {'index': {'id': INDEX_ID, 'version': 1}, 'overrides': lookback}},
                                    floating_terms={'index': 'Sofr', 'spread': quoted_margin, 'reset_frequency': 4, 'cap': None, 'floor': None}))
         universe.rules.append(rule(instrument_id, {'kind': 'discount_margin'}))
         universe.quotes.append(Quote(instrument_id, LEVEL_SOURCE, 'mid_spread', margin,
@@ -560,8 +512,9 @@ LIMITS = {
 
 def references(universe: Universe, recorded: str, curve_masters: list, cutoff_utc_seconds: int) -> list:
     """The reference commands: masters, bonds, rules with the benchmark set, books, the
-    curves' market data keys, definitions and group, and the desk's market data set, which
-    reads the group from the feed and whose marks end at `cutoff_utc_seconds` each weekday."""
+    curves' contracts, market data keys, definitions and group, and the desk's market data
+    set, which reads the group from the feed and whose marks end at `cutoff_utc_seconds` each
+    weekday."""
     held = {position.instrument_id for _, positions in BOOKS.values() for position in positions}
     unheld = {b['instrument_id'] for b in universe.bonds} - held - set(universe.benchmark_ids)
     assert not unheld, f'every bond is held or a benchmark: {unheld}'
@@ -571,11 +524,11 @@ def references(universe: Universe, recorded: str, curve_masters: list, cutoff_ut
                                    'coverage_from': '1990-01-01', 'coverage_until': '2100-12-31',
                                    'effective': EFFECTIVE, 'provenance': PROVENANCE})
     rate_index = master('rate_index', {
-        'rate_index_id': 'usd-sofr', 'index_id': INDEX_ID, 'currency': 'USD', 'kind': 'overnight',
+        'rate_index_id': INDEX_ID, 'index_id': INDEX_ID, 'currency': 'USD', 'kind': 'overnight',
         'fixing_source': FIXING_SOURCE, 'calendar': CALENDAR,
-        'publication_lag_business_days': FIXING_LAG_DAYS, 'publication_utc_seconds': FIXING_HOUR_UTC * 3600,
-        'conventions': {'lookback_business_days': 2, 'observation_shift': False, 'lockout_business_days': 0},
-        'effective': EFFECTIVE, 'provenance': PROVENANCE})
+        'publication_lag_business_days': FIXING_LAG_DAYS, 'publication_utc_seconds': FIXING_HOUR_UTC * 3600 + FIXING_ALLOWANCE_S,
+        # The curves' swaps would read a lookback stated here, so each floater states its own.
+        'conventions': {}, 'effective': EFFECTIVE, 'provenance': PROVENANCE})
     conventions = [master('convention', {'convention_id': convention_id, 'settings': convention, 'effective': EFFECTIVE,
                                          'provenance': PROVENANCE}) for convention_id, convention in CONVENTIONS.items()]
     books = [master('book', {
@@ -586,7 +539,7 @@ def references(universe: Universe, recorded: str, curve_masters: list, cutoff_ut
                       for position in positions],
         'provenance': PROVENANCE}) for book_id, (name, positions) in BOOKS.items()]
     market_data_set = master('market_data_set', {
-        'set_id': OVERRIDE_SET, 'purpose': 'desk_close', 'cutoff_utc_seconds': cutoff_utc_seconds,
+        'set_id': MARKET_DATA_SET_ID, 'purpose': 'desk_close', 'cutoff_utc_seconds': cutoff_utc_seconds,
         'observations': [{'curve_group_id': CURVE_GROUP,
                           'fallback': {'sources': [FEED_SOURCE], 'when_exhausted': 'leave_missing'}}],
         'effective': EFFECTIVE, 'provenance': PROVENANCE})
@@ -602,97 +555,186 @@ def references(universe: Universe, recorded: str, curve_masters: list, cutoff_ut
             for key, changes, masters in commands]
 
 
-def showcase_inputs(recorded: datetime) -> tuple[list, dict, list]:
-    """The showcase's discount and SOFR projection recipes, recorded fresh, its pricing
-    configuration as `DESK-USD`, which also projects floaters on SOFR, and the market data
-    keys of those two curves' nodes, each bound to the feed's source, in force from the same
-    time."""
-    showcase = json.loads((ROOT / 'deploy/showcase/seed.json').read_text())
-    curves = []
-    for curve in showcase['curves']:
-        if curve['curve_id'] in ('D.OIS', 'P.SOFR'):
-            fresh = copy.deepcopy(curve)
-            fresh['source_time'] = fresh['recorded_at'] = stamp(recorded)
-            curves.append(fresh)
-    curve_ids = {curve['curve_id'] for curve in curves}
-    command, = (r['command'] for r in showcase['references']
-                if r['command']['idempotency_key'] == 'showcase-market-data-keys')
-    selected = {change['definition']['definition']['market_data_key'] for change in command['master_changes']
-                if change['definition']['kind'] == 'observable'
-                and change['definition']['definition']['kind'].get('curve_id') in curve_ids}
-    keys = []
-    for change in command['master_changes']:
-        if change['definition']['definition']['market_data_key'] in selected:
-            fresh = copy.deepcopy(change)
-            definition = fresh['definition']['definition']
-            definition['effective'] = {'from': stamp(recorded), 'until': None}
-            if fresh['definition']['kind'] == 'source_binding':
-                definition['source'] = FEED_SOURCE
-                definition['external']['namespace'] = FEED_SOURCE
-            keys.append(fresh)
-    assert INDEX_ID in {c['recipe']['role'].get('index_id') for c in curves}, 'the projection recipe names the index'
-    recorded_ms = int(recorded.timestamp() * 1000)
-    pricing = copy.deepcopy(showcase['pricing_configs'][0])
-    pricing.update(config_id=CONFIG_ID, description='Desk demo: synthetic USD bonds', created_at=recorded_ms, updated_at=recorded_ms)
-    pricing['analytics_curves']['frn_reference_curve'] = 'P.SOFR'
-    # The showcase's two swaps pin its own indices and conventions, which the desk does not
-    # hold: the desk's SOFR index looks back two days for its floaters.
-    pricing.pop('dated_swap', None)
-    pricing.pop('cross_currency_basis', None)
-    return curves, pricing, keys
+def pricing_configuration(recorded_at: datetime) -> dict:
+    """`DESK-USD`: each bond priced off its mid, on the two curves."""
+    recorded_ms = int(recorded_at.timestamp() * 1000)
+    return {
+        'config_id': CONFIG_ID, 'description': 'Desk demo: synthetic USD bonds', 'applies_to': {'currency': 'USD'},
+        'pricing_spec': {'MarketQuote': {'side': 'Mid'}}, 'bid_ask_spread': None,
+        'analytics_curves': {'discount_curve': DISCOUNT_CURVE, 'government_curve': None,
+                             'swap_curve': PROJECTION_CURVE, 'frn_reference_curve': PROJECTION_CURVE},
+        'priority': None, 'active': True, 'version': 1, 'created_at': recorded_ms, 'updated_at': recorded_ms,
+    }
 
 
-def curve_definitions(curves: list, keys: list, recorded: str) -> tuple[list, list]:
-    """A definition of each of `curves`, read off its stored recipe: one node for each node of
-    the recipe, at the market data key observing it, and a discount factor of 1 at the
-    origin as the definition's own. With the group that builds them, in force from
-    `recorded`; and the nodes the feed observes."""
-    observables = {(d['kind']['curve_id'], float(d['schedule']['years'])): d
-                   for d in (change['definition']['definition'] for change in keys
-                             if change['definition']['kind'] == 'observable')}
-    effective = {'from': recorded, 'until': None}
-    masters, observed = [], []
-    for curve in curves:
-        recipe = curve['recipe']
-        origin, nodes = None, []
-        for node in recipe['source']['Nodes']:
-            tenor = float(node['pillar']['Tenor'])
-            observable = observables.get((curve['curve_id'], tenor))
-            if observable is None:
-                assert recipe['representation'] == 'DiscountFactors' and tenor == 0 and node['quote']['value'] == 1, \
-                    f'{curve["curve_id"]} node at {tenor}Y is observed'
-                origin = {'value': '1', 'pillar': 'model_time'}
-                continue
-            nodes.append({'label': f'{node["pillar"]["Tenor"]}Y', 'market_data_key': observable['market_data_key'],
-                          'side': 'mid', 'date_rule': {'kind': 'model_time'}, 'required': True})
-            # The feed posts each node's value against the first version of its binding.
-            observed.append({'market_data_key': observable['market_data_key'], 'curve_id': curve['curve_id'],
-                             'tenor': tenor, 'unit': observable['unit'], 'binding_version': 1})
-        definition = {
-            'curve_id': curve['curve_id'], 'currency': recipe['currency'], 'form': {'kind': 'nodes'},
-            'construction': {field: recipe[field] for field in
-                             ('role', 'time_basis', 'representation', 'interpolation', 'extrapolation', 'calibration')},
-            'nodes': nodes, 'depends_on': [], 'effective': effective, 'provenance': PROVENANCE}
-        if origin:
-            definition['origin'] = origin
-        masters.append(master('curve_definition', definition))
-    masters.append(master('curve_group', {'group_id': CURVE_GROUP, 'curves': [c['curve_id'] for c in curves],
-                                          'rebuild': {'kind': 'immediate'}, 'effective': effective,
-                                          'provenance': PROVENANCE}))
-    return keys + masters, observed
+# How the zero rates of both curves are held, fitted or stored.
+CURVE_SHAPE = {'time_basis': 'Act365Fixed', 'representation': {'ZeroRates': {'compounding': 'Continuous'}},
+               'interpolation': 'Linear', 'extrapolation': 'Flat'}
+CURVE_ROLES = {DISCOUNT_CURVE: {'kind': 'Discount', 'collateral_currency': 'USD'},
+               PROJECTION_CURVE: {'kind': 'Projection', 'index_id': INDEX_ID}}
 
 
-def sofr_fixings(settlement: date, recorded: str) -> list:
-    """SOFR for each weekday before settlement, from beyond the floaters' current periods."""
-    fixings = []
-    day = settlement - timedelta(days=200)
-    while day < settlement:
-        if day.weekday() < 5:
-            fixings.append({'schema_version': 1, 'key': {'index_id': INDEX_ID, 'observation_date': day.isoformat(), 'source': FIXING_SOURCE},
-                            'version': 1, 'rate': {'unit': 'decimal_rate', 'value': str(SOFR)}, 'published_at': recorded,
-                            'recorded_at': recorded, 'is_preliminary': False, 'entitled': True, 'evidence_reference': 'synthetic'})
-        day += timedelta(days=1)
-    return fixings
+@dataclass
+class CurveQuote:
+    """A value the curves are fitted to, which the feed observes: at the open, and how far a
+    rise of a basis point in every zero rate moves it. A convexity is held."""
+    market_data_key: str
+    unit: str
+    value: str
+    move_per_basis_point: float = 0.0
+
+
+@dataclass
+class CurveInputs:
+    """What the Live runtime fits the curves from: the records, in the order they are
+    committed, the discount curve's nodes, and the quotes they read."""
+    masters: list = field(default_factory=list)
+    nodes: list = field(default_factory=list)
+    quotes: list = field(default_factory=list)
+
+    def add_quote(self, quote: CurveQuote, kind: dict, schedule: dict, convention: dict | None = None) -> None:
+        """Define `quote`'s market data key, bound to the feed's source."""
+        key = quote.market_data_key
+        self.masters += [
+            master('observable', {'market_data_key': key, 'kind': kind, 'schedule': schedule, 'convention': convention,
+                                  'unit': quote.unit, 'sides': 'mid', 'effective': EFFECTIVE, 'provenance': PROVENANCE}),
+            master('source_binding', {'market_data_key': key, 'source': FEED_SOURCE,
+                                      'external': {'kind': 'provider', 'namespace': FEED_SOURCE, 'value': key},
+                                      'fields': {'mid': 'value'}, 'scale': '1', 'effective': EFFECTIVE,
+                                      'provenance': PROVENANCE})]
+        self.quotes.append(quote)
+
+    def add_node(self, label: str, market_data_key: str, **terms: object) -> None:
+        self.nodes.append({'label': label, 'market_data_key': market_data_key, 'side': 'mid',
+                           'date_rule': {'kind': 'end_date'}, 'tolerance': '0.0000001', 'required': True, **terms})
+
+
+def futures_contract(future: SofrFuture) -> dict:
+    """A SOFR future's listed contract. Its convexity is market data, not the contract's."""
+    listed = add_months(future.start, -60).isoformat()
+    calendar = {'id': CALENDAR, 'version': 1}
+    return master('futures', {
+        'contract': {
+            'instrument_id': future.instrument_id,
+            'stamp': {'id': future.instrument_id, 'version': 1, 'source': PROVENANCE['source'],
+                      'source_at': EFFECTIVE['from'], 'available_at': EFFECTIVE['from'],
+                      'valid_until': stamp(datetime(2100, 1, 1, tzinfo=timezone.utc)), 'quality': 'synthetic',
+                      'evidence': PROVENANCE['evidence_reference']},
+            'exchange': 'CME', 'product_code': 'SR3', 'contract_code': future.label,
+            'contract_month': {'year': future.start.year, 'month': future.start.month}, 'currency': 'USD',
+            'listed_from': listed,
+            'last_trade': future.last_trade.isoformat(),
+            'expiry': future.end.isoformat(), 'currency_per_price_point': '2500',
+            'ticks': [{'from': listed, 'until': None, 'increment': '0.0025'}],
+            'daily_settlement': {'calendar': calendar, 'time_zone': 'America/Chicago', 'cash_decimal_places': 2},
+            'settlement': {
+                'kind': 'rate', 'final_settlement': future.node_date.isoformat(),
+                'accrual': {'kind': 'overnight', 'index': INDEX_ID, 'start': future.start.isoformat(),
+                            'end': future.end.isoformat(), 'calendar': calendar, 'averaging': 'compounded',
+                            'day_count': 'Act360'},
+                'convexity': {'kind': 'not_admitted'}}},
+        'effective': EFFECTIVE, 'provenance': PROVENANCE})
+
+
+def swap_convention() -> dict:
+    """SOFR against a fixed rate, both legs annual."""
+    leg = {'frequency': 'Annual', 'day_count': 'Act360', 'business_day_convention': 'ModifiedFollowing',
+           'calendar': CALENDAR, 'payment_lag_business_days': PAYMENT_LAG_DAYS, 'end_of_month': False,
+           'stub': 'short_first'}
+    return master('convention', {
+        'convention_id': SWAP_CONVENTION, 'effective': EFFECTIVE, 'provenance': PROVENANCE,
+        'settings': {'rates': {'spot_lag_business_days': SPOT_LAG_DAYS, 'legs': [
+            {'rate': {'kind': 'fixed'}, **leg},
+            {'rate': {'kind': 'floating', 'rate_index': {'id': INDEX_ID, 'version': 1}}, **leg}]}}})
+
+
+def curve_inputs(market: SofrMarket) -> CurveInputs:
+    """The swaps' convention, the futures' contracts and every quote on `market`, and the
+    discount curve's nodes: the one-week swap, the futures, then the longer swaps."""
+    inputs = CurveInputs(masters=[swap_convention()])
+
+    def add_swap(swap, tenor: dict) -> None:
+        key = f'ois:{INDEX_ID}:{swap.label}'
+        inputs.add_quote(CurveQuote(key, 'decimal_rate', f'{swap.quote(market.curve):.{RATE_DECIMALS}f}',
+                                    market.move_per_basis_point(swap)),
+                         {'kind': 'ois', 'rate_index_id': INDEX_ID}, {'kind': 'spot', 'tenor': tenor},
+                         {'id': SWAP_CONVENTION, 'version': 1})
+        inputs.add_node(swap.label, key)
+
+    add_swap(market.week_swap, {'Weeks': 1})
+    for future in market.futures:
+        inputs.masters.append(futures_contract(future))
+        reads = {'rate_index_id': INDEX_ID, 'futures_id': future.instrument_id}
+        month = {'kind': 'imm', 'contract': {'year': future.start.year, 'month': future.start.month}}
+        price_key, convexity_key = (f'{kind}:{INDEX_ID}:imm.{future.start:%Y-%m}' for kind in ('ois_future', 'futures_convexity'))
+        inputs.add_quote(CurveQuote(price_key, 'future_price100_minus_rate', f'{future.quote(market.curve):.{PRICE_DECIMALS}f}',
+                                    market.move_per_basis_point(future)),
+                         {'kind': 'ois_future', **reads}, month)
+        inputs.add_quote(CurveQuote(convexity_key, 'decimal_rate', f'{future.convexity:.{RATE_DECIMALS}f}'),
+                         {'kind': 'futures_convexity', **reads}, month)
+        inputs.add_node(future.label, price_key, convexity={'kind': 'observed', 'market_data_key': convexity_key},
+                        clash={'min_gap_days': CONTRACT_MIN_GAP_DAYS, 'drop': 'this_node'})
+    for years, swap in zip(SWAP_YEARS, market.swaps):
+        add_swap(swap, {'Years': years})
+    return inputs
+
+
+def curve_definitions(inputs: CurveInputs, recorded: str) -> list:
+    """The discount curve, fitted to its nodes; the projection curve, SOFR as the discount
+    curve has it; and the group that builds both, in force from `recorded`."""
+    common = {'effective': {'from': recorded, 'until': None}, 'provenance': PROVENANCE}
+    fit = {'family': 'rates', 'bootstrap': {'lower_zero': -0.08, 'upper_zero': 0.15, 'max_iterations': 100},
+           'overlap_policy': 'Reject',
+           'swaps': {'notional': '1000000', 'side': 'PayFixed', 'rounding': 'Unrounded', 'negative_coupons': 'Allow',
+                     'collateral_agreement': {'id': 'CSA-USD', 'version': 1}, 'term_resets': []},
+           'history': {'unpublished': 'ForecastUntilHeld', 'final_only': True, 'on_payment': 'Include'},
+           'controls': {'jacobian_step': 1e-6, 'minimum_singular_ratio': 1e-10, 'svd_iterations': 1000}}
+    return [
+        master('curve_definition', {
+            'curve_id': DISCOUNT_CURVE, 'currency': 'USD', 'form': {'kind': 'calibrated'},
+            'construction': {'role': CURVE_ROLES[DISCOUNT_CURVE], **CURVE_SHAPE, 'calibration': 'Piecewise', 'fit': fit},
+            'nodes': inputs.nodes, 'depends_on': [], **common}),
+        master('curve_definition', {
+            'curve_id': PROJECTION_CURVE, 'currency': 'USD', 'form': {'kind': 'overnight_projection', 'discount': DISCOUNT_CURVE},
+            'construction': {'role': CURVE_ROLES[PROJECTION_CURVE], **CURVE_SHAPE, 'calibration': 'Direct'},
+            'nodes': [], 'depends_on': [DISCOUNT_CURVE], **common}),
+        master('curve_group', {'group_id': CURVE_GROUP, 'curves': [DISCOUNT_CURVE, PROJECTION_CURVE],
+                               'rebuild': {'kind': 'immediate'}, **common}),
+    ]
+
+
+def stored_curves(market: SofrMarket, recorded: str) -> list:
+    """Both curves as they open, which activation prices on, as does a request for an earlier
+    time: the zero rates the Live runtime's fit gives at the opening quotes."""
+    nodes = [{'pillar': {'Date': node.day.isoformat()}, 'quote': {'value': node.zero_rate, 'unit': 'DecimalRate'}}
+             for node in market.curve.nodes]
+    return [{
+        'schema_version': 1, 'curve_id': curve_id, 'version': 1, 'source_time': recorded, 'recorded_at': recorded,
+        'source': PROVENANCE['source'], 'model_id': 'native.supplied.recipes', 'input_versions': [], 'quality': 'Demo',
+        'max_age_ms': 86400000,
+        'recipe': {'key': {'id': curve_id, 'version': '1'}, 'role': role, 'currency': 'USD',
+                   'reference_date': market.curve.origin.isoformat(), **CURVE_SHAPE, 'dependencies': [],
+                   'calibration': 'Direct', 'source': {'Nodes': nodes}},
+    } for curve_id, role in CURVE_ROLES.items()]
+
+
+def last_published(now: datetime) -> date:
+    """The latest day whose SOFR is published by `now`: at 13:00 UTC on the business day after."""
+    published_through = now.date() if now.hour >= FIXING_HOUR_UTC else now.date() - sifma.DAY
+    day = sifma.business_day_on_or_before(published_through)
+    while sifma.business_days_after(day, FIXING_LAG_DAYS) > published_through:
+        day = sifma.business_day_on_or_before(day - sifma.DAY)
+    return day
+
+
+def sofr_fixings(last: date, recorded: str) -> list:
+    """SOFR for each business day through `last`, from before the floaters' current periods
+    and the first future's window."""
+    days = (last - timedelta(days=back) for back in reversed(range(200)))
+    return [{'schema_version': 1, 'key': {'index_id': INDEX_ID, 'observation_date': day.isoformat(), 'source': FIXING_SOURCE},
+             'version': 1, 'rate': {'unit': 'decimal_rate', 'value': SOFR}, 'published_at': recorded,
+             'recorded_at': recorded, 'is_preliminary': False, 'entitled': True, 'evidence_reference': 'synthetic'}
+            for day in days if sifma.is_business_day(day)]
 
 
 def opening_events(universe: Universe, now: datetime) -> list:
@@ -704,16 +746,16 @@ def opening_events(universe: Universe, now: datetime) -> list:
             for q in universe.quotes]
 
 
-def feed_plan(universe: Universe, curves: list, observed: list, last_fixing: str) -> dict:
-    """The feed's priced bonds, the curves it moves with rates and the nodes of them it
-    observes, and the index whose fixings it publishes."""
+def feed_plan(universe: Universe, curve_quotes: list, last_fixing: date) -> dict:
+    """The feed's priced bonds, the quotes the curves are fitted to, and the index whose
+    fixings it publishes, after `last_fixing`."""
     return {
         'source': FEED_SOURCE,
         'prices': [{'instrument_id': q.instrument_id, 'price': q.value, 'modified_duration': q.modified_duration,
                     'credit_beta': q.credit_beta} for q in universe.quotes if q.source == FEED_SOURCE],
-        'curves': curves,
-        'observed_nodes': observed,
-        'fixings': {'index_id': INDEX_ID, 'source': FIXING_SOURCE, 'rate': str(SOFR), 'last_observation': last_fixing,
+        # The feed posts each quote against the first version of its binding.
+        'curve_quotes': [{**asdict(quote), 'binding_version': 1} for quote in curve_quotes],
+        'fixings': {'index_id': INDEX_ID, 'source': FIXING_SOURCE, 'rate': SOFR, 'last_observation': last_fixing.isoformat(),
                     'publication_lag_business_days': FIXING_LAG_DAYS, 'publication_hour_utc': FIXING_HOUR_UTC},
     }
 
@@ -732,16 +774,19 @@ def generate(work: Path, now: datetime | None = None) -> Launch:
     now = (now or datetime.now(timezone.utc)).replace(microsecond=0)
     recorded_at = now - timedelta(seconds=30)
     recorded = stamp(recorded_at)
-    settlement = business_day_on_or_after(now.date())
+    # The next business day, as Treasuries settle. The curves start on the UTC date, so they
+    # still build once that turns.
+    settlement = sifma.business_days_after(now.date(), 1)
     universe = build(settlement)
-    curves, pricing, keys = showcase_inputs(recorded_at)
-    built = [curve for curve in curves if curve['curve_id'] in BUILT_CURVES]
-    curve_masters, observed = curve_definitions(built, keys, recorded)
-    fixings = sofr_fixings(settlement, recorded)
+    market = SofrMarket.on(now.date())
+    inputs = curve_inputs(market)
+    curve_masters = inputs.masters + curve_definitions(inputs, recorded)
+    last_fixing = last_published(now)
     # The set's day ends at the launch's time of day, so the opening marks outlast the run.
     cutoff_utc_seconds = now.hour * 3600 + now.minute * 60 + now.second
-    seed = {'schema_version': 1, 'references': references(universe, recorded, curve_masters, cutoff_utc_seconds), 'curves': curves,
-            'fixings': fixings, 'pricing_configs': [pricing]}
+    seed = {'schema_version': 1, 'references': references(universe, recorded, curve_masters, cutoff_utc_seconds),
+            'curves': stored_curves(market, recorded), 'fixings': sofr_fixings(last_fixing, recorded),
+            'pricing_configs': [pricing_configuration(recorded_at)]}
     cutoff = stamp(now)
     selection = {
         'schema_version': 1, 'pricing_config': CONFIG_ID, 'books': list(BOOKS), 'source': FEED_SOURCE, 'fields': ['mid_price'],
@@ -755,7 +800,7 @@ def generate(work: Path, now: datetime | None = None) -> Launch:
     fixtures = [{'id': 'demo-opening-quotes', 'as_of': cutoff, 'known_at': cutoff, 'events': events,
                  'expected': [{'instrument_id': q.instrument_id, 'measure': q.expected_measure, 'value': float(q.expected_value),
                                'tolerance': 1e-8} for q in universe.quotes]}]
-    feed = feed_plan(universe, curves, observed, max(f['key']['observation_date'] for f in fixings))
+    feed = feed_plan(universe, inputs.quotes, last_fixing)
 
     work.mkdir(parents=True, exist_ok=True)
     for name, content in [('seed.json', seed), ('selection.json', selection), ('fixtures.json', fixtures), ('feed.json', feed)]:
