@@ -11,7 +11,6 @@ import unittest
 import check
 
 ROOT = Path(__file__).resolve().parents[2]
-TODAY = dt.date(2026, 10, 5)
 
 class AssuranceMutations(unittest.TestCase):
     def rejects(self, function, *args):
@@ -277,16 +276,22 @@ class AssuranceMutations(unittest.TestCase):
         mutation = mutation.replace('        run: cargo fmt --all -- --check', "        if: github.event_name == 'pull_request'\n        run: cargo fmt --all -- --check")
         self.rejects(check.check_workflow, mutation)
 
-    def test_expiry_owner_and_duplicate_exceptions(self):
+    def exceptions_as_reviewed(self):
+        """The repository's exceptions, and the day the last of them was reviewed."""
         source = check.read_json(ROOT/'tools/assurance/exceptions.json')
-        check.check_exceptions(source, TODAY)
-        for field, value in [('owner',''), ('expires_on','2026-10-05'), ('expires_on','2027-10-04'), ('reviewed_on','2026-10-06')]:
+        return source, max(dt.date.fromisoformat(row['reviewed_on']) for row in source['exceptions'])
+
+    def test_expiry_owner_and_duplicate_exceptions(self):
+        source, reviewed = self.exceptions_as_reviewed()
+        check.check_exceptions(source, reviewed)
+        day_after, past_limit = (str(reviewed + dt.timedelta(days=days)) for days in (1, 91))
+        for field, value in [('owner',''), ('expires_on',str(reviewed)), ('expires_on',past_limit), ('reviewed_on',day_after)]:
             candidate = copy.deepcopy(source)
             candidate['exceptions'][0][field] = value
-            self.rejects(check.check_exceptions, candidate, TODAY)
+            self.rejects(check.check_exceptions, candidate, reviewed)
         candidate = copy.deepcopy(source)
         candidate['exceptions'].append(candidate['exceptions'][0])
-        self.rejects(check.check_exceptions, candidate, TODAY)
+        self.rejects(check.check_exceptions, candidate, reviewed)
 
     def test_duplicate_json_is_not_silently_collapsed(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -296,7 +301,7 @@ class AssuranceMutations(unittest.TestCase):
 
     def test_source_inventory_rejects_missing_path_and_export(self):
         inventory = check.read_json(ROOT/'tools/assurance/inventory.json')
-        identifiers = check.check_exceptions(check.read_json(ROOT/'tools/assurance/exceptions.json'), TODAY)
+        identifiers = check.check_exceptions(*self.exceptions_as_reviewed())
         check.check_inventory(ROOT, inventory, identifiers)
         candidate = copy.deepcopy(inventory)
         candidate['files'].pop()
