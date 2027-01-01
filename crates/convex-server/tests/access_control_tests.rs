@@ -1577,10 +1577,12 @@ async fn live_curves_are_read_and_tried_with_whole_grants_and_not_the_operators_
     document.grants[0].roles = vec![Role::Reader];
     document.grants[0].data = vec![DataScope::Market];
     document.grants[0].resources = whole.map(|kind| (kind, vec!["*".into()])).into();
+    let expires_at = (chrono::Utc::now() + chrono::Duration::hours(1))
+        .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
     let tried = json!({
         "set_id": "DESK", "target": {"kind": "curve_shift", "curve_id": "ONE"},
         "value": {"value": "10", "unit": "spread_basis_points"},
-        "reason": "price_verification", "expires_at": "2099-01-01T00:00:00Z",
+        "reason": "price_verification", "expires_at": expires_at,
     });
     let read = async |document: PolicyDocument| {
         let router = captured_router(&issuer, document).await;

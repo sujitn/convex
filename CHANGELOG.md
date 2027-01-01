@@ -2198,8 +2198,8 @@ the changes that matter when you upgrade.
 ### convex-ports
 
 - `MarketOverride::check_curve_target` checks an override against the observable or curve it
-  replaces, found by a `TargetDefinitions`, as a commit does. `validate_target` checks its target
-  on its own, before anyone has proposed it.
+  replaces, found by a `TargetDefinitions`, as a commit does. `validate_request` checks what
+  its request states, its expiry, note and target, before anyone has proposed it.
 - **Breaking: compiled calendars are at rule version `convex-calendar-v2`,** since SIFMA's
   holidays changed. A stored calendar at `convex-calendar-v1` is refused: seed the store again.
 - **Inflation indices and their published levels are reference records**

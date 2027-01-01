@@ -202,20 +202,28 @@ impl MarketOverride {
                 if self.value == earlier.value && self.effective.until <= earlier.effective.until)
     }
 
-    /// Validate the override on its own: its expiry, its subjects, its note and its target
-    /// ([`Self::validate_target`]).
+    /// Validate the override on its own: what its request states ([`Self::validate_request`])
+    /// and its subjects.
     pub fn validate(&self) -> Result<(), ReferenceError> {
-        let Some(until) = self.effective.until else {
-            return Err(invalid("an override has an expiry"));
-        };
-        if !lasts_at_most(self.effective.from, until, MAX_OVERRIDE_SECONDS) {
-            return Err(invalid("an override lasts at most thirty days"));
-        }
+        self.validate_request()?;
         subject(&self.proposed_by)?;
         subject(&self.approved_by)?;
         if self.proposal_version.is_none() && self.approved_by != self.proposed_by {
             return Err(invalid(
                 "an override committed in one step is approved by its proposer",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Validate what a request for it states: its expiry, its note and its target.
+    pub fn validate_request(&self) -> Result<(), ReferenceError> {
+        let Some(until) = self.effective.until else {
+            return Err(invalid("an override has an expiry"));
+        };
+        if !lasts_at_most(self.effective.from, until, MAX_OVERRIDE_SECONDS) {
+            return Err(invalid(
+                "an override expires after it is set, and at most thirty days after",
             ));
         }
         if self
@@ -230,7 +238,7 @@ impl MarketOverride {
 
     /// Validate what it replaces on its own: how long its name is and, for a bond's level or a
     /// curve's shift, its value's unit.
-    pub fn validate_target(&self) -> Result<(), ReferenceError> {
+    fn validate_target(&self) -> Result<(), ReferenceError> {
         match &self.target {
             OverrideTarget::BondLevel { .. } if self.level_field().is_none() => Err(invalid(
                 "a bond's level is a price per 100, a decimal yield or basis points",

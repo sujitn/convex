@@ -488,6 +488,20 @@ async fn an_override_is_tried_on_the_live_curves_and_refused_where_it_breaks_one
         let (status, body) = put("refused", None, &refused).await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
     }
+    // An invalid request is refused before its rate is tried.
+    for (field, invalid) in [
+        ("expires_at", stamp(31 * 24 * HOUR)),
+        ("expires_at", "2026-01-01T00:00:00Z".to_owned()),
+        ("note", " ".to_owned()),
+    ] {
+        let mut request = ois_override(one_year, "5");
+        request[field] = json!(invalid);
+        let tried = server.send(Method::POST, TRIAL, Some(&request)).await;
+        for (status, body) in [tried, put("refused", Some(2), &request).await] {
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{field}: {body}");
+            assert_eq!(body["code"], "INVALID_INPUT", "{field}: {body}");
+        }
+    }
     server.stop().await;
 }
 

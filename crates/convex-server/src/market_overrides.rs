@@ -129,8 +129,9 @@ fn requested_override(
     })
 }
 
-/// Refuse to commit or propose `change` in place of `replaced` at `at` where its set is full
-/// ([`within_set_bound`]) or a Live curve could not be built with it ([`leaves_curves_built`]).
+/// Refuse to commit or propose `change` in place of `replaced` at `at` where its request is
+/// invalid, its set is full ([`within_set_bound`]) or a Live curve could not be built with it
+/// ([`leaves_curves_built`]). A retry is answered first: it may come after the override expired.
 pub(crate) async fn admit_override(
     state: &AppState,
     ctx: &Option<Extension<AccessContext>>,
@@ -138,6 +139,7 @@ pub(crate) async fn admit_override(
     replaced: Option<&MasterRecord>,
     at: UtcTimestamp,
 ) -> Result<(), Response> {
+    change.validate_request().map_err(reference_error)?;
     let repo: &dyn ReferenceRepository = state.engine.reference_repository().as_ref();
     within_set_bound(repo, change, replaced, at).await?;
     leaves_curves_built(state, ctx, change, replaced).await
@@ -233,6 +235,7 @@ pub(crate) async fn trial_override(
     payload: Result<Json<OverrideRequest>, JsonRejection>,
 ) -> Result<Json<OverrideTrialReply>, Response> {
     let change = requested_override(payload)?;
+    change.validate_request().map_err(reference_error)?;
     let permit = analytics_permit(&state)?;
     let cutoff = request_cutoff(&state.engine, None).map_err(IntoResponse::into_response)?;
     let engine = state.engine.clone();
@@ -255,7 +258,7 @@ pub(crate) fn new_override(
     reason: OverrideReason,
     effective: EffectiveInterval,
 ) -> Result<MarketOverride, ReferenceError> {
-    let change = MarketOverride {
+    Ok(MarketOverride {
         set_id: key.set_id,
         target: key.target,
         value,
@@ -269,9 +272,7 @@ pub(crate) fn new_override(
             source: SourceId::new("approvals-api").map_err(|_| ReferenceError::Unavailable)?,
             evidence_reference: String::new(),
         },
-    };
-    change.validate_target()?;
-    Ok(change)
+    })
 }
 
 /// `GET /api/v1/market/overrides` query.

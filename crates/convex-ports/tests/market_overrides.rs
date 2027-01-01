@@ -76,7 +76,7 @@ fn an_override_ends_within_thirty_days() {
     lasting(Some("2026-12-31T09:00:00Z")).unwrap();
     assert_eq!(
         refused(lasting(Some("2026-12-31T09:00:00.000001Z"))),
-        "an override lasts at most thirty days"
+        "an override expires after it is set, and at most thirty days after"
     );
 }
 

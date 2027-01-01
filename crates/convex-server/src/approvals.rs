@@ -662,11 +662,21 @@ async fn decide<K: Into<MasterKey>>(
         Decision::Approve => {
             require_role(&caller, rule.approver_role)?;
             let opened_at = proposal.effective.from;
-            if let Some(refusal) =
-                rule.refusal(&proposal.proposed_by, opened_at, &subject, caller.kind, at)
-            {
-                return Err(refused(refusal));
-            }
+            let check_in_time = |at| {
+                if let Some(refusal) =
+                    rule.refusal(&proposal.proposed_by, opened_at, &subject, caller.kind, at)
+                {
+                    return Err(refused(refusal));
+                }
+                if is_expired_override(&proposal.change, at) {
+                    return Err(conflict(
+                        "OVERRIDE_EXPIRED",
+                        "the proposed override has already expired; propose again",
+                    ));
+                }
+                Ok(())
+            };
+            check_in_time(at)?;
             if held.as_ref().map(|record| record.version) != proposal.base_version {
                 return Err(conflict(
                     "PROPOSAL_OUTDATED",
@@ -674,15 +684,10 @@ async fn decide<K: Into<MasterKey>>(
                 ));
             }
             if let MasterDefinition::MarketOverride(change) = proposal.change.as_ref() {
-                if change.effective.has_ended_by(at) {
-                    return Err(conflict(
-                        "OVERRIDE_EXPIRED",
-                        "the proposed override has already expired; propose again",
-                    ));
-                }
                 admit_override(state, ctx, change, held.as_ref(), now).await?;
-                // The trial took time, and a commit is dated when it is made.
+                // The trial took time: a commit is dated, and must be in time, when it is made.
                 at = commit_time(floor).map_err(reference_error)?;
+                check_in_time(at)?;
             }
             let version = Version::new(proposal.base_version.map_or(1, |v| v.get() + 1))
                 .map_err(|_| reference_error(ReferenceError::Unavailable))?;
