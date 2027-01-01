@@ -63,14 +63,13 @@ use crate::convention_swap::{
     self, profile, stub_type, swap_legs, FloatingIndex, SwapHelperTerms, UnadjustedDates,
 };
 use crate::core_workflow::fixing_observation;
-use crate::index_fixings::{carried_to, IndexFixings};
-use crate::snapshot::as_of_date;
+use crate::index_fixings::{carried_to, FixingStandIn, IndexFixings, RateCarry};
 
 use super::construction::{foreign_collateral, invalid};
 use super::{
     dates, first_version, input_version, input_versions, kept_after_clashes, key, latest_and_worst,
     library_recipe, resolve_nodes, retain_kept, tolerance, worse, AwaitedFixing, Construction,
-    CurveInstanceError, InstanceRequest, Member, ResolvedNode,
+    CurveInstanceError, InstanceRequest, Member, ObservationOrigin, ResolvedNode,
 };
 
 /// Calendar days a holiday table reaches past the last instrument date, so payment
@@ -310,52 +309,32 @@ impl Calendars {
 
     /// What the overnight rates `observed` from before the curves start are carried from in
     /// `context`, by index: a curve cannot project a date before its own. Only an index with
-    /// one no earlier than its latest due has any to carry, and none does where the history
-    /// policy forecasts nothing.
+    /// one no earlier than its latest due has any to carry.
     fn carries(
         &self,
         observed: &[ObservedFixing],
         context: FixingContext,
-    ) -> Result<BTreeMap<IndexId, RateCarry>, CurveInstanceError> {
+    ) -> Result<BTreeMap<IndexId, CarriedRates>, CurveInstanceError> {
         let mut carries = BTreeMap::new();
-        if context.unpublished == UnpublishedFixingPolicy::RequirePublished {
-            return Ok(carries);
-        }
-        let known_on = as_of_date(context.known_at);
         for (index_id, fixings) in &self.overnight {
-            let uncovered =
-                |_| CurveInstanceError::Invalid("an index's calendar covers its latest fixing due");
-            let latest_due_before = |date: Date| -> Result<ObservedFixing, CurveInstanceError> {
-                let observation_date = fixings
-                    .latest_due_before(date, context.known_at)
-                    .map_err(uncovered)?;
-                self.fixing_for(FixingRequirement {
-                    index_id: index_id.clone(),
-                    observation_date,
-                    expected_publication: fixings.publication(index_id, observation_date)?,
-                })
-            };
-            let next = (fixings.first_on_or_after(context.valuation_date)).map_err(uncovered)?;
-            let latest_due = latest_due_before(next.min(known_on).add_days(1))?;
-            let while_late = match context.unpublished {
-                UnpublishedFixingPolicy::ForecastUntilHeld => {
-                    let latest_date = latest_due.requirement.observation_date;
-                    Some(latest_due_before(latest_date)?)
-                }
-                UnpublishedFixingPolicy::Forecast | UnpublishedFixingPolicy::RequirePublished => {
-                    None
-                }
-            };
-            let carry = RateCarry {
-                latest_due,
-                while_late,
+            let carry = fixings
+                .rate_carry(context, context.valuation_date)
+                .map_err(|_| {
+                    CurveInstanceError::Invalid("an index's calendar covers its latest fixing due")
+                })?;
+            let Some(carry) = carry else { continue };
+            let sources = carry.sources().cloned();
+            let carried = CarriedRates {
+                sources: sources
+                    .map(|requirement| self.fixing_for(requirement))
+                    .collect::<Result<_, _>>()?,
+                carry,
             };
             let is_needed = observed.iter().any(|fixing| {
-                fixing.requirement.index_id == *index_id
-                    && carry.stands_in_for(fixing, context.valuation_date)
+                fixing.requirement.index_id == *index_id && carried.stands_in_for(fixing)
             });
             if is_needed {
-                carries.insert(index_id.clone(), carry);
+                carries.insert(index_id.clone(), carried);
             }
         }
         Ok(carries)
@@ -404,27 +383,21 @@ struct ObservedFixing {
     requirement: FixingRequirement,
 }
 
-/// What an overnight index's observations from before the curves start are carried from until
-/// their own fixings are held: the latest rate due, and where that is late, the one before it.
-struct RateCarry {
-    /// The index's latest fixing due by the build's instant, of those up to its first on or
-    /// after the curves' date.
-    latest_due: ObservedFixing,
-    /// The fixing before it, where the history policy waits for a late one.
-    while_late: Option<ObservedFixing>,
+/// What an overnight index's observations from before the curves start are valued on until
+/// their own fixings are held.
+struct CarriedRates {
+    carry: RateCarry,
+    /// The fixings it may carry the rate of, the latest first.
+    sources: Vec<ObservedFixing>,
 }
 
-impl RateCarry {
-    /// The fixings it may carry a rate from, the latest first.
-    fn sources(&self) -> impl Iterator<Item = &ObservedFixing> {
-        std::iter::once(&self.latest_due).chain(&self.while_late)
-    }
-
-    /// Whether it stands in for `observed`, which is not held, on a curve starting on
-    /// `reference_date`. Once the index's next fixing is due, an earlier one is missing.
-    fn stands_in_for(&self, observed: &ObservedFixing, reference_date: Date) -> bool {
-        let date = observed.requirement.observation_date;
-        self.latest_due.requirement.observation_date <= date && date < reference_date
+impl CarriedRates {
+    /// Whether it stands in for `observed`, whose own fixing is not held. An overnight rate
+    /// starts on the date it is observed on.
+    fn stands_in_for(&self, observed: &ObservedFixing) -> bool {
+        let requirement = &observed.requirement;
+        self.carry
+            .stands_in_for(requirement, requirement.observation_date)
     }
 }
 
@@ -442,14 +415,17 @@ pub(super) struct UnfittedCapture {
     /// Each fixing its helpers observe by the reference date, in index and date order.
     observed: Vec<ObservedFixing>,
     /// What those of each overnight index from before the reference date are carried from.
-    carries: BTreeMap<IndexId, RateCarry>,
+    carries: BTreeMap<IndexId, CarriedRates>,
+    /// Whether it is built on the Live runtime's values, and so again once a late fixing is
+    /// held.
+    is_live: bool,
 }
 
 impl UnfittedCapture {
     /// Each fixing its helpers observe by the reference date, and each whose rate one of those
     /// may carry, once.
     pub(super) fn fixing_keys(&self) -> Vec<FixingKey> {
-        let sources = self.carries.values().flat_map(RateCarry::sources);
+        let sources = self.carries.values().flat_map(|carried| &carried.sources);
         let read: BTreeSet<&FixingKey> = (self.observed.iter().chain(sources))
             .map(|fixing| &fixing.key)
             .collect();
@@ -471,9 +447,9 @@ impl UnfittedCapture {
     }
 
     /// Put each of `fixings` its fit reads in its inputs, named among its versions, with each
-    /// rate it carries, and list those it awaits. One it reads that is preliminary, and one
-    /// that is due and not held, makes its quality no better than indicative. A rate carried
-    /// for one not yet due does not.
+    /// rate it carries, and list those it awaits. One it reads that is preliminary makes its
+    /// quality no better than indicative. So does one that is due and not held, except in the
+    /// Live runtime, which builds its curves again once it is.
     fn resolve_fixings(
         &mut self,
         fixings: &[PublishedFixing],
@@ -492,10 +468,11 @@ impl UnfittedCapture {
         let resolve = |fixing: &ObservedFixing| {
             history.resolve(std::slice::from_ref(&fixing.requirement), context)
         };
-        let awaiting = |fixing: &ObservedFixing| AwaitedFixing {
+        let awaiting = |fixing: &ObservedFixing, stand_in| AwaitedFixing {
             key: fixing.key.clone(),
             due_at: fixing.requirement.expected_publication,
             final_only: context.final_only,
+            stand_in,
         };
         // Each rate the fit reads, published or carried, by the fixing it is the rate of.
         let mut rates = BTreeMap::new();
@@ -507,49 +484,58 @@ impl UnfittedCapture {
                 rates.insert(&observed.key, (observed, rate.clone()));
                 continue;
             }
-            let carry = (self.carries.get(&observed.requirement.index_id))
-                .filter(|carry| carry.stands_in_for(observed, context.valuation_date));
-            let Some(carry) = carry else {
-                let unheld = match resolution.missing() {
-                    [] => &mut awaited,
-                    _ => &mut missing,
-                };
-                unheld.insert(awaiting(observed));
+            let carried = (self.carries.get(&observed.requirement.index_id))
+                .filter(|carried| carried.stands_in_for(observed));
+            let Some(carried) = carried else {
+                if resolution.missing().is_empty() {
+                    awaited.insert(awaiting(observed, Some(FixingStandIn::Projected)));
+                } else {
+                    missing.insert(awaiting(observed, None));
+                }
                 continue;
             };
-            awaited.insert(awaiting(observed));
+            let mut unheld = vec![observed];
             let mut source = None;
-            for fixing in carry.sources() {
+            for fixing in &carried.sources {
                 if let Some(rate) = resolve(fixing)?.published().next() {
                     source = Some((fixing, rate.clone()));
                     break;
                 }
-                awaited.insert(awaiting(fixing));
+                unheld.push(fixing);
             }
             let Some((source, rate)) = source else {
-                missing.extend(carry.sources().map(awaiting));
+                missing.extend(carried.sources.iter().map(|fixing| awaiting(fixing, None)));
                 continue;
             };
+            let from = source.key.observation_date;
+            let stand_in = Some(FixingStandIn::Carried { from });
+            awaited.extend(unheld.into_iter().map(|fixing| awaiting(fixing, stand_in)));
             let date = observed.requirement.observation_date;
             let carried = carried_to(date, &rate, context.known_at);
             rates.insert(&observed.key, (observed, carried));
             rates.insert(&source.key, (source, rate));
         }
+        let is_late = |fixing: &AwaitedFixing| fixing.is_due_by(context.known_at);
         if !missing.is_empty() {
-            let missing = missing.into_iter().collect();
-            return Err(CurveInstanceError::MissingFixings(missing));
+            let unvalued = |fixing| AwaitedFixing {
+                stand_in: None,
+                ..fixing
+            };
+            return Err(CurveInstanceError::MissingFixings {
+                missing: missing.into_iter().collect(),
+                also_late: (awaited.into_iter().filter(is_late).map(unvalued)).collect(),
+            });
         }
         let published = || rates.values().filter(|(_, rate)| !rate.is_carried());
         let not_entitled: Vec<AwaitedFixing> = published()
             .filter(|(fixing, _)| !held[&fixing.key].entitled)
-            .map(|(fixing, _)| awaiting(fixing))
+            .map(|(fixing, _)| awaiting(fixing, None))
             .collect();
         if !not_entitled.is_empty() {
             return Err(CurveInstanceError::FixingsNotEntitled(not_entitled));
         }
         let is_preliminary = published().any(|(_, rate)| rate.status == FixingStatus::Preliminary);
-        let is_late = (awaited.iter()).any(|fixing| fixing.due_at <= context.known_at);
-        if is_preliminary || is_late {
+        if is_preliminary || !self.is_live && awaited.iter().any(is_late) {
             self.record.quality = worse(self.record.quality, DataQuality::Indicative);
         }
         for (fixing, rate) in published() {
@@ -729,6 +715,7 @@ pub(super) fn prepare(
         as_of: request.as_of,
         observed,
         carries,
+        is_live: request.observations.origin == ObservationOrigin::LiveSnapshot,
     })
 }
 

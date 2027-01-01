@@ -217,6 +217,8 @@ the changes that matter when you upgrade.
 
 ### convex-core
 
+- **`FixingContext::forecast_reason`** is public: why an observation not held may be forecast, or
+  none where it is missing.
 - **A fixing can be carried from an earlier date.** `FixingStatus::Carried { from }` marks an
   observation of a date whose own rate is not held, on the rate published for `from`. It resolves
   as a known rate, under `final_only` too, and a result that names its fixings says which were
@@ -1022,6 +1024,19 @@ the changes that matter when you upgrade.
   - `convex-feed-sim` posts the futures' prices, their convexities and the swaps' rates, each named
     in its feed file's `curve_quotes` with its opening value and what a basis point of rates moves
     it. It posts no curve revisions, so `GET /api/v1/curves` gives the curves stored at the launch.
+- **A late fixing no longer costs a desk its prices.** A rate past its publication hour and not
+  held left the Live curves that observe it `Indicative`, so the bonds on them failed, and failed
+  every floating rate note and configured swap that reads it. The rate that stood in before the
+  hour now stands in until the late one is held, or until the index's next observation falls due,
+  and the curves keep their quality. A fixing posted before its hour is read at once.
+  - `GET /api/v1/runtime` lists each late rate in `late_fixings`, with its index, date, the time
+    it was due and what stands in for it. The log warns once for each, and readiness does not
+    depend on them.
+  - A frozen set's curves are still `Indicative` while a rate they observe is late. A floating
+    rate note's measures, and those read from a configured swap, are `Indicative` while a rate is
+    carried, as before.
+  - The desk demo's SOFR is due at 13:00 UTC, when the feed publishes it. See
+    [late rates](docs/CURVE-DEFINITIONS.md#late-rates).
 - **A request that prices now reads the curves the Live runtime built.** A quote, a batch, the
   calculator and a request for quote that name no `known_at` priced on the stored revision of
   a curve the runtime builds, so an override of one of its nodes moved the Live spread and
@@ -1119,11 +1134,10 @@ the changes that matter when you upgrade.
 - **A floating rate note carries the latest fixing due** for a fixing awaiting publication
   that its projection curve starts after, such as Friday's SOFR over a weekend on a curve
   built Live, rather than failing. A term coupon carries when its reset starts before the
-  curve. The snapshot pins the fixing carried, until the awaited fixing falls due, and each
+  curve. The snapshot pins the fixing carried, until the awaited fixing is held, and each
   of the note's measures is no better than `Indicative` meanwhile; the result keeps its
-  inputs' quality, and a Live result expires when the index's fixing after the one
-  carried falls due, since the fixing carried moves to it then, held early or not. The
-  desk demo builds its SOFR curve Live too. See
+  inputs' quality, and a Live result expires when the index's next observation falls due,
+  since the fixing carried moves then. The desk demo builds its SOFR curve Live too. See
   [Live curves](docs/CURVE-DEFINITIONS.md#live-curves).
 - **A snapshot pins a floating rate note's fixings for its valuation's settlement:** the
   coupons a holder settling then is owed, observed by the snapshot's date. A runtime
@@ -1236,9 +1250,10 @@ the changes that matter when you upgrade.
   maturity has a rolled price. A book's DV01 and duration limits now read its workout
   callables and perpetuals, and its CS01 limit its notes.
 - **The desk demo's curves move with rates.** Every 10 seconds the feed moves Treasury
-  yields and the curves by the same move; credit still moves each second. A bond's Z-spread now moves with credit
-  rather than taking the whole yield move, so the book screen's P&L splits into rates and
-  spread. A run still stops after 23 hours, now because the runtime settles on one date.
+  yields and the curves by the same move; credit still moves each second. A bond's Z-spread
+  now moves with credit rather than taking the whole yield move, so the book screen's P&L
+  splits into rates and spread. A run still stops after 23 hours, now because the runtime
+  settles on one date.
 - **The desk demo runs on Windows.** Its server settings name the database and the desk
   app with forward slashes (a backslash path was a bad TOML escape, so the server refused
   them), and its build finds `npm` as `npm.cmd`.
@@ -1652,6 +1667,12 @@ the changes that matter when you upgrade.
   is still refused. A note's margin and risk, and a callable's OAS and risk, on a curve fitted
   to a swap, futures and longer swaps agree with
   `tests/scripts/fitted_curve_bond_reference.py`.
+- **Breaking:** `RuntimeHealth` gains `late_fixings`, the rates past their publication time that
+  the Live runtime's curves, notes and configured swaps do without, each a `LateFixing` with the
+  `FixingStandIn` it is valued on. `AwaitedFixing` gains `stand_in`.
+- **Breaking:** `CurveInstanceError::MissingFixings` holds the fixings that refuse a build as
+  `missing`, and gains `also_late`, each other late fixing. Its message names `missing` alone, as
+  before.
 - **`PricingEngine::request_cutoff` gives a request its cutoff and curves.** With no `known_at`
   it takes the runtime's curve builds and the clock; with one, the store at that time.
   `request_context` takes the `RequestCutoff`, where it took a `UtcTimestamp`:
@@ -1766,8 +1787,8 @@ the changes that matter when you upgrade.
   capture holds each and names it. See
   [published rates](docs/CURVE-DEFINITIONS.md#published-rates).
   - A group whose fits say `ForecastUntilHeld` projects its own date's rate while it is due and
-    not held, and its curves are `Indicative` until then. Under `Forecast` the build is refused,
-    naming the index and the date.
+    not held, and a frozen set's curves are `Indicative` until then. Under `Forecast` the build
+    is refused, naming the index and the date.
   - Live fits an `immediate` or `throttled` group again at the hour a rate it projects is due,
     and within a minute of a late one being held.
   - Curves move from the hour a rate is published where it differs from its deposit: at 2 years,
@@ -1807,8 +1828,9 @@ the changes that matter when you upgrade.
 - **A calibrated curve carries an overnight rate it awaits from before its start.** A future in its
   window, or an overnight swap under way, reads yesterday's rate, which is published this morning;
   such a curve could not be built until then. It now takes the index's latest rate due, at no cost
-  to its quality. Under `ForecastUntilHeld` a late rate takes the one before it, on an `Indicative`
-  curve, until the index's next rate falls due. The capture holds each carried rate as `Carried`.
+  to its quality. Under `ForecastUntilHeld` a late rate takes the one before it until the index's
+  next rate falls due, and a frozen set's curve is then `Indicative`. The capture holds each
+  carried rate as `Carried`.
   See [published rates](docs/CURVE-DEFINITIONS.md#rates-carried-to-the-curves-start).
 - **`ResolvedCalendar::holidays_in`** reads one calendar version's weekend days and holidays
   in a year, over the dates of the year it covers, as pricing reads them.

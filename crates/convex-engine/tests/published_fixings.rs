@@ -10,6 +10,7 @@ use convex_core::fixings::ProjectionReason;
 use convex_core::ids::Tenor;
 use convex_engine::curve_instances::{AwaitedFixing, CurveBuild, CurveInstanceError};
 use convex_engine::market_data_sets::SetCurvesError;
+use convex_engine::FixingStandIn;
 use convex_ports::curve_definition::CurveDefinition;
 use convex_ports::fixing::{FixingRepository, PublishedFixing};
 use convex_ports::market_data_keys::{ObservableKind, ObservableSchedule};
@@ -157,6 +158,8 @@ fn a_rate_is_projected_until_it_is_due_and_read_once_held() {
     let late = build_group_at(&rates, until_held(), AFTER, &[]).unwrap();
     assert_eq!(quality(&late), DataQuality::Indicative);
     assert_eq!(late.awaited_fixings, before.awaited_fixings);
+    let is_projected = |f: &AwaitedFixing| f.stand_in == Some(FixingStandIn::Projected);
+    assert!(late.awaited_fixings.iter().all(is_projected));
     assert!(is_projected_for(&late, ProjectionReason::NotHeld));
     assert_eq!(zeros(&late), zeros(&before));
 
@@ -203,7 +206,7 @@ fn a_rate_due_and_not_held_is_refused_unless_the_policy_projects_it() {
     );
     let one = &held_on(DATE)[..1];
     let refused = build_group_at(&rates, usd_group(), AFTER, one).unwrap_err();
-    let CurveInstanceError::MissingFixings(missing) = refused else {
+    let CurveInstanceError::MissingFixings { missing, .. } = refused else {
         panic!("{refused}");
     };
     assert_eq!(indices(&missing), ["USD.TERM6M"]);

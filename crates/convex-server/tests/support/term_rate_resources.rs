@@ -9,7 +9,7 @@ use convex_core::contracts::*;
 use convex_engine::ports::fixing::{FixingKey, PublishedFixing};
 use serde_json::{json, Value};
 
-const TERM_RATE: &str = "USD.TERM3M";
+pub const TERM_RATE: &str = "USD.TERM3M";
 const EVERY_DAY: &str = "EVERY-DAY";
 const DEPOSIT: &str = "deposit:USD.TERM3M:3M";
 const SWAP: &str = "swap:USD.TERM3M:2Y";

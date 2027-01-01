@@ -189,7 +189,8 @@ pub struct FixingContext {
 
 impl FixingContext {
     /// Why an observation by the valuation date that is not held may be forecast, if it may.
-    fn forecast_reason(&self, requirement: &FixingRequirement) -> Option<ProjectionReason> {
+    /// None where it is missing.
+    pub fn forecast_reason(&self, requirement: &FixingRequirement) -> Option<ProjectionReason> {
         use UnpublishedFixingPolicy::{Forecast, ForecastUntilHeld, RequirePublished};
         let is_due = requirement.expected_publication <= self.known_at;
         match self.unpublished {

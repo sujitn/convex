@@ -56,6 +56,7 @@ use rust_decimal::Decimal;
 use serde::Serialize;
 
 use crate::calibration_replay::CapturedCurves;
+use crate::index_fixings::{FixingStandIn, LateFixing};
 use inflation::InflationReferences;
 
 /// Overrides, and records read by id, one curve reads together: its record names 256 inputs,
@@ -90,9 +91,15 @@ pub enum CurveInstanceError {
         /// The base period of the index's version in force.
         index_base_period: String,
     },
-    /// Fixings an instrument observes are not held, and may not be projected.
-    #[error("no fixing is held of {}", listed(.0))]
-    MissingFixings(Vec<AwaitedFixing>),
+    /// Fixings an instrument observes are not held, and may be neither carried nor projected.
+    #[error("no fixing is held of {}", listed(.missing))]
+    MissingFixings {
+        /// Those fixings, which refuse the build.
+        missing: Vec<AwaitedFixing>,
+        /// Each other fixing due and not held, which did not refuse it. Nothing stands in for
+        /// one, since nothing is valued.
+        also_late: Vec<AwaitedFixing>,
+    },
     /// Fixings an instrument observes are held, and may not be used.
     #[error("no entitled fixing is held of {}", listed(.0))]
     FixingsNotEntitled(Vec<AwaitedFixing>),
@@ -444,12 +451,29 @@ pub struct AwaitedFixing {
     pub due_at: UtcTimestamp,
     /// Whether a preliminary revision of it is not taken.
     pub final_only: bool,
+    /// What the build values its observation on meanwhile; none where it is refused.
+    pub stand_in: Option<FixingStandIn>,
 }
 
 impl AwaitedFixing {
     /// Whether a build would read `fixing` for it.
     pub fn is_met_by(&self, fixing: &PublishedFixing) -> bool {
         fixing.key == self.key && fixing.entitled && !(self.final_only && fixing.is_preliminary)
+    }
+
+    /// Whether its index publishes it by `known_at`.
+    pub(crate) fn is_due_by(&self, known_at: UtcTimestamp) -> bool {
+        self.due_at <= known_at
+    }
+
+    /// The fixing as late, where it is due by `known_at`.
+    pub(crate) fn late_at(&self, known_at: UtcTimestamp) -> Option<LateFixing> {
+        self.is_due_by(known_at).then(|| LateFixing {
+            index_id: self.key.index_id.clone(),
+            observation_date: self.key.observation_date,
+            due_at: self.due_at,
+            stand_in: self.stand_in,
+        })
     }
 }
 

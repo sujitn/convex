@@ -16,6 +16,7 @@ use configuration::{measure, runtime::*};
 use convex_core::{contracts::*, Date};
 use convex_engine::{
     floating_valuation::*, level_pricing::QuotedInput, snapshot::RUNTIME_MEASURES, RuntimeInput,
+    RuntimePhase,
 };
 use convex_ports::{
     fixing::{FixingRepository, PublishedFixing},
@@ -418,29 +419,10 @@ async fn value_live_carrying(
     let mut fixings = published_between("2026-07-01", &today.to_string());
     fixings.retain(|fixing| fixing.published_at <= now);
     let setup = frn_setup(fixings, true).await;
-    let mut plan = setup.plan.clone();
-    plan.mode = convex_ports::configuration::RuntimeMode::Live;
-    plan.seed_events.clear();
-    (plan.assembly.as_of, plan.assembly.known_at) = (now, now);
     let curves_start = today.add_days(1);
-    plan.settlement_date =
+    let settlement =
         BusinessDate::try_from(SIFMACalendar::new().next_business_day(curves_start)).unwrap();
-    let fresh = 86_400_000;
-    plan.assembly.quotes[0].max_age_ms = fresh;
-    for record in &mut plan.assembly.curve_recipes {
-        recipes::start_on(record, &curves_start.to_string(), now);
-        record.max_age_ms = fresh;
-    }
-    let source = std::sync::Arc::new(SubscriptionSource::new());
-    let engine = make_engine_on(
-        std::sync::Arc::new(ShiftedClock::starting_at(now)),
-        &setup,
-        archive(&setup),
-        plan,
-        setup.store.clone(),
-        RuntimeInput::Live(source.clone()),
-    );
-    engine.start().await.unwrap();
+    let (engine, source) = live_note(&setup, now, &curves_start.to_string(), settlement).await;
     let mut updates = engine.subscribe_results();
     let stamp = now.datetime().timestamp_millis();
     source.send(fixture::event(1, stamp, stamp, "99.25"));
@@ -450,6 +432,42 @@ async fn value_live_carrying(
         .unwrap();
     engine.shutdown().await.unwrap();
     valued
+}
+
+/// A started Live runtime over `setup`'s note settling on `settlement`, its clock starting at
+/// `now` and its curves on `curves_start`, and the source of its quotes. Its quote and curves
+/// are fresh for a day.
+async fn live_note(
+    setup: &Setup,
+    now: UtcTimestamp,
+    curves_start: &str,
+    settlement: BusinessDate,
+) -> (
+    std::sync::Arc<convex_engine::PricingEngine>,
+    std::sync::Arc<SubscriptionSource>,
+) {
+    let mut plan = setup.plan.clone();
+    plan.mode = convex_ports::configuration::RuntimeMode::Live;
+    plan.seed_events.clear();
+    (plan.assembly.as_of, plan.assembly.known_at) = (now, now);
+    plan.settlement_date = settlement;
+    let fresh = 86_400_000;
+    plan.assembly.quotes[0].max_age_ms = fresh;
+    for record in &mut plan.assembly.curve_recipes {
+        recipes::start_on(record, curves_start, now);
+        record.max_age_ms = fresh;
+    }
+    let source = std::sync::Arc::new(SubscriptionSource::new());
+    let engine = make_engine_on(
+        std::sync::Arc::new(ShiftedClock::starting_at(now)),
+        setup,
+        archive(setup),
+        plan,
+        setup.store.clone(),
+        RuntimeInput::Live(source.clone()),
+    );
+    engine.start().await.unwrap();
+    (engine, source)
 }
 
 /// The note valued at request time at a clean mid of 99.25 for `settlement`, at each of
@@ -523,20 +541,93 @@ fn assert_measure_quality(results: &[ResultEnvelope], measures: &[DataQuality]) 
     }
 }
 
-/// Curves that start on Monday cannot forecast Friday's SOFR, published at 13:00 that
-/// day: until then a request values the note on Thursday's, the latest due, and every
-/// measure is indicative while the result keeps its inputs' quality. From 13:00 Friday's
-/// own fixing is read, and the measures are valid.
+/// Curves that start on Monday cannot forecast Friday's SOFR, due at 13:00 that day: until
+/// it is held a request values the note on Thursday's, the latest due, and every measure is
+/// indicative while the result keeps its inputs' quality. Friday's own fixing is read once it
+/// is held, posted before its hour, at it or after it, and the measures are valid. The hour
+/// alone moves nothing.
 #[tokio::test]
-async fn a_note_carries_the_latest_due_fixing_until_its_own_falls_due() {
-    let friday = sofr_fixing("2026-10-02", "0.044", "2026-10-05T13:00:00Z");
-    let setup = frn_setup(published().into_iter().chain([friday]).collect(), true).await;
-    let cutoffs = ["2026-10-05T12:59:59Z", "2026-10-05T13:00:00Z"];
-    let results = valued_over_curves_from(&setup, "2026-10-05", "2026-10-06", &cutoffs).await;
-    assert_measure_quality(&results, &[DataQuality::Indicative, DataQuality::Valid]);
-    // Friday's own fixing, 10 bp over Thursday's, moves the margin solved from the price.
-    let margin = |result| measure(result, "discount_margin_mid");
-    assert!(margin(&results[0]) != margin(&results[1]));
+async fn a_note_carries_the_latest_due_fixing_until_its_own_is_held() {
+    let cutoffs = [
+        "2026-10-05T12:30:00Z",
+        "2026-10-05T12:59:59Z",
+        "2026-10-05T13:00:00Z",
+        "2026-10-05T13:20:00Z",
+    ];
+    for (posted_at, held_from) in [
+        ("2026-10-05T12:30:00Z", 0),
+        ("2026-10-05T13:00:00Z", 2),
+        ("2026-10-05T13:20:00Z", 3),
+    ] {
+        let friday = sofr_fixing("2026-10-02", "0.044", posted_at);
+        let setup = frn_setup(published().into_iter().chain([friday]).collect(), true).await;
+        let results = valued_over_curves_from(&setup, "2026-10-05", "2026-10-06", &cutoffs).await;
+        let (carried, held) = results.split_at(held_from);
+        assert_measure_quality(carried, &[DataQuality::Indicative; 3]);
+        assert_measure_quality(held, &[DataQuality::Valid; 4]);
+        for results in [carried, held] {
+            let first = results.first().map(ResultEnvelope::results);
+            assert!(results.iter().all(|result| Some(result.results()) == first));
+        }
+        // Friday's own fixing, 10 bp over Thursday's, moves the margin solved from the price.
+        let margin = |result| measure(result, "discount_margin_mid");
+        assert!(carried
+            .iter()
+            .all(|result| margin(result) != margin(&held[0])));
+    }
+}
+
+/// Friday's SOFR, never posted, is waited for until Monday's own falls due on Tuesday at
+/// 13:00: from then the note fails on it, though Monday's is held.
+#[tokio::test]
+async fn a_note_fails_once_the_fixing_after_a_late_one_falls_due() {
+    let monday = sofr_fixing("2026-10-05", "0.044", "2026-10-06T13:00:00Z");
+    let setup = frn_setup(published().into_iter().chain([monday]).collect(), true).await;
+    let cutoffs = ["2026-10-06T12:59:59Z", "2026-10-06T13:00:00Z"];
+    let results = valued_over_curves_from(&setup, "2026-10-06", "2026-10-07", &cutoffs).await;
+    assert_measure_quality(&results[..1], &[DataQuality::Indicative]);
+    assert_complete(&results[1], false);
+    let errors = results[1].errors();
+    assert!(errors
+        .iter()
+        .all(|error| error.code() == ErrorCode::MissingMarketData));
+}
+
+/// A Live runtime lists the fixing its note waits for past its hour, and what the note is
+/// valued on meanwhile, and no longer once it is held.
+#[tokio::test]
+async fn a_live_runtime_lists_a_late_fixing_until_it_is_held() {
+    let now = fixture::time("2026-10-05T13:05:00Z");
+    let setup = frn_setup(published(), true).await;
+    let settlement = BusinessDate::parse("2026-10-06").unwrap();
+    let (engine, source) = live_note(&setup, now, "2026-10-05", settlement).await;
+    let mut updates = engine.subscribe_results();
+    let mut value = async |sequence, received_at: &str| {
+        let stamp = fixture::time(received_at).datetime().timestamp_millis();
+        source.send(fixture::event(sequence, stamp, stamp, "99.25"));
+        let update = tokio::time::timeout(std::time::Duration::from_secs(10), updates.recv());
+        update.await.unwrap().unwrap().result.clone()
+    };
+    let late = value(1, "2026-10-05T13:05:00Z").await;
+    assert_measure_quality(&[late], &[DataQuality::Indicative]);
+    let health = engine.runtime_health();
+    assert_eq!(health.phase, RuntimePhase::Ready);
+    assert_eq!(
+        serde_json::to_value(&health.late_fixings).unwrap(),
+        serde_json::json!([{
+            "index_id": "USD-SOFR",
+            "observation_date": "2026-10-02",
+            "due_at": "2026-10-05T13:00:00Z",
+            "stand_in": {"carried": {"from": "2026-10-01"}},
+        }])
+    );
+
+    let friday = sofr_fixing("2026-10-02", "0.044", "2026-10-05T13:05:00Z");
+    setup.fixings.publish(&[friday]).await.unwrap();
+    let held = value(2, "2026-10-05T13:05:01Z").await;
+    assert_measure_quality(&[held], &[DataQuality::Valid]);
+    assert_eq!(engine.runtime_health().late_fixings, []);
+    engine.shutdown().await.unwrap();
 }
 
 /// A term note fixed a business day before each reset and published two business days
@@ -565,10 +656,9 @@ async fn a_term_note_pins_the_fixing_it_carries() {
     }
 }
 
-/// An assembly naming the term note's own Wednesday fixing reads it once it is known,
-/// though not yet due. A final one, published early, ends the carry, so the snapshot does
-/// not pin Tuesday's; a preliminary one does not, since the library values only final
-/// fixings.
+/// The term note's own Wednesday fixing is read once it is known, though not yet due. A final
+/// one, published early, ends the carry, so the snapshot does not pin Tuesday's; a preliminary
+/// one does not, since the library values only final fixings, and it is not pinned.
 #[tokio::test]
 async fn a_known_final_fixing_ends_the_carry_and_a_preliminary_one_does_not() {
     let (bond, term) = term_note();
@@ -586,7 +676,6 @@ async fn a_known_final_fixing_ends_the_carry_and_a_preliminary_one_does_not() {
         let cutoff = fixture::time("2026-10-16T12:59:59Z");
         (assembly.as_of, assembly.known_at) = (cutoff, cutoff);
         assembly.settlement_date = Some(setup.plan.settlement_date);
-        assembly.fixings = vec![wednesday.key.clone()];
         let recorded =
             UtcTimestamp::from_datetime(cutoff.datetime() - chrono::Duration::hours(1)).unwrap();
         for record in &mut assembly.curve_recipes {
@@ -600,7 +689,7 @@ async fn a_known_final_fixing_ends_the_carry_and_a_preliminary_one_does_not() {
         );
         let snapshot = assembler.resolve(&assembly, &[]).await.unwrap();
         let held = |key| snapshot.content().fixings.iter().any(|f| &f.key == key);
-        assert!(held(&wednesday.key));
+        assert_eq!(held(&wednesday.key), !is_carried);
         assert_eq!(held(&tuesday.key), is_carried);
     }
 }

@@ -544,9 +544,9 @@ fn looking_back(pack: &Value, cutoff: &str, fixings: &[(&str, bool)]) -> Snapsho
 }
 
 /// Each leg reads its own index's fixings: €STR's for Tuesday and Wednesday are due on
-/// Thursday morning. One missing or not entitled fails only the measures read from the basis
-/// swap. Before Wednesday's is due, Tuesday's stands in for it, and those two measures are
-/// indicative.
+/// Thursday morning. Then Tuesday's missing, or one not entitled, fails only the measures read
+/// from the basis swap. Until Wednesday's is held, before it is due and after, Tuesday's
+/// stands in for it, and those two measures are indicative.
 #[test]
 fn a_basis_leg_reads_and_carries_its_own_indexs_fixings() {
     let pack = reference();
@@ -566,7 +566,7 @@ fn a_basis_leg_reads_and_carries_its_own_indexs_fixings() {
         assert_eq!(quality_of(&result, measure), DataQuality::Valid);
     }
     for (fixings, code) in [
-        ([(tuesday, true)].as_slice(), ErrorCode::MissingMarketData),
+        ([(wednesday, true)].as_slice(), ErrorCode::MissingMarketData),
         (
             &[(tuesday, true), (wednesday, false)],
             ErrorCode::EntitlementDenied,
@@ -576,23 +576,22 @@ fn a_basis_leg_reads_and_carries_its_own_indexs_fixings() {
         let failed = CROSS_CURRENCY_BASIS_MEASURES.map(|measure| (measure, code));
         assert_eq!(failures(&result), failed);
     }
-    let result = valued(
-        looking_back(&pack, "2026-12-17T07:59:59Z", &[(tuesday, true)]),
-        on,
-    );
-    assert_eq!(
-        result.status(),
-        ResultStatus::Complete,
-        "{:?}",
-        result.errors()
-    );
-    for (measure, value) in result.results() {
-        let is_carried = CROSS_CURRENCY_BASIS_MEASURES.contains(&measure.as_str());
-        let expected = if is_carried {
-            DataQuality::Indicative
-        } else {
-            DataQuality::Valid
-        };
-        assert_eq!(value.quality, expected, "{measure:?}");
+    for cutoff in ["2026-12-17T07:59:59Z", "2026-12-17T08:00:00Z", afternoon] {
+        let result = valued(looking_back(&pack, cutoff, &[(tuesday, true)]), on);
+        assert_eq!(
+            result.status(),
+            ResultStatus::Complete,
+            "{:?}",
+            result.errors()
+        );
+        for (measure, value) in result.results() {
+            let is_carried = CROSS_CURRENCY_BASIS_MEASURES.contains(&measure.as_str());
+            let expected = if is_carried {
+                DataQuality::Indicative
+            } else {
+                DataQuality::Valid
+            };
+            assert_eq!(value.quality, expected, "{cutoff}: {measure:?}");
+        }
     }
 }

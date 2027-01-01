@@ -186,10 +186,11 @@ discount curve:
 - it takes the convention's frequencies, day counts, business-day adjustment, calendars
   and payment lag, and not its spot lag;
 - its notional is 100, its coupons are not rounded, and a negative coupon stands;
-- its index's fixings are read as a floating rate note's are. A fixing due by the cutoff
-  is read, and one missing refuses the spread. A rate the swap curve starts too late to
-  forecast carries the latest fixing due, and a runtime result then marks the spread no
-  better than indicative.
+- its index's fixings are read as a
+  [floating rate note's](CURVE-DEFINITIONS.md#live-curves) are. A rate not held that the swap
+  curve starts too late to forecast carries the fixing before it, until the index's next
+  observation falls due, and a runtime result then marks the spread no better than indicative.
+  An earlier fixing missing refuses the spread.
 
 `tests/scripts/yield_yield_reference.py` evaluates 12 bonds against dated swaps on SOFR,
 ESTR, SONIA and Euribor (both reset rules) in 60-digit `Decimal`, without the library.

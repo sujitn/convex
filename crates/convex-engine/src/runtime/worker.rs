@@ -161,13 +161,13 @@ pub(super) struct Baseline {
     reads: Reads,
     qualities: Vec<PinQuality>,
     windows: Vec<QualityWindow>,
-    /// A floating note's read fixings move with the cutoff when its carry ends, from one
-    /// held fixing to another, so a pin's are compared with those it last read, not only
-    /// by value.
+    /// The fixings a floating note reads move with the cutoff, from one held fixing to
+    /// another when its carry ends, or to the same one carried until later. So a pin's are
+    /// compared with those it last read, not only by value.
     fixings: Vec<FixingReads>,
-    /// The carries, by plan index, ordered by the time each ends, so a tick finds the
-    /// pins whose carry ended without walking every pin.
-    carry_ends: BTreeSet<(UtcTimestamp, usize)>,
+    /// When each pin's fixings next move by the time alone, by plan index and ordered by that
+    /// time, so a tick finds the pins whose fixings moved without walking every pin.
+    fixing_moves: BTreeSet<(UtcTimestamp, usize)>,
     /// The windows, by plan index, ordered by the millisecond each ends at and by the
     /// time each was judged at, so a tick finds the pins whose window it left without
     /// walking every window.
@@ -347,10 +347,10 @@ impl Baseline {
                 reads.judge(index, pin.instrument_id.as_str(), snapshot, fixings)
             })
             .unzip();
-        let carry_ends = fixings
+        let fixing_moves = fixings
             .iter()
             .enumerate()
-            .filter_map(|(index, fixings)| Some((fixings.carry_ends_at?, index)))
+            .filter_map(|(index, fixings)| Some((fixings.moves_at?, index)))
             .collect();
         let mut baseline = Self {
             snapshot: snapshot.clone(),
@@ -358,7 +358,7 @@ impl Baseline {
             qualities,
             windows: Vec::new(),
             fixings,
-            carry_ends,
+            fixing_moves,
             ends: BTreeSet::new(),
             starts: BTreeSet::new(),
         };
@@ -392,19 +392,19 @@ impl Baseline {
         self.index(index, &window);
         Ok(())
     }
-    /// Give pin `index` the fixings it now reads, ordered by when its carry ends in place
-    /// of its last.
+    /// Give pin `index` the fixings it now reads, ordered by when they next move
+    /// in place of its last.
     fn set_fixings(&mut self, index: usize, fixings: FixingReads) -> Result<(), RuntimeError> {
         let last = self
             .fixings
             .get_mut(index)
             .ok_or(RuntimeError::RecoveryConflict)?;
-        if last.carry_ends_at != fixings.carry_ends_at {
-            if let Some(end) = last.carry_ends_at {
-                self.carry_ends.remove(&(end, index));
+        if last.moves_at != fixings.moves_at {
+            if let Some(at) = last.moves_at {
+                self.fixing_moves.remove(&(at, index));
             }
-            if let Some(end) = fixings.carry_ends_at {
-                self.carry_ends.insert((end, index));
+            if let Some(at) = fixings.moves_at {
+                self.fixing_moves.insert((at, index));
             }
         }
         *last = fixings;
@@ -433,7 +433,7 @@ impl Baseline {
             .collect()
     }
     /// When the inputs next change by themselves: a quote, a level override or a curve ages, a
-    /// carry ends, or a configuration override expires. What has aged changes no further, so
+    /// fixing read moves, or a configuration override expires. What has aged changes no further, so
     /// it is not waited for again. `None` when time alone changes nothing.
     pub(super) fn next_change(&self) -> Option<UtcTimestamp> {
         // A window ends in the millisecond its quality may turn, and has turned by the next.
@@ -441,20 +441,20 @@ impl Baseline {
             .ends
             .first()
             .and_then(|&(until, _)| timestamp(until.saturating_add(1)));
-        let carry_ends_at = self.carry_ends.first().map(|&(end, _)| end);
+        let next_fixing_move = self.fixing_moves.first().map(|&(at, _)| at);
         let capture = self.snapshot.content().configuration_capture.iter();
         let overrides_expire_at = capture
             .flat_map(|capture| &capture.applied_overrides)
             .map(|applied| applied.expires_at);
         turned_by
             .into_iter()
-            .chain(carry_ends_at)
+            .chain(next_fixing_move)
             .chain(overrides_expire_at)
             .min()
     }
-    /// The pins whose carry ended by `snapshot`'s cutoff, by plan index.
-    fn carry_ended(&self, snapshot: &MarketSnapshot) -> BTreeSet<usize> {
-        self.carry_ends
+    /// The pins whose fixings moved by `snapshot`'s cutoff, by plan index.
+    fn fixings_moved(&self, snapshot: &MarketSnapshot) -> BTreeSet<usize> {
+        self.fixing_moves
             .range(..=(snapshot.content().known_at, usize::MAX))
             .map(|&(_, index)| index)
             .collect()
@@ -462,13 +462,13 @@ impl Baseline {
     /// Move to `snapshot`, which shares this baseline's frame, and select the pins
     /// it values. With `listed`, the instruments whose quotes changed by
     /// [`MarketSnapshot::changed_quotes`], only their pins, the pins whose quality window
-    /// the snapshot's time has left and the pins whose carry ended by its cutoff are judged.
+    /// the snapshot's time has left and the pins whose fixings moved by its cutoff are judged.
     /// Without it, every pin is. A new reference section judges every pin. A judged pin is
-    /// valued when its inputs, the fixings it reads or its quality differ, or it is a
-    /// callable that moved across the HW1F bound ([`moved_across_callable_bound`]), and
-    /// keeps the new quality, window and fixings. `check`
-    /// runs on every judged pin first. Returns the pins to value, by plan index in plan
-    /// order.
+    /// valued when its inputs, its quality, the fixings it reads or the time they next move,
+    /// when its result expires, differ, or when it is a callable that moved across the HW1F
+    /// bound ([`moved_across_callable_bound`]). It keeps the new quality, window and fixings.
+    /// `check` runs on every judged pin first. Returns the pins to value, by plan index in
+    /// plan order.
     fn advance(
         &mut self,
         snapshot: &Arc<MarketSnapshot>,
@@ -495,7 +495,7 @@ impl Baseline {
             moved_across_callable_bound(pins, previous, now)
         };
         // In plan order: every pin, or the listed ones and those whose window was left or
-        // whose carry ended.
+        // whose fixings moved.
         let judged: Vec<usize> = match listed.filter(|_| same_section) {
             None => (0..count).collect(),
             Some(instruments) => {
@@ -508,7 +508,7 @@ impl Baseline {
                     .filter(|(_, window)| !snapshot.within(window))
                     .map(|(index, _)| index)
                     .eq(judge.iter().copied()));
-                judge.extend(self.carry_ended(snapshot));
+                judge.extend(self.fixings_moved(snapshot));
                 for instrument in instruments {
                     let pin = self
                         .reads
@@ -531,7 +531,7 @@ impl Baseline {
             let (quality, window) = self.reads.judge(index, instrument, snapshot, &fixings);
             if self.qualities[index] != quality
                 || moved.contains(&index)
-                || self.fixings[index].keys() != fixings.keys()
+                || self.fixings[index] != fixings
                 || !snapshot.same_inputs(&self.snapshot, instrument, &curves, fixings.keys())
             {
                 valued.push(index);
@@ -1000,7 +1000,7 @@ fn timestamp(ms: i64) -> Option<UtcTimestamp> {
 
 /// When a Live record of `context` valued on `snapshot` expires: when its own instrument's
 /// inputs stop being fresh ([`expiry`]), when the quality of the curves it follows may turn,
-/// or when a fixing its note or a configured swap carries moves. A curve it follows that is
+/// or when the fixings its note or a configured swap reads move. A curve it follows that is
 /// stale already has no turn left, so what was valued without it does not expire for it.
 fn live_expiry(
     snapshot: &MarketSnapshot,
@@ -1014,7 +1014,7 @@ fn live_expiry(
     let turns_at = follows.until_ms().and_then(timestamp);
     Ok(expiry(snapshot, &inputs)?
         .into_iter()
-        .chain(fixings.carry_ends_at)
+        .chain(fixings.moves_at)
         .chain(turns_at)
         .min())
 }
@@ -1533,6 +1533,14 @@ mod tests {
         some
     }
 
+    /// `content` with each of Wednesday's and Thursday's fixings held, and with Thursday's not,
+    /// so that Wednesday's is still carried once Thursday's is late.
+    fn with_and_without_thursday(content: SnapshotContent) -> [Arc<MarketSnapshot>; 2] {
+        let mut without = content.clone();
+        without.fixings[1].fixing = None;
+        [content, without].map(|content| Arc::new(MarketSnapshot::new(content).unwrap()))
+    }
+
     /// `plan`'s one bond, carrying for Friday's fixing Wednesday's until Thursday's falls
     /// due at 16:00, has its result expire then, and that is the next change; the tick at
     /// that time values it again, as judging every pin does, and no tick before or after does.
@@ -1570,7 +1578,8 @@ mod tests {
     /// curve from Saturday, it carries for Friday's fixing the latest one due: Wednesday's
     /// until Thursday's falls due at 16:00, though Thursday's was published early. Its
     /// result expires then, and the tick at that time judges and values it, as judging
-    /// every pin does.
+    /// every pin does. It does too where Thursday's is late and Wednesday's is still carried:
+    /// there only the carry's end moves, and with it the result's expiry.
     #[test]
     fn a_note_whose_carry_moves_is_valued_again() {
         use crate::floating_valuation::tests::{frn, index, reference, sofr};
@@ -1581,12 +1590,13 @@ mod tests {
         content.references = SnapshotReferences::new(vec![note]);
         content.configuration.analytics_curves.frn_reference_curve =
             Some(friday_sofr_market(&mut content));
-        let first = Arc::new(MarketSnapshot::new(content).unwrap());
-        let pins = reversed_pins(first.content());
-        let plan = live_plan(first.content(), &pins, &["clean_price_mid"]);
-        let valuator = SnapshotValuator::new(plan.build_id.clone(), 1).unwrap();
-        let reads = Reads::new(&plan, &first, &valuator).unwrap();
-        assert_valued_again_when_thursday_falls_due(&plan, &first, &pins, reads);
+        for first in with_and_without_thursday(content) {
+            let pins = reversed_pins(first.content());
+            let plan = live_plan(first.content(), &pins, &["clean_price_mid"]);
+            let valuator = SnapshotValuator::new(plan.build_id.clone(), 1).unwrap();
+            let reads = Reads::new(&plan, &first, &valuator).unwrap();
+            assert_valued_again_when_thursday_falls_due(&plan, &first, &pins, reads);
+        }
     }
 
     /// A fixed bullet whose yield-yield measures are asked is valued again when the fixings
@@ -1594,7 +1604,7 @@ mod tests {
     /// Wednesday, Thursday and Friday; over a swap curve from Saturday it carries the
     /// latest fixing due for Thursday's and Friday's, Wednesday's until Thursday's falls
     /// due at 16:00. The tick at that time values it, as judging every pin does, and no
-    /// other tick does.
+    /// other tick does, whether or not Thursday's is held by then.
     #[test]
     fn a_bullet_whose_dated_swap_fixing_moves_is_valued_again() {
         let mut content = fixture::content();
@@ -1607,24 +1617,22 @@ mod tests {
         content.configuration.analytics_curves.swap_curve = Some(friday_sofr_market(&mut content));
         content.configuration.dated_swap = crate::dated_swap::tests::configuration().dated_swap;
         content.dated_swap = Some(Arc::new(swap));
-        let first = Arc::new(MarketSnapshot::new(content).unwrap());
-        let pins = reversed_pins(first.content());
-        let plan = live_plan(
-            first.content(),
-            &pins,
-            &[
-                "clean_price_mid",
-                "asw_yield_yield_mid",
-                "dated_swap_rate_mid",
-            ],
-        );
-        let valuator = SnapshotValuator::new(plan.build_id.clone(), 1).unwrap();
-        let reads = Reads::new(&plan, &first, &valuator).unwrap();
-        assert!(matches!(
-            reads.by_pin[0].observed,
-            Some(ObservedFixings::Swaps(_))
-        ));
-        assert_valued_again_when_thursday_falls_due(&plan, &first, &pins, reads);
+        let measures = [
+            "clean_price_mid",
+            "asw_yield_yield_mid",
+            "dated_swap_rate_mid",
+        ];
+        for first in with_and_without_thursday(content) {
+            let pins = reversed_pins(first.content());
+            let plan = live_plan(first.content(), &pins, &measures);
+            let valuator = SnapshotValuator::new(plan.build_id.clone(), 1).unwrap();
+            let reads = Reads::new(&plan, &first, &valuator).unwrap();
+            assert!(matches!(
+                reads.by_pin[0].observed,
+                Some(ObservedFixings::Swaps(_))
+            ));
+            assert_valued_again_when_thursday_falls_due(&plan, &first, &pins, reads);
+        }
     }
 
     /// [`fixture::content`]'s bond, asked for its price and its cross-currency spread, over

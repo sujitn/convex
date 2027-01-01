@@ -66,7 +66,9 @@ analytics remain their owning tasks.
 
 Every mode also needs the accepted configuration activation, acknowledged output
 and no pending work. One quiet or stale bond does not close readiness: it publishes
-its own failed result, and health counts it in `failed_instruments`. Health
+its own failed result, and health counts it in `failed_instruments`. Nor does a rate fixing
+past its publication time and not held: Live health lists each in `late_fixings`, with what
+stands in for it ([late rates](../../docs/CURVE-DEFINITIONS.md#late-rates)). Health
 `quality` is `Stale` once a data deadline has passed, else the first refused result
 quality, else `Demo` if any result is `Demo`, else `Valid`.
 

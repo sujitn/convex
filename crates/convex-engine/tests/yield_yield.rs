@@ -144,13 +144,13 @@ async fn a_bullet_publishes_its_yield_yield_spread_against_the_dated_swap() {
     assert!(read.contains(&("rate_index", "usd-sofr")), "{read:?}");
 }
 
-/// Without Thursday's fixing, due by the cutoff, only the two measures read from the swap
-/// fail, saying why, and the bond's quality is not judged on the swap's fixings.
+/// Without Wednesday's fixing, once Thursday's is due, only the two measures read from the
+/// swap fail, saying why, and the bond's quality is not judged on the swap's fixings.
 #[tokio::test]
 async fn a_missing_swap_fixing_fails_only_the_swaps_measures() {
-    let thursday = Date::parse("2026-10-01").unwrap();
+    let wednesday = Date::parse("2026-09-30").unwrap();
     let mut fixings = published();
-    fixings.retain(|f| f.key.observation_date.date() != thursday);
+    fixings.retain(|f| f.key.observation_date.date() != wednesday);
     let result = run(&bullet_setup(fixings).await).await;
     assert_eq!(
         result.status(),
@@ -198,34 +198,46 @@ async fn an_unentitled_swap_fixing_fails_only_the_swaps_measures() {
         .contains_key(&MeasureId::new("ytm_mid").unwrap()));
 }
 
-/// At 12:59:59 on Friday Thursday's fixing is not yet published, and the swap curve,
-/// starting Friday, cannot forecast a rate from Thursday: Wednesday's fixing, the latest
-/// due, stands in for it. The spread and the swap's rate are then no better than
+/// Thursday's fixing falls due on Friday at 13:00. Before then, and while it is late, the swap
+/// curve, starting Friday, cannot forecast a rate from Thursday: Wednesday's fixing stands in
+/// for it, and the hour moves nothing. The spread and the swap's rate are then no better than
 /// indicative, and the bond's other measures keep their own quality.
 #[tokio::test]
 async fn a_carried_swap_fixing_makes_the_swaps_measures_indicative() {
-    let mut setup = bullet_setup(published()).await;
-    let cutoff = fixture::time("2026-10-02T12:59:59Z");
-    let recorded = fixture::time("2026-10-02T11:59:59Z");
-    let plan = &mut setup.plan;
-    (plan.assembly.as_of, plan.assembly.known_at) = (cutoff, cutoff);
-    for record in &mut plan.assembly.curve_recipes {
-        recipes::start_on(record, "2026-10-02", recorded);
+    let recorded = fixture::time("2026-10-02T12:30:00Z");
+    let thursday = Date::parse("2026-10-01").unwrap();
+    let mut late = published();
+    late.retain(|f| f.key.observation_date.date() != thursday);
+    let mut values = Vec::new();
+    for (cutoff, fixings) in [
+        ("2026-10-02T12:59:59Z", published()),
+        ("2026-10-02T13:00:00Z", late.clone()),
+        ("2026-10-02T13:20:00Z", late),
+    ] {
+        let cutoff = fixture::time(cutoff);
+        let mut setup = bullet_setup(fixings).await;
+        let plan = &mut setup.plan;
+        (plan.assembly.as_of, plan.assembly.known_at) = (cutoff, cutoff);
+        for record in &mut plan.assembly.curve_recipes {
+            recipes::start_on(record, "2026-10-02", recorded);
+        }
+        let ms = cutoff.datetime().timestamp_millis() - 1_000;
+        plan.seed_events = vec![fixture::event(1, ms, ms, "99.5")];
+        let result = run(&setup).await;
+        assert_eq!(
+            result.status(),
+            ResultStatus::Complete,
+            "{:?}",
+            result.errors()
+        );
+        for name in YIELD_YIELD_MEASURES {
+            assert_eq!(quality_of(&result, name), DataQuality::Indicative, "{name}");
+        }
+        assert_eq!(quality_of(&result, "ytm_mid"), result.quality());
+        assert_ne!(result.quality(), DataQuality::Indicative);
+        values.push(YIELD_YIELD_MEASURES.map(|name| measure(&result, name)));
     }
-    let ms = cutoff.datetime().timestamp_millis() - 1_000;
-    plan.seed_events = vec![fixture::event(1, ms, ms, "99.5")];
-    let result = run(&setup).await;
-    assert_eq!(
-        result.status(),
-        ResultStatus::Complete,
-        "{:?}",
-        result.errors()
-    );
-    for name in YIELD_YIELD_MEASURES {
-        assert_eq!(quality_of(&result, name), DataQuality::Indicative, "{name}");
-    }
-    assert_eq!(quality_of(&result, "ytm_mid"), result.quality());
-    assert_ne!(result.quality(), DataQuality::Indicative);
+    assert!(values.iter().all(|value| value == &values[0]), "{values:?}");
 }
 
 /// Store on `setup` the records of a basis swap from USD into EUR beside its dated swap, and

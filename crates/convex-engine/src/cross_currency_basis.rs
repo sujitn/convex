@@ -158,8 +158,8 @@ pub(crate) struct CrossCurrencyBasisMarket<'a> {
 pub(crate) struct PricedCrossCurrencyBasis {
     /// The par spread on its funding leg, a decimal.
     pub funding_leg_basis: f64,
-    /// Whether an observation awaiting publication, on either leg, was valued on the fixing
-    /// a [`crate::index_fixings::FixingCarry`] carries.
+    /// Whether an observation whose own fixing is not held was valued on an earlier rate, on
+    /// either leg.
     pub is_fixing_carried: bool,
 }
 

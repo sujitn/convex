@@ -107,8 +107,7 @@ pub enum DatedSwapInput {
     Priced {
         /// Its par rate and fixed leg's periods.
         rate: DatedSwapRate,
-        /// Whether an observation awaiting publication was valued on the index's latest
-        /// fixing due, which stands in for it.
+        /// Whether an observation whose own fixing is not held was valued on an earlier rate.
         is_fixing_carried: bool,
     },
     /// Not priced: the spread and the swap's rate fail with this, and a level quoted over the
@@ -158,8 +157,8 @@ pub enum CrossCurrencyBasisInput {
     Priced {
         /// The par spread on its funding leg, a decimal.
         funding_leg_basis: f64,
-        /// Whether an observation awaiting publication, on either leg, was valued on its
-        /// index's latest fixing due, which stands in for it.
+        /// Whether an observation whose own fixing is not held was valued on an earlier rate,
+        /// on either leg.
         is_fixing_carried: bool,
     },
     /// Not priced: the spread and the basis fail with this, and a level quoted over the swap

@@ -2,7 +2,8 @@
 use super::live_curves::{CurveSignal, CurveSignals};
 use super::*;
 use crate::market_overrides::LevelOverrideReader;
-use convex_core::contracts::InstrumentId;
+use convex_core::contracts::{IndexId, InstrumentId};
+use std::collections::BTreeSet;
 /// Revisions and generations reserved per durable Live write.
 const LIVE_RESERVATION: u64 = 1 << 20;
 /// Live quotes one tick admits: the capacity of the server's HTTP ingress queue.
@@ -75,6 +76,9 @@ pub(super) struct Actor {
     /// What health reads from the results, kept up by the ticks that change them. It applies
     /// only while it describes the checkpoint's results.
     summary: Option<super::summary::ResultSummary>,
+    /// The late fixings the log has warned of, by index and observation date: one the runtime
+    /// stops observing and observes again is not warned of twice.
+    warned_fixings: BTreeSet<(IndexId, BusinessDate)>,
     /// A Live plan that pins no curve data reads its curves here at each snapshot's
     /// cutoff: the store request-time pricing reads.
     stored_curves: Option<Arc<dyn convex_ports::storage::CurveStore>>,
@@ -356,6 +360,7 @@ impl Actor {
             live_state,
             baseline: None,
             summary: None,
+            warned_fixings: BTreeSet::new(),
             stored_curves,
             overrides,
             live_curves,
@@ -1098,7 +1103,19 @@ impl Actor {
             _ => walk(),
         }
     }
-    fn refresh_health(&self) {
+    /// The fixings past their publication time that the Live curves, floating rate notes and
+    /// configured swaps do without, each once for what it is valued on.
+    fn late_fixings(&self) -> Vec<LateFixing> {
+        let known_at = self.checkpoint.known_at;
+        let curves = self.live_curves.iter();
+        let inputs = (self.live_state.iter()).filter_map(|live| live.pinned.as_ref());
+        let late: BTreeSet<LateFixing> = curves
+            .flat_map(|curves| curves.late_fixings(known_at))
+            .chain(inputs.flat_map(|inputs| inputs.late_fixings().cloned()))
+            .collect();
+        late.into_iter().collect()
+    }
+    fn refresh_health(&mut self) {
         let expired = self
             .data_deadline
             .is_some_and(|deadline| tokio::time::Instant::now() >= deadline);
@@ -1142,6 +1159,16 @@ impl Actor {
         health.generation = self.checkpoint.generation.get();
         health.revision = self.checkpoint.result_revision;
         health.pending_publications = self.checkpoint.outbox.len();
+        let late_fixings = self.late_fixings();
+        if health.late_fixings != late_fixings {
+            for late in &late_fixings {
+                let fixing = (late.index_id.clone(), late.observation_date);
+                if self.warned_fixings.insert(fixing) {
+                    tracing::warn!("{late}");
+                }
+            }
+            health.late_fixings = late_fixings;
+        }
         health.configuration_version = Some(
             self.checkpoint
                 .configuration_activation

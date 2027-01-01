@@ -62,8 +62,7 @@ pub(crate) struct DatedSwapMarket<'a> {
 pub(crate) struct PricedDatedSwap {
     /// Its par rate and fixed leg's periods.
     pub rate: DatedSwapRate,
-    /// Whether an observation awaiting publication was valued on the fixing a
-    /// [`crate::index_fixings::FixingCarry`] carries.
+    /// Whether an observation whose own fixing is not held was valued on an earlier rate.
     pub is_fixing_carried: bool,
 }
 
@@ -639,27 +638,32 @@ pub(crate) mod tests {
         assert!(at_40.rate.par_rate() > at_37.rate.par_rate() + 0.002);
     }
 
+    /// Tuesday's fixing is due at 13:00 on Wednesday. While it is late the swap stays on
+    /// Monday's, at the rate it had just before, until it is held or Wednesday's falls due: from
+    /// then Tuesday's is missing, and the rate priced before is not served from the cache.
     #[test]
-    fn a_forecast_date_due_and_missing_later_is_refused_not_served_from_the_cache() {
+    fn a_late_fixing_keeps_the_one_before_it_until_the_next_falls_due() {
         let swap = swap();
-        let tuesday = [fixing(
-            &swap,
-            "2026-10-06",
-            "0.0365",
-            "2026-10-07T13:00:00Z",
-        )];
-        // Wednesday's fixing awaits its Thursday publication, so it is forecast.
-        assert!(priced(&swap, "2026-10-07T15:00:00Z", &tuesday).is_ok());
-        // Known on Thursday afternoon, it is due, and no snapshot fixing holds it.
-        let refused = priced(&swap, "2026-10-08T14:00:00Z", &tuesday)
-            .err()
-            .unwrap();
+        let monday = fixing(&swap, "2026-10-05", "0.0361", "2026-10-06T13:00:00Z");
+        let held = std::slice::from_ref(&monday);
+        let before = priced(&swap, "2026-10-07T12:59:59.999999999Z", held).unwrap();
+        for known_at in ["2026-10-07T13:00:00Z", "2026-10-08T12:59:59Z"] {
+            let late = priced(&swap, known_at, held).unwrap();
+            assert!(late.is_fixing_carried);
+            assert_eq!(late.rate.par_rate(), before.rate.par_rate());
+        }
+        let refused = priced(&swap, "2026-10-08T13:00:00Z", held).err().unwrap();
         assert_eq!(
             refused.code,
             ErrorCode::MissingMarketData,
             "{}",
             refused.message
         );
+        // Posted early, it is read before its hour.
+        let tuesday = fixing(&swap, "2026-10-06", "0.0365", "2026-10-07T12:30:00Z");
+        let posted = priced(&swap, "2026-10-07T12:30:00Z", &[monday, tuesday]).unwrap();
+        assert!(!posted.is_fixing_carried);
+        assert!(posted.rate.par_rate() > before.rate.par_rate());
     }
 
     #[test]

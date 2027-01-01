@@ -247,11 +247,13 @@ before the curve starts ([below](#rates-carried-to-the-curves-start)). The fit's
 | `unpublished` | The curve's own date | An earlier date |
 |---|---|---|
 | `Forecast` | Refused, naming the index and date | Refused, naming the index and date |
-| `ForecastUntilHeld` | Projected until it is held, and the curves are no better than `Indicative` | Carried for an overnight index ([below](#rates-carried-to-the-curves-start)). Any other is refused, naming the index and date |
+| `ForecastUntilHeld` | Projected until it is held | Carried for an overnight index ([below](#rates-carried-to-the-curves-start)). Any other is refused, naming the index and date |
 | `RequirePublished` | Refused, before it is due as well | Refused, before it is due as well |
 
 Use `ForecastUntilHeld` for a group that Live builds, so a rate published a minute late does
-not cost the desk its curves.
+not cost the desk its curves. Live's curves keep their quality while a rate is late, since a
+later build reads it, and `GET /api/v1/runtime` [lists it](#late-rates). A frozen set's curves
+are never built again on it, so they are no better than `Indicative`.
 
 - **A preliminary fixing** is not held where `final_only` is true. Otherwise it is read, and
   the curves are no better than `Indicative`.
@@ -279,9 +281,9 @@ project a date before its own. So the build reads the index's latest rate due in
   `ForecastUntilHeld`. The curves' quality is unchanged. On a Monday morning, Friday's awaited
   rate is Thursday's.
 - **Due and late:** under `ForecastUntilHeld`, it takes the rate of the observation before it,
-  and the curves are no better than `Indicative`. This ends when the index's next observation
-  falls due. From then the late rate is refused, whether or not the next is held. A curve that
-  starts on a holiday counts the first observation after it.
+  so the hour itself moves no curve. This ends when the index's next observation falls due.
+  From then the late rate is refused, whether or not the next is held. A curve that starts on a
+  holiday counts the first observation after it.
 - **The capture says so.** It holds the awaited date's rate with the status `Carried`, naming
   the date it is from, and names among its inputs only the fixing it was read from.
 
@@ -635,17 +637,20 @@ not read, and neither is a built curve built on one that two groups define.
 A projection curve built Live cannot forecast a fixing observed before it starts and not
 yet published: Friday's SOFR over a weekend, or yesterday's before its publication hour. A
 floating rate note carries the index's latest fixing due by the cutoff for each such
-fixing until it falls due for publication, as ISDA values a SOFR not yet published on the
+fixing until it is held, as ISDA values a SOFR not yet published on the
 last one that was. A term coupon carries when its reset starts before the curve. Any
 projection curve that starts after a fixing awaiting publication carries the same way, a
-stored one at request time too.
+stored one at request time too. A swap the configuration names reads its index the same way.
 
-- **The snapshot pins the fixing carried,** only while a note carries it. If it is
-  missing, the note fails, as it does when a due fixing is missing. So does the awaited
-  fixing itself once it falls due: a late fixing is missing, not carried further. A Live
-  result valued on a carried fixing expires when the index's fixing after the one carried
-  falls due, since the fixing carried moves to it then, held early or not. The runtime
-  then values it again.
+- **A fixing is read once it is held,** though it is posted before its publication hour. Live
+  reads it at its next tick.
+- **A late fixing changes nothing at its hour.** The one before it still stands in, for as long
+  as it does [on a curve](#rates-carried-to-the-curves-start); then the note fails. A term rate
+  of the valuation date itself is projected until it is held.
+- **The snapshot pins the fixing carried,** only while a note carries it. The note fails where
+  there is none to carry, or an earlier fixing is missing. A Live result valued on a carried
+  fixing expires when the index's next observation falls due, since the fixing carried moves
+  then. The runtime then values it again.
 - **Each measure of the note is no better than `Indicative`** meanwhile: its quality is the
   worse of its inputs' and `Indicative`. The result keeps its inputs' quality, so books,
   limits and RFQs, which take a `Valid` result, keep a note whose inputs are valid.
@@ -673,6 +678,21 @@ quote or a request for quote records of one names a build that cannot be read ba
 Live result's curves are for the same reason not those a supplied snapshot is checked
 against under an activation.
 
+### Late rates
+
+`GET /api/v1/runtime` lists in `late_fixings` each rate past its publication hour and not held
+that a curve the runtime builds, a floating rate note or a configured swap observes:
+
+```json
+"late_fixings": [{"index_id": "USD.SOFR", "observation_date": "2027-01-05",
+  "due_at": "2027-01-06T13:00:00Z", "stand_in": {"carried": {"from": "2027-01-04"}}}]
+```
+
+- **`stand_in`** says what the rate is valued on meanwhile: `carried` from an earlier
+  observation, or `"projected"` by the curve. It is null once nothing may stand in, when what
+  observes the rate has no value. A rate that two of them value differently is listed for each.
+- **The log warns once** for each late rate. The runtime's readiness does not depend on one.
+
 ### Calibrated groups
 
 A calibrated group is fitted off the runtime's loop, so a fit never holds up a tick:
@@ -697,7 +717,8 @@ A calibrated group is fitted off the runtime's loop, so a fit never holds up a t
   held, or the group was refused for one, its fixing is looked for once a minute, and the group
   is fitted again only once one it may read is held.
   A throttled group keeps its interval. A group on any other trigger reads what is held when
-  it is next built. The earlier fit prices ticks until the new one lands. A correction to a
+  it is next built, at midnight UTC at the latest, and until then keeps the rate that stands in
+  for a late one. The earlier fit prices ticks until the new one lands. A correction to a
   fixing already read is read by the next build, and does not ask for one.
 - **When fixings cannot be read,** the last fit is kept, and the group is tried again each
   second. So is every group that was being built with it.
@@ -825,10 +846,11 @@ fixings, and `convex_live_capture_age_seconds` records how old each tick's captu
     than its read, sharing the section and its fit. A runtime builds only the groups that
     define a curve it requires, and fits nothing once it outlives its settlement date.
     Captures past a snapshot's bounds are left out, the last group first.
-  - A group is fitted at the hour its date's rates are due, is indicative while they are late,
-    and is fitted once more within a minute of their being posted. A fixing posted to the
-    server is read by its next fit.
-  - A futures strip carries yesterday's rate through its publication, and rolls to its next
+  - A group is fitted at the hour its date's rates are due, keeps its quality and is listed
+    while they are late, and is fitted once more within a minute of their being posted. A fixing
+    posted to the server is read by its next fit.
+  - A futures strip carries yesterday's rate through its publication, is refused once the next
+    falls due with it still missing, and rolls to its next
     contract at midnight UTC with no quote of the one that ended. A committed contract, or a
     new version of its rate index, builds it again at once. A rate index whose version ends
     between two reads is built on until the next.

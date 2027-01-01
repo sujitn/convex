@@ -21,13 +21,14 @@ use convex_ports::{
     },
     reference_master::ResolvedBondReference,
     reference_repository::ReferenceError,
-    snapshot::{MarketSnapshot, QuoteRequirement},
+    snapshot::{MarketSnapshot, QuoteRequirement, SnapshotFixing},
     storage::StorageAdapter,
     TraitError,
 };
 
 use crate::context::{ValuationContext, ValuationContextSpec, ValuationScenario};
 use crate::curve_resolution::CurveResolutionError;
+use crate::index_fixings::ObservationsAt;
 use crate::level_pricing::{check_level, LevelError, QuotedInput};
 use crate::optional_valuation::{product_measures, product_model, values_own_level};
 use crate::runtime::RuntimeServices;
@@ -101,17 +102,14 @@ impl RequestValuer {
         }
     }
 
-    /// `keys`' fixings known at `known_at`, and the fixing each of `carries` carries, as a
-    /// snapshot reads them ([`crate::snapshot::SnapshotAssembler::read_with_carries`]).
-    pub(crate) async fn read_with_carries(
+    /// The fixings each of `observed` reads or misses at `known_at`, as a snapshot reads them
+    /// ([`SnapshotAssembler::read_observed`]).
+    pub(crate) async fn read_observed(
         &self,
-        keys: Vec<FixingKey>,
-        carries: &[crate::index_fixings::FixingCarry],
+        observed: &[ObservationsAt<'_>],
         known_at: UtcTimestamp,
-    ) -> Result<Vec<convex_ports::snapshot::SnapshotFixing>, TraitError> {
-        self.assembler
-            .read_with_carries(keys, carries, known_at)
-            .await
+    ) -> Result<Vec<SnapshotFixing>, TraitError> {
+        self.assembler.read_observed(&[], observed, known_at).await
     }
 
     /// The one-instrument snapshot of `reference` at `known_at` and its context. The
