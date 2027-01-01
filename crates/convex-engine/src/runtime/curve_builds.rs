@@ -281,6 +281,8 @@ pub(super) enum CaptureOmission {
     UpstreamUnreadable(CurveId),
     /// With it, the snapshot holds more than one may.
     PastBounds,
+    /// The configuration requires none of its curves, and the tick reads no group fitted on them.
+    Unread,
 }
 
 impl std::fmt::Display for CaptureOmission {
@@ -299,6 +301,10 @@ impl std::fmt::Display for CaptureOmission {
             Self::PastBounds => {
                 f.write_str("with it, a snapshot holds more curves, inputs or bytes than it may")
             }
+            Self::Unread => f.write_str(
+                "the configuration requires none of its curves, and the tick reads no group \
+                 fitted on them",
+            ),
         }
     }
 }

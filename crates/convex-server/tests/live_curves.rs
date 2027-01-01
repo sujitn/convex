@@ -300,7 +300,9 @@ async fn the_route_shows_what_each_curve_is_built_from_and_its_rates() {
     assert_eq!(curve["curve_id"], "USD-FIXTURE");
     assert_eq!(curve["built"]["version"], version, "{curve}");
     assert_eq!(curve["built"]["quality"], "Valid");
-    for (node, (key, value)) in curve["nodes"].as_array().unwrap().iter().zip(observed) {
+    let nodes = curve["nodes"].as_array().unwrap();
+    assert_eq!(nodes.len(), observed.len(), "{curve}");
+    for (node, (key, value)) in nodes.iter().zip(observed) {
         assert_eq!(node["market_data_key"], key);
         assert_eq!(node["observed"]["source"], SOURCE);
         assert_eq!(node["observed"]["mid"], value);

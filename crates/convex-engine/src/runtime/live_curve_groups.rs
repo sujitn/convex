@@ -52,7 +52,7 @@ pub struct LiveCurveGroup {
 pub enum CurveGroupStatus {
     /// They are priced on its last build.
     Built,
-    /// It was built, and the last results could not read it.
+    /// It was built, and no result is priced on it.
     LeftOut {
         /// Why.
         reason: String,
@@ -114,8 +114,8 @@ pub struct LiveCurveBuild {
     pub quality: DataQuality,
     /// What a year of its tenors and rates is.
     pub time_basis: DayCountConvention,
-    /// Its rates at each node and at every quarter of a year up to its last node; none for a
-    /// curve that discounts nothing.
+    /// Its rates at each node and at every quarter of a year up to its last node, where it gives
+    /// one: none for a curve that discounts nothing.
     pub rates: Vec<CurveRates>,
 }
 
@@ -271,8 +271,8 @@ impl LiveCurveBuild {
     }
 }
 
-/// `curve`'s rates at each node and at every quarter of a year up to its last node; none
-/// where it gives no zero rate.
+/// `curve`'s rates at each node and at every quarter of a year up to its last node, less the
+/// tenors it gives no zero rate at, as before its first node where it does not extrapolate.
 fn rates(curve: &BuiltCurve) -> Vec<CurveRates> {
     let Ok(domain) = curve.domain() else {
         return Vec::new();
@@ -286,17 +286,11 @@ fn rates(curve: &BuiltCurve) -> Vec<CurveRates> {
         .collect();
     tenors.sort_by(f64::total_cmp);
     tenors.dedup();
-    let value = |query| curve.query(&query).map(|read| read.value);
+    let value = |query| curve.query(&query).ok().map(|read| read.value);
     let day_count = curve.recipe().time_basis;
-    let rates = tenors.into_iter().map(|tenor| {
+    let rates = tenors.into_iter().filter_map(|tenor| {
         let point = CurvePoint::Tenor(tenor);
-        let forward = value(CurveQuery::ForwardRate {
-            start: point,
-            end: CurvePoint::Tenor(tenor + QUARTER_YEAR),
-            compounding: Compounding::Simple,
-            day_count,
-        });
-        Ok(CurveRates {
+        Some(CurveRates {
             tenor,
             discount_factor: value(CurveQuery::DiscountFactor { point })?,
             zero_rate: value(CurveQuery::ZeroRate {
@@ -304,9 +298,45 @@ fn rates(curve: &BuiltCurve) -> Vec<CurveRates> {
                 compounding: Compounding::Continuous,
                 day_count,
             })?,
-            forward_rate_3m: forward.ok(),
+            forward_rate_3m: value(CurveQuery::ForwardRate {
+                start: point,
+                end: CurvePoint::Tenor(tenor + QUARTER_YEAR),
+                compounding: Compounding::Simple,
+                day_count,
+            }),
         })
     });
-    let rates: Result<_, convex_curves::contracts::CurveContractError> = rates.collect();
-    rates.unwrap_or_default()
+    rates.collect()
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+    use convex_curves::contracts::{build_curve_set, CurveSet};
+
+    #[test]
+    fn a_curve_that_does_not_extrapolate_is_drawn_from_its_first_node() {
+        let node = |years: f64, rate: f64| {
+            serde_json::json!({
+                "pillar": {"Tenor": years}, "quote": {"unit": "DecimalRate", "value": rate},
+            })
+        };
+        let recipe = serde_json::json!({
+            "key": {"id": "D", "version": "v1"}, "reference_date": "2026-12-07",
+            "currency": "USD", "time_basis": "Act365Fixed",
+            "role": {"kind": "Discount", "collateral_currency": "USD"},
+            "representation": {"ZeroRates": {"compounding": "Continuous"}},
+            "interpolation": "Linear", "extrapolation": "None",
+            "dependencies": [], "calibration": "Direct",
+            "source": {"Nodes": [node(1.0, 0.04), node(5.0, 0.05)]},
+        });
+        let recipe = serde_json::from_value(recipe).unwrap();
+        let built = build_curve_set(&[recipe], &CurveSet::new()).unwrap();
+        let rates = rates(built.curves.by_id("D").unwrap());
+        assert_eq!(rates.len(), 17, "each quarter from 1Y to 5Y");
+        assert_eq!((rates[0].tenor, rates[16].tenor), (1.0, 5.0));
+        assert!(rates[..16].iter().all(|at| at.forward_rate_3m.is_some()));
+        assert_eq!(rates[16].forward_rate_3m, None);
+    }
 }

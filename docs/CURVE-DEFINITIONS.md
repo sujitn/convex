@@ -702,7 +702,7 @@ results are priced on them:
   | `status` | Meaning |
   |---|---|
   | `built` | They are priced on its last build |
-  | `left_out` | It was built, and the last results could not read it; `reason` says why |
+  | `left_out` | It was built, and no result is priced on it; `reason` says why |
   | `failed` | Its last build failed, and nothing is priced on it; `reason` says why |
   | `awaiting_first_build` | Its curves are read from the store until then |
   | `not_required` | The configuration requires none of its curves |
@@ -719,7 +719,7 @@ results are priced on them:
   the pillar it would have had.
 - **`rates`** are at each node and every quarter of a year up to the last one, with the simple
   rate over the next three months. `tenor` is in years of the curve's `time_basis`. A curve that
-  discounts nothing has none.
+  does not extrapolate has none before its first node, and one that discounts nothing has none.
 - **`built`** is null where no result or request can read the curve: its group has no build, or a
   fitted one has not been built again since midnight UTC.
 - **`is_contested`** marks a curve two groups define, which no result reads from either.

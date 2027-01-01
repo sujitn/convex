@@ -1155,7 +1155,7 @@ impl TickCurves {
     /// Put them in `request`: the native records, and the captures the snapshot holds with
     /// every other curve `request` holds, each with those beneath it. Past the snapshot's
     /// bounds captures are left out whole: those no other read depends on first, the last by
-    /// group ID before the others. The builds, with every capture left out.
+    /// group ID before the others. The builds, with every capture left out and why.
     fn assemble(self, request: &mut SnapshotAssembly) -> CurveBuilds {
         let Self {
             mut builds,
@@ -1189,6 +1189,17 @@ impl TickCurves {
             captures.remove(&last);
             let omitted = &mut builds.omitted_captures;
             omitted.insert(last, CaptureOmission::PastBounds);
+        }
+        let built = builds.groups.values().filter_map(|state| match state {
+            GroupState::Built(built) => built.curves(),
+            _ => None,
+        });
+        for capture in built.flat_map(|curves| &curves.calibrations) {
+            let mut held = request.calibrations.iter();
+            if !held.any(|held| held.graph_id == capture.graph_id) {
+                let omission = builds.omitted_captures.entry(capture.graph_id.clone());
+                omission.or_insert(CaptureOmission::Unread);
+            }
         }
         for capture in &request.calibrations {
             observe_capture_age(capture, request.as_of);
@@ -3535,7 +3546,36 @@ mod tests {
             (groups(&["EUR"]), groups(&["EURUSD", "USD"]))
         );
         let (held, omitted) = assembled(&["D.ESTR", "D.EURUSD"], max - 4).await;
-        assert_eq!((held, omitted), (groups(&["EUR"]), groups(&["EURUSD"])));
+        assert_eq!(
+            (held, omitted),
+            (groups(&["EUR"]), groups(&["EURUSD", "USD"]))
+        );
+    }
+
+    /// A group only others read is left out with them, whatever they are left out for.
+    #[tokio::test]
+    async fn a_group_is_left_out_with_the_last_group_that_reads_it() {
+        let mut linked = QuotedLive::linked(Date::from_ymd(2026, 10, 7).unwrap()).await;
+        let now = time("2026-10-07T10:00:00Z");
+        linked.build(now).await;
+        let on_both = ReferenceDataId::new("EURUSD").unwrap();
+        let group = linked.live.groups.get_mut(&on_both).unwrap();
+        group.built = Some(built_at(now, None));
+        let omitted = async |required: &[&str]| {
+            let tick = linked.live.read(&ids(required), now, now).await.unwrap();
+            let builds = tick.assemble(&mut curve_request(0));
+            let view = builds.live_curve_groups(now);
+            let groups = view.groups.iter().map(|group| status(group).0);
+            let statuses: Vec<_> = groups.collect();
+            (statuses, builds.omitted_captures)
+        };
+        let unread = |group_id: &str| (SourceId::new(group_id).unwrap(), CaptureOmission::Unread);
+        let (statuses, read) = omitted(&["D.EURUSD"]).await;
+        assert_eq!(statuses, ["left_out", "failed", "left_out"]);
+        assert_eq!(read, BTreeMap::from([unread("EUR"), unread("USD")]));
+        let (statuses, read) = omitted(&["D.EURUSD", "D.OIS"]).await;
+        assert_eq!(statuses, ["left_out", "failed", "built"]);
+        assert_eq!(read, BTreeMap::from([unread("EUR")]));
     }
 
     /// The groups a runtime builds are those its curves come from and those beneath them. One
