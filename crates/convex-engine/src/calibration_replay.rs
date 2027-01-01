@@ -9,7 +9,7 @@ use convex::library::{
 use convex_core::contracts::{CurveId, SnapshotId, SourceId, UtcTimestamp};
 use convex_curves::contracts::{BuiltCurve, CurveBuildOutput, CurveKey, CurveSet};
 use convex_ports::{
-    calibration::{SnapshotCalibration, UpstreamCurve},
+    calibration::{CalibrationCurvePin, SnapshotCalibration, UpstreamCurve},
     snapshot::{
         capture_of, is_within_curve_bounds, MarketSnapshot, SharedCalibration, SnapshotCurveRecipe,
     },
@@ -253,6 +253,15 @@ impl<'a> CapturedCurves<'a> {
         self.recipes
             .iter()
             .find(|record| record.curve_id == *curve_id)
+    }
+
+    /// The capture that fitted curve `curve_id`, and the curve's pin in it; `None` for one of a
+    /// stored recipe.
+    pub(crate) fn captured_pin(
+        &self,
+        curve_id: &CurveId,
+    ) -> Option<(&'a SharedCalibration, &'a CalibrationCurvePin)> {
+        crate::curve_builder::captured_pin(self.calibrations, curve_id.as_str())
     }
 
     /// What a capture fitted on curve `curve_id` records of it; `None` where it is not held.

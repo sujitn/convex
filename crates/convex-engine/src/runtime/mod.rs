@@ -3,6 +3,7 @@
 
 mod actor;
 mod curve_builds;
+mod live_curve_groups;
 mod live_curves;
 mod summary;
 mod worker;
@@ -25,6 +26,10 @@ use convex_ports::{
     TraitError,
 };
 pub(crate) use curve_builds::CurveBuilds;
+pub use live_curve_groups::{
+    CurveGroupStatus, CurveRates, LiveCurve, LiveCurveBuild, LiveCurveGroup, LiveCurveGroups,
+    LiveCurveNode,
+};
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, sync::Arc, time::Duration};
 use thiserror::Error;

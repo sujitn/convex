@@ -370,6 +370,19 @@ fn requirement(
                 Resource::new(R::Source, "*"),
             ]);
         }
+        // Every curve group the runtime builds, with the observations and overrides each was
+        // built from.
+        "/api/v1/runtime/curves" => {
+            req.action = MarketRead;
+            req.data = vec![D::Market];
+            req.body_required = false;
+            req.inspect_output_resources = false;
+            req.resources.extend([
+                Resource::new(R::Curve, "*"),
+                Resource::new(R::Observable, "*"),
+                Resource::new(R::Source, "*"),
+            ]);
+        }
         "/api/v1/runtime/valuation" => {
             req.data.push(D::Reference);
         }

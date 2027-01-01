@@ -1015,6 +1015,14 @@ the changes that matter when you upgrade.
 
 ### convex-server
 
+- **`GET /api/v1/runtime/curves` shows the curves Live results are priced on.** For each group of
+  the set the runtime reads: whether results are priced on it, and why not, which only the log
+  said; each node's source and value, the override in force beside it, what the curve is built on
+  and gives back, and why a node was left out; the rates it is without; and each curve's zero
+  rates, discount factors and three-month forwards to draw. A group whose build failed still
+  lists its nodes, so the value that broke it can be found. It needs market data and whole
+  curve, observable and source grants. See
+  [Reading the curves](docs/CURVE-DEFINITIONS.md#reading-the-curves).
 - **The desk demo's curves are fitted to SOFR futures and swaps.** Its discount curve is built
   Live from a one-week swap, twelve three-month futures and swaps from 4 to 30 years, and its
   SOFR curve is read off it. Three investment grade bonds are on a Z-spread to it, so an

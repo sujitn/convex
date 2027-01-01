@@ -107,8 +107,9 @@ pub use portfolio_analytics::{
 };
 pub use pricing_router::{BatchPricingResult, PricingRouter};
 pub use runtime::{
-    AcceptedUpdate, RuntimeClock, RuntimeError, RuntimeHealth, RuntimeInput, RuntimeMode,
-    RuntimePhase, RuntimePlan, RuntimeResultsPage, RuntimeServices, WallClock,
+    AcceptedUpdate, CurveGroupStatus, CurveRates, LiveCurve, LiveCurveBuild, LiveCurveGroup,
+    LiveCurveGroups, LiveCurveNode, RuntimeClock, RuntimeError, RuntimeHealth, RuntimeInput,
+    RuntimeMode, RuntimePhase, RuntimePlan, RuntimeResultsPage, RuntimeServices, WallClock,
     MAX_RUNTIME_INSTRUMENTS,
 };
 
@@ -181,6 +182,13 @@ impl RequestCutoff {
     /// The instant: the request reads nothing recorded later.
     pub fn known_at(&self) -> convex_core::contracts::UtcTimestamp {
         self.known_at
+    }
+
+    /// The curve groups the runtime builds, as its current results and this request read
+    /// them: none for a cutoff that names an earlier instant. Sampling the curves is
+    /// blocking work.
+    pub fn live_curve_groups(&self) -> LiveCurveGroups {
+        self.curve_builds.live_curve_groups(self.known_at)
     }
 }
 

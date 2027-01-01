@@ -19,8 +19,8 @@ use serde::Serialize;
 
 use super::dates::InstrumentDates;
 use super::{
-    binary64, dates, input_version, kept_after_clashes, retain_kept, tolerance, CurveInstanceError,
-    CurveInstances, InstanceRequest, ResolvedNode, NO_VALUE,
+    binary64, dates, drop_clashes, input_version, tolerance, CurveInstanceError, CurveInstances,
+    InstanceRequest, ResolvedNode, NO_VALUE,
 };
 use crate::snapshot::as_of_date;
 
@@ -147,14 +147,14 @@ impl<'a> InflationReferences<'a> {
     }
 
     /// The library source of the levels and `nodes`' swaps under the curve's
-    /// `seasonal_factors`, and the nodes, each at its swap's maturity, less those the clash
-    /// policies drop.
-    pub(super) fn source<'n>(
+    /// `seasonal_factors`, from those of `nodes` the clash policies keep, once each sits at its
+    /// swap's maturity.
+    pub(super) fn source(
         &self,
         seasonal_factors: Option<[f64; 12]>,
-        mut nodes: Vec<ResolvedNode<'n>>,
+        nodes: &mut [ResolvedNode<'_>],
         request: InstanceRequest<'_>,
-    ) -> Result<(CurveSource, Vec<ResolvedNode<'n>>), CurveInstanceError> {
+    ) -> Result<CurveSource, CurveInstanceError> {
         let calendar = dates::resolved_calendar(&self.convention.calendar_id, request)?;
         let spot = dates::spot_on(
             request.reference_date,
@@ -162,7 +162,7 @@ impl<'a> InflationReferences<'a> {
             &calendar,
         )?;
         let mut swaps = Vec::with_capacity(nodes.len());
-        for node in &mut nodes {
+        for node in nodes.iter_mut() {
             let dates = inflation_swap_dates(node.observable, spot)?;
             node.pillar = Some(CurvePoint::Date(dates.end));
             swaps.push(ZeroCouponInflationSwapHelper {
@@ -173,7 +173,9 @@ impl<'a> InflationReferences<'a> {
                 tolerance: tolerance(node.node)?,
             });
         }
-        let kept = kept_after_clashes(&nodes);
+        drop_clashes(nodes);
+        let swaps = nodes.iter().zip(swaps);
+        let kept = swaps.filter_map(|(node, swap)| node.is_kept.then_some(swap));
         let published_levels = self
             .levels
             .iter()
@@ -194,9 +196,9 @@ impl<'a> InflationReferences<'a> {
             },
             published_levels,
             seasonal_factors,
-            swaps: retain_kept(swaps, &kept),
+            swaps: kept.collect(),
         };
-        Ok((source, retain_kept(nodes, &kept)))
+        Ok(source)
     }
 }
 

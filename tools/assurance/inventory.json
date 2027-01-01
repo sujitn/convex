@@ -7535,6 +7535,17 @@
       "exceptions": []
     },
     {
+      "path": "crates/convex-engine/src/curve_instances/node_inputs.rs",
+      "invariants": "What a build read for each node of its curves, worked out from the values, overrides and records the build itself was given, by the rule it reads a value by (read_node), so it cannot differ from the build. A node carries its source's observation beside the override read in place of it, and the value the curve is built on, or why it is left out: a contract that has ended, no value and of which observable, another node's pillar within the clash gap, or a refusal. The build itself records where it placed each node and which of them a clash policy dropped, so neither is inferred. Nothing is written to a record, a recipe or a capture.",
+      "bounds": "The nodes of the request's own curves, within the curve builder's bounds; one reading a node.",
+      "failure_contract": "None: a refusal of one node is its omission, with the builder's own reason, and the others are still given.",
+      "tests": [
+        "crates/convex-engine/src/runtime/live_curves.rs",
+        "crates/convex-server/tests/live_curves.rs"
+      ],
+      "exceptions": []
+    },
+    {
       "path": "crates/convex-ports/src/market_data_set.rs",
       "invariants": "Market data management phases 3 and 4: a market data set's definition holds no value and no date. It names its purpose, which never changes once stored, the time of day its business date ends and the curve groups whose observations it holds, each through a fallback chain of sources. A scenario set takes no override. A dated set names one immutable image, identified by the digest of its canonical JSON, whose values are at its business date. A definition names every group its groups depend on, checked at commit. At commit a dated set's definition is a desk close or control set, a control set copies a stored desk close and no other set copies, and a book's close pins a stored desk close of its own date.",
       "bounds": "cutoff_utc_seconds is below 86,400. A definition names at most 64 curve groups, each once, each through 1-8 sources named once. An image holds at most 16,384 values and 16 MiB. Existing reference command, record and version bounds apply.",
