@@ -14,7 +14,7 @@ use axum::extract::rejection::{JsonRejection, QueryRejection};
 use axum::extract::{Path, Query, State};
 use axum::http::{HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
-use axum::Json;
+use axum::{Extension, Json};
 use convex_core::contracts::UtcTimestamp;
 use convex_core::ids::CurveId;
 use convex_core::Date;
@@ -22,9 +22,10 @@ use convex_curves::{Compounding, RateCurveDyn};
 use convex_engine::curve_resolution::resolve_curves;
 use convex_engine::ports::snapshot::SnapshotCurveRecipe;
 use convex_engine::ports::storage::MAX_CURVE_LISTING;
-use convex_engine::{BuiltCurve, PricingEngine, RequestCutoff};
+use convex_engine::{BuiltCurve, LiveCurveGroups, PricingEngine, RequestCutoff};
 use serde::{Deserialize, Serialize};
 
+use crate::access::Admission;
 use crate::error::ApiError;
 use crate::handlers::AppState;
 
@@ -175,6 +176,35 @@ pub(crate) async fn get_curve(
         &version,
     )?;
     with_header(response, "x-convex-known-at", &rfc3339(known_at))
+}
+
+/// The curve groups the runtime builds, and the server's time, which dates an override.
+#[derive(Serialize)]
+pub(crate) struct LiveCurveGroupsReply {
+    evaluated_at: UtcTimestamp,
+    #[serde(flatten)]
+    groups: LiveCurveGroups,
+}
+
+/// The curve groups of the set the Live runtime reads, as its current results read them: what
+/// each was built from, why one has no curves, and each curve's rates to draw.
+pub(crate) async fn get_live_curve_groups(
+    State(state): State<Arc<AppState>>,
+    Extension(admission): Extension<Arc<Admission>>,
+) -> Result<Json<LiveCurveGroupsReply>, ApiError> {
+    let cutoff = request_cutoff(&state.engine, None)?;
+    // The request's admission is held until the curves are read, its own cancellation included.
+    let read = tokio::task::spawn_blocking(move || {
+        let _admission = admission;
+        cutoff.live_curve_groups()
+    });
+    let groups = read
+        .await
+        .map_err(|_| ApiError::unavailable("the curves could not be read"))?;
+    Ok(Json(LiveCurveGroupsReply {
+        evaluated_at: crate::reference::now()?,
+        groups,
+    }))
 }
 
 /// Resolve one curve and its dependencies at the cutoff, fresh, for queries.

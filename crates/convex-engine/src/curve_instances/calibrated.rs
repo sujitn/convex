@@ -67,9 +67,9 @@ use crate::index_fixings::{carried_to, FixingStandIn, IndexFixings, RateCarry};
 
 use super::construction::{foreign_collateral, invalid};
 use super::{
-    dates, first_version, input_version, input_versions, kept_after_clashes, key, latest_and_worst,
-    library_recipe, resolve_nodes, retain_kept, tolerance, worse, AwaitedFixing, Construction,
-    CurveInstanceError, InstanceRequest, Member, ObservationOrigin, ResolvedNode,
+    dates, drop_clashes, first_version, input_version, input_versions, key, latest_and_worst,
+    library_recipe, resolve_nodes, tolerance, worse, AwaitedFixing, Construction,
+    CurveInstanceError, InstanceRequest, Member, NodePillars, ObservationOrigin, ResolvedNode,
 };
 
 /// Calendar days a holiday table reaches past the last instrument date, so payment
@@ -555,10 +555,11 @@ impl UnfittedCapture {
 }
 
 /// Prepare the calibration capture of a build's calibrated members, over the `natives` it
-/// holds with them.
+/// holds with them, and add where it places their nodes to `pillars`.
 pub(super) fn prepare(
     members: &[Member<'_>],
     natives: &[SnapshotCurveRecipe],
+    pillars: &mut NodePillars,
     request: InstanceRequest<'_>,
 ) -> Result<UnfittedCapture, CurveInstanceError> {
     let curves: Vec<Calibrated<'_, '_>> = members
@@ -578,7 +579,7 @@ pub(super) fn prepare(
     let mut read = Vec::new();
     let mut pins = Vec::new();
     for curve in &curves {
-        let nodes = resolve_nodes(curve.member.definition(), request)?;
+        let mut nodes = resolve_nodes(curve.member.definition(), request)?;
         read.extend(nodes.iter().map(|node| (node.source_time, node.quality)));
         let fit_controls = *curve.fit.controls();
         if controls
@@ -602,7 +603,7 @@ pub(super) fn prepare(
                     ));
                 }
                 let (recipe, versions) =
-                    rate_recipe(curve, fit, projection, members, nodes, &mut calendars, request)?;
+                    rate_recipe(curve, fit, projection, members, &mut nodes, &mut calendars, request)?;
                 rates.push(RateCalibrationInput {
                     recipe,
                     quote_versions: versions,
@@ -615,9 +616,10 @@ pub(super) fn prepare(
                 })
             }
             FitSettings::Cash(fit) => {
-                cash.push(cash_recipe(curve, fit, nodes, &mut calendars, request)?);
+                cash.push(cash_recipe(curve, fit, &mut nodes, &mut calendars, request)?);
             }
         }
+        pillars.place(curve.member.curve_id(), &nodes);
     }
     // The native curves the capture holds count towards its time and quality.
     read.extend(
@@ -929,13 +931,14 @@ fn decimal_rate(node: &ResolvedNode<'_>) -> Result<Decimal, CurveInstanceError> 
     ))
 }
 
-/// A rate curve's recipe and the revision of each helper's value.
+/// A rate curve's recipe and the revision of each helper's value, from those of `nodes` the
+/// clash policies keep, once each has its pillar. An FX spot, which has none, leaves them.
 fn rate_recipe(
     curve: &Calibrated<'_, '_>,
     fit: &RateFit,
     projection: Option<(&CurveId, String)>,
     members: &[Member<'_>],
-    nodes: Vec<ResolvedNode<'_>>,
+    nodes: &mut Vec<ResolvedNode<'_>>,
     calendars: &mut Calendars,
     request: InstanceRequest<'_>,
 ) -> Result<(RateCurveRecipe, Vec<Version>), CurveInstanceError> {
@@ -978,7 +981,6 @@ fn rate_recipe(
     // An FX spot is no helper: it is the spot its curve's forwards run from, dated by its
     // convention, which admission makes theirs.
     let mut spots = Vec::new();
-    let mut nodes = nodes;
     nodes.retain(|node| match &node.observable.kind {
         ObservableKind::FxSpot { pair } => {
             let spot = FxSpot {
@@ -1002,7 +1004,7 @@ fn rate_recipe(
         _ => (None, None),
     };
     let mut terms = Vec::with_capacity(nodes.len());
-    for node in &mut nodes {
+    for node in nodes.iter_mut() {
         let observable = node.observable;
         // Each arm gives its helper and its last date, which the capture's calendars cover
         // and the node's pillar is taken from.
@@ -1248,10 +1250,10 @@ fn rate_recipe(
         node.pillar = Some(CurvePoint::Date(pillar));
         terms.push((helper_terms, pillar));
     }
-    let kept = kept_after_clashes(&nodes);
+    drop_clashes(nodes);
     let mut helpers = Vec::new();
     let mut versions = Vec::new();
-    for (node, (terms, pillar)) in retain_kept(nodes.into_iter().zip(terms).collect(), &kept) {
+    for (node, (terms, pillar)) in nodes.iter().zip(terms).filter(|(node, _)| node.is_kept) {
         versions.push(node.revision);
         helpers.push(RateCalibrationHelper {
             id: node.node.label.as_str().to_owned(),
@@ -1385,7 +1387,7 @@ fn floating_terms(
 fn cash_recipe(
     curve: &Calibrated<'_, '_>,
     fit: &CashFit,
-    nodes: Vec<ResolvedNode<'_>>,
+    nodes: &mut [ResolvedNode<'_>],
     calendars: &mut Calendars,
     request: InstanceRequest<'_>,
 ) -> Result<CashCalibrationInput, CurveInstanceError> {
@@ -1395,9 +1397,8 @@ fn cash_recipe(
             reason: "bond-level nodes are not yet built into cash helpers from their bonds",
         });
     };
-    let mut nodes = nodes;
     let mut loans = Vec::with_capacity(nodes.len());
-    for node in &mut nodes {
+    for node in nodes.iter_mut() {
         let ObservableKind::RepoRate {
             collateral_id: collateral,
             ..
@@ -1419,13 +1420,12 @@ fn cash_recipe(
         node.pillar = Some(CurvePoint::Date(pillar));
         loans.push((leg, calendar, instrument, pillar));
     }
-    let kept = kept_after_clashes(&nodes);
+    drop_clashes(nodes);
     let mut helpers = Vec::new();
     let mut helper_calendars = Vec::new();
     let mut pillars = Vec::new();
-    for (node, (leg, calendar, instrument, pillar)) in
-        retain_kept(nodes.into_iter().zip(loans).collect(), &kept)
-    {
+    let loans = nodes.iter().zip(loans);
+    for (node, (leg, calendar, instrument, pillar)) in loans.filter(|(node, _)| node.is_kept) {
         pillars.push(pillar);
         helper_calendars.push(CashHelperCalendars::Repo {
             pin: calendar.clone(),

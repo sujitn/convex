@@ -49,9 +49,9 @@ use convex_ports::TraitError;
 
 use crate::calibration_replay::CapturedCurves;
 use crate::curve_instances::{
-    level_keys, prepare_curve_instances, CurveBuild, CurveInstanceError, CurveInstances,
-    DefinitionVersion, GroupReferences, InstanceRequest, InstanceStamp, ObservationOrigin,
-    PreparedCurves, ResolvedObservations,
+    level_keys, prepare_curve_instances, CurveBuild, CurveInputs, CurveInstanceError,
+    CurveInstances, DefinitionVersion, GroupReferences, InstanceRequest, InstanceStamp,
+    NodePillars, ObservationOrigin, PreparedCurves, ResolvedObservations,
 };
 use crate::runtime::IO_BUDGET;
 use crate::snapshot::as_of_date;
@@ -712,8 +712,15 @@ pub struct SetCurves {
     stamp: InstanceStamp,
 }
 
-/// Each group a build of linked groups built, after those it depends on, and what came of it.
-pub(crate) type GroupBuilds = Vec<(ReferenceDataId, Result<CurveBuild, SetCurvesError>)>;
+/// One group of a build of linked groups.
+#[derive(Debug)]
+pub(crate) struct GroupBuild {
+    pub(crate) group_id: ReferenceDataId,
+    /// Where it placed the nodes it read; none where it failed before that.
+    pub(crate) pillars: Option<NodePillars>,
+    /// What came of it.
+    pub(crate) outcome: Result<CurveBuild, SetCurvesError>,
+}
 
 impl SetCurves {
     /// Read what `group_id` and every group beneath it build from `image`, the values of
@@ -838,8 +845,8 @@ impl SetCurves {
     ) -> Result<CurveBuild, SetCurvesError> {
         let mut instances = CurveInstances::default();
         let mut awaited_fixings = Vec::new();
-        for (_, build) in self.build_each(fixings).await? {
-            let build = build?;
+        for build in Arc::new(self).build_each(fixings).await? {
+            let build = build.outcome?;
             instances.extend(build.instances);
             for fixing in build.awaited_fixings {
                 if !awaited_fixings.contains(&fixing) {
@@ -865,24 +872,27 @@ impl SetCurves {
     /// fixings that cannot be read stop the whole build. Preparing and fitting are blocking
     /// work, on the blocking pool.
     pub(crate) async fn build_each(
-        self,
+        self: &Arc<Self>,
         fixings: Option<&dyn FixingRepository>,
-    ) -> Result<GroupBuilds, SetCurvesError> {
+    ) -> Result<Vec<GroupBuild>, SetCurvesError> {
         let known_at = self.stamp.recorded_at;
-        let curves = Arc::new(self);
-        let mut builds = GroupBuilds::new();
-        for (index, linked) in curves.groups.iter().enumerate() {
+        let mut builds = Vec::new();
+        for (index, linked) in self.groups.iter().enumerate() {
             if linked.kept.is_some() {
                 continue;
             }
-            let prepared = match curves_beneath(&curves.groups, index, &builds) {
+            let prepared = match curves_beneath(&self.groups, index, &builds) {
                 Ok(beneath) => {
-                    let curves = Arc::clone(&curves);
+                    let curves = Arc::clone(self);
                     on_blocking_pool(move || curves.prepare(index, beneath)).await
                 }
                 Err(error) => Err(error),
             };
-            let build = match prepared {
+            let pillars = prepared
+                .as_ref()
+                .ok()
+                .map(|prepared| prepared.pillars.clone());
+            let outcome = match prepared {
                 Ok(prepared) => {
                     let keys = prepared.fixing_keys();
                     let held = match fixings {
@@ -901,23 +911,49 @@ impl SetCurves {
                 }
                 Err(error) => Err(error),
             };
-            builds.push((linked.group.group_id().clone(), build));
+            builds.push(GroupBuild {
+                group_id: linked.group.group_id().clone(),
+                pillars,
+                outcome,
+            });
         }
         Ok(builds)
     }
 
     /// [`Self::build_each`] of native groups, which observe no fixing, on this thread.
-    pub(crate) fn build_native(&self) -> GroupBuilds {
-        let mut builds = GroupBuilds::new();
+    pub(crate) fn build_native(&self) -> Vec<GroupBuild> {
+        let mut builds = Vec::new();
         for (index, linked) in self.groups.iter().enumerate() {
             if linked.kept.is_some() {
                 continue;
             }
-            let build = curves_beneath(&self.groups, index, &builds)
-                .and_then(|beneath| Ok(self.prepare(index, beneath)?.build(&[])?));
-            builds.push((linked.group.group_id().clone(), build));
+            let prepared = curves_beneath(&self.groups, index, &builds)
+                .and_then(|beneath| Ok(self.prepare(index, beneath)?));
+            builds.push(GroupBuild {
+                group_id: linked.group.group_id().clone(),
+                pillars: prepared
+                    .as_ref()
+                    .ok()
+                    .map(|prepared| prepared.pillars.clone()),
+                outcome: prepared.and_then(|prepared| Ok(prepared.build(&[])?)),
+            });
         }
         builds
+    }
+
+    /// What `group_id`'s curves read for each node, and why each node left out is, where the
+    /// build placed them at `pillars`; none where it is not one of the groups.
+    pub(crate) fn curve_inputs(
+        &self,
+        group_id: &ReferenceDataId,
+        pillars: Option<&NodePillars>,
+    ) -> Vec<CurveInputs> {
+        let mut groups = self.groups.iter();
+        let linked = groups.find(|linked| linked.group.group_id() == group_id);
+        linked.map_or_else(Vec::new, |linked| {
+            self.request(linked, &CapturedCurves::none())
+                .curve_inputs(pillars)
+        })
     }
 
     /// Prepare the group at `index` on `beneath`, the curves of every group beneath it.
@@ -934,18 +970,27 @@ impl SetCurves {
             self.stamp.recorded_at,
         )
         .map_err(|error| CurveInstanceError::Calibration(Box::new(error)))?;
-        prepare_curve_instances(InstanceRequest {
+        prepare_curve_instances(self.request(linked, &upstream))
+    }
+
+    /// What `linked`, one of the groups, is built from, on `upstream`.
+    fn request<'a>(
+        &'a self,
+        linked: &'a LinkedGroup,
+        upstream: &'a CapturedCurves<'a>,
+    ) -> InstanceRequest<'a> {
+        InstanceRequest {
             group: Some((&linked.group.group, linked.group.version)),
             definitions: &linked.group.definitions,
             observables: &linked.group.observables,
             observations: &self.observations,
             overrides: &self.overrides,
             references: &linked.references,
-            upstream: &upstream,
+            upstream,
             reference_date: self.reference_date,
             as_of: self.as_of,
             stamp: &self.stamp,
-        })
+        }
     }
 }
 
@@ -986,7 +1031,7 @@ async fn selected_groups(
 fn curves_beneath(
     groups: &[LinkedGroup],
     index: usize,
-    builds: &GroupBuilds,
+    builds: &[GroupBuild],
 ) -> Result<CurveInstances, SetCurvesError> {
     let find = |id: &ReferenceDataId| groups.iter().find(|linked| linked.group.group_id() == id);
     let depends_on = |id: &ReferenceDataId| find(id).map(|linked| linked.group.depends_on());
@@ -1001,10 +1046,10 @@ fn curves_beneath(
         if id == group_id {
             continue;
         }
-        let build = builds.iter().find(|(built, _)| built == id);
-        curves.extend(match (&linked.kept, build) {
+        let build = builds.iter().find(|build| build.group_id == *id);
+        curves.extend(match (&linked.kept, build.map(|build| &build.outcome)) {
             (Some(kept), _) => kept.clone(),
-            (None, Some((_, Ok(build)))) => build.instances.clone(),
+            (None, Some(Ok(build))) => build.instances.clone(),
             (None, _) => return Err(SetCurvesError::UpstreamNotBuilt(id.clone())),
         });
     }

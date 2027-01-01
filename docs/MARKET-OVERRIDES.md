@@ -114,7 +114,9 @@ where the target's override has expired, since no read returns an expired overri
 - **End an override early:** `PUT` it again with an earlier `expires_at`. With the same value,
   this is allowed even if its target or its bond's pricing rule has changed since.
 - **Read:** `GET /api/v1/market/overrides?set_id=DESK-CLOSE` lists the overrides in force and
-  the open proposals.
+  the open proposals. `GET /api/v1/runtime/curves` shows each override a Live curve is built on
+  beside its source's own value
+  ([Reading the curves](CURVE-DEFINITIONS.md#reading-the-curves)).
 
 A target has at most one open proposal, and a later `PUT` that proposes replaces it.
 

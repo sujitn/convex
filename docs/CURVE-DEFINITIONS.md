@@ -678,6 +678,58 @@ quote or a request for quote records of one names a build that cannot be read ba
 Live result's curves are for the same reason not those a supplied snapshot is checked
 against under an activation.
 
+### Reading the curves
+
+`GET /api/v1/runtime/curves` shows the curve groups of the set the runtime reads, as its current
+results are priced on them:
+
+```json
+{"evaluated_at": "2026-10-07T14:30:05Z", "set_id": "DESK-CLOSE", "groups": [
+  {"curve_group_id": "USD", "status": "built", "values_read_at": "2026-10-07T14:30:04Z",
+   "late_fixings": [], "curves": [
+    {"curve_id": "D.OIS", "is_contested": false, "shift": null, "nodes": [
+      {"label": "1Y", "market_data_key": "ois:USD.SOFR:1Y", "side": "mid",
+       "unit": "decimal_rate", "observed": {"source": "rates-feed", "mid": "0.0362", "…": "…"},
+       "override": null, "convexity": null, "quote": "0.0362", "omission": null,
+       "pillar_date": "2027-10-12", "tenor": 1.0137, "repriced_quote": 0.0362}],
+     "built": {"version": 1791383404000, "quality": "Valid", "time_basis": "Act365Fixed", "rates": [
+      {"tenor": 0.25, "discount_factor": 0.9911, "zero_rate": 0.0358,
+       "forward_rate_3m": 0.0361}]}}]}]}
+```
+
+- **`status`** says whether results are priced on the group:
+
+  | `status` | Meaning |
+  |---|---|
+  | `built` | They are priced on its last build |
+  | `left_out` | It was built, and no result is priced on it; `reason` says why |
+  | `failed` | Its last build failed, and nothing is priced on it; `reason` says why |
+  | `awaiting_first_build` | Its curves are read from the store until then |
+  | `not_required` | The configuration requires none of its curves |
+  | `not_in_force` | The group is not in force |
+  | `runtime_stopped` | The runtime has stopped: no curve it built is read, and it builds no more |
+
+- **Each node** shows what its source holds (`observed`), the `override` read in place of it, and
+  the `quote` the curve is built on, with the node's declared spread and the curve's `shift`.
+  `repriced_quote` is what the curve gives back for the instrument. A group whose build failed
+  still lists its nodes, so a value that broke it can be found. One refused before its values
+  were read, as where another group defines a curve of a calibrated one, lists no curves.
+- **`omission`** says why a node is left out: `contract_ended`, `no_value` (and of which
+  observable), `pillar_clash`, or `refused` with the `reason`. One left out by a clash still shows
+  the pillar it would have had.
+- **`rates`** are at each node and every quarter of a year up to the last one, with the simple
+  rate over the next three months. `tenor` is in years of the curve's `time_basis`. A curve that
+  does not extrapolate has none before its first node, and one that discounts nothing has none.
+- **`built`** is null where no result or request can read the curve: its group has no build, or a
+  fitted one has not been built again since midnight UTC.
+- **`is_contested`** marks a curve two groups define, which no result reads from either.
+- **`version`** is the one a result names among its `input_versions`.
+- **`evaluated_at`** is the server's time, which an override's `expires_at` is checked against.
+
+The caller needs market data and whole curve, observable and source grants, not the operator's
+role. A runtime that builds no curve, or has not yet valued anything, answers with a null `set_id`
+and no groups.
+
 ### Late rates
 
 `GET /api/v1/runtime` lists in `late_fixings` each rate past its publication hour and not held

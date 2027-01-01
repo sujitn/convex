@@ -101,7 +101,7 @@ pub(crate) fn curve_inputs_hash(
 }
 
 /// The capture of `calibrations` that fitted `curve_id`, and the curve's pin in it.
-fn captured_pin<'a>(
+pub(crate) fn captured_pin<'a>(
     calibrations: &'a [convex_ports::snapshot::SharedCalibration],
     curve_id: &str,
 ) -> Option<(

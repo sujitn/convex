@@ -15,12 +15,15 @@ mod calibrated;
 mod construction;
 mod dates;
 mod inflation;
+mod node_inputs;
 
 pub use calibrated::FitSettings;
 use construction::library_unit;
 pub use construction::{admit_curve_definition, Construction};
 pub(crate) use inflation::level_keys;
 pub use inflation::{IndexLevelStatus, InflationCurveLevels, MonthlyIndexLevel};
+pub use node_inputs::{ConvexityInput, NodeInput, NodeOmission};
+pub(crate) use node_inputs::{CurveInputs, NodePillars};
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -330,35 +333,36 @@ impl<'a> InstanceRequest<'a> {
         Ok(Some(value))
     }
 
-    /// What `node` of `curve` reads.
+    /// What `node` of `curve` reads, with the node's declared spread and its curve's shift.
     fn read_node(
         &self,
         curve: &CurveDefinition,
         node: &'a NodeDefinition,
     ) -> Result<NodeReading<'a>, CurveInstanceError> {
         let key = &node.market_data_key;
-        let terms = dates::overnight_future(self.observable(key)?, *self)?;
+        let observable = self.observable(key)?;
+        let terms = dates::overnight_future(observable, *self)?;
         if terms.is_some_and(|terms| terms.has_ended(self.reference_date)) {
             return Ok(NodeReading::Ended);
         }
         let Some(mut value) = self.value(key, node.side, self.node_override(curve, node))? else {
             return Ok(NodeReading::Missing(key));
         };
-        let Some(terms) = terms else {
-            let future = None;
-            return Ok(NodeReading::Read { value, future });
-        };
-        let mut convexity = ExactDecimal::new(Decimal::ZERO);
-        if let Some(key) = node.convexity_key() {
-            let observed = self.value(key, ObservationSide::Mid, self.key_override(key))?;
-            let Some(observed) = observed else {
-                return Ok(NodeReading::Missing(key));
-            };
-            convexity = observed.value;
-            value.source_time = value.source_time.max(observed.source_time);
-            value.quality = worse(value.quality, observed.quality);
+        let mut future = None;
+        if let Some(terms) = terms {
+            let mut convexity = ExactDecimal::new(Decimal::ZERO);
+            if let Some(key) = node.convexity_key() {
+                let observed = self.value(key, ObservationSide::Mid, self.key_override(key))?;
+                let Some(observed) = observed else {
+                    return Ok(NodeReading::Missing(key));
+                };
+                convexity = observed.value;
+                value.source_time = value.source_time.max(observed.source_time);
+                value.quality = worse(value.quality, observed.quality);
+            }
+            future = Some(QuotedFuture { terms, convexity });
         }
-        let future = Some(QuotedFuture { terms, convexity });
+        value.value = adjusted(node, observable, value.value, self.shift(curve))?;
         Ok(NodeReading::Read { value, future })
     }
 
@@ -497,6 +501,8 @@ pub struct CurveBuild {
 pub struct PreparedCurves {
     recipes: Vec<SnapshotCurveRecipe>,
     calibration: Option<calibrated::UnfittedCapture>,
+    /// Where their nodes are placed.
+    pub(crate) pillars: NodePillars,
 }
 
 impl PreparedCurves {
@@ -565,6 +571,7 @@ pub fn prepare_curve_instances(
     let members = build_order(request)?;
     let fitted = fitted_curves(&members);
     let mut recipes = Vec::new();
+    let mut pillars = NodePillars::default();
     let mut read: BTreeMap<&CurveId, (UtcTimestamp, DataQuality)> = BTreeMap::new();
     for member in &members {
         let definition = member.definition();
@@ -583,19 +590,21 @@ pub fn prepare_curve_instances(
             });
         }
         let role = member.construction.role.clone();
-        let nodes = resolve_nodes(definition, request)?;
+        let mut nodes = resolve_nodes(definition, request)?;
         let inflation = match definition.form {
             CurveForm::ZeroCouponInflationSwaps => {
                 Some(InflationReferences::read(definition, &nodes, request)?)
             }
             _ => None,
         };
-        let (source, nodes) = match &inflation {
+        let source = match &inflation {
             Some(references) => {
-                references.source(member.construction.seasonal_factors, nodes, request)?
+                references.source(member.construction.seasonal_factors, &mut nodes, request)?
             }
-            None => native_source(member, &role, nodes, request)?,
+            None => native_source(member, &role, &mut nodes, request)?,
         };
+        pillars.place(&definition.curve_id, &nodes);
+        nodes.retain(|node| node.is_kept);
         let (source_time, quality) = latest_and_worst(
             nodes
                 .iter()
@@ -661,11 +670,17 @@ pub fn prepare_curve_instances(
     let calibration = if fitted.is_empty() {
         None
     } else {
-        Some(calibrated::prepare(&members, &natives, request)?)
+        Some(calibrated::prepare(
+            &members,
+            &natives,
+            &mut pillars,
+            request,
+        )?)
     };
     Ok(PreparedCurves {
         recipes,
         calibration,
+        pillars,
     })
 }
 
@@ -840,6 +855,8 @@ struct ResolvedNode<'a> {
     observable: &'a ObservableDefinition,
     /// Known from the node's rule, or from its instrument's terms once built.
     pillar: Option<CurvePoint>,
+    /// Whether the clash policies keep it, once [`drop_clashes`] has applied them.
+    is_kept: bool,
     /// The value with its declared spread and shift, in the observable's unit.
     value: f64,
     source_time: UtcTimestamp,
@@ -948,6 +965,27 @@ fn shift_in_unit(
     Ok(ExactDecimal::new(shift))
 }
 
+/// `value`, read for `node`, with the node's declared spread and its curve's `shift`, in the
+/// unit of `observable`, its key's.
+fn adjusted(
+    node: &NodeDefinition,
+    observable: &ObservableDefinition,
+    value: ExactDecimal,
+    shift: Option<&OverrideVersion>,
+) -> Result<ExactDecimal, CurveInstanceError> {
+    let shift = shift
+        .map(|held| shift_in_unit(held, observable))
+        .transpose()?;
+    let mut added = node.declared_spread.into_iter().chain(shift);
+    added.try_fold(value, |sum, added| {
+        let sum = sum.decimal().checked_add(added.decimal());
+        sum.map(ExactDecimal::new)
+            .ok_or(CurveInstanceError::Invalid(
+                "a declared spread or a shift overflows its value",
+            ))
+    })
+}
+
 /// Each node's value, and its pillar where its rule alone places it, without the optional
 /// nodes that have no value or no convexity they are to read, and without each future, required
 /// or not, whose contract has ended.
@@ -955,8 +993,7 @@ fn resolve_nodes<'a>(
     definition: &'a CurveDefinition,
     request: InstanceRequest<'a>,
 ) -> Result<Vec<ResolvedNode<'a>>, CurveInstanceError> {
-    let shift = request.shift(definition);
-    if shift.is_some() && definition.nodes.is_empty() {
+    if request.shift(definition).is_some() && definition.nodes.is_empty() {
         return Err(unshifted());
     }
     let mut nodes = Vec::with_capacity(definition.nodes.len());
@@ -973,20 +1010,6 @@ fn resolve_nodes<'a>(
             }
             NodeReading::Missing(_) | NodeReading::Ended => continue,
         };
-        let shift = match shift {
-            Some(held) => Some(shift_in_unit(held, observable)?),
-            None => None,
-        };
-        let mut adjusted = value.value;
-        for added in node.declared_spread.into_iter().chain(shift) {
-            adjusted = adjusted
-                .decimal()
-                .checked_add(added.decimal())
-                .map(ExactDecimal::new)
-                .ok_or(CurveInstanceError::Invalid(
-                    "a declared spread or a shift overflows its value",
-                ))?;
-        }
         let pillar = match (&node.date_rule, &observable.schedule) {
             (NodeDateRule::Explicit { date }, _) => Some(CurvePoint::Date(date.date())),
             (NodeDateRule::ModelTime, Some(ObservableSchedule::ModelTime { years })) => {
@@ -999,7 +1022,8 @@ fn resolve_nodes<'a>(
             node,
             observable,
             pillar,
-            value: binary64(adjusted)?,
+            is_kept: true,
+            value: binary64(value.value)?,
             source_time: value.source_time,
             quality: value.quality,
             revision: value.revision,
@@ -1043,71 +1067,61 @@ pub(crate) fn worse(one: DataQuality, other: DataQuality) -> DataQuality {
     }
 }
 
-/// Which nodes the clash policies keep: a node whose dated pillar falls within its gap of
-/// another kept node drops itself or that node, in definition order.
-fn kept_after_clashes(nodes: &[ResolvedNode<'_>]) -> Vec<bool> {
-    let mut kept = vec![true; nodes.len()];
-    for (index, node) in nodes.iter().enumerate() {
+/// Note which of `nodes` their clash policies keep: a node whose dated pillar falls within its
+/// gap of another kept node drops itself or that node, in definition order.
+fn drop_clashes(nodes: &mut [ResolvedNode<'_>]) {
+    for index in 0..nodes.len() {
+        let node = &nodes[index];
         let (Some(clash), Some(CurvePoint::Date(date))) = (node.node.clash, node.pillar) else {
             continue;
         };
-        if !kept[index] {
+        if !node.is_kept {
             continue;
         }
-        for (other, candidate) in nodes.iter().enumerate() {
-            if other == index || !kept[other] {
+        for other in 0..nodes.len() {
+            if other == index || !nodes[other].is_kept {
                 continue;
             }
-            let Some(CurvePoint::Date(near)) = candidate.pillar else {
+            let Some(CurvePoint::Date(near)) = nodes[other].pillar else {
                 continue;
             };
             if date.days_between(&near).unsigned_abs() < u64::from(clash.min_gap_days) {
                 match clash.drop {
                     ClashDrop::ThisNode => {
-                        kept[index] = false;
+                        nodes[index].is_kept = false;
                         break;
                     }
-                    ClashDrop::OtherNode => kept[other] = false,
+                    ClashDrop::OtherNode => nodes[other].is_kept = false,
                 }
             }
         }
     }
-    kept
 }
 
-/// The items whose nodes the clash policies keep.
-fn retain_kept<T>(items: Vec<T>, kept: &[bool]) -> Vec<T> {
-    items
-        .into_iter()
-        .zip(kept)
-        .filter_map(|(item, kept)| kept.then_some(item))
-        .collect()
-}
-
-/// The native source a non-calibrated form builds, and the nodes it kept.
-fn native_source<'a>(
+/// The native source a non-calibrated form builds from those of `nodes` the clash policies
+/// keep, once each has its pillar.
+fn native_source(
     member: &Member<'_>,
     role: &convex_curves::contracts::CurveRole,
-    mut nodes: Vec<ResolvedNode<'a>>,
+    nodes: &mut [ResolvedNode<'_>],
     request: InstanceRequest<'_>,
-) -> Result<(CurveSource, Vec<ResolvedNode<'a>>), CurveInstanceError> {
+) -> Result<CurveSource, CurveInstanceError> {
     let definition = member.definition();
     let base = |id: &CurveId| request.key(id);
     if definition.form == CurveForm::MoneyMarket {
         let mut helpers = Vec::with_capacity(nodes.len());
-        for node in &mut nodes {
+        for node in nodes.iter_mut() {
             let helper = dates::money_market_helper(node, member, request)?;
             node.pillar = Some(CurvePoint::Date(helper.terms.period().1));
             helpers.push(helper);
         }
-        let kept = kept_after_clashes(&nodes);
-        return Ok((
-            CurveSource::MoneyMarket(retain_kept(helpers, &kept)),
-            retain_kept(nodes, &kept),
-        ));
+        drop_clashes(nodes);
+        let helpers = nodes.iter().zip(helpers);
+        let kept = helpers.filter_map(|(node, helper)| node.is_kept.then_some(helper));
+        return Ok(CurveSource::MoneyMarket(kept.collect()));
     }
-    let kept = kept_after_clashes(&nodes);
-    let nodes = retain_kept(nodes, &kept);
+    drop_clashes(nodes);
+    let nodes: Vec<_> = nodes.iter().filter(|node| node.is_kept).collect();
     let mut grid = Vec::with_capacity(nodes.len() + 1);
     if let Some(origin) = &definition.origin {
         let unit = match member.construction.representation {
@@ -1171,7 +1185,7 @@ fn native_source<'a>(
             ))
         }
     };
-    Ok((source, nodes))
+    Ok(source)
 }
 
 /// One of a record's inputs: `version` of the `kind` resource `id`.
@@ -1216,7 +1230,7 @@ fn input_versions(
         inputs.push(input_version("dated_market_data_set", &set, *version)?);
     }
     let definition = &definition.definition;
-    let mut read = node_inputs(definition, request)?;
+    let mut read = overrides_and_records(definition, request)?;
     read.extend(request.shift(definition).map(override_input));
     if read.len() > MAX_CURVE_OVERRIDES_AND_RECORDS {
         return Err(CurveInstanceError::Invalid(
@@ -1239,7 +1253,7 @@ fn override_input(held: &OverrideVersion) -> ((&'static str, String), Version) {
 /// kind and ID: each override, and each record named by id at the version the build reads. The
 /// records are the calendars the nodes' conventions name, those of the rate indices their legs
 /// pay, and each future's contract, its rate index and that index's calendar.
-fn node_inputs(
+fn overrides_and_records(
     definition: &CurveDefinition,
     request: InstanceRequest<'_>,
 ) -> Result<BTreeMap<(&'static str, String), Version>, CurveInstanceError> {

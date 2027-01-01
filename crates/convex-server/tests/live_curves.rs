@@ -267,6 +267,95 @@ async fn a_posted_observation_moves_the_bond_on_a_new_curve_version() {
     server.stop().await;
 }
 
+/// Group `group_id` of the curves the runtime builds, and the server's time.
+async fn live_group(server: &Running, group_id: &str) -> (Value, String) {
+    let path = "/api/v1/runtime/curves";
+    let (status, reply) = server.send(Method::GET, path, None).await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    assert_eq!(reply["set_id"], OVERRIDE_SET, "{reply}");
+    let mut groups = reply["groups"].as_array().unwrap().iter();
+    let group = groups.find(|group| group["curve_group_id"] == group_id);
+    let evaluated_at = reply["evaluated_at"].as_str().unwrap();
+    (group.unwrap().clone(), evaluated_at.to_owned())
+}
+
+/// The route shows the curve the bond's result names, what each node read and the rates to
+/// draw, and why a group has no curves; then a shift beside the values it moves.
+#[tokio::test]
+async fn the_route_shows_what_each_curve_is_built_from_and_its_rates() {
+    let (_dir, config) = built_curve_live_setup().await;
+    let server = Running::start(config).await;
+    server.commit("live-curves", resources()).await;
+    let prices = live_server::images(&[support::fixture::quote_requirement().key], 1, "99.25");
+    let posted = server.post_quotes(prices).await;
+    assert_eq!(posted.status(), StatusCode::ACCEPTED);
+    let observed = [(ONE_YEAR, "0.04"), (TEN_YEAR, "0.05")];
+    server.observe(SOURCE, 1, 0, &observed).await;
+    let (_, version) = priced_after(&server, None).await;
+
+    let (group, evaluated_at) = live_group(&server, "USD").await;
+    assert_eq!(group["status"], "built", "{group}");
+    assert!(group["values_read_at"].as_str().unwrap() <= evaluated_at.as_str());
+    let curve = &group["curves"][0];
+    assert_eq!(curve["curve_id"], "USD-FIXTURE");
+    assert_eq!(curve["built"]["version"], version, "{curve}");
+    assert_eq!(curve["built"]["quality"], "Valid");
+    let nodes = curve["nodes"].as_array().unwrap();
+    assert_eq!(nodes.len(), observed.len(), "{curve}");
+    for (node, (key, value)) in nodes.iter().zip(observed) {
+        assert_eq!(node["market_data_key"], key);
+        assert_eq!(node["observed"]["source"], SOURCE);
+        assert_eq!(node["observed"]["mid"], value);
+        assert_eq!(node["quote"], value);
+        assert_eq!(node["unit"], "decimal_rate");
+        assert!(
+            node["override"].is_null() && node["omission"].is_null(),
+            "{node}"
+        );
+    }
+    let rates = curve["built"]["rates"].as_array().unwrap();
+    assert_eq!(rates.len(), 40, "every quarter of ten years");
+    for (rates, (tenor, zero_rate)) in [&rates[3], &rates[39]]
+        .into_iter()
+        .zip([(1.0, 0.04), (10.0, 0.05)])
+    {
+        assert_eq!(rates["tenor"], tenor);
+        assert!(
+            (number(&rates["zero_rate"]) - zero_rate).abs() < 1e-12,
+            "{rates}"
+        );
+        let discount = f64::exp(-zero_rate * tenor);
+        assert!(
+            (number(&rates["discount_factor"]) - discount).abs() < 1e-12,
+            "{rates}"
+        );
+    }
+    // `D.OTHER`'s one node is never observed: its group says so, and lists it.
+    let (other, _) = live_group(&server, "OTHER").await;
+    assert_eq!(other["status"], "failed", "{other}");
+    assert!(other["reason"].as_str().unwrap().contains(OTHER), "{other}");
+    let no_value = json!({"kind": "no_value", "market_data_key": OTHER});
+    assert_eq!(other["curves"][0]["nodes"][0]["omission"], no_value);
+
+    let shift = json!({
+        "set_id": OVERRIDE_SET, "target": {"kind": "curve_shift", "curve_id": "USD-FIXTURE"},
+        "value": {"value": "25", "unit": "spread_basis_points"},
+        "reason": "price_verification", "note": "a desk shift", "expires_at": stamp(HOUR),
+    });
+    server.put("/api/v1/market/overrides", &shift).await;
+    let (_, shifted_version) = priced_after(&server, Some(version)).await;
+    let (group, _) = live_group(&server, "USD").await;
+    let curve = &group["curves"][0];
+    assert_eq!(curve["built"]["version"], shifted_version);
+    assert_eq!(
+        curve["shift"]["definition"]["value"]["value"], "25",
+        "{curve}"
+    );
+    assert_eq!(curve["nodes"][0]["observed"]["mid"], "0.04");
+    assert_eq!(curve["nodes"][0]["quote"], "0.0425");
+    server.stop().await;
+}
+
 /// The SIFMA calendar, the SOFR index and its OIS convention; for each OIS tenor in years its
 /// observable and binding to [`SOURCE`]; the bond's curve fitted to them as group `USD`,
 /// with the zero-basis SOFR projection fitted with it.
@@ -962,6 +1051,9 @@ async fn an_approved_holiday_table_reaches_a_live_curve_and_so_does_its_revision
     ];
     server.observe(SOURCE, 1, 0, &sloped).await;
     let (first_spread, first_version) = priced_after(&server, None).await;
+    // Grants on every curve, observable and source read the curves built, not the operator's.
+    let (group, _) = live_group(&server, "USD").await;
+    assert_eq!(group["status"], "built", "{group}");
 
     // Its revision closes the next five weekdays, so the OIS start later, and drops as many
     // of its earliest holidays: the curve is fitted again on it, with nothing else changed.

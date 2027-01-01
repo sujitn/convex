@@ -85,6 +85,7 @@ async fn actual_introspection_roles_scopes_and_nested_resources_are_fail_closed(
         "/api/v1/bonds",
         "/api/v1/bonds/isin/US0000000000",
         "/api/v1/runtime/results",
+        "/api/v1/runtime/curves",
     ] {
         assert_eq!(
             request(router.clone(), "GET", path, Some(HUMAN_TOKEN), None)
@@ -1560,6 +1561,52 @@ async fn a_frozen_set_is_read_with_whole_grants_on_what_it_holds() {
             let (status, _, body) = request(router, "GET", path, Some(HUMAN_TOKEN), None).await;
             assert_eq!(status, expected, "{source} {path}: {body}");
         }
+    }
+    issuer.finish().await;
+}
+
+#[tokio::test]
+async fn live_curves_are_read_with_whole_grants_and_not_the_operators_role() {
+    let issuer = IssuerFixture::start().await;
+    let whole = [
+        ResourceKind::Curve,
+        ResourceKind::Observable,
+        ResourceKind::Source,
+    ];
+    let mut document = policy();
+    document.grants[0].roles = vec![Role::Reader];
+    document.grants[0].data = vec![DataScope::Market];
+    document.grants[0].resources = whole.map(|kind| (kind, vec!["*".into()])).into();
+    let read = async |document: PolicyDocument| {
+        let router = captured_router(&issuer, document).await;
+        let path = "/api/v1/runtime/curves";
+        let (status, _, body) = request(router, "GET", path, Some(HUMAN_TOKEN), None).await;
+        (status, body)
+    };
+    // A captured runtime builds no curve.
+    let (status, body) = read(document.clone()).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(body["set_id"].is_null(), "{body}");
+    assert_eq!(body["groups"], json!([]));
+
+    let partial = whole.map(|kind| {
+        let mut document = document.clone();
+        let named = document.grants[0].resources.get_mut(&kind).unwrap();
+        *named = vec!["ONE".into()];
+        (format!("one {kind:?}"), document)
+    });
+    let mut operator = document.clone();
+    operator.grants[0].roles = vec![Role::Operator];
+    operator.grants[0].data = vec![DataScope::Operations, DataScope::Market];
+    let mut results_only = document.clone();
+    results_only.grants[0].data = vec![DataScope::Results];
+    let others = [
+        ("the operator".to_owned(), operator),
+        ("no market data".to_owned(), results_only),
+    ];
+    for (grant, document) in partial.into_iter().chain(others) {
+        let (status, body) = read(document).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{grant}: {body}");
     }
     issuer.finish().await;
 }

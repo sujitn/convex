@@ -275,6 +275,10 @@ the stream. A bad `limit` or `after`, or any other query parameter, is 400. The 
 the `ResultRead` action and wildcard grants on instruments, curves and sources; its output
 is not inspected again, since a runtime record names only instruments and curves.
 
+`GET /api/v1/runtime/curves` returns the curve groups those results are priced on: each node's
+quote, source and override, why a group has no curves, and each curve's rates to draw
+([Reading the curves](../../docs/CURVE-DEFINITIONS.md#reading-the-curves)).
+
 Each Live record also carries `quote_input`, the field of its quote the bond was valued
 from, with its observation exactly as the runtime held it:
 `{"field":"mid_spread","observation":{"value":{"value":"125","unit":"spread_basis_points"},"source_time_ms":…,"receive_time_ms":…,"sequence":…}}`.

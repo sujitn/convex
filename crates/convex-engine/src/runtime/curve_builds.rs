@@ -7,11 +7,89 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use convex_core::contracts::{CurveId, UtcTimestamp};
+use convex_core::contracts::{CurveId, ReferenceDataId, SourceId, UtcTimestamp};
+use convex_ports::market_data_set::MarketDataSetId;
 use convex_ports::snapshot::{capture_of, SharedCalibration, SnapshotCurveRecipe};
 
 use crate::calibration_replay::check_kept_fits;
-use crate::curve_instances::{extend_missing_records, CurveInstances};
+use crate::curve_instances::{
+    extend_missing_records, AwaitedFixing, CurveInputs, CurveInstances, NodePillars,
+};
+use crate::index_fixings::LateFixing;
+use crate::market_data_sets::SetCurves;
+
+/// One group's last build.
+#[derive(Debug)]
+pub(super) struct Built {
+    /// The instant its values were read at.
+    pub(super) at: UtcTimestamp,
+    /// Its curves, or why it has none.
+    pub(super) outcome: Result<Arc<CurveInstances>, String>,
+    /// The fixings it did without: not held, and observed by its instruments or passed over
+    /// for the one they carry.
+    pub(super) unheld_fixings: Vec<AwaitedFixing>,
+    /// What it was built from; none where it was refused before any value was read for it.
+    pub(super) inputs: Option<BuildInputs>,
+}
+
+/// What one group was built from, in a build of linked groups.
+#[derive(Debug)]
+pub(super) struct BuildInputs {
+    /// The linked groups, and the values they read.
+    pub(super) set_curves: Arc<SetCurves>,
+    /// Where the group placed the nodes it read; none where it failed before that.
+    pub(super) pillars: Option<NodePillars>,
+}
+
+impl Built {
+    /// A build refused at `at` for `reason`, before any value was read for it.
+    pub(super) fn refused(at: UtcTimestamp, reason: &str) -> Self {
+        Self {
+            at,
+            outcome: Err(reason.to_owned()),
+            unheld_fixings: Vec::new(),
+            inputs: None,
+        }
+    }
+
+    /// Its curves; none where the build failed.
+    pub(super) fn curves(&self) -> Option<&Arc<CurveInstances>> {
+        self.outcome.as_ref().ok()
+    }
+
+    /// The fixings it did without that are due by `known_at`.
+    pub(super) fn late_fixings(
+        &self,
+        known_at: UtcTimestamp,
+    ) -> impl Iterator<Item = LateFixing> + '_ {
+        let unheld = self.unheld_fixings.iter();
+        unheld.filter_map(move |fixing| fixing.late_at(known_at))
+    }
+
+    /// What each curve of `group_id`, its group, read; none where no value was.
+    pub(super) fn curve_inputs(&self, group_id: &ReferenceDataId) -> Vec<CurveInputs> {
+        let inputs = self.inputs.as_ref();
+        inputs.map_or_else(Vec::new, |inputs| {
+            let pillars = inputs.pillars.as_ref();
+            inputs.set_curves.curve_inputs(group_id, pillars)
+        })
+    }
+}
+
+/// One group the set selects, as a tick finds it.
+#[derive(Debug, Clone)]
+pub(super) enum GroupState {
+    /// Its last build, one that failed included.
+    Built(Arc<Built>),
+    /// Not built yet: its curves are read as stored.
+    AwaitingFirstBuild,
+    /// Not built: the runtime's configuration requires none of its curves.
+    NotRequired,
+    /// Not in force.
+    NotInForce,
+    /// The runtime has stopped: no build of it is read, and it is not built again.
+    Stopped,
+}
 
 /// Where one curve is read from.
 #[derive(Debug, Clone)]
@@ -20,22 +98,39 @@ pub(crate) enum CurveSource {
     Stored,
     /// Its group's last build.
     Built(Arc<CurveInstances>),
-    /// Nowhere: its group's last build failed, its group left force, or two groups define it.
+    /// Nowhere: its group's last build failed, or its group left force.
     Missing,
+    /// Nowhere: two groups define it.
+    Contested,
     /// Its group is one the runtime does not build. A tick reads it as missing; a request may
     /// name a curve the runtime does not require, and reads it from the store.
     NotRequired,
 }
 
-/// Where each curve the groups define is read from; every other curve is read from the store.
+/// The groups, and where a tick reads their curves from.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct CurveBuilds {
+    /// The set that selects the groups; none where the runtime builds no curve.
+    pub(super) set_id: Option<MarketDataSetId>,
+    /// Where each curve the groups define is read from; every other is read from the store.
     sources: BTreeMap<CurveId, CurveSource>,
+    pub(super) groups: BTreeMap<ReferenceDataId, GroupState>,
+    /// The captures the tick left out, by group ID.
+    pub(super) omitted_captures: BTreeMap<SourceId, CaptureOmission>,
 }
 
 impl CurveBuilds {
-    pub(super) fn new(sources: BTreeMap<CurveId, CurveSource>) -> Self {
-        Self { sources }
+    pub(super) fn new(
+        set_id: MarketDataSetId,
+        sources: BTreeMap<CurveId, CurveSource>,
+        groups: BTreeMap<ReferenceDataId, GroupState>,
+    ) -> Self {
+        Self {
+            set_id: Some(set_id),
+            sources,
+            groups,
+            omitted_captures: BTreeMap::new(),
+        }
     }
 
     /// Where a tick reads `curve_id` from.
@@ -58,7 +153,7 @@ impl CurveBuilds {
         match self.source(base) {
             CurveSource::Stored => true,
             CurveSource::NotRequired => matches!(self.source(curve_id), CurveSource::NotRequired),
-            CurveSource::Built(_) | CurveSource::Missing => false,
+            CurveSource::Built(_) | CurveSource::Missing | CurveSource::Contested => false,
         }
     }
 
@@ -72,7 +167,19 @@ impl CurveBuilds {
             };
             (curve_id.clone(), source)
         });
-        Self::new(sources.collect())
+        let groups = self.groups.iter().map(|(group_id, state)| {
+            let state = match state {
+                GroupState::NotRequired | GroupState::NotInForce => state.clone(),
+                _ => GroupState::Stopped,
+            };
+            (group_id.clone(), state)
+        });
+        Self {
+            set_id: self.set_id.clone(),
+            sources: sources.collect(),
+            groups: groups.collect(),
+            omitted_captures: BTreeMap::new(),
+        }
     }
 
     /// When the latest of them was recorded; `None` where none is held.
@@ -174,6 +281,8 @@ pub(super) enum CaptureOmission {
     UpstreamUnreadable(CurveId),
     /// With it, the snapshot holds more than one may.
     PastBounds,
+    /// The configuration requires none of its curves, and the tick reads no group fitted on them.
+    Unread,
 }
 
 impl std::fmt::Display for CaptureOmission {
@@ -192,6 +301,10 @@ impl std::fmt::Display for CaptureOmission {
             Self::PastBounds => {
                 f.write_str("with it, a snapshot holds more curves, inputs or bytes than it may")
             }
+            Self::Unread => f.write_str(
+                "the configuration requires none of its curves, and the tick reads no group \
+                 fitted on them",
+            ),
         }
     }
 }

@@ -72,6 +72,10 @@ pub(crate) fn router_over(state: Arc<AppState>, websocket_enabled: bool) -> Rout
         .route("/api/v1/runtime", get(handlers::runtime_health))
         .route("/metrics", get(crate::telemetry::render))
         .route("/api/v1/runtime/results", get(handlers::runtime_results))
+        .route(
+            "/api/v1/runtime/curves",
+            get(crate::curves::get_live_curve_groups),
+        )
         .route("/api/v1/runtime/valuation", post(handlers::runtime_value))
         .route("/api/v1/market/quotes", post(crate::market::post_quotes))
         .route(

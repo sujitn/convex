@@ -309,6 +309,11 @@ record once: the stream, a page and a read of some instruments
 (`PricingEngine::runtime_results_of`) share it rather than copy it. The stream holds two
 records per instrument the runtime can value, so a tick that publishes every instrument
 overruns no reader that keeps up.
+`/api/v1/runtime/curves` returns the curve groups those results are priced on
+(`RequestCutoff::live_curve_groups`; see
+[Reading the curves](../../docs/CURVE-DEFINITIONS.md#reading-the-curves)). A group keeps the
+observations and overrides its last build read, so a reply works out each node from them, and a
+tick does no more for it.
 `POST /api/v1/runtime/valuation` takes a verified snapshot, complete context,
 request identity and explicit calculation time, and uses the same bounded
 quantitative path as runtime workers. It rejects a different configured build;
