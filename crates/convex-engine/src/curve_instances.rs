@@ -101,8 +101,13 @@ pub enum CurveInstanceError {
         also_late: Vec<AwaitedFixing>,
     },
     /// Fixings an instrument observes are held, and may not be used.
-    #[error("no entitled fixing is held of {}", listed(.0))]
-    FixingsNotEntitled(Vec<AwaitedFixing>),
+    #[error("no entitled fixing is held of {}", listed(.not_entitled))]
+    FixingsNotEntitled {
+        /// Those fixings, which refuse the build.
+        not_entitled: Vec<AwaitedFixing>,
+        /// Each fixing due and not held, as in [`MissingFixings`](Self::MissingFixings).
+        also_late: Vec<AwaitedFixing>,
+    },
     /// Accepted as configuration, but the library cannot build it. Nothing is
     /// approximated.
     #[error("{kind} is not built: {reason}")]

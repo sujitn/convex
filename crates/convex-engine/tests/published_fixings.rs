@@ -265,6 +265,17 @@ fn a_rate_the_holder_is_not_entitled_to_refuses_the_build() {
         refused.to_string(),
         "no entitled fixing is held of USD.TERM3M on 2026-10-07, USD.TERM6M on 2026-10-07"
     );
+    // The six-month rate, late, would be projected if the curves were built.
+    let refused = build_group_at(&same_day_rates(), until_held(), AFTER, &held[..1]).unwrap_err();
+    assert_eq!(
+        refused.to_string(),
+        "no entitled fixing is held of USD.TERM3M on 2026-10-07"
+    );
+    let CurveInstanceError::FixingsNotEntitled { also_late, .. } = refused else {
+        panic!("{refused}");
+    };
+    assert_eq!(indices(&also_late), ["USD.TERM6M"]);
+    assert_eq!(also_late[0].stand_in, None);
 }
 
 /// A swap of one period pays its held rate whatever its curve is, so it fits no node of it.

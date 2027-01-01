@@ -240,9 +240,10 @@ impl Group {
                         missing,
                         also_late,
                     }) => (None, [missing, also_late].concat(), Vec::new()),
-                    SetCurvesError::Build(CurveInstanceError::FixingsNotEntitled(fixings)) => {
-                        (None, Vec::new(), fixings)
-                    }
+                    SetCurvesError::Build(CurveInstanceError::FixingsNotEntitled {
+                        not_entitled,
+                        also_late,
+                    }) => (None, also_late, not_entitled),
                     _ => (None, Vec::new(), Vec::new()),
                 }
             }
@@ -2164,28 +2165,37 @@ mod tests {
         assert_eq!(strip.late_fixings(next_due), [monday(None), tuesday]);
     }
 
-    /// A strip refused for a rate it may not carry lists every late rate, the one an earlier
-    /// rate could stand in for included, until that one is held.
+    /// A refused strip lists Tuesday's late rate until it is held, though an earlier one could
+    /// stand in for it. In the first case 1 October's rate refuses the strip, and is late too;
+    /// in the second Monday's does, which is held but not entitled.
     #[tokio::test]
     async fn a_refused_strip_lists_each_late_rate() {
         let settlement = Date::from_ymd(2026, 10, 7).unwrap();
-        let mut strip = QuotedLive::strip(settlement, rates_with_noon_sofr(), "2026-09-30").await;
-        let held = daily_sofr_fixings("2026-10-02", "2026-10-05");
-        strip.live.fixings.publish(&held).await.unwrap();
-        let afternoon = "2026-10-07T14:00:00Z";
-        assert_eq!(strip.build(time(afternoon)).await, ["USD"]);
-        assert!(strip.curves(&usd()).is_none());
-        let [refusing, other] =
-            ["2026-10-01", "2026-10-06"].map(|date| late("USD.SOFR", date, None));
-        assert_eq!(strip.late_fixings(afternoon), [refusing.clone(), other]);
+        let mut not_entitled = daily_sofr_fixings("2026-10-05", "2026-10-05");
+        not_entitled[0].entitled = false;
+        let after_a_gap = daily_sofr_fixings("2026-10-02", "2026-10-05");
+        let thursday = late("USD.SOFR", "2026-10-01", None);
+        for (held_to, then_held, late_throughout) in [
+            ("2026-09-30", after_a_gap, vec![thursday]),
+            ("2026-10-02", not_entitled, vec![]),
+        ] {
+            let mut strip = QuotedLive::strip(settlement, rates_with_noon_sofr(), held_to).await;
+            strip.live.fixings.publish(&then_held).await.unwrap();
+            let afternoon = "2026-10-07T14:00:00Z";
+            assert_eq!(strip.build(time(afternoon)).await, ["USD"]);
+            assert!(strip.curves(&usd()).is_none());
+            let tuesday = late("USD.SOFR", "2026-10-06", None);
+            let listed = [late_throughout.clone(), vec![tuesday]].concat();
+            assert_eq!(strip.late_fixings(afternoon), listed);
 
-        let posted = daily_sofr_fixings("2026-10-06", "2026-10-06");
-        strip.live.fixings.publish(&posted).await.unwrap();
-        let next_look = "2026-10-07T14:01:00Z";
-        strip.live.note_held_fixings(time(next_look)).await;
-        assert_eq!(strip.build(time(next_look)).await, ["USD"]);
-        assert!(strip.curves(&usd()).is_none());
-        assert_eq!(strip.late_fixings(next_look), [refusing]);
+            let posted = daily_sofr_fixings("2026-10-06", "2026-10-06");
+            strip.live.fixings.publish(&posted).await.unwrap();
+            let next_look = "2026-10-07T14:01:00Z";
+            strip.live.note_held_fixings(time(next_look)).await;
+            assert_eq!(strip.build(time(next_look)).await, ["USD"]);
+            assert!(strip.curves(&usd()).is_none());
+            assert_eq!(strip.late_fixings(next_look), late_throughout);
+        }
     }
 
     /// Each record of `kind` the strip's last build names, and its version.
@@ -2306,7 +2316,10 @@ mod tests {
             missing: vec![term_sofr()],
             also_late: vec![],
         };
-        let not_entitled = || CurveInstanceError::FixingsNotEntitled(vec![term_sofr()]);
+        let not_entitled = || CurveInstanceError::FixingsNotEntitled {
+            not_entitled: vec![term_sofr()],
+            also_late: vec![],
+        };
         for (refusal, read_at, held_at) in [
             (missing(), "2026-12-07T12:00:00Z", "2026-12-07T12:01:00Z"),
             (

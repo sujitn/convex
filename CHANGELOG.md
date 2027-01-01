@@ -1671,8 +1671,8 @@ the changes that matter when you upgrade.
   the Live runtime's curves, notes and configured swaps do without, each a `LateFixing` with the
   `FixingStandIn` it is valued on. `AwaitedFixing` gains `stand_in`.
 - **Breaking:** `CurveInstanceError::MissingFixings` holds the fixings that refuse a build as
-  `missing`, and gains `also_late`, each other late fixing. Its message names `missing` alone, as
-  before.
+  `missing`, and `FixingsNotEntitled` as `not_entitled`. Each gains `also_late`, every other late
+  fixing. Their messages name only those that refuse the build, as before.
 - **`PricingEngine::request_cutoff` gives a request its cutoff and curves.** With no `known_at`
   it takes the runtime's curve builds and the clock; with one, the store at that time.
   `request_context` takes the `RequestCutoff`, where it took a `UtcTimestamp`:
