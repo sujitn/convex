@@ -516,14 +516,18 @@ impl UnfittedCapture {
             rates.insert(&source.key, (source, rate));
         }
         let is_late = |fixing: &AwaitedFixing| fixing.is_due_by(context.known_at);
-        if !missing.is_empty() {
+        // A refused build values nothing, so nothing stands in for a rate it finds late.
+        let also_late = |awaited: BTreeSet<AwaitedFixing>| {
             let unvalued = |fixing| AwaitedFixing {
                 stand_in: None,
                 ..fixing
             };
+            awaited.into_iter().filter(is_late).map(unvalued).collect()
+        };
+        if !missing.is_empty() {
             return Err(CurveInstanceError::MissingFixings {
                 missing: missing.into_iter().collect(),
-                also_late: (awaited.into_iter().filter(is_late).map(unvalued)).collect(),
+                also_late: also_late(awaited),
             });
         }
         let published = || rates.values().filter(|(_, rate)| !rate.is_carried());
@@ -532,7 +536,10 @@ impl UnfittedCapture {
             .map(|(fixing, _)| awaiting(fixing, None))
             .collect();
         if !not_entitled.is_empty() {
-            return Err(CurveInstanceError::FixingsNotEntitled(not_entitled));
+            return Err(CurveInstanceError::FixingsNotEntitled {
+                not_entitled,
+                also_late: also_late(awaited),
+            });
         }
         let is_preliminary = published().any(|(_, rate)| rate.status == FixingStatus::Preliminary);
         if is_preliminary || !self.is_live && awaited.iter().any(is_late) {
