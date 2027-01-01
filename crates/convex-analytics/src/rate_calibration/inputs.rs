@@ -285,9 +285,46 @@ pub enum RateCalibrationError {
     /// Actual global objective/rank/iteration diagnostics.
     #[error(transparent)]
     Global(Box<FitFailure<RateCalibrationError>>),
-    /// Actual closed bracket/root/iteration failure.
+    /// A root solve that did not converge.
     #[error(transparent)]
-    Root(#[from] convex_math::MathError),
+    Root(convex_math::MathError),
+    /// No zero rate in the sequential fit's bracket gives an instrument its quote.
+    #[error("no zero rate from {lower} to {upper} gives its quote")]
+    NoRoot {
+        /// The bracket's lower zero rate.
+        lower: f64,
+        /// Its upper zero rate.
+        upper: f64,
+        /// The instrument's quote on the curve at the lower rate, less its own.
+        low_residual: f64,
+        /// The same at the upper rate.
+        high_residual: f64,
+    },
+    /// The instrument a sequential fit stopped at, which may not be the one misquoted: each is
+    /// fitted after those with earlier pillars.
+    #[error("curve {curve_id} cannot be fitted to {helper_id}: {source}")]
+    Helper {
+        /// The curve.
+        curve_id: String,
+        /// The instrument.
+        helper_id: String,
+        /// Why.
+        source: Box<RateCalibrationError>,
+    },
+}
+
+impl From<convex_math::MathError> for RateCalibrationError {
+    fn from(error: convex_math::MathError) -> Self {
+        match error {
+            convex_math::MathError::InvalidBracket { a, b, fa, fb } => Self::NoRoot {
+                lower: a,
+                upper: b,
+                low_residual: fa,
+                high_residual: fb,
+            },
+            error => Self::Root(error),
+        }
+    }
 }
 
 /// Native money-market implied quote, preserving due history or actual query.

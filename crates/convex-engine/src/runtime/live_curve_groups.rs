@@ -136,26 +136,32 @@ pub struct CurveRates {
 impl CurveBuilds {
     /// The groups, with what a request that prices at `known_at` reads of them.
     pub(crate) fn live_curve_groups(&self, known_at: UtcTimestamp) -> LiveCurveGroups {
-        let groups = self.groups.iter().map(|(group_id, state)| {
-            let built = match state {
-                GroupState::Built(built) => Some(built.as_ref()),
-                _ => None,
-            };
-            LiveCurveGroup {
-                curve_group_id: group_id.clone(),
-                status: self.status(group_id, state),
-                values_read_at: built.map(|built| built.at),
-                late_fixings: built
-                    .map_or_else(Vec::new, |built| built.late_fixings(known_at).collect()),
-                curves: built.map_or_else(Vec::new, |built| {
-                    self.live_curves(group_id, built, known_at)
-                }),
-            }
-        });
+        let group_ids = self.groups.keys();
+        let groups = group_ids.filter_map(|group_id| self.live_curve_group(group_id, known_at));
         LiveCurveGroups {
             set_id: self.set_id.clone(),
             groups: groups.collect(),
         }
+    }
+
+    /// `group_id`, if it is one of the groups, with what a request that prices at `known_at`
+    /// reads of it.
+    pub(super) fn live_curve_group(
+        &self,
+        group_id: &ReferenceDataId,
+        known_at: UtcTimestamp,
+    ) -> Option<LiveCurveGroup> {
+        let state = self.groups.get(group_id)?;
+        let built = state.built();
+        let curves = built.map(|built| self.live_curves(group_id, built, known_at));
+        let late_fixings = built.map(|built| built.late_fixings(known_at).collect());
+        Some(LiveCurveGroup {
+            curve_group_id: group_id.clone(),
+            status: self.status(group_id, state),
+            values_read_at: built.map(|built| built.at),
+            late_fixings: late_fixings.unwrap_or_default(),
+            curves: curves.unwrap_or_default(),
+        })
     }
 
     fn status(&self, group_id: &ReferenceDataId, state: &GroupState) -> CurveGroupStatus {

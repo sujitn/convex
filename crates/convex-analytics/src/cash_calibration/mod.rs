@@ -52,9 +52,21 @@ pub enum CashCalibrationError {
     /// Original recovery integration failure.
     #[error(transparent)]
     Credit(#[from] convex_credit::CdsError),
-    /// Original shared bounded root failure.
+    /// A root solve that did not converge.
     #[error(transparent)]
-    Root(#[from] convex_math::MathError),
+    Root(convex_math::MathError),
+    /// No curve parameter in the sequential fit's bracket gives an instrument its quote.
+    #[error("no curve parameter from {lower} to {upper} gives its quote")]
+    NoRoot {
+        /// The bracket's lower parameter.
+        lower: f64,
+        /// Its upper parameter.
+        upper: f64,
+        /// The instrument's quote on the curve at the lower parameter, less its own.
+        low_residual: f64,
+        /// The same at the upper parameter.
+        high_residual: f64,
+    },
     /// Same-owner contextual quotation failure, preserving closed inverse,
     /// identification, mixed-sign, source and native residual diagnostics.
     #[error(transparent)]
@@ -62,6 +74,30 @@ pub enum CashCalibrationError {
     /// Actual global convergence/rank diagnostics, retaining its economic error.
     #[error(transparent)]
     Global(Box<convex_math::optimization::FitFailure<CashCalibrationError>>),
+    /// The instrument a sequential fit stopped at, which may not be the one misquoted: each is
+    /// fitted after those with earlier pillars.
+    #[error("curve {curve_id} cannot be fitted to {helper_id}: {source}")]
+    Helper {
+        /// The curve.
+        curve_id: String,
+        /// The instrument.
+        helper_id: String,
+        /// Why.
+        source: Box<CashCalibrationError>,
+    },
+}
+impl From<convex_math::MathError> for CashCalibrationError {
+    fn from(error: convex_math::MathError) -> Self {
+        match error {
+            convex_math::MathError::InvalidBracket { a, b, fa, fb } => Self::NoRoot {
+                lower: a,
+                upper: b,
+                low_residual: fa,
+                high_residual: fb,
+            },
+            error => Self::Root(error),
+        }
+    }
 }
 impl From<crate::workflow::WorkflowError> for CashCalibrationError {
     fn from(error: crate::workflow::WorkflowError) -> Self {

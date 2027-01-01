@@ -314,6 +314,8 @@ overruns no reader that keeps up.
 [Reading the curves](../../docs/CURVE-DEFINITIONS.md#reading-the-curves)). A group keeps the
 observations and overrides its last build read, so a reply works out each node from them, and a
 tick does no more for it.
+`PricingEngine::trial_override` builds the groups an override would move on those same values. The
+runtime reads none of what it builds, and logs, counts and times none of it.
 `POST /api/v1/runtime/valuation` takes a verified snapshot, complete context,
 request identity and explicit calculation time, and uses the same bounded
 quantitative path as runtime workers. It rejects a different configured build;

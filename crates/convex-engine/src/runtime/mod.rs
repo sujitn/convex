@@ -5,6 +5,7 @@ mod actor;
 mod curve_builds;
 mod live_curve_groups;
 mod live_curves;
+mod override_trial;
 mod summary;
 mod worker;
 use crate::{
@@ -30,6 +31,7 @@ pub use live_curve_groups::{
     CurveGroupStatus, CurveRates, LiveCurve, LiveCurveBuild, LiveCurveGroup, LiveCurveGroups,
     LiveCurveNode,
 };
+pub use override_trial::{BrokenCurveGroup, CurveGroupTrial, OverrideTrial};
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, sync::Arc, time::Duration};
 use thiserror::Error;

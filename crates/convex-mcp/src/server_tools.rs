@@ -810,7 +810,7 @@ impl ConvexMcpServer {
     }
 
     #[tool(
-        description = "Propose an override of one observation, curve node, curve shift or bond level in a market data set on the Convex server. It is only ever proposed: it applies once a person approves it, and no tool approves. Refused while another proposal for the target could still be approved. Give a note with the evidence, an expiry at most thirty days ahead, and replaces_version when an override is in force. Returns the open proposal as the server wrote it; on a failure, the error names the idempotency_key to retry with."
+        description = "Propose an override of one observation, curve node, curve shift or bond level in a market data set on the Convex server. It is only ever proposed: it applies once a person approves it, and no tool approves. Refused while another proposal for the target could still be approved, and where a live curve could not be built with the value: the error then names the instrument. Give a note with the evidence, an expiry at most thirty days ahead, and replaces_version when an override is in force. Returns the open proposal as the server wrote it; on a failure, the error names the idempotency_key to retry with."
     )]
     pub async fn propose_override(
         &self,

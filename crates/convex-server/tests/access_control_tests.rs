@@ -1566,7 +1566,7 @@ async fn a_frozen_set_is_read_with_whole_grants_on_what_it_holds() {
 }
 
 #[tokio::test]
-async fn live_curves_are_read_with_whole_grants_and_not_the_operators_role() {
+async fn live_curves_are_read_and_tried_with_whole_grants_and_not_the_operators_role() {
     let issuer = IssuerFixture::start().await;
     let whole = [
         ResourceKind::Curve,
@@ -1577,17 +1577,29 @@ async fn live_curves_are_read_with_whole_grants_and_not_the_operators_role() {
     document.grants[0].roles = vec![Role::Reader];
     document.grants[0].data = vec![DataScope::Market];
     document.grants[0].resources = whole.map(|kind| (kind, vec!["*".into()])).into();
+    let tried = json!({
+        "set_id": "DESK", "target": {"kind": "curve_shift", "curve_id": "ONE"},
+        "value": {"value": "10", "unit": "spread_basis_points"},
+        "reason": "price_verification", "expires_at": "2099-01-01T00:00:00Z",
+    });
     let read = async |document: PolicyDocument| {
         let router = captured_router(&issuer, document).await;
         let path = "/api/v1/runtime/curves";
-        let (status, _, body) = request(router, "GET", path, Some(HUMAN_TOKEN), None).await;
-        (status, body)
+        let token = Some(HUMAN_TOKEN);
+        let (status, _, body) = request(router.clone(), "GET", path, token, None).await;
+        let path = "/api/v1/market/overrides/trial";
+        let (trial_status, _, trial) =
+            request(router, "POST", path, token, Some(tried.clone())).await;
+        assert_eq!(trial_status, status, "{trial}");
+        (status, body, trial)
     };
     // A captured runtime builds no curve.
-    let (status, body) = read(document.clone()).await;
+    let (status, body, trial) = read(document.clone()).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert!(body["set_id"].is_null(), "{body}");
     assert_eq!(body["groups"], json!([]));
+    assert_eq!(trial["groups"], json!([]));
+    assert!(trial["broken_group"].is_null(), "{trial}");
 
     let partial = whole.map(|kind| {
         let mut document = document.clone();
@@ -1605,7 +1617,7 @@ async fn live_curves_are_read_with_whole_grants_and_not_the_operators_role() {
         ("no market data".to_owned(), results_only),
     ];
     for (grant, document) in partial.into_iter().chain(others) {
-        let (status, body) = read(document).await;
+        let (status, body, _) = read(document).await;
         assert_eq!(status, StatusCode::FORBIDDEN, "{grant}: {body}");
     }
     issuer.finish().await;

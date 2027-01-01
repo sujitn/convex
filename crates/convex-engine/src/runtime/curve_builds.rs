@@ -13,10 +13,11 @@ use convex_ports::snapshot::{capture_of, SharedCalibration, SnapshotCurveRecipe}
 
 use crate::calibration_replay::check_kept_fits;
 use crate::curve_instances::{
-    extend_missing_records, AwaitedFixing, CurveInputs, CurveInstances, NodePillars,
+    extend_missing_records, AwaitedFixing, CurveBuild, CurveInputs, CurveInstanceError,
+    CurveInstances, NodePillars,
 };
 use crate::index_fixings::LateFixing;
-use crate::market_data_sets::SetCurves;
+use crate::market_data_sets::{SetCurves, SetCurvesError};
 
 /// One group's last build.
 #[derive(Debug)]
@@ -42,6 +43,42 @@ pub(super) struct BuildInputs {
 }
 
 impl Built {
+    /// What came of a build of one of the groups of `set_curves`, which placed its nodes at
+    /// `pillars`.
+    pub(super) fn of(
+        outcome: Result<CurveBuild, SetCurvesError>,
+        pillars: Option<NodePillars>,
+        set_curves: &Arc<SetCurves>,
+    ) -> Self {
+        let (outcome, unheld_fixings) = match outcome {
+            Ok(build) => (Ok(Arc::new(build.instances)), build.awaited_fixings),
+            Err(error) => {
+                let reason = error.to_string();
+                let unheld = match error {
+                    SetCurvesError::Build(CurveInstanceError::MissingFixings {
+                        missing,
+                        also_late,
+                    }) => [missing, also_late].concat(),
+                    SetCurvesError::Build(CurveInstanceError::FixingsNotEntitled {
+                        also_late,
+                        ..
+                    }) => also_late,
+                    _ => Vec::new(),
+                };
+                (Err(reason), unheld)
+            }
+        };
+        Self {
+            at: set_curves.read_at(),
+            outcome,
+            unheld_fixings,
+            inputs: Some(BuildInputs {
+                set_curves: Arc::clone(set_curves),
+                pillars,
+            }),
+        }
+    }
+
     /// A build refused at `at` for `reason`, before any value was read for it.
     pub(super) fn refused(at: UtcTimestamp, reason: &str) -> Self {
         Self {
@@ -55,6 +92,12 @@ impl Built {
     /// Its curves; none where the build failed.
     pub(super) fn curves(&self) -> Option<&Arc<CurveInstances>> {
         self.outcome.as_ref().ok()
+    }
+
+    /// Where its group's curves are read from.
+    pub(super) fn source(&self) -> CurveSource {
+        let curves = self.curves().cloned();
+        curves.map_or(CurveSource::Missing, CurveSource::Built)
     }
 
     /// The fixings it did without that are due by `known_at`.
@@ -89,6 +132,16 @@ pub(super) enum GroupState {
     NotInForce,
     /// The runtime has stopped: no build of it is read, and it is not built again.
     Stopped,
+}
+
+impl GroupState {
+    /// Its last build, if it has one.
+    pub(super) fn built(&self) -> Option<&Built> {
+        match self {
+            Self::Built(built) => Some(built),
+            _ => None,
+        }
+    }
 }
 
 /// Where one curve is read from.
@@ -131,6 +184,21 @@ impl CurveBuilds {
             groups,
             omitted_captures: BTreeMap::new(),
         }
+    }
+
+    /// Read `built`, a build of `group_id`, in place of the group's last.
+    pub(super) fn replace(&mut self, group_id: ReferenceDataId, built: Built) {
+        let inputs = built.inputs.as_ref();
+        let curve_ids = inputs.map_or(&[][..], |read| read.set_curves.group_curve_ids(&group_id));
+        for curve_id in curve_ids {
+            match self.sources.get_mut(curve_id) {
+                // A curve two groups define is read from neither, whatever is built.
+                Some(CurveSource::Contested) | None => {}
+                Some(source) => *source = built.source(),
+            }
+        }
+        let state = GroupState::Built(Arc::new(built));
+        self.groups.insert(group_id, state);
     }
 
     /// Where a tick reads `curve_id` from.

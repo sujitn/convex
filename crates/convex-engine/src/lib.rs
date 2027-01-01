@@ -107,10 +107,10 @@ pub use portfolio_analytics::{
 };
 pub use pricing_router::{BatchPricingResult, PricingRouter};
 pub use runtime::{
-    AcceptedUpdate, CurveGroupStatus, CurveRates, LiveCurve, LiveCurveBuild, LiveCurveGroup,
-    LiveCurveGroups, LiveCurveNode, RuntimeClock, RuntimeError, RuntimeHealth, RuntimeInput,
-    RuntimeMode, RuntimePhase, RuntimePlan, RuntimeResultsPage, RuntimeServices, WallClock,
-    MAX_RUNTIME_INSTRUMENTS,
+    AcceptedUpdate, BrokenCurveGroup, CurveGroupStatus, CurveGroupTrial, CurveRates, LiveCurve,
+    LiveCurveBuild, LiveCurveGroup, LiveCurveGroups, LiveCurveNode, OverrideTrial, RuntimeClock,
+    RuntimeError, RuntimeHealth, RuntimeInput, RuntimeMode, RuntimePhase, RuntimePlan,
+    RuntimeResultsPage, RuntimeServices, WallClock, MAX_RUNTIME_INSTRUMENTS,
 };
 
 use std::sync::Arc;
@@ -698,6 +698,27 @@ impl PricingEngine {
             known_at: curve_builds.recorded_at().map_or(now, |at| at.max(now)),
             curve_builds,
         })
+    }
+
+    /// Try `change`, an override no one has set, on the curves `cutoff` reads from the runtime:
+    /// each group it moves is built with it, on the values its last build read and with the
+    /// other overrides now in force. Nothing is stored and no result changes.
+    ///
+    /// # Errors
+    ///
+    /// The overrides in force or the published fixings could not be read. A group that cannot
+    /// be built is no error: the trial says why.
+    pub async fn trial_override(
+        &self,
+        cutoff: RequestCutoff,
+        change: ports::market_override::MarketOverride,
+    ) -> Result<OverrideTrial, market_data_sets::SetCurvesError> {
+        let fixings = self.request.as_ref().map(|request| request.fixings());
+        let reference = self.storage.bonds.as_ref();
+        cutoff
+            .curve_builds
+            .trial(change, cutoff.known_at, reference, fixings)
+            .await
     }
 
     /// The approved valuation context of a request at `cutoff`: the active

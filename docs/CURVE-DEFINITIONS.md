@@ -726,6 +726,10 @@ results are priced on them:
 - **`version`** is the one a result names among its `input_versions`.
 - **`evaluated_at`** is the server's time, which an override's `expires_at` is checked against.
 
+`POST /api/v1/market/overrides/trial` shows the groups an override would move in the same form,
+without it and with it
+([Trying an override](MARKET-OVERRIDES.md#trying-an-override-on-the-live-curves)).
+
 The caller needs market data and whole curve, observable and source grants, not the operator's
 role. A runtime that builds no curve, or has not yet valued anything, answers with a null `set_id`
 and no groups.

@@ -278,6 +278,9 @@ is not inspected again, since a runtime record names only instruments and curves
 `GET /api/v1/runtime/curves` returns the curve groups those results are priced on: each node's
 quote, source and override, why a group has no curves, and each curve's rates to draw
 ([Reading the curves](../../docs/CURVE-DEFINITIONS.md#reading-the-curves)).
+`POST /api/v1/market/overrides/trial` returns those an override would move, without it and with
+it, and sets nothing
+([Trying an override](../../docs/MARKET-OVERRIDES.md#trying-an-override-on-the-live-curves)).
 
 Each Live record also carries `quote_input`, the field of its quote the bond was valued
 from, with its observation exactly as the runtime held it:
@@ -507,7 +510,7 @@ Bond reference decimal fields are plain decimal **strings**, including coupon (d
 | GET /api/v1/bonds/{id}/versions/{version} | Full immutable record including version, commit time and possible tombstone |
 | POST /api/v1/reference/transactions | Atomically commit bond and master changes; header/body idempotency keys must match. A calendar commits here only where its approval rule commits it at once for the caller |
 | PUT /api/v1/reference/calendars | Propose a calendar's whole definition, or commit it where its rule needs no second writer; approve or withdraw at `.../approve` and `.../withdraw`, list open proposals at `GET .../proposals` ([Calendars](../../docs/MARKET-OVERRIDES.md#calendars)) |
-| PUT /api/v1/market/overrides | Override one target in one market data set, committed or proposed as the set's policy says; `POST .../propose` only proposes, whatever the policy; approve or withdraw at `.../approve` and `.../withdraw` ([Market overrides](../../docs/MARKET-OVERRIDES.md)) |
+| PUT /api/v1/market/overrides | Override one target in one market data set, committed or proposed as the set's policy says; `POST .../propose` only proposes, whatever the policy; approve or withdraw at `.../approve` and `.../withdraw`. Refused where a Live curve could not be built with it; `POST .../trial` shows the curves it moves ([Market overrides](../../docs/MARKET-OVERRIDES.md)) |
 | GET /api/v1/reference/calendars/holidays?calendar_id=&version=&year= | One calendar version's weekend days and holidays in a year, as pricing reads them; `from` and `until` are the dates of the year it covers, and a year it does not cover is refused |
 | POST /api/v1/reference/resolve | Resolve an identifier with supplied as_of and known_at; return mapping and target versions |
 | GET /api/v1/reference/commits/{key} | Original receipt for lost-reply/unknown-outcome recovery |

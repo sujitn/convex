@@ -19,7 +19,7 @@ use convex_core::contracts::{
 use convex_core::Date;
 use convex_ports::config::UpdateFrequency;
 use convex_ports::curve_definition::{
-    CurveForm, CurveGroupDefinition, NodeDefinition, MAX_GROUP_CURVES,
+    CurveDefinition, CurveForm, CurveGroupDefinition, NodeDefinition, MAX_GROUP_CURVES,
 };
 use convex_ports::fixing::{FixingKey, FixingRepository, PublishedFixing};
 use convex_ports::linked_curve_groups::{
@@ -35,7 +35,9 @@ use convex_ports::market_data_set::{
     DatedMarketDataSet, FrozenLevel, MarketDataSetDefinition, MarketDataSetId, MarketDataSetImage,
     OverrideVersion, ResolvedObservation,
 };
-use convex_ports::market_override::{MarketOverrideKey, OverrideTarget};
+use convex_ports::market_override::{
+    MarketOverride, MarketOverrideKey, OverrideTarget, TargetDefinitions,
+};
 use convex_ports::quote_event::{DataState, QuoteSnapshot};
 use convex_ports::reference_master::{
     select_master_at, ConventionSettings, LegRate, MasterDefinition, MasterKey, MasterKind,
@@ -88,14 +90,28 @@ pub struct GroupInForce {
     observables: BTreeMap<MarketDataKey, ObservableDefinition>,
 }
 
+/// The definitions one group reads, for an override of one of its curves.
+struct OwnDefinitions<'a>(&'a GroupInForce);
+
+impl TargetDefinitions for OwnDefinitions<'_> {
+    fn curve(&mut self, curve_id: &CurveId) -> Result<Option<&CurveDefinition>, ReferenceError> {
+        let mut curves = self.0.definitions.iter().map(|curve| &curve.definition);
+        Ok(curves.find(|curve| curve.curve_id == *curve_id))
+    }
+
+    fn observable(
+        &mut self,
+        key: &MarketDataKey,
+    ) -> Result<Option<&ObservableDefinition>, ReferenceError> {
+        Ok(self.0.observables.get(key))
+    }
+}
+
 #[cfg(test)]
 impl GroupInForce {
     /// Group `group` of `definitions`, each at version 1, whose curves read no observable.
     #[allow(clippy::unwrap_used)]
-    pub(crate) fn of(
-        group: CurveGroupDefinition,
-        definitions: Vec<convex_ports::curve_definition::CurveDefinition>,
-    ) -> Self {
+    pub(crate) fn of(group: CurveGroupDefinition, definitions: Vec<CurveDefinition>) -> Self {
         let version = Version::FIRST;
         Self {
             group,
@@ -179,6 +195,12 @@ impl GroupInForce {
     /// Whether one of its curves reads `key`.
     pub fn reads(&self, key: &MarketDataKey) -> bool {
         self.observables.contains_key(key)
+    }
+
+    /// Whether one of its curves takes `change`: it reads the observable, has the node or is the
+    /// curve shifted, and the value fits it.
+    pub(crate) fn takes(&self, change: &MarketOverride) -> bool {
+        change.check_curve_target(&mut OwnDefinitions(self)).is_ok()
     }
 
     /// Its curves.
@@ -831,9 +853,36 @@ impl SetCurves {
     /// The curves `group_id` defines, without those of the groups beneath it; none where it is
     /// not one of the groups.
     pub fn group_curve_ids(&self, group_id: &ReferenceDataId) -> &[CurveId] {
-        let mut groups = self.groups.iter().map(|linked| &linked.group);
-        let group = groups.find(|group| group.group_id() == group_id);
-        group.map_or(&[], |group| group.curve_ids())
+        let linked = self.linked_group(group_id);
+        linked.map_or(&[], |linked| linked.group.curve_ids())
+    }
+
+    /// `group_id`, if it is one of the groups.
+    pub(crate) fn linked_group(&self, group_id: &ReferenceDataId) -> Option<&LinkedGroup> {
+        let mut groups = self.groups.iter();
+        groups.find(|linked| linked.group.group_id() == group_id)
+    }
+
+    /// The instant the values of the groups to build were read at.
+    pub(crate) fn read_at(&self) -> UtcTimestamp {
+        self.as_of
+    }
+
+    /// `groups`, each after those it depends on, to build on the values these read, with
+    /// `overrides` applied.
+    pub(crate) fn with_overrides(
+        &self,
+        groups: Vec<LinkedGroup>,
+        overrides: BTreeMap<OverrideTarget, OverrideVersion>,
+    ) -> Self {
+        Self::new(
+            groups,
+            self.observations.clone(),
+            overrides,
+            self.reference_date,
+            self.as_of,
+            self.stamp.clone(),
+        )
     }
 
     /// Build the curves of every group, dependencies first, on what `fixings` holds of the
@@ -948,8 +997,7 @@ impl SetCurves {
         group_id: &ReferenceDataId,
         pillars: Option<&NodePillars>,
     ) -> Vec<CurveInputs> {
-        let mut groups = self.groups.iter();
-        let linked = groups.find(|linked| linked.group.group_id() == group_id);
+        let linked = self.linked_group(group_id);
         linked.map_or_else(Vec::new, |linked| {
             self.request(linked, &CapturedCurves::none())
                 .curve_inputs(pillars)
