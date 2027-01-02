@@ -191,6 +191,12 @@ export function ratesAt(curve: LiveCurve | null | undefined, tenor: number | nul
   return curve?.built?.rates.find((rates) => Math.abs(rates.tenor - tenor) < SAME_TENOR_YEARS)
 }
 
+/** Every tenor any of `curves` is sampled at, in order: an override can lengthen a curve. */
+export function sampledTenors(curves: readonly (LiveCurve | null)[]): number[] {
+  const tenors = curves.flatMap((curve) => curve?.built?.rates.map((rates) => rates.tenor) ?? []).sort((a, b) => a - b)
+  return tenors.filter((tenor, index) => tenor - (tenors[index - 1] ?? -Infinity) >= SAME_TENOR_YEARS)
+}
+
 /** How far a rate at `tenor` moved between two builds, as a decimal; none where either lacks it. */
 export function rateChange(
   before: LiveCurve | null | undefined,

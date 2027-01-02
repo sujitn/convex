@@ -2,7 +2,7 @@ import type { OverrideRecord, PublishedValuation } from '@convex/api-client'
 import type { BookSummary, RiskMeasure } from './books'
 import { curveInputs, curvesRead, overridesRead, type LiveCurveGroup } from './curves'
 import type { LimitStatus } from './limits'
-import { targetKey } from './overrides'
+import { targetKey, type RebuiltGroups } from './overrides'
 import { isFailed, measure } from './sheet'
 
 // What moved when an override was approved: the results and the book summaries held just
@@ -50,22 +50,24 @@ function haveResultsLanded(before: HeldResults, held: HeldResults, curves: Curve
 
 const calculatedAt = (valuation: PublishedValuation) => Date.parse(valuation.result.provenance.calculated_at)
 
-/** Whether each bond that had failed has been calculated again: some follow a repaired curve later than others. */
-function areFailedCalculatedAgain(before: HeldResults, held: HeldResults): boolean {
-  return [...before.valuations].every(([instrumentId, then]) => {
+/** The bonds that had failed and have not been calculated since: some follow a repaired curve later than others. */
+function failedNotCalculatedSince(before: HeldResults, held: HeldResults): string[] {
+  const isBehind = ([instrumentId, then]: [string, PublishedValuation]) => {
     const now = held.valuations.get(instrumentId)
-    return !isFailed(then) || now === undefined || calculatedAt(now) > calculatedAt(then)
-  })
+    return isFailed(then) && (now === undefined || calculatedAt(now) <= calculatedAt(then))
+  }
+  return [...before.valuations].filter(isBehind).map(([instrumentId]) => instrumentId)
 }
 
-/** When the last of the results on `curves` was calculated, in milliseconds. */
-function lastCalculatedAt(held: HeldResults, curves: CurveVersions): number {
+/** When the last of the results on `curves` was calculated, in milliseconds; none where no result is on them. */
+function lastCalculatedAt(held: HeldResults, curves: CurveVersions): number | null {
   const current = [...held.valuations.values()].filter((valuation) => standing(valuation, curves) === 'current')
-  return Math.max(...current.map(calculatedAt))
+  return current.length === 0 ? null : Math.max(...current.map(calculatedAt))
 }
 
 /** The books last evaluated before `time`, in milliseconds: one with no bond on the new curves may stay so. */
-function booksBefore(held: HeldResults, time: number): string[] {
+function booksBefore(held: HeldResults, time: number | null): string[] {
+  if (time === null) return []
   return [...held.summaries].filter(([, summary]) => Date.parse(summary.evaluated_at) < time).map(([bookId]) => bookId)
 }
 
@@ -75,6 +77,8 @@ export interface ApprovalEffect {
   seconds: number
   /** Whether every result had moved to the new curves. */
   hasLanded: boolean
+  /** The bonds that had failed and have not been calculated since, for this curve or another reason. */
+  bondsBehind: string[]
   /** The books not evaluated since. */
   booksBehind: string[]
   bonds: Moved<BondMove>
@@ -84,7 +88,8 @@ export interface ApprovalEffect {
 
 /** How a page reads what follows an approval. */
 export interface ApprovalReads {
-  groups: () => Promise<readonly LiveCurveGroup[]>
+  /** Read the curves, giving up after `withinMs`. */
+  groups: (withinMs: number) => Promise<readonly LiveCurveGroup[]>
   held: () => HeldResults
   /** Wait a moment before looking again. */
   pause: () => Promise<void>
@@ -105,16 +110,17 @@ function isBuiltOn(group: LiveCurveGroup, approved: OverrideRecord): boolean {
 }
 
 /**
- * What an approval of `approved` moved, once the results on the curve groups `rebuiltGroupIds`
- * are priced with it; `before` was held just before the approval. The curves are read when a
- * result names a new one, so their build is looked for at the stream's pace.
+ * What an approval of `approved` moved, once the results on the curves of `rebuilt` are
+ * priced with it; `before` was held just before the approval. None where no result has
+ * reached those curves in time. The curves are read when a result names a new one, so their
+ * build is looked for at the stream's pace, and a read that fails is made again.
  */
 export async function effectOnceLanded(
   before: HeldResults,
-  rebuiltGroupIds: ReadonlySet<string>,
+  rebuilt: RebuiltGroups,
   approved: OverrideRecord,
   { groups, held, pause, now }: ApprovalReads,
-): Promise<ApprovalEffect> {
+): Promise<ApprovalEffect | null> {
   const landsBy = now() + LANDED_WITHIN_MS
   let curves: CurveVersions = new Map()
   let named = curvesRead(before.valuations.values())
@@ -123,9 +129,10 @@ export async function effectOnceLanded(
   while (!hasLanded && now() < landsBy) {
     const naming = curvesRead(held().valuations.values())
     if (curves.size === 0 && (naming !== named || now() >= readsBy)) {
-      const read = await groups()
-      if (read.some((group) => isBuiltOn(group, approved))) {
-        curves = builtVersions(read.filter((group) => rebuiltGroupIds.has(group.curve_group_id)))
+      const read = await groups(landsBy - now()).catch(() => [])
+      const builtOn = read.filter((group) => isBuiltOn(group, approved)).map((group) => group.curve_group_id)
+      if (rebuilt.readingGroupIds.every((groupId) => builtOn.includes(groupId))) {
+        curves = builtVersions(read.filter((group) => rebuilt.groupIds.includes(group.curve_group_id)))
       }
       named = naming
       readsBy = now() + UNPROMPTED_READ_MS
@@ -133,8 +140,9 @@ export async function effectOnceLanded(
     hasLanded = curves.size > 0 && haveResultsLanded(before, held(), curves)
     if (!hasLanded) await pause()
   }
+  if (!hasLanded && lastCalculatedAt(held(), curves) === null) return null
   const settlesBy = now() + SETTLED_WITHIN_MS
-  while (!areFailedCalculatedAgain(before, held()) && now() < settlesBy) await pause()
+  while (failedNotCalculatedSince(before, held()).length > 0 && now() < settlesBy) await pause()
   // Taken once: the feed prices these bonds again meanwhile, and the books would never catch up.
   const pricedAt = lastCalculatedAt(held(), curves)
   while (booksBefore(held(), pricedAt).length > 0 && now() < settlesBy) await pause()
@@ -142,6 +150,7 @@ export async function effectOnceLanded(
   return {
     seconds: (after.at - before.at) / 1000,
     hasLanded,
+    bondsBehind: failedNotCalculatedSince(before, after),
     booksBehind: booksBefore(after, pricedAt),
     bonds: bondMoves(before, after, curves),
     books: bookMoves(before, after),
@@ -247,14 +256,20 @@ export interface LimitMove {
   status: { before: LimitStatus; after: LimitStatus }
 }
 
-/** Each limit whose value or status moved, by book and in its set's order, and how many did not. */
+/**
+ * Each limit whose value or status moved, by book and in its set's order, and how many did
+ * not. A book whose limit set changed between has none to compare: another version may give
+ * a limit's id another measure.
+ */
 export function limitMoves(before: HeldResults, after: HeldResults): Moved<LimitMove> {
   const moved: LimitMove[] = []
   let unmovedCount = 0
   for (const [bookId, now] of after.summaries) {
-    const then = new Map(before.summaries.get(bookId)?.limits.map((limit) => [limit.limit_id, limit]))
+    const then = before.summaries.get(bookId)
+    if (!then || then.limit_set_version !== now.limit_set_version) continue
+    const limits = new Map(then.limits.map((limit) => [limit.limit_id, limit]))
     for (const limit of now.limits) {
-      const held = then.get(limit.limit_id)
+      const held = limits.get(limit.limit_id)
       if (!held) continue
       if (held.value === limit.value && held.status === limit.status) unmovedCount += 1
       else {

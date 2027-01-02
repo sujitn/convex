@@ -17,6 +17,7 @@ import {
   overridesRead,
   rateChange,
   ratesAt,
+  sampledTenors,
   unitHint,
   type CurveNode,
   type LiveCurve,
@@ -205,16 +206,25 @@ describe('the curve charts', () => {
   })
 
   it('hold every value between round ticks', () => {
-    const axis = valueAxis([3.63, 4.22])
+    const axis = valueAxis([3.63, 4.22], 3)
     expect(axis.ticks.map((tick) => tick.toFixed(axis.places))).toEqual(['3.6', '3.8', '4.0', '4.2', '4.4'])
     expect([axis.low <= 3.63, axis.high >= 4.22]).toEqual([true, true])
   })
 
-  it('have a height for a flat curve', () => {
-    for (const flat of [[4, 4], [0, 0]]) {
-      const { low, high } = valueAxis(flat)
+  it('have a height for a flat curve, and are ruled no finer than its values are shown to', () => {
+    for (const flat of [[4, 4], [0, 0], [4, 4 + 5e-9], [-5e-9, 5e-9], [1 - Number.EPSILON / 2, 1], [-0.5, -0.5 + Number.EPSILON]]) {
+      const { low, high, places } = valueAxis(flat, 3)
       expect(high).toBeGreaterThan(low)
+      expect([low <= Math.min(...flat), high >= Math.max(...flat), places]).toEqual([true, true, 3])
     }
+  })
+
+  it('reach the longest tenor of either curve drawn, each once', () => {
+    const toTen = curve('D.OIS', [[1, 0.04, null], [10, 0.04, null]])
+    const toThirty = curve('D.OIS', [[1, 0.04, null], [10 + 1e-9, 0.04, null], [30, 0.04, null]])
+    expect(sampledTenors([toTen, toThirty])).toEqual([1, 10, 30])
+    expect(sampledTenors([curve('D.OIS', null), toTen])).toEqual([1, 10])
+    expect(sampledTenors([toTen, null])).toEqual([1, 10])
   })
 
   it('name a tenor in weeks, months or years', () => {

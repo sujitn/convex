@@ -1,5 +1,5 @@
 import {
-  writeHeaders,
+  ApiFailure,
   type MarketOverride,
   type OverrideProposal,
   type OverrideRecord,
@@ -11,21 +11,22 @@ import type { BookSummary } from './books'
 import { bondMoves, bookMoves, changeOf, effectOnceLanded, limitMoves, type HeldResults } from './curveMoves'
 import type { LiveCurveGroup } from './curves'
 import {
+  approveProposal,
   curveOverrides,
-  decisionRequest,
-  endNowRequest,
+  endOverride,
   groupsRebuilt,
   overrideInForce,
   isSameValue,
   isWithoutIdentity,
-  openProposal,
   overrideRequest,
   proposedRequest,
   targetLabel,
   trialFinding,
   triedCurve,
+  withdrawProposal,
   type OverrideTrial,
 } from './overrides'
+import type { Call } from './reads'
 
 const NOW = Date.parse('2027-01-02T12:00:00Z')
 const TEN_YEAR: OverrideTarget = { kind: 'curve_node', curve_id: 'D.OIS', label: '10Y' }
@@ -50,6 +51,18 @@ const proposal = (overrides?: Partial<MarketOverride>, proposedBy = 'trader-1') 
     definition: { definition: { change: { kind: 'market_override', definition: override(overrides) }, proposed_by: proposedBy } },
   }) as unknown as OverrideProposal
 
+/** A server that answers each override route with a proposal, or refuses it as `refusals` says. */
+function server(refusals: Record<string, ApiFailure> = {}) {
+  const sent: { route: string; method: string | undefined; body: unknown; ifMatch: string | undefined }[] = []
+  const call = ((path, options = {}) => {
+    const route = path.replace('/api/v1/market/overrides/', '')
+    sent.push({ route, method: options.method, body: options.body, ifMatch: options.headers?.['If-Match'] })
+    const refusal = refusals[route]
+    return refusal ? Promise.reject(refusal) : Promise.resolve({ data: proposal(), status: 202, text: '', headers: new Headers() })
+  }) as Call
+  return { call, sent }
+}
+
 describe('an override', () => {
   it('is in force until it expires on the server’s clock', () => {
     const held = [record()]
@@ -58,15 +71,44 @@ describe('an override', () => {
     expect(overrideInForce(held, { ...TEN_YEAR, label: '7Y' }, NOW)).toBeUndefined()
   })
 
-  it('is ended by its own value, expiring just after now', () => {
-    expect(endNowRequest(record({ note: 'bad tick' }), NOW)).toEqual({
-      set_id: 'DESK-CLOSE',
-      target: TEN_YEAR,
-      value: { value: '0.0390', unit: 'decimal_rate' },
-      reason: 'source_error',
-      note: 'bad tick',
-      expires_at: '2027-01-02T12:00:02.000Z',
+  it('is ended by proposing its own value, expiring just after now, and approving that', async () => {
+    const { call, sent } = server()
+    await endOverride(call, record({ note: 'bad tick' }), NOW)
+    expect(sent.map(({ route }) => route)).toEqual(['propose', 'approve'])
+    expect(sent[0]).toMatchObject({
+      body: {
+        set_id: 'DESK-CLOSE',
+        target: TEN_YEAR,
+        value: { value: '0.0390', unit: 'decimal_rate' },
+        reason: 'source_error',
+        note: 'bad tick',
+        expires_at: '2027-01-02T12:00:02.000Z',
+      },
+      ifMatch: '3',
     })
+    expect(sent[1]?.ifMatch).toBe('1')
+  })
+
+  it.each(['SELF_APPROVAL', 'APPROVAL_ROLE', 'APPROVER_NOT_HUMAN'])(
+    'is left in force, with nothing left open, where %s says ending it takes a second person',
+    async (code) => {
+      const { call, sent } = server({ approve: new ApiFailure(403, code, 'another subject approves it') })
+      await expect(endOverride(call, record(), NOW)).rejects.toThrow('takes a second person')
+      expect(sent.map(({ route }) => route)).toEqual(['propose', 'approve', 'withdraw'])
+    },
+  )
+
+  it('says why its end was refused, whether or not the proposal could be withdrawn', async () => {
+    const late = new ApiFailure(409, 'OVERRIDE_EXPIRED', 'propose again')
+    const { call } = server({ approve: late, withdraw: new ApiFailure(503, 'UNAVAILABLE', '') })
+    await expect(endOverride(call, record(), NOW)).rejects.toBe(late)
+  })
+
+  it('is not ended over an open proposal to change it', async () => {
+    const open = new ApiFailure(409, 'PROPOSAL_OPEN', 'approved or withdrawn first')
+    const { call, sent } = server({ propose: open })
+    await expect(endOverride(call, record(), NOW)).rejects.toBe(open)
+    expect(sent.length).toBe(1)
   })
 
   it('is listed for the curves unless it is a bond’s level', () => {
@@ -94,21 +136,12 @@ describe('a proposal', () => {
     expect(overrideRequest({ set_id, target, value, reason, note: 'bad tick' }, NOW).note).toBe('bad tick')
   })
 
-  it('is approved or withdrawn by its set and target, at its version', () => {
-    expect(decisionRequest(proposal(), 'withdraw', 'k')).toEqual({
-      path: '/api/v1/market/overrides/withdraw',
-      options: {
-        method: 'POST',
-        body: { set_id: 'DESK-CLOSE', target: TEN_YEAR },
-        headers: writeHeaders('k', 1),
-      },
-    })
-  })
-
-  it('stands in the way of a change to its own target alone', () => {
-    const open = [proposal()]
-    expect(openProposal(open, { ...TEN_YEAR })).toBe(open[0])
-    expect(openProposal(open, { ...TEN_YEAR, label: '7Y' })).toBeUndefined()
+  it('is approved or withdrawn by its set and target, at its version', async () => {
+    const { call, sent } = server()
+    await approveProposal(call, proposal())
+    await withdrawProposal(call, proposal())
+    const sentOn = (route: string) => ({ route, method: 'POST', body: { set_id: 'DESK-CLOSE', target: TEN_YEAR }, ifMatch: '1' })
+    expect(sent).toEqual([sentOn('approve'), sentOn('withdraw')])
   })
 
   it('is of the value tried only where node, value and unit are the same', () => {
@@ -175,14 +208,14 @@ describe('a trial', () => {
       { before: curveGroup('USD', 0.039), after: curveGroup('USD', 0.0401, 0) },
       { before: curveGroup('EUR', 0.02), after: curveGroup('EUR', 0.021) },
     )
-    expect([...groupsRebuilt(both, TEN_YEAR)]).toEqual(['USD', 'EUR'])
+    expect(groupsRebuilt(both, TEN_YEAR)).toEqual({ groupIds: ['USD', 'EUR'], readingGroupIds: ['USD'] })
   })
 
   it('names none where no build reads the override, or none is built', () => {
     const unread = trial({ before: curveGroup('USD', 0.039), after: curveGroup('USD', 0.039) })
-    expect(groupsRebuilt(unread, TEN_YEAR).size).toBe(0)
+    expect(groupsRebuilt(unread, TEN_YEAR)).toBeNull()
     const failed = trial({ before: curveGroup('USD', null), after: curveGroup('USD', null, 0) })
-    expect(groupsRebuilt(failed, TEN_YEAR).size).toBe(0)
+    expect(groupsRebuilt(failed, TEN_YEAR)).toBeNull()
   })
 })
 
@@ -226,12 +259,13 @@ const held = (valuations: Record<string, PublishedValuation>, summaries: Record<
   summaries: new Map(Object.entries(summaries)),
 })
 
-const builtGroup = (version: number) =>
+/** A group's build: version 1 is on its source's values, and any later one reads the override. */
+const builtGroup = (version: number, groupId = 'USD', curveId = 'D.OIS') =>
   ({
-    curve_group_id: 'USD',
+    curve_group_id: groupId,
     curves: [
       {
-        curve_id: 'D.OIS',
+        curve_id: curveId,
         shift: null,
         nodes: [{ label: '10Y', override: version < 2 ? null : { version: 3, definition: override() }, convexity: null }],
         built: { version },
@@ -239,15 +273,22 @@ const builtGroup = (version: number) =>
     ],
   }) as unknown as LiveCurveGroup
 
+interface RebuiltCurves {
+  /** What a read of the curves gives at each look; a refusal where that is an error. */
+  groups?: (LiveCurveGroup[] | Error)[]
+  groupIds?: string[]
+}
+
 /** Follow an approval whose build is version 2, each look 50 ms after the last and reading one of `steps` further on. */
-async function follow(before: HeldResults, steps: HeldResults[], groups: LiveCurveGroup[][] = [[builtGroup(2)]]) {
+async function follow(before: HeldResults, steps: HeldResults[], { groups = [[builtGroup(2)]], groupIds = ['USD'] }: RebuiltCurves = {}) {
   let step = 0
   let groupReads = 0
   const at = <T,>(rows: T[]) => rows[Math.min(step, rows.length - 1)] as T
-  const effect = await effectOnceLanded(before, new Set(['USD']), record(), {
+  const effect = await effectOnceLanded(before, { groupIds, readingGroupIds: groupIds }, record(), {
     groups: () => {
       groupReads += 1
-      return Promise.resolve(at(groups))
+      const read = at(groups)
+      return read instanceof Error ? Promise.reject(read) : Promise.resolve(read)
     },
     held: () => at(steps),
     pause: () => {
@@ -256,7 +297,14 @@ async function follow(before: HeldResults, steps: HeldResults[], groups: LiveCur
     },
     now: () => step * 50,
   })
-  return { ...effect, step, groupReads }
+  return { effect, step, groupReads }
+}
+
+/** Follow an approval that results do reach. */
+async function followed(...given: Parameters<typeof follow>) {
+  const { effect, ...rest } = await follow(...given)
+  if (effect === null) throw new Error('no result reached the new curve')
+  return { ...effect, ...rest }
 }
 
 describe('what follows an approval', () => {
@@ -264,7 +312,7 @@ describe('what follows an approval', () => {
     const before = held({ A: priced({ version: 1 }), B: priced({ version: 1 }) })
     const half = held({ A: priced({ clean: '99', version: 2, seconds: 1 }), B: priced({ version: 1 }) })
     const landed = held({ A: priced({ clean: '99', version: 2, seconds: 1 }), B: priced({ clean: '98', version: 2, seconds: 1 }) })
-    const effect = await follow(before, [before, half, landed], [[builtGroup(1)], [builtGroup(2)]])
+    const effect = await followed(before, [before, half, landed], { groups: [[builtGroup(1)], [builtGroup(2)]] })
     expect([effect.hasLanded, effect.step]).toEqual([true, 2])
     expect(effect.bonds.moved.map((bond) => bond.instrumentId)).toEqual(['B', 'A'])
   })
@@ -273,7 +321,7 @@ describe('what follows an approval', () => {
     const before = held({ A: priced({ version: 1 }) })
     const landed = held({ A: priced({ version: 2, seconds: 1 }) })
     expect((await follow(before, [before, before, before, landed])).groupReads).toBe(1)
-    const { groupReads, step } = await follow(before, [before], [[builtGroup(1)]])
+    const { groupReads, step } = await follow(before, [before], { groups: [[builtGroup(1)]] })
     expect([groupReads <= 10, step * 50 >= 5000]).toEqual([true, true])
   })
 
@@ -286,20 +334,20 @@ describe('what follows an approval', () => {
   it('waits for a book to be evaluated on the new results', async () => {
     const valuations = { A: priced({ version: 2, seconds: 1 }) }
     const steps = [held(valuations, { IG: book(0, '100') }), held(valuations, { IG: book(2, '99') })]
-    const effect = await follow(held({ A: priced({ version: 1 }) }, { IG: book(0, '100') }), steps)
+    const effect = await followed(held({ A: priced({ version: 1 }) }, { IG: book(0, '100') }), steps)
     expect([effect.books.length, effect.booksBehind]).toEqual([1, []])
   })
 
   it('does not wait on while the feed prices the bonds again', async () => {
     const at = (seconds: number) =>
       held({ A: priced({ version: 2, seconds }) }, { IG: book(seconds - 0.1, '99') })
-    const effect = await follow(held({ A: priced({ version: 1 }) }, { IG: book(0, '100') }), [at(1), at(2), at(3), at(4)])
+    const effect = await followed(held({ A: priced({ version: 1 }) }, { IG: book(0, '100') }), [at(1), at(2), at(3), at(4)])
     expect([effect.step, effect.booksBehind]).toEqual([1, []])
   })
 
   it('names a book not evaluated since, and waits a second for it at most', async () => {
     const steps = [held({ A: priced({ version: 2, seconds: 1 }) }, { EUR: book(0, '100') })]
-    const effect = await follow(held({ A: priced({ version: 1 }) }, { EUR: book(0, '100') }), steps)
+    const effect = await followed(held({ A: priced({ version: 1 }) }, { EUR: book(0, '100') }), steps)
     expect([effect.hasLanded, effect.booksBehind, effect.step * 50]).toEqual([true, ['EUR'], 1000])
   })
 
@@ -307,14 +355,50 @@ describe('what follows an approval', () => {
     const before = held({ A: priced({}), LATER: priced({}) })
     const first = held({ A: priced({ version: 2, seconds: 1 }), LATER: priced({}) })
     const both = held({ A: priced({ version: 2, seconds: 1 }), LATER: priced({ version: 2, seconds: 1 }) })
-    const effect = await follow(before, [before, first, both])
-    expect([effect.hasLanded, effect.bonds.moved.length]).toEqual([true, 2])
+    const effect = await followed(before, [before, first, both])
+    expect([effect.hasLanded, effect.bonds.moved.length, effect.bondsBehind]).toEqual([true, 2, []])
   })
 
-  it('says so when results never move to the new build', async () => {
-    const before = held({ A: priced({ version: 1 }) })
-    const effect = await follow(before, [before])
+  it('names a bond that had failed and is not calculated again in time', async () => {
+    const before = held({ A: priced({}), STUCK: priced({}) })
+    const effect = await followed(before, [held({ A: priced({ version: 2, seconds: 1 }), STUCK: priced({}) })])
+    expect([effect.hasLanded, effect.bondsBehind, effect.step * 50]).toEqual([true, ['STUCK'], 1000])
+  })
+
+  it('waits for every group that reads the override', async () => {
+    const euro = (version: number) => builtGroup(version, 'EUR', 'D.EUR')
+    const before = held({ A: priced({ version: 1 }), E: priced({ version: 1, curveId: 'D.EUR' }) })
+    const usd = held({ A: priced({ version: 2, seconds: 1 }), E: priced({ version: 1, curveId: 'D.EUR' }) })
+    const both = held({ A: priced({ version: 2, seconds: 1 }), E: priced({ version: 2, seconds: 2, curveId: 'D.EUR' }) })
+    const groups = [[builtGroup(1), euro(1)], [builtGroup(2), euro(1)], [builtGroup(2), euro(2)]]
+    const effect = await followed(before, [before, usd, both], { groups, groupIds: ['USD', 'EUR'] })
+    expect([effect.hasLanded, effect.step]).toEqual([true, 2])
+  })
+
+  it('reads the curves again where a read fails', async () => {
+    const landed = held({ A: priced({ version: 2, seconds: 1 }) })
+    const groups = [new Error('503'), [builtGroup(2)]]
+    const effect = await followed(held({ A: priced({ version: 1 }) }), [landed], { groups })
+    expect([effect.hasLanded, effect.groupReads]).toEqual([true, 2])
+  })
+
+  it('says so when some results never move to the new build', async () => {
+    const before = held({ A: priced({ version: 1 }), B: priced({ version: 1 }) })
+    const some = held({ A: priced({ version: 2, seconds: 1 }), B: priced({ version: 1 }) })
+    const effect = await followed(before, [some])
     expect([effect.hasLanded, effect.step * 50 <= 6100]).toEqual([false, true])
+  })
+
+  it('is nothing where no result moves to the new build, or its curves cannot be read', async () => {
+    const before = held({ A: priced({ version: 1 }) }, { IG: book(0, '100') })
+    expect((await follow(before, [before])).effect).toBeNull()
+    expect((await follow(before, [before], { groups: [new Error('403')] })).effect).toBeNull()
+  })
+
+  it('is no bond, and waits for no book, where none is priced on the curve', async () => {
+    const elsewhere = held({ E: priced({ version: 7, curveId: 'D.EUR' }) }, { EUR: book(0, '100') })
+    const effect = await followed(elsewhere, [elsewhere])
+    expect([effect.hasLanded, effect.bonds.moved, effect.booksBehind]).toEqual([true, [], []])
   })
 })
 
@@ -372,5 +456,11 @@ describe('what an approval moved', () => {
       moved: [{ bookId: 'IG', setVersion: 4, limitId: 'MV', value: { before: '100', after: '120' }, status: { before: 'within', after: 'warning' } }],
       unmovedCount: 1,
     })
+  })
+
+  it('is no limit of a book whose limit set changed between', () => {
+    const limits: BookSummary['limits'] = [{ limit_id: 'MV', status: 'within', value: '100' }]
+    const reset = { ...book(1, '120', limits), limit_set_version: 5 }
+    expect(limitMoves(held({}, { IG: book(0, '100', limits) }), held({}, { IG: reset }))).toEqual({ moved: [], unmovedCount: 0 })
   })
 })

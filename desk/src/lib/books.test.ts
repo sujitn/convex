@@ -6,10 +6,10 @@ import {
   holdLater,
   MAX_SUMMARY_BOOKS,
   noBookPnlText,
+  onlyFollowed,
   PNL_PARTS,
   positionChangeCell,
   positionPart,
-  summariesOn,
   withSummaries,
   type BookSummary,
   type PnlParts,
@@ -17,6 +17,7 @@ import {
 } from './books'
 import { bookList } from './followedBooks'
 import { boundsLabel, countStatuses, countsSummary, formatLimitValue, measureLabel, unknownReasonText, worstCounted } from './limits'
+import { limitStatusQuery, type Call } from './reads'
 
 const STARTED = '2026-11-27T09:00:00Z'
 
@@ -70,7 +71,7 @@ describe('book summaries', () => {
   it('are kept by book, and dropped for a book no longer followed', () => {
     const both = merged(summary('BOOK-IG', 1), summary('BOOK-HY', 1))
     expect([...both.keys()]).toEqual(['BOOK-IG', 'BOOK-HY'])
-    expect([...summariesOn(both, ['BOOK-HY']).keys()]).toEqual(['BOOK-HY'])
+    expect([...onlyFollowed(both, ['BOOK-HY']).keys()]).toEqual(['BOOK-HY'])
   })
 
   it('count their limits by status, the worst first', () => {
@@ -156,6 +157,14 @@ describe('the books followed', () => {
 })
 
 describe('limits as the desk words them', () => {
+  it('are those of the version asked for, and none of a later one', async () => {
+    const status = { limit_set_version: 5, limits: [{ limit_id: 'MV' }] }
+    const call = (() => Promise.resolve({ data: status, status: 200, text: '', headers: new Headers() })) as Call
+    const read = (version: number) => limitStatusQuery(call, 'IG', version).queryFn({ signal: new AbortController().signal })
+    expect(await read(5)).toEqual(status.limits)
+    expect(await read(4)).toEqual([])
+  })
+
   it('name each measure and its member', () => {
     expect(measureLabel({ kind: 'face', instrument: 'each' })).toBe('Face · each')
     expect(measureLabel({ kind: 'face', instrument: { one: 'IG-1' } })).toBe('Face · IG-1')

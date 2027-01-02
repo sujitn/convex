@@ -174,10 +174,10 @@ export function withSummaries(
   return next ?? summaries
 }
 
-/** `summaries` of `bookIds` only. */
-export function summariesOn(summaries: ReadonlyMap<string, BookSummary>, bookIds: readonly string[]): ReadonlyMap<string, BookSummary> {
-  const followed = new Set(bookIds)
-  return new Map([...summaries].filter(([bookId]) => followed.has(bookId)))
+/** What is held of `followedIds` only, as of the books or the bonds still followed. */
+export function onlyFollowed<T>(held: ReadonlyMap<string, T>, followedIds: readonly string[]): Map<string, T> {
+  const followed = new Set(followedIds)
+  return new Map([...held].filter(([id]) => followed.has(id)))
 }
 
 /** The `subscribe_books` message for `bookIds`, at most [`MAX_SUMMARY_BOOKS`]. */

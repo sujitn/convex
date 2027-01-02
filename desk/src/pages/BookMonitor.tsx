@@ -11,10 +11,10 @@ import {
   MAX_SUMMARY_BOOKS,
   bookPart,
   noBookPnlText,
+  onlyFollowed,
   PNL_PARTS,
   positionChangeCell,
   positionPart,
-  summariesOn,
   withSummaries,
   type BookClose,
   type BookPnlDetail,
@@ -79,7 +79,7 @@ export function BookMonitor() {
 
   useEffect(() => {
     flush()
-    setSummaries((current) => summariesOn(current, bookIds))
+    setSummaries((current) => onlyFollowed(current, bookIds))
     return followBooks(token, bookIds, {
       onItem: (summary) => {
         holdLater(pending.current, summary)

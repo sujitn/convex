@@ -1,6 +1,5 @@
 import {
   writeHeaders,
-  type CallOptions,
   type MarketOverride,
   type OverrideList,
   type OverrideProposal,
@@ -20,12 +19,14 @@ import {
   type LiveCurveGroup,
   type RateMeasure,
 } from './curves'
+import { failureStatus } from './failure'
+import type { Call } from './reads'
 
 // The overrides of the set the Live runtime reads, as the desk sets them: a value tried on
-// the curves, proposed, approved and ended early. Pure, so what each route is sent is
-// tested apart from the screen.
+// the curves, proposed, approved and ended early. Nothing here is drawn, so what each route
+// is sent is tested apart from the screen.
 
-/** The body the trial, propose and set routes take. */
+/** The body the trial and propose routes take. */
 export interface OverrideRequest {
   set_id: string
   target: OverrideTarget
@@ -129,12 +130,7 @@ export function overrideInForce(overrides: readonly OverrideRecord[], target: Ov
   return overrides.find(({ definition: { definition: held } }) => targetKey(held.target) === wanted && isInForce(held, now))
 }
 
-/** The open proposal to override `target`. */
-export function openProposal(proposals: readonly OverrideProposal[], target: OverrideTarget): OverrideProposal | undefined {
-  return proposals.find((proposal) => targetKey(proposedOverride(proposal).target) === targetKey(target))
-}
-
-/** What the routes are sent to try, propose or set an override until `expiresAt`, in milliseconds. */
+/** What the routes are sent to try or propose an override until `expiresAt`, in milliseconds. */
 export function overrideRequest(
   { set_id, target, value, reason, note }: Omit<OverrideRequest, 'expires_at'>,
   expiresAt: number,
@@ -148,21 +144,46 @@ export function proposedRequest(proposal: OverrideProposal): OverrideRequest {
   return overrideRequest(override, Date.parse(override.effective.until))
 }
 
-/** What ends `record` just after `now`, the server's time in milliseconds: its own value, expiring. */
-export function endNowRequest(record: OverrideRecord, now: number): OverrideRequest {
-  return overrideRequest(record.definition.definition, now + END_NOW_MS)
+/** Propose `request` in place of the version in force, where there is one. */
+export async function proposeOverride(call: Call, request: OverrideRequest, versionInForce?: number): Promise<OverrideProposal> {
+  const headers = writeHeaders(crypto.randomUUID(), versionInForce)
+  return (await call<OverrideProposal>('/api/v1/market/overrides/propose', { method: 'POST', body: request, headers })).data
 }
 
-/** What approves or withdraws `proposal`, at its version. */
-export function decisionRequest(
-  proposal: OverrideProposal,
-  decision: 'approve' | 'withdraw',
-  idempotencyKey: string,
-): { path: string; options: CallOptions } {
+/** Decide `proposal` at its version. */
+async function decide<T>(call: Call, proposal: OverrideProposal, decision: 'approve' | 'withdraw'): Promise<T> {
   const { set_id, target } = proposedOverride(proposal)
-  return {
-    path: `/api/v1/market/overrides/${decision}`,
-    options: { method: 'POST', body: { set_id, target }, headers: writeHeaders(idempotencyKey, proposal.version) },
+  const headers = writeHeaders(crypto.randomUUID(), proposal.version)
+  return (await call<T>(`/api/v1/market/overrides/${decision}`, { method: 'POST', body: { set_id, target }, headers })).data
+}
+
+/** Approve `proposal`, which gives the override it puts in force. */
+export function approveProposal(call: Call, proposal: OverrideProposal): Promise<OverrideRecord> {
+  return decide(call, proposal, 'approve')
+}
+
+/** Withdraw `proposal`, which gives it closed. */
+export function withdrawProposal(call: Call, proposal: OverrideProposal): Promise<OverrideProposal> {
+  return decide(call, proposal, 'withdraw')
+}
+
+/**
+ * End `record` just after `now`, the server's time in milliseconds: its own value is
+ * proposed with that expiry, then approved. A proposal is refused while another for the
+ * target is open, where setting the value at once could replace that one. Where the approval
+ * is refused the proposal is withdrawn, and the override stays in force.
+ */
+export async function endOverride(call: Call, record: OverrideRecord, now: number): Promise<void> {
+  const proposal = await proposeOverride(call, overrideRequest(record.definition.definition, now + END_NOW_MS), record.version)
+  try {
+    await approveProposal(call, proposal)
+  } catch (refusal) {
+    await withdrawProposal(call, proposal).catch(() => undefined)
+    // Who proposed it may not approve it, by the policy's roles or as its proposer.
+    if (failureStatus(refusal) === 403) {
+      throw new Error('ending it takes a second person here: propose the same value with a short expiry, and have that approved')
+    }
+    throw refusal
   }
 }
 
@@ -194,15 +215,24 @@ export function triedCurve(trial: OverrideTrial, curveId: string): TriedCurve | 
   return before && after && { before, after }
 }
 
+/** The curve groups an approval gives new curves. */
+export interface RebuiltGroups {
+  groupIds: readonly string[]
+  /** Those that read the override, not only another group's curve built with it. */
+  readingGroupIds: readonly string[]
+}
+
 /**
  * The groups an approval of an override of `target` gives new curves, by its trial: each it
- * moves and leaves built, where one of them reads it. None does where another override
- * stands in its place, as a node's own does for its observable's.
+ * moves and leaves built. Null where none of them reads it, as where another override stands
+ * in its place: a node's own does for its observable's.
  */
-export function groupsRebuilt(trial: OverrideTrial, target: OverrideTarget): Set<string> {
+export function groupsRebuilt(trial: OverrideTrial, target: OverrideTarget): RebuiltGroups | null {
   const built = trial.groups.map((group) => group.after).filter((group) => group.status === 'built')
-  const isRead = built.flatMap(overridesRead).some((read) => targetKey(read.definition.target) === targetKey(target))
-  return new Set(isRead ? built.map((group) => group.curve_group_id) : [])
+  const reading = built.filter((group) => overridesRead(group).some((read) => targetKey(read.definition.target) === targetKey(target)))
+  if (reading.length === 0) return null
+  const idsOf = (groups: LiveCurveGroup[]) => groups.map((group) => group.curve_group_id)
+  return { groupIds: idsOf(built), readingGroupIds: idsOf(reading) }
 }
 
 /** What a trial found, in a line, and whether it leaves a group with no curve. */

@@ -1,27 +1,19 @@
 import { useMutation } from '@tanstack/react-query'
-import {
-  useSession,
-  writeHeaders,
-  type MarketOverride,
-  type OverrideProposal,
-  type OverrideRecord,
-} from '@convex/api-client'
+import { useSession, type MarketOverride, type OverrideProposal, type OverrideRecord } from '@convex/api-client'
 import { Refusal, rowButton } from '../components/form'
 import { NUMBER_CELL, TableHead, type Column } from '../components/TableHead'
 import { serverNow, useServerNow } from '../lib/clock'
 import { formatNodeValue } from '../lib/curves'
 import { codeWords, formatCountdown, secondsLeft } from '../lib/format'
 import {
-  decisionRequest,
-  endNowRequest,
+  endOverride,
   isInForce,
   isWithoutIdentity,
-  openProposal,
   proposedOverride,
   targetKey,
   targetLabel,
+  withdrawProposal,
 } from '../lib/overrides'
-import { readOverrides } from '../lib/reads'
 
 // The set's open proposals, each shown on the curve, approved or withdrawn, and its
 // overrides in force, each ended early.
@@ -73,10 +65,7 @@ interface ProposalListProps {
 export function ProposalList({ proposals, onShow, onApprove, isApproving, approvalError, onWithdrawn }: ProposalListProps) {
   const { call } = useSession()
   const withdraw = useMutation({
-    mutationFn: async (proposal: OverrideProposal) => {
-      const { path, options } = decisionRequest(proposal, 'withdraw', crypto.randomUUID())
-      await call(path, options)
-    },
+    mutationFn: (proposal: OverrideProposal) => withdrawProposal(call, proposal),
     onSuccess: onWithdrawn,
   })
   const isDeciding = isApproving || withdraw.isPending
@@ -132,24 +121,7 @@ export function InForceList({ overrides, onEnded }: { overrides: readonly Overri
   const now = useServerNow()
   const held = overrides.filter((record) => isInForce(record.definition.definition, now))
   const end = useMutation({
-    mutationFn: async (record: OverrideRecord) => {
-      // Where a policy needs a second subject, setting an override replaces its open proposal.
-      const { set_id, target } = record.definition.definition
-      const { proposals } = await readOverrides(call, set_id)
-      if (openProposal(proposals, target)) {
-        throw new Error(`${targetLabel(target)} has an open proposal: approve or withdraw that first`)
-      }
-      const reply = await call<OverrideProposal>('/api/v1/market/overrides', {
-        method: 'PUT',
-        body: endNowRequest(record, serverNow()),
-        headers: writeHeaders(crypto.randomUUID(), record.version),
-      })
-      if (reply.status !== 202) return
-      // What that opened expires before anyone could approve it.
-      const { path, options } = decisionRequest(reply.data, 'withdraw', crypto.randomUUID())
-      await call(path, options)
-      throw new Error('ending it takes a second person here: propose the same value with a short expiry, and have that approved')
-    },
+    mutationFn: (record: OverrideRecord) => endOverride(call, record, serverNow()),
     onSettled: onEnded,
   })
   return (

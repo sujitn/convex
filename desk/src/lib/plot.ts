@@ -36,12 +36,11 @@ export interface ValueAxis {
 /** About how many steps a value axis is ruled in. */
 const VALUE_STEPS = 4
 
-/** An axis over `values` with round ticks. */
-export function valueAxis(values: readonly number[]): ValueAxis {
+/** An axis over `values` with round ticks, no finer than the `places` decimals the values are shown to. */
+export function valueAxis(values: readonly number[], places: number): ValueAxis {
   const least = Math.min(...values)
   const most = Math.max(...values)
-  const span = most - least || Math.abs(most) || 1
-  const rough = span / VALUE_STEPS
+  const rough = Math.max((most - least) / VALUE_STEPS, 10 ** -places)
   const power = 10 ** Math.floor(Math.log10(rough))
   const step = [1, 2, 5, 10].map((factor) => factor * power).find((candidate) => candidate >= rough) ?? rough
   const first = Math.floor(least / step)

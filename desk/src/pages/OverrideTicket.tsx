@@ -1,5 +1,5 @@
 import { useMutation } from '@tanstack/react-query'
-import { useSession, writeHeaders, type OverrideReason } from '@convex/api-client'
+import { useSession, type OverrideReason } from '@convex/api-client'
 import { useState } from 'react'
 import { DecimalInput, Field, inputClass, primaryButton, Refusal } from '../components/form'
 import { serverNow } from '../lib/clock'
@@ -12,6 +12,7 @@ import {
   OVERRIDE_REASONS,
   OVERRIDE_TERMS,
   overrideRequest,
+  proposeOverride,
   type OverrideRequest,
 } from '../lib/overrides'
 import { readOverrides } from '../lib/reads'
@@ -54,11 +55,7 @@ export function OverrideTicket({ setId, curveId, node, tried, isTriedBuilt, isTr
       // A change names the version in force when it is sent, and none where that has expired.
       const { overrides } = await readOverrides(call, setId)
       const held = overrideInForce(overrides, target, serverNow())
-      await call('/api/v1/market/overrides/propose', {
-        method: 'POST',
-        body: request(),
-        headers: writeHeaders(crypto.randomUUID(), held?.version),
-      })
+      await proposeOverride(call, request(), held?.version)
     },
     onSuccess: onProposed,
   })

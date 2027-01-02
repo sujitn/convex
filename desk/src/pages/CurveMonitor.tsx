@@ -1,6 +1,6 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
-import { useSession, type OverrideProposal, type OverrideRecord } from '@convex/api-client'
-import { useMemo, useState } from 'react'
+import { useSession, type OverrideProposal } from '@convex/api-client'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import { Age } from '../components/Age'
 import { BookPicker } from '../components/BookPicker'
 import { Refusal, rowButton } from '../components/form'
@@ -14,8 +14,8 @@ import { useFollowedBooks } from '../lib/followedBooks'
 import { codeWords } from '../lib/format'
 import { useFollowedResults } from '../lib/heldResults'
 import {
+  approveProposal,
   curveOverrides,
-  decisionRequest,
   groupsRebuilt,
   isSameValue,
   proposedOverride,
@@ -49,20 +49,42 @@ const LANDING_POLL_MS = 50
 const LIVE_CURVES = ['live-curves']
 
 /** What an approval made here came to. */
-type ApprovalOutcome = { kind: 'compared'; effect: ApprovalEffect } | { kind: 'not_compared' } | { kind: 'rebuilds_no_curve' }
+type ApprovalOutcome = { kind: 'compared'; effect: ApprovalEffect } | { kind: 'not_compared' | 'rebuilds_no_curve' | 'not_landed' }
 
 /** Why nothing is compared. */
 const UNCOMPARED_TEXT = {
   none: 'Approve an override here to compare bonds, books and limits before and after it.',
   not_compared: 'Approved. What it moved is not shown, since the curves could not be tried with it first.',
   rebuilds_no_curve: 'Approved. It gives no curve the runtime builds a new value.',
+  not_landed: 'Approved. What it moved is not shown, since no result on the new curve arrived in time.',
 }
 
 const pause = (milliseconds: number) => new Promise<void>((resume) => setTimeout(resume, milliseconds))
 
+/** What `read` gives, unless `signal` is aborted first: a read still waiting its turn does not hear it. */
+function unlessAborted<T>(read: Promise<T>, signal: AbortSignal): Promise<T> {
+  const aborted = new Promise<never>((_, refuse) => {
+    if (signal.aborted) refuse(signal.reason)
+    signal.addEventListener('abort', () => refuse(signal.reason), { once: true })
+  })
+  return Promise.race([read, aborted])
+}
+
+/** A signal aborted when the page closes, as it does for another token. */
+function usePageSignal() {
+  const signal = useRef(new AbortController().signal)
+  useEffect(() => {
+    const controller = new AbortController()
+    signal.current = controller.signal
+    return () => controller.abort()
+  }, [])
+  return signal
+}
+
 export function CurveMonitor() {
   const { call, token } = useSession()
   const client = useQueryClient()
+  const pageSignal = usePageSignal()
   const books = useFollowedBooks(MAX_SUMMARY_BOOKS)
   const priced = useQuery(pricedBondsQuery(call))
   const instrumentIds = useMemo(() => priced.data?.rules.map((rule) => rule.instrument_id) ?? [], [priced.data])
@@ -124,24 +146,28 @@ export function CurveMonitor() {
       const isShown = trial.data !== undefined && isSameValue(trial.variables, request)
       const found = isShown ? trial.data : await readTrial(request).catch(() => null)
       const before = results.hold()
-      const { path, options } = decisionRequest(proposal, 'approve', crypto.randomUUID())
-      const { data: approved } = await call<OverrideRecord>(path, options)
+      const approved = await approveProposal(call, proposal)
       trial.reset()
       void client.invalidateQueries({ queryKey: ['curve-overrides'] })
       if (found === null) return { kind: 'not_compared' }
       const rebuilt = groupsRebuilt(found, approved.definition.definition.target)
-      if (rebuilt.size === 0) return { kind: 'rebuilds_no_curve' }
+      if (rebuilt === null) return { kind: 'rebuilds_no_curve' }
       const effect = await effectOnceLanded(before, rebuilt, approved, {
-        groups: async () => {
-          const read = await readLiveCurves(call)
+        groups: async (withinMs) => {
+          // Nothing read for one token is kept for the next.
+          const signal = AbortSignal.any([pageSignal.current, AbortSignal.timeout(withinMs)])
+          const read = await unlessAborted(readLiveCurves(call, signal), signal)
           client.setQueryData(LIVE_CURVES, read)
           return read.groups
         },
         held: results.hold,
-        pause: () => pause(LANDING_POLL_MS),
+        pause: async () => {
+          pageSignal.current.throwIfAborted()
+          await pause(LANDING_POLL_MS)
+        },
         now: () => performance.now(),
       })
-      return { kind: 'compared', effect }
+      return effect === null ? { kind: 'not_landed' } : { kind: 'compared', effect }
     },
     onSettled: readAgain,
   })
@@ -154,6 +180,7 @@ export function CurveMonitor() {
       <div className="flex flex-wrap items-center gap-4 text-xs text-slate-400">
         {shown && curveIds.length > 1 && (
           <select
+            aria-label="Curve"
             value={shown.curve.curve_id}
             onChange={(event) => choose(event.target.value, null)}
             className="rounded border border-slate-700 bg-slate-950 px-2 py-0.5 font-mono text-slate-100"

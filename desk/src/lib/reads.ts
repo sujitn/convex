@@ -18,7 +18,7 @@ import type { Bond, DeskLevels, PricingRule } from './sheet'
  */
 const PAGE = 200
 
-type Call = <T>(path: string, options?: CallOptions) => Promise<Reply<T>>
+export type Call = <T>(path: string, options?: CallOptions) => Promise<Reply<T>>
 
 /** Every stored pricing rule, in instrument id order. */
 async function readPricingRules(call: Call): Promise<PricingRule[]> {
@@ -108,17 +108,24 @@ export async function readRfqRecords(call: Call, rfqKey: string): Promise<RfqRec
   return (await call<{ records: RfqRecord[] }>(`/api/v1/rfqs/${rfqKey}`)).data.records
 }
 
-/** Each limit of a book's current set, evaluated now. */
-async function readLimitStatus(call: Call, bookId: string, signal?: AbortSignal): Promise<LimitEvaluation[]> {
+/** Each limit of a book's current set, evaluated now, and the set's version. */
+async function readLimitStatus(call: Call, bookId: string, signal?: AbortSignal) {
   const path = `/api/v1/books/${encodeURIComponent(bookId)}/limits/status`
-  return (await call<{ limits: LimitEvaluation[] }>(path, { signal })).data.limits
+  return (await call<{ limit_set_version: number; limits: LimitEvaluation[] }>(path, { signal })).data
 }
 
-/** Each limit of version `setVersion` of a book's set, as it was judged when read: what it measures and its bounds. */
+/**
+ * Each limit of version `setVersion` of a book's set, as it was judged when read: what it
+ * measures and its bounds. None where the set has changed since: another version may give a
+ * limit's id another measure.
+ */
 export function limitStatusQuery(call: Call, bookId: string, setVersion: number | undefined) {
   return {
     queryKey: ['limit-status', bookId, setVersion],
-    queryFn: ({ signal }: { signal: AbortSignal }) => readLimitStatus(call, bookId, signal),
+    queryFn: async ({ signal }: { signal: AbortSignal }) => {
+      const status = await readLimitStatus(call, bookId, signal)
+      return status.limit_set_version === setVersion ? status.limits : []
+    },
     enabled: setVersion !== undefined,
     staleTime: Infinity,
   }

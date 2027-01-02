@@ -9,7 +9,7 @@ books, the Live curves and the bond calculator. It is a separate build from the 
 | Pricing sheet | `/api/v1/reference/masters/pricing_rule`, `/api/v1/bonds`, `/api/v1/market/levels`, the `/api/v1/ws` stream | `POST /api/v1/market/levels` |
 | RFQ blotter | `/api/v1/books`, `/api/v1/bonds/:instrument_id`, `/api/v1/rfqs/:rfq_key`, the `/api/v1/ws` stream | `POST /api/v1/rfqs/:rfq_key/quote`, `/pass` |
 | Books | `/api/v1/books`, the `/api/v1/ws` stream, `/api/v1/books/:book_id/limits/status`, `.../pnl` | `POST /api/v1/books/:book_id/close` |
-| Curves | `/api/v1/runtime/curves`, `/api/v1/market/overrides`, `/api/v1/reference/masters/pricing_rule`, `/api/v1/bonds`, `/api/v1/books`, `/api/v1/books/:book_id/limits/status`, the `/api/v1/ws` stream | `POST /api/v1/market/overrides/trial` (read-only), `/propose`, `/approve`, `/withdraw`, `PUT /api/v1/market/overrides` |
+| Curves | `/api/v1/runtime/curves`, `/api/v1/market/overrides`, `/api/v1/reference/masters/pricing_rule`, `/api/v1/bonds`, `/api/v1/books`, `/api/v1/books/:book_id/limits/status`, the `/api/v1/ws` stream | `POST /api/v1/market/overrides/trial` (read-only), `/propose`, `/approve`, `/withdraw` |
 | Calculator | none | `POST /api/v1/bonds/:instrument_id/calculate` (read-only) |
 
 ## The pricing sheet
@@ -153,14 +153,17 @@ seconds.
 - **Awaiting approval** lists the set's open proposals, less any bond's level. **Show** tries one
   on the curves, **Approve** and **Withdraw** decide it. The server judges who may approve; where
   nobody signs in, one person plays both parts, and the screen says so.
-- **Overrides in force** lists each with its time left. **End now** sets the same value to expire
-  two seconds later. It waits for an open proposal on the same target to be decided, since under
-  some policies it would replace it. Where a policy needs a second subject it cannot be approved
-  in time, so the page withdraws it and asks for a proposal with a short expiry instead.
+- **Overrides in force** lists each with its time left. **End now** proposes the same value, expiring
+  two seconds later, and approves it. The server refuses that while another proposal for the target
+  is open. Where a policy needs a second subject the approval is refused, so the page withdraws the
+  proposal, leaves the override in force and asks for a proposal with a short expiry instead.
 - **What the last approval moved** compares each bond on the curve, each followed book and each
   limit, just before the approval and once priced on the new curve, usually about a second later.
   The feed moves values in between, and that is counted too; the trial's change is the override's
-  alone. It names any book not evaluated since. Only an approval made on this page is compared.
+  alone. It names any bond that had failed and has not been calculated since, and any book not
+  evaluated since. A book whose limit set changed in between has no limit compared. Where no result
+  reaches the new curve within five seconds it compares nothing and says so. Only an approval made
+  on this page is compared.
 
 ## The calculator
 

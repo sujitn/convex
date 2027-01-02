@@ -1,5 +1,5 @@
 import { memo, useMemo, useState, type KeyboardEvent, type PointerEvent } from 'react'
-import { formatRate, formatRateChange, formatTenor, RATE_MEASURES, rateChange, ratesAt, type LiveCurve, type RateMeasure } from '../lib/curves'
+import { formatRate, formatRateChange, formatTenor, RATE_MEASURES, rateChange, ratesAt, sampledTenors, type LiveCurve, type RateMeasure } from '../lib/curves'
 import { tenorAt, tenorPosition, tenorTicks, valueAxis } from '../lib/plot'
 
 // A curve's three-month forward, zero rate and discount factor by tenor, and the same with an
@@ -27,7 +27,7 @@ interface RateChartsProps {
 /** Drawn again only for another build, another override tried or another instrument. */
 export const RateCharts = memo(function RateCharts({ curve, tried, selectedTenor }: RateChartsProps) {
   const [pointed, setPointed] = useState<number | null>(null)
-  const tenors = useMemo(() => (curve.built ?? tried?.built)?.rates.map((rates) => rates.tenor) ?? [], [curve, tried])
+  const tenors = useMemo(() => sampledTenors([curve, tried]), [curve, tried])
   const at = pointed ?? selectedTenor
   return (
     <div className="flex max-w-3xl flex-col gap-2">
@@ -79,7 +79,7 @@ function RateChart({ measure, curve, tried, tenors, at, onPoint }: RateChartProp
   }, [curve, tried, measure])
   const values = [...lines.live, ...lines.tried].map((point) => point.value)
   if (values.length === 0) return null
-  const axis = valueAxis(values)
+  const axis = valueAxis(values, measure.places)
   const x = (tenor: number) => CHART.left + tenorPosition(tenor, longest) * PLOT.width
   const y = (value: number) => CHART.top + ((axis.high - value) / (axis.high - axis.low)) * PLOT.height
   const path = (points: typeof lines.live) => points.map(({ tenor, value }) => `${x(tenor).toFixed(1)},${y(value).toFixed(1)}`).join(' ')

@@ -1,6 +1,6 @@
 import type { PublishedValuation } from '@convex/api-client'
 import { useCallback, useEffect, useRef, useState } from 'react'
-import { bookSubscription, holdLater, type BookSummary } from './books'
+import { bookSubscription, holdLater, onlyFollowed, type BookSummary } from './books'
 import type { HeldResults } from './curveMoves'
 import { curvesRead } from './curves'
 import { instrumentOf, newerValuation } from './sheet'
@@ -28,11 +28,13 @@ export function useFollowedResults(token: string | null, instrumentIds: string[]
   const [refusal, setRefusal] = useState<string | null>(null)
 
   useEffect(() => {
+    // What is still followed stays held while the stream opens again, so an approval being
+    // compared loses no bond when other books are followed. Another token mounts the page again.
+    valuations.current = onlyFollowed(valuations.current, instrumentIds)
+    summaries.current = onlyFollowed(summaries.current, bookIds)
     const subscription = subscriptionMessages(instrumentIds)
     if (bookIds.length > 0) subscription.push(bookSubscription(bookIds))
     if (subscription.length === 0) return
-    valuations.current = new Map()
-    summaries.current = new Map()
     // Results arrive in bursts, one a bond; which curves they name is worked out once a frame.
     let frame: number | null = null
     const onItem = (valuation: PublishedValuation) => {

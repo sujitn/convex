@@ -81,7 +81,7 @@ interface ApprovalMovesProps {
 
 /** Drawn again only for another approval: up to a row a bond, on a page that reads its curves every few seconds. */
 export const ApprovalMoves = memo(function ApprovalMoves({ effect, bonds }: ApprovalMovesProps) {
-  const { booksBehind } = effect
+  const { bondsBehind, booksBehind } = effect
   return (
     <div className="flex flex-col gap-3">
       <p className="text-xs text-slate-400">
@@ -103,6 +103,11 @@ export const ApprovalMoves = memo(function ApprovalMoves({ effect, bonds }: Appr
             </table>
           </div>
           <Unmoved {...effect.bonds} />
+          {bondsBehind.length > 0 && (
+            <p className="px-2 text-amber-300">
+              Failed before, and not calculated since: {bondsBehind.map((id) => bonds.get(id)?.description ?? id).join(', ')}.
+            </p>
+          )}
         </section>
         <div className="flex flex-col gap-4">
           <section>
@@ -157,7 +162,7 @@ function LimitMoves({ limits }: { limits: Moved<LimitMove> }) {
               <tr key={`${bookId}/${limitId}`} className="border-t border-slate-800">
                 <td className="px-2 py-0.5 font-mono text-slate-400">{bookId}</td>
                 <td className="px-2 py-0.5 font-mono text-slate-200">{limitId}</td>
-                <td className="px-2 py-0.5 text-slate-400">{measure ? measureLabel(measure) : '…'}</td>
+                <td className="px-2 py-0.5 text-slate-400">{measure ? measureLabel(measure) : '—'}</td>
                 <td className={`${NUMBER_CELL} text-slate-300`}>{shown(value.before)}</td>
                 <td className={`${NUMBER_CELL} text-slate-300`}>{shown(value.after)}</td>
                 <td className={`${NUMBER_CELL} text-slate-100`}>
