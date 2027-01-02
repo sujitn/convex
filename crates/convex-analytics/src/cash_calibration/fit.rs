@@ -267,21 +267,23 @@ pub(super) fn fit(
                     },
                 );
                 let (_, error, residuals) = state.into_inner();
-                if let Some(e) = error {
-                    return Err(e);
+                let not_fitted = |source| CashCalibrationError::Helper {
+                    curve_id: r.curve.key.id.clone(),
+                    helper_id: h.id().into(),
+                    source: Box::new(source),
+                };
+                if let Some(error) = error {
+                    return Err(not_fitted(error));
                 }
                 if residuals.len() >= 2
                     && (residuals[0] - residuals[1]).abs() <= 2.0 * h.tolerance()
                 {
-                    return Err(invalid(
+                    return Err(not_fitted(invalid(
                         "piecewise identification",
-                        format!(
-                            "{} cannot distinguish bracket endpoints at its native quote precision",
-                            h.id()
-                        ),
-                    ));
+                        "its quote does not tell the ends of the bracket apart",
+                    )));
                 }
-                let root = result?;
+                let root = result.map_err(|error| not_fitted(error.into()))?;
                 iterations += root.iterations as usize;
                 parameters.push(root.root);
                 roots.push(root);

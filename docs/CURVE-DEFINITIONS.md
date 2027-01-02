@@ -730,6 +730,10 @@ The caller needs market data and whole curve, observable and source grants, not 
 role. A runtime that builds no curve, or has not yet valued anything, answers with a null `set_id`
 and no groups.
 
+`POST /api/v1/market/overrides/trial` shows the groups an override would move, each in the form
+above, without it and with it
+([Trying an override](MARKET-OVERRIDES.md#trying-an-override-on-the-live-curves)).
+
 ### Late rates
 
 `GET /api/v1/runtime` lists in `late_fixings` each rate past its publication hour and not held

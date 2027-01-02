@@ -21,6 +21,7 @@ use crate::market_data_keys::{
     CurveValueMeasure, MarketDataKey, ObservableDefinition, ObservableKind, ObservationSide,
 };
 use crate::market_data_set::{MarketDataSetId, SetPurpose};
+use crate::market_override::TargetDefinitions;
 use crate::reference_master::{
     EffectiveInterval, MasterDefinition, MasterKey, MasterRecord, ReferenceProvenance,
 };
@@ -574,6 +575,30 @@ fn invalid(reason: &'static str) -> ReferenceError {
     ReferenceError::InvalidInput(reason)
 }
 
+impl<F> TargetDefinitions for AtCommit<'_, F>
+where
+    F: FnMut(&MasterKey) -> Result<Option<MasterRecord>, ReferenceError>,
+{
+    fn curve(&mut self, curve_id: &CurveId) -> Result<Option<&CurveDefinition>, ReferenceError> {
+        Ok(
+            match self.get(MasterKey::CurveDefinition(curve_id.clone()))? {
+                Some(MasterDefinition::CurveDefinition(curve)) => Some(curve),
+                _ => None,
+            },
+        )
+    }
+
+    fn observable(
+        &mut self,
+        key: &MarketDataKey,
+    ) -> Result<Option<&ObservableDefinition>, ReferenceError> {
+        Ok(match self.get(MasterKey::Observable(key.clone()))? {
+            Some(MasterDefinition::Observable(observable)) => Some(observable),
+            _ => None,
+        })
+    }
+}
+
 /// Master resources as a commit leaves them: the version it writes, else the current one
 /// known by the commit's time. Each is read once.
 pub(crate) struct AtCommit<'c, F> {
@@ -620,26 +645,6 @@ where
         key: &MasterKey,
     ) -> Result<Option<MasterRecord>, ReferenceError> {
         (self.current)(key)
-    }
-
-    pub(crate) fn curve(
-        &mut self,
-        id: &CurveId,
-    ) -> Result<Option<&CurveDefinition>, ReferenceError> {
-        Ok(match self.get(MasterKey::CurveDefinition(id.clone()))? {
-            Some(MasterDefinition::CurveDefinition(curve)) => Some(curve),
-            _ => None,
-        })
-    }
-
-    pub(crate) fn observable(
-        &mut self,
-        key: &MarketDataKey,
-    ) -> Result<Option<&ObservableDefinition>, ReferenceError> {
-        Ok(match self.get(MasterKey::Observable(key.clone()))? {
-            Some(MasterDefinition::Observable(observable)) => Some(observable),
-            _ => None,
-        })
     }
 
     /// The curve group `id`, if it is defined.

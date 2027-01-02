@@ -120,6 +120,54 @@ where the target's override has expired, since no read returns an expired overri
 
 A target has at most one open proposal, and a later `PUT` that proposes replaces it.
 
+## Trying an override on the Live curves
+
+`POST /api/v1/market/overrides/trial` takes `PUT`'s body, shows what the override would do to
+the curves the Live runtime builds, and sets nothing:
+
+```json
+{"evaluated_at": "2026-10-07T14:30:05Z", "broken_group": null, "groups": [
+  {"before": {"curve_group_id": "USD", "status": "built", "…": "…"},
+   "after": {"curve_group_id": "USD", "status": "built", "…": "…"}}]}
+```
+
+- **`groups`** are the curve groups it moves: those with a curve that takes the value, and every
+  group that depends on one. Each is as
+  [`GET /api/v1/runtime/curves`](CURVE-DEFINITIONS.md#reading-the-curves) shows it, `before` and
+  `after` the override.
+- **The override is what differs.** `before` is the group's last build. `after` is built on the
+  values that build read, with the set's overrides in force now and this one. Its curves keep
+  that build's `version`, though their rates differ: no result is priced on a trial.
+- **No group is moved** by a bond's level, by an override in a set the runtime does not read, or
+  by one no curve takes. `groups` is then empty, even for an override `PUT` refuses as invalid:
+  one of a node the curve does not have, or in another unit.
+- **`broken_group`** is the group the override would be refused for, with the `reason`.
+
+The caller needs what reading the curves needs: `reader`, and market data and whole curve,
+observable and source grants.
+
+**An override that breaks a curve is refused** with `OVERRIDE_BREAKS_CURVE`, whether it is set,
+proposed or approved. It breaks one where a group's last build has curves and the same build with
+the override has none:
+
+```text
+with this override curve group USD is not built: NoRoot: curve D.OIS cannot be fitted to 10Y:
+no zero rate from -0.08 to 0.15 gives its quote
+```
+
+- **The instrument named is where the fit stopped.** Instruments are fitted in order of maturity,
+  so a wrong value can fail the fit of a later one.
+- **A curve that is already broken refuses nothing,** so it can be repaired one value at a time.
+  Nor does a curve the runtime has not built yet.
+- **Ending an override sooner is never refused for it.**
+- **A trial that cannot be made refuses nothing,** as where the fixings cannot be read. The
+  server logs it.
+- **A trader without a grant on each of the group's curves** is told only that a curve group is
+  not built.
+
+A value can fit and still be wrong: a 10-year rate of 9% does. The trial shows what it does to
+the curve.
+
 ## Proposing without committing
 
 `POST /api/v1/market/overrides/propose` takes `PUT`'s body and headers and always opens a
@@ -221,6 +269,7 @@ server serves it, under the operator's authority, and is outside approval.
 | `PROPOSAL_OUTDATED` | 409 | What it replaces has changed since |
 | `OVERRIDE_EXPIRED` | 409 | The override would already have expired |
 | `SET_OVERRIDES_EXCEEDED` | 409 | The set holds its most overrides |
+| `OVERRIDE_BREAKS_CURVE` | 422 | A [curve group the Live runtime has built](#trying-an-override-on-the-live-curves) could not be built with it |
 
 Under `local_development` requests carry no identity. Every change commits at once, except one
 sent to the route that only proposes, and any caller may approve or withdraw a proposal.

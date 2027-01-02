@@ -89,7 +89,8 @@ CONVEX_SERVER_TOKEN=... convex-mcp-server --server-url https://convex.example
 
 - **Proposals only.** `propose_override` calls the route that never commits, so an override
   applies only once a person approves it, on the admin app's Approvals screen or through the
-  approve route. No tool approves. The server refuses a service's approval where the set's
+  approve route. No tool approves. One a Live curve could not be built with is refused, and the
+  error names the instrument. The server refuses a service's approval where the set's
   [policy](../../docs/MARKET-OVERRIDES.md#approval-policies) needs a person, as its defaults do.
 - **The token.** It is read from `CONVEX_SERVER_TOKEN`, never from an argument, and never
   written to a log or an error. Without one, or with an empty one, no `Authorization` header is

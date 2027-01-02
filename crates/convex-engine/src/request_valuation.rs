@@ -13,7 +13,7 @@ use convex_core::contracts::{
 };
 use convex_ports::{
     configuration::{ConfigurationPin, InstrumentPin, NumericalSettings, SnapshotAssembly},
-    fixing::FixingKey,
+    fixing::{FixingKey, FixingRepository},
     level_pricing::{is_oas_callable, PricingMethod, NOT_AN_OAS_CALLABLE, RULE_DOES_NOT_APPLY},
     quote_event::{
         FieldUpdate, QuoteChange, QuoteEvent, QuoteEventKind, QuoteField, QuoteKey, QuoteQuality,
@@ -100,6 +100,11 @@ impl RequestValuer {
             fixings: plan.assembly.fixings.clone(),
             max_source_skew_ms: plan.assembly.max_source_skew_ms,
         }
+    }
+
+    /// The published fixings the runtime reads.
+    pub(crate) fn fixings(&self) -> &dyn FixingRepository {
+        self.assembler.fixings()
     }
 
     /// The fixings each of `observed` reads or misses at `known_at`, as a snapshot reads them

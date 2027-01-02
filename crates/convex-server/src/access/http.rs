@@ -370,12 +370,11 @@ fn requirement(
                 Resource::new(R::Source, "*"),
             ]);
         }
-        // Every curve group the runtime builds, with the observations and overrides each was
-        // built from.
-        "/api/v1/runtime/curves" => {
+        // Every curve group the runtime builds, or those an override would move, with the
+        // observations and overrides each was built from. A trial sets nothing.
+        "/api/v1/runtime/curves" | "/api/v1/market/overrides/trial" => {
             req.action = MarketRead;
             req.data = vec![D::Market];
-            req.body_required = false;
             req.inspect_output_resources = false;
             req.resources.extend([
                 Resource::new(R::Curve, "*"),
@@ -427,7 +426,8 @@ fn requirement(
         }
         // Overrides and their approval, scoped by the bond, curve or observable the body
         // names; the approval policy names the role. A read lists a whole set, so it needs
-        // wildcard grants. Replies name nothing the request did not.
+        // wildcard grants. Replies name nothing the request did not, but for the curve group an
+        // override breaks, which the handler checks.
         "/api/v1/market/overrides"
         | "/api/v1/market/overrides/propose"
         | "/api/v1/market/overrides/approve"

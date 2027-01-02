@@ -8,6 +8,7 @@
 // Internal early-return errors are the finished HTTP response itself.
 #![allow(clippy::result_large_err)]
 
+use std::future::Future;
 use std::sync::Arc;
 
 use axum::extract::rejection::{JsonRejection, QueryRejection};
@@ -33,6 +34,7 @@ use convex_engine::ports::reference_repository::{ReferenceError, ReferenceReposi
 use convex_engine::ports::runtime::PublishedValuation;
 use convex_engine::ports::TraitError;
 use serde::{Deserialize, Serialize};
+use tokio::sync::OwnedSemaphorePermit;
 
 use crate::access::{recorded_subject, AccessContext, Admission};
 use crate::approvals::{evidence, grantee, policy_rule, refused, require_role, written};
@@ -604,11 +606,7 @@ async fn build_set_curves<T: Send + 'static>(
     query: SetCurvesQuery,
     read: impl FnOnce(&[CurveId], CurveInstances) -> Result<T, CurveInstanceError> + Send + 'static,
 ) -> Result<(Version, T), Response> {
-    let permit = state
-        .analytics_slots
-        .clone()
-        .try_acquire_owned()
-        .map_err(|_| crate::access::http::response(crate::access::AccessError::Quota))?;
+    let permit = analytics_permit(state)?;
     let key = MasterKey::DatedMarketDataSet(DatedSetKey {
         set_id: query.set_id,
         business_date: query.business_date,
@@ -626,18 +624,36 @@ async fn build_set_curves<T: Send + 'static>(
     .await
     .map_err(curves_error)?;
     let group_curves = curves.group_curve_ids(&query.curve_group_id).to_vec();
-    let built = tokio::spawn(async move {
-        // Both belong to the calculation, not to the request awaiting it.
-        let _permit = permit;
-        let _admission = admission;
+    let built = run_admitted(permit, admission, async move {
         let fixings = core.as_ref().map(|core| core.fixings.as_ref());
         let built = curves.build(fixings).await?;
         on_blocking_pool(move || read(&group_curves, built.instances)).await
+    });
+    Ok((version, built.await?))
+}
+
+/// One of the slots calculations share; refused when none is free.
+pub(crate) fn analytics_permit(state: &AppState) -> Result<OwnedSemaphorePermit, Response> {
+    let slots = state.analytics_slots.clone();
+    slots
+        .try_acquire_owned()
+        .map_err(|_| crate::access::http::response(crate::access::AccessError::Quota))
+}
+
+/// What `calculation` on a set's curves gives. `permit` and `admission` are held until it ends:
+/// they belong to it, not to the request awaiting it.
+pub(crate) async fn run_admitted<T: Send + 'static>(
+    permit: OwnedSemaphorePermit,
+    admission: Arc<Admission>,
+    calculation: impl Future<Output = Result<T, SetCurvesError>> + Send + 'static,
+) -> Result<T, Response> {
+    tokio::spawn(async move {
+        let _held = (permit, admission);
+        calculation.await
     })
     .await
     .map_err(|_| reference_error(ReferenceError::Unavailable))?
-    .map_err(curves_error)?;
-    Ok((version, built))
+    .map_err(curves_error)
 }
 
 fn curves_error(error: SetCurvesError) -> Response {

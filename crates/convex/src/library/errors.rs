@@ -119,6 +119,28 @@ pub(super) fn fit_error<E: Into<LibraryError> + std::fmt::Display>(
     error.details = json!({"cause":error.details,"solver":diagnostics});
     error
 }
+/// `e`, a solve with no root in `bracket`, whose ends leave `residuals`.
+fn no_root(e: &impl std::fmt::Display, bracket: [f64; 2], residuals: [f64; 2]) -> LibraryError {
+    LibraryError {
+        code: Code::NoRoot,
+        message: e.to_string(),
+        details: json!({"lower":bracket[0],"upper":bracket[1],
+            "low_residual":residuals[0],"high_residual":residuals[1]}),
+    }
+}
+/// A fit that stopped at an instrument, as `message` says, for `cause`.
+fn helper_error(
+    message: String,
+    curve_id: &str,
+    helper_id: &str,
+    cause: LibraryError,
+) -> LibraryError {
+    LibraryError {
+        code: cause.code,
+        message,
+        details: json!({"curve_id":curve_id,"helper_id":helper_id,"cause":cause.details}),
+    }
+}
 impl From<workflow::WorkflowError> for LibraryError {
     fn from(e: workflow::WorkflowError) -> Self {
         use workflow::WorkflowError as E;
@@ -142,11 +164,7 @@ impl From<workflow::WorkflowError> for LibraryError {
                 upper,
                 low_residual,
                 high_residual,
-            } => Self {
-                code: Code::NoRoot,
-                message: e.to_string(),
-                details: json!({"lower":lower,"upper":upper,"low_residual":low_residual,"high_residual":high_residual}),
-            },
+            } => no_root(&e, [lower, upper], [low_residual, high_residual]),
             E::NoConvergence {
                 iterations,
                 residual,
@@ -306,6 +324,7 @@ impl From<credit::CreditCalibrationError> for LibraryError {
 impl From<cash::CashCalibrationError> for LibraryError {
     fn from(e: cash::CashCalibrationError) -> Self {
         use cash::CashCalibrationError as E;
+        let message = e.to_string();
         match e {
             E::Curve(e) => e.into(),
             E::Bond(e) => e.into(),
@@ -314,12 +333,24 @@ impl From<cash::CashCalibrationError> for LibraryError {
             E::Root(e) => e.into(),
             E::Icma(e) => (*e).into(),
             E::Global(e) => fit_error(*e),
+            E::NoRoot {
+                lower,
+                upper,
+                low_residual,
+                high_residual,
+            } => no_root(&e, [lower, upper], [low_residual, high_residual]),
+            E::Helper {
+                curve_id,
+                helper_id,
+                source,
+            } => helper_error(message, &curve_id, &helper_id, (*source).into()),
         }
     }
 }
 impl From<rates::RateCalibrationError> for LibraryError {
     fn from(e: rates::RateCalibrationError) -> Self {
         use rates::RateCalibrationError as E;
+        let message = e.to_string();
         match e {
             E::Curve(e) => e.into(),
             E::Cashflow(e) => e.into(),
@@ -327,6 +358,17 @@ impl From<rates::RateCalibrationError> for LibraryError {
             E::Futures(e) => e.into(),
             E::Root(e) => e.into(),
             E::Global(e) => fit_error(*e),
+            E::NoRoot {
+                lower,
+                upper,
+                low_residual,
+                high_residual,
+            } => no_root(&e, [lower, upper], [low_residual, high_residual]),
+            E::Helper {
+                curve_id,
+                helper_id,
+                source,
+            } => helper_error(message, &curve_id, &helper_id, (*source).into()),
         }
     }
 }
@@ -356,6 +398,54 @@ impl From<workflow::ScenarioError> for LibraryError {
             workflow::ScenarioError::Cash(e) => e.into(),
             workflow::ScenarioError::Risk(e) => e.into(),
             workflow::ScenarioError::Curve(e) => e.into(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_fit_that_fails_keeps_its_cause_and_names_the_curve_and_the_instrument() {
+        let bracket =
+            json!({"lower": -0.08, "upper": 0.15, "low_residual": -5.0, "high_residual": -4.5});
+        let (curve_id, helper_id) = ("D.OIS".to_owned(), "10Y".to_owned());
+        let (lower, upper, low_residual, high_residual) = (-0.08, 0.15, -5.0, -4.5);
+        let rate = rates::RateCalibrationError::Helper {
+            curve_id: curve_id.clone(),
+            helper_id: helper_id.clone(),
+            source: Box::new(rates::RateCalibrationError::NoRoot {
+                lower,
+                upper,
+                low_residual,
+                high_residual,
+            }),
+        };
+        let cash = cash::CashCalibrationError::Helper {
+            curve_id,
+            helper_id,
+            source: Box::new(cash::CashCalibrationError::NoRoot {
+                lower,
+                upper,
+                low_residual,
+                high_residual,
+            }),
+        };
+        for (error, parameter) in [
+            (LibraryError::from(rate), "zero rate"),
+            (LibraryError::from(cash), "curve parameter"),
+        ] {
+            assert_eq!(error.code, Code::NoRoot);
+            assert_eq!(
+                error.message,
+                format!(
+                    "curve D.OIS cannot be fitted to 10Y: no {parameter} from -0.08 to 0.15 gives \
+                     its quote"
+                )
+            );
+            let named = json!({"curve_id": "D.OIS", "helper_id": "10Y", "cause": bracket});
+            assert_eq!(error.details, named);
         }
     }
 }

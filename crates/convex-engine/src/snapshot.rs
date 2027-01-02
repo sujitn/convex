@@ -440,6 +440,10 @@ impl SnapshotAssembler {
             snapshots,
         }
     }
+    /// The published fixings it reads.
+    pub(crate) fn fixings(&self) -> &dyn FixingRepository {
+        self.fixings.as_ref()
+    }
     /// Replay a bounded normalized event trace in recorded delivery order, filtering both cutoffs.
     /// No current/live source is queried. Invalid traces fail before publication.
     pub async fn assemble(

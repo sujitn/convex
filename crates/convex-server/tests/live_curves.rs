@@ -356,6 +356,190 @@ async fn the_route_shows_what_each_curve_is_built_from_and_its_rates() {
     server.stop().await;
 }
 
+const OVERRIDES: &str = "/api/v1/market/overrides";
+const PROPOSE: &str = "/api/v1/market/overrides/propose";
+const TRIAL: &str = "/api/v1/market/overrides/trial";
+
+/// Commit `resources`, which define the bond's fitted curve, and quote the bond on it, with no
+/// OIS observed yet.
+async fn commit_fitted_group(server: &Running, mut resources: Vec<Value>) {
+    resources.push(set(1, &["USD"]));
+    server.commit("calibrated-curves", resources).await;
+    let prices = live_server::images(&[support::fixture::quote_requirement().key], 1, "99.25");
+    let posted = server.post_quotes(prices).await;
+    assert_eq!(posted.status(), StatusCode::ACCEPTED);
+}
+
+/// An override of the OIS `key` as `rate`, until an hour from now.
+fn ois_override(key: &str, rate: &str) -> Value {
+    json!({
+        "set_id": OVERRIDE_SET, "target": {"kind": "observation", "market_data_key": key},
+        "value": {"value": rate, "unit": "decimal_rate"},
+        "reason": "source_error", "note": "the feed's rate is wrong", "expires_at": stamp(HOUR),
+    })
+}
+
+/// Why no zero rate fits the curve to a 1Y OIS at 500%.
+const UNFITTED: &str =
+    "curve USD-FIXTURE cannot be fitted to 1Y: no zero rate from -0.08 to 0.15 gives its quote";
+
+/// A trial shows the curves an override would move and sets nothing. One that leaves a built
+/// group without curves is refused however it is submitted, and at approval, naming the
+/// instrument; the routes' other checks answer as they do without a curve.
+#[tokio::test]
+async fn an_override_is_tried_on_the_live_curves_and_refused_where_it_breaks_one() {
+    let (_dir, config) = calibrated_curve_live_setup().await;
+    let server = Running::start(config).await;
+    commit_fitted_group(&server, calibrated_resources()).await;
+    let (one_year, _) = OIS[0];
+    let try_rate = async |rate: &str| {
+        let request = ois_override(one_year, rate);
+        let (status, reply) = server.send(Method::POST, TRIAL, Some(&request)).await;
+        assert_eq!(status, StatusCode::OK, "{reply}");
+        reply
+    };
+    let assert_refused = |(status, body): (StatusCode, Value)| {
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+        assert_eq!(body["code"], "OVERRIDE_BREAKS_CURVE", "{body}");
+        let why = body["error"].as_str().unwrap();
+        assert!(why.contains(UNFITTED), "{why}");
+    };
+
+    // The group is not built yet, so there is nothing for a far-off rate to break.
+    assert_eq!(try_rate("5").await["broken_group"], Value::Null);
+    let broken = ois_override(one_year, "5");
+    let (status, proposal) = server
+        .send_with(Method::POST, PROPOSE, "open", None, Some(&broken))
+        .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{proposal}");
+
+    server.observe(SOURCE, 1, 0, &ois_at("0.034")).await;
+    let (_, version) = priced_after(&server, None).await;
+    let (open, _) = live_group(&server, "USD").await;
+
+    // By the time it is approved it would break the curve: it stays open.
+    let named = json!({"set_id": broken["set_id"], "target": broken["target"]});
+    let close = async |action: &str| {
+        let path = format!("{OVERRIDES}/{action}");
+        server
+            .send_with(Method::POST, &path, action, Some(1), Some(&named))
+            .await
+    };
+    assert_refused(close("approve").await);
+    let held = format!("{OVERRIDES}?set_id={OVERRIDE_SET}");
+    let (_, listed) = server.send(Method::GET, &held, None).await;
+    assert_eq!(listed["proposals"].as_array().unwrap().len(), 1, "{listed}");
+    assert_eq!(listed["overrides"], json!([]));
+    let (status, body) = close("withdraw").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    for (method, path) in [(Method::PUT, OVERRIDES), (Method::POST, PROPOSE)] {
+        let reply = server.send_with(method, path, "broken", None, Some(&broken));
+        assert_refused(reply.await);
+    }
+    let trial = try_rate("5").await;
+    assert_eq!(trial["broken_group"]["curve_group_id"], "USD", "{trial}");
+    let group = &trial["groups"][0];
+    assert_eq!(group["before"], open);
+    assert_eq!(group["after"]["status"], "failed", "{trial}");
+
+    // A rate the curve fits: shown, and not set.
+    let trial = try_rate("0.05").await;
+    assert_eq!(trial["broken_group"], Value::Null, "{trial}");
+    assert_eq!(trial["groups"].as_array().unwrap().len(), 1);
+    let group = &trial["groups"][0];
+    assert_eq!(group["before"], open);
+    let node = &group["after"]["curves"][0]["nodes"][0];
+    assert_eq!(
+        (&node["quote"], &node["observed"]["mid"]),
+        (&json!("0.05"), &json!("0.034"))
+    );
+    assert_eq!(node["override"]["version"], 1, "{node}");
+    assert_eq!(live_group(&server, "USD").await.0, open);
+
+    // Set, it is the curve tried; a retry is the same answer, and it can be ended early.
+    let fitted = ois_override(one_year, "0.05");
+    let put = async |key: &str, version, body: &Value| {
+        server
+            .send_with(Method::PUT, OVERRIDES, key, version, Some(body))
+            .await
+    };
+    let (status, set) = put("fitted", None, &fitted).await;
+    assert_eq!(status, StatusCode::CREATED, "{set}");
+    priced_after(&server, Some(version)).await;
+    let (group_set, _) = live_group(&server, "USD").await;
+    let rates = |group: &Value| group["curves"][0]["built"]["rates"].clone();
+    assert_eq!(rates(&group_set), rates(&trial["groups"][0]["after"]));
+    assert_eq!(
+        put("fitted", None, &fitted).await,
+        (StatusCode::CREATED, set)
+    );
+    let mut ended = fitted;
+    ended["expires_at"] = json!(stamp(Duration::from_secs(60)));
+    let (status, body) = put("ended", Some(1), &ended).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    // What the routes refuse without a curve, they refuse with their own answer.
+    let mut in_percent = ois_override("ois:USD.SOFR:2Y", "500");
+    in_percent["value"]["unit"] = json!("percent_rate");
+    let mut no_node = ois_override(one_year, "5");
+    no_node["target"] = json!({"kind": "curve_node", "curve_id": "USD-FIXTURE", "label": "30Y"});
+    for refused in [in_percent, no_node] {
+        let (status, body) = put("refused", None, &refused).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    }
+    // An invalid request is refused before its rate is tried.
+    for (field, invalid) in [
+        ("expires_at", stamp(31 * 24 * HOUR)),
+        ("expires_at", "2026-01-01T00:00:00Z".to_owned()),
+        ("note", " ".to_owned()),
+    ] {
+        let mut request = ois_override(one_year, "5");
+        request[field] = json!(invalid);
+        let tried = server.send(Method::POST, TRIAL, Some(&request)).await;
+        for (status, body) in [tried, put("refused", Some(2), &request).await] {
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{field}: {body}");
+            assert_eq!(body["code"], "INVALID_INPUT", "{field}: {body}");
+        }
+    }
+    server.stop().await;
+}
+
+/// A refusal says what broke to a trader who may override the group's curves, and only that
+/// something did to one who may override the observation alone.
+#[tokio::test]
+async fn a_refusal_names_a_curve_only_to_a_trader_who_may_override_it() {
+    let (_dir, config) = calibrated_curve_live_setup().await;
+    let (one_year, _) = OIS[0];
+    let (_issuer, mut server) = with_grants(config, |issuer| {
+        let mut grants = calendar_writers(issuer);
+        grants.extend(every_grant(issuer, "curve-trader", &[Role::Trader]));
+        let mut narrow = every_grant(issuer, "rate-trader", &[Role::Trader]);
+        let observable = vec![one_year.to_owned()];
+        narrow[0].resources = [(ResourceKind::Observable, observable)].into();
+        grants.extend(narrow);
+        grants
+    })
+    .await;
+    let holidays = weekdays(chrono::NaiveDate::from_ymd_opt(1950, 1, 2).unwrap(), 1);
+    approved(&server, &usny_table(&holidays), None, 1).await;
+    server.client = client_of("writer-a");
+    commit_fitted_group(&server, sofr_resources()).await;
+    server.observe(SOURCE, 1, 0, &ois_at("0.034")).await;
+    priced_after(&server, None).await;
+
+    let broken = ois_override(one_year, "5");
+    let put = (Method::PUT, OVERRIDES);
+    for (trader, is_named) in [("curve-trader", true), ("rate-trader", false)] {
+        let (status, body) = decide(&server, trader, put.clone(), trader, None, &broken).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{trader}: {body}");
+        let why = body["error"].as_str().unwrap();
+        assert_eq!(why.contains(UNFITTED), is_named, "{trader}: {why}");
+        assert_eq!(why.contains("USD"), is_named, "{trader}: {why}");
+    }
+    server.stop().await;
+}
+
 /// The SIFMA calendar, the SOFR index and its OIS convention; for each OIS tenor in years its
 /// observable and binding to [`SOURCE`]; the bond's curve fitted to them as group `USD`,
 /// with the zero-basis SOFR projection fitted with it.
@@ -545,14 +729,7 @@ fn is_named(inputs: &Value, kind: &str, id: &str) -> bool {
 async fn a_calibrated_group_is_fitted_off_the_loop_and_a_bond_prices_on_its_capture() {
     let (_dir, config) = calibrated_curve_live_setup().await;
     let server = Running::start(config).await;
-    let mut resources = calibrated_resources();
-    resources.push(set(1, &["USD"]));
-    server.commit("calibrated-curves", resources).await;
-    let prices = live_server::images(&[support::fixture::quote_requirement().key], 1, "99.25");
-    assert_eq!(
-        server.post_quotes(prices).await.status(),
-        StatusCode::ACCEPTED
-    );
+    commit_fitted_group(&server, calibrated_resources()).await;
 
     server.observe(SOURCE, 1, 0, &ois_at("0.034")).await;
     let (first_spread, first_version) = priced_after(&server, None).await;
@@ -673,14 +850,11 @@ async fn a_tick_in_one_calibrated_group_leaves_the_others_capture_and_bond_alone
 async fn a_eur_curve_under_usd_collateral_is_fitted_live_and_again_on_a_spot_tick() {
     let (_dir, config) = calibrated_curve_live_setup().await;
     let server = Running::start(config).await;
-    let mut resources = eur_under_usd_resources(SOURCE, "USD", "USD-FIXTURE");
-    resources.push(set(1, &["USD"]));
-    server.commit("cross-currency-curves", resources).await;
-    let prices = live_server::images(&[support::fixture::quote_requirement().key], 1, "99.25");
-    assert_eq!(
-        server.post_quotes(prices).await.status(),
-        StatusCode::ACCEPTED
-    );
+    commit_fitted_group(
+        &server,
+        eur_under_usd_resources(SOURCE, "USD", "USD-FIXTURE"),
+    )
+    .await;
 
     server
         .observe_in_units(SOURCE, 1, 0, &quotes_with_spot("1.10"))
@@ -721,14 +895,7 @@ async fn a_eur_curve_under_usd_collateral_is_fitted_live_and_again_on_a_spot_tic
 async fn a_posted_fixing_is_read_by_the_next_live_fit() {
     let (_dir, config) = calibrated_curve_live_setup().await;
     let server = Running::start(config).await;
-    let mut resources = term_rate_resources(SOURCE, "USD", "USD-FIXTURE");
-    resources.push(set(1, &["USD"]));
-    server.commit("term-rate-curves", resources).await;
-    let prices = live_server::images(&[support::fixture::quote_requirement().key], 1, "99.25");
-    assert_eq!(
-        server.post_quotes(prices).await.status(),
-        StatusCode::ACCEPTED
-    );
+    commit_fitted_group(&server, term_rate_resources(SOURCE, "USD", "USD-FIXTURE")).await;
     let quality = |result: &Value| Some(result["quality"].clone());
     server.observe(SOURCE, 1, 0, &QUOTES).await;
     let (quality_before, version) = read_after(&server, None, quality).await;
@@ -933,14 +1100,21 @@ fn weekdays(from: chrono::NaiveDate, count: usize) -> Vec<chrono::NaiveDate> {
 /// A Live server over `config` under required access, where `writer-a` and `writer-b` may
 /// each write reference data and read results, so one proposes a calendar change and the
 /// other approves it. The issuer must outlive the server.
-async fn with_calendar_writers(mut config: ServerConfig) -> (fixture::IssuerFixture, Running) {
-    let issuer = fixture::IssuerFixture::start().await;
-    let mut document = fixture::policy();
-    let roles = vec![Role::Reader, Role::ReferenceWriter];
-    let subjects = vec![
-        ("writer-a", IdentityKind::Human, roles.clone()),
-        ("writer-b", IdentityKind::Human, roles),
-    ];
+async fn with_calendar_writers(config: ServerConfig) -> (fixture::IssuerFixture, Running) {
+    with_grants(config, calendar_writers).await
+}
+
+fn calendar_writers(issuer: &fixture::IssuerFixture) -> Vec<Grant> {
+    let writers = ["writer-a", "writer-b"].into_iter();
+    writers
+        .flat_map(|writer| every_grant(issuer, writer, &[Role::ReferenceWriter]))
+        .collect()
+}
+
+/// `subject`'s grant of `roles`, and to read, on every resource.
+fn every_grant(issuer: &fixture::IssuerFixture, subject: &str, roles: &[Role]) -> Vec<Grant> {
+    let roles = [&[Role::Reader], roles].concat();
+    let subjects = vec![(subject, IdentityKind::Human, roles)];
     let data = [DataScope::Reference, DataScope::Market, DataScope::Results];
     let every = [
         ResourceKind::Instrument,
@@ -949,7 +1123,18 @@ async fn with_calendar_writers(mut config: ServerConfig) -> (fixture::IssuerFixt
         ResourceKind::Observable,
     ]
     .map(|kind| (kind, vec!["*".to_owned()]));
-    document.grants = approval_routes::grants(&issuer, subjects, &data, &BTreeMap::from(every));
+    approval_routes::grants(issuer, subjects, &data, &BTreeMap::from(every))
+}
+
+/// A Live server over `config` under required access, whose callers hold `grants`. The issuer
+/// must outlive the server.
+async fn with_grants(
+    mut config: ServerConfig,
+    grants: impl FnOnce(&fixture::IssuerFixture) -> Vec<Grant>,
+) -> (fixture::IssuerFixture, Running) {
+    let issuer = fixture::IssuerFixture::start().await;
+    let mut document = fixture::policy();
+    document.grants = grants(&issuer);
     let policy_file = issuer.directory.path().join("policy.json");
     std::fs::write(&policy_file, serde_json::to_vec(&document).unwrap()).unwrap();
     config.access = AccessSettings {
@@ -1035,14 +1220,7 @@ async fn an_approved_holiday_table_reaches_a_live_curve_and_so_does_its_revision
     assert_eq!(approved(&server, &usny_table(&first), None, 1).await, 1);
 
     server.client = client_of("writer-a");
-    let mut resources = sofr_resources();
-    resources.push(set(1, &["USD"]));
-    server.commit("sofr-curves", resources).await;
-    let prices = live_server::images(&[support::fixture::quote_requirement().key], 1, "99.25");
-    assert_eq!(
-        server.post_quotes(prices).await.status(),
-        StatusCode::ACCEPTED
-    );
+    commit_fitted_group(&server, sofr_resources()).await;
     // A sloped curve, so a later start moves every pillar's rate whatever today's date.
     let sloped = [
         ("ois:USD.SOFR:1Y", "0.030"),

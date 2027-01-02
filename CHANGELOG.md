@@ -181,6 +181,10 @@ the changes that matter when you upgrade.
 
 ### convex
 
+- **Breaking: a curve that cannot be bootstrapped says which instrument stopped it:** "curve D.OIS
+  cannot be fitted to 10Y: no zero rate from -0.08 to 0.15 gives its quote". The error's `code` is
+  the cause's, as before. Its `details` are now `curve_id`, `helper_id` and the cause's own under
+  `cause`.
 - **`library::execute_on`** executes a request that also reads curves built already, each by its
   ID and version. A recipe of the request may be built on one, and may not take its ID.
 - **Breaking: a library calibration input loses `futures_calendar_stamps`.** A rate futures helper
@@ -592,6 +596,11 @@ the changes that matter when you upgrade.
 
 ### convex-analytics
 
+- **Breaking: a sequential curve fit that fails names the instrument it stopped at.**
+  `RateCalibrationError` and `CashCalibrationError` gain `Helper`, with the curve, the instrument
+  and the cause, and `NoRoot`, where no rate in the bracket gives the instrument its quote. Every
+  failure of a piecewise fit's solve is now a `Helper`; a global fit solves every instrument at
+  once and names none.
 - **Breaking: a rate futures curve helper states its contract, its projection curve and its
   convexity, and nothing else.** `RateFutureCalibrationTerms` loses `clearing`,
   `projection_stamp`, `fixing_stamp` and `convexity_model`, and gains `convexity`: the futures
@@ -1015,6 +1024,14 @@ the changes that matter when you upgrade.
 
 ### convex-server
 
+- **An override that would break a Live curve is refused.** A mistyped rate took away the curve,
+  and the price of every bond on it, until the override was ended. Setting, proposing or approving
+  an override the curve group cannot be built with is now `OVERRIDE_BREAKS_CURVE` (422), naming
+  the instrument the fit stopped at. A group that is already broken refuses nothing, so a curve can
+  be repaired one value at a time.
+- **`POST /api/v1/market/overrides/trial` shows what an override would do to the Live curves,**
+  without it and with it, and sets nothing. Needs the grants reading the curves does. See
+  [Trying an override](docs/MARKET-OVERRIDES.md#trying-an-override-on-the-live-curves).
 - **`GET /api/v1/runtime/curves` shows the curves Live results are priced on.** For each group of
   the set the runtime reads: whether results are priced on it, and why not, which only the log
   said; each node's source and value, the override in force beside it, what the curve is built on
@@ -1669,6 +1686,9 @@ the changes that matter when you upgrade.
 
 ### convex-engine
 
+- **`PricingEngine::trial_override` tries an override on the curves the Live runtime builds,**
+  without setting it. An `OverrideTrial` gives each curve group the override moves without it and
+  with it, and the `BrokenCurveGroup` it would leave without curves.
 - **A callable on HW1F trees and a floating rate note are valued on a calibrated curve,** which
   was refused. They read each curve as the snapshot built it, from a stored recipe or a
   capture, so stored curves give the values they did. A curve held only as sampled zero rates
@@ -2177,6 +2197,9 @@ the changes that matter when you upgrade.
 
 ### convex-ports
 
+- `MarketOverride::check_curve_target` checks an override against the observable or curve it
+  replaces, found by a `TargetDefinitions`, as a commit does. `validate_request` checks what
+  its request states, its expiry, note and target, before anyone has proposed it.
 - **Breaking: compiled calendars are at rule version `convex-calendar-v2`,** since SIFMA's
   holidays changed. A stored calendar at `convex-calendar-v1` is refused: seed the store again.
 - **Inflation indices and their published levels are reference records**

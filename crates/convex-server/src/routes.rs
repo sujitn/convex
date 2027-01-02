@@ -95,6 +95,10 @@ pub(crate) fn router_over(state: Arc<AppState>, websocket_enabled: bool) -> Rout
             post(crate::market_overrides::propose_override),
         )
         .route(
+            "/api/v1/market/overrides/trial",
+            post(crate::market_overrides::trial_override),
+        )
+        .route(
             "/api/v1/market/overrides/approve",
             post(approvals::approve::<MarketOverrideKey>),
         )

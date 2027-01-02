@@ -17,6 +17,7 @@ use serde::{Deserialize, Serialize};
 use crate::curve_definition::AtCommit;
 use crate::market_data_keys::{MarketDataKey, ObservationKey};
 use crate::market_data_set::ResolvedObservation;
+use crate::market_override::TargetDefinitions;
 use crate::reference_master::{
     EffectiveInterval, MasterDefinition, MasterKey, MasterRecord, ReferenceProvenance,
 };

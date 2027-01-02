@@ -44,7 +44,7 @@ use crate::books::{optional_expected, typed_error};
 use crate::handlers::AppState;
 use crate::limits::{after, commit, commit_time, conflict, current, different_payload};
 use crate::market_data_sets::market_data_set;
-use crate::market_overrides::within_set_bound;
+use crate::market_overrides::admit_override;
 use crate::reference::{expected_version, key, now, reference_error, with_reference_version};
 
 /// How long a superseded desk mark is kept. A desk re-marks its bonds all day, and the
@@ -378,7 +378,7 @@ pub(crate) async fn submit(
     }
     for change in &changes {
         if let MasterDefinition::MarketOverride(held) = &change.definition {
-            within_set_bound(repo, held, change.replaced.as_ref(), read_at).await?;
+            admit_override(state, ctx, held, change.replaced.as_ref(), read_at).await?;
         }
     }
     let replaced = changes.iter().filter_map(|change| change.replaced.as_ref());
@@ -644,10 +644,11 @@ async fn decide<K: Into<MasterKey>>(
     let now = now().map_err(reference_error)?;
     let rule = rule_for(state, &proposal.change, now).await?;
     let held = current(repo, target).await.map_err(reference_error)?;
-    let floor = held.iter().map(|record| record.recorded_at);
     // The proposal's end follows its start.
     let opened = after(proposal.effective.from).map_err(reference_error)?;
-    let at = commit_time(floor.chain([opened, record.recorded_at])).map_err(reference_error)?;
+    let floor = held.iter().map(|record| record.recorded_at);
+    let floor = floor.chain([opened, record.recorded_at]);
+    let mut at = commit_time(floor.clone()).map_err(reference_error)?;
     let provenance = evidence(&idempotency_key)?;
     let mut changes = Vec::with_capacity(2);
     match decision {
@@ -661,11 +662,21 @@ async fn decide<K: Into<MasterKey>>(
         Decision::Approve => {
             require_role(&caller, rule.approver_role)?;
             let opened_at = proposal.effective.from;
-            if let Some(refusal) =
-                rule.refusal(&proposal.proposed_by, opened_at, &subject, caller.kind, at)
-            {
-                return Err(refused(refusal));
-            }
+            let check_in_time = |at| {
+                if let Some(refusal) =
+                    rule.refusal(&proposal.proposed_by, opened_at, &subject, caller.kind, at)
+                {
+                    return Err(refused(refusal));
+                }
+                if is_expired_override(&proposal.change, at) {
+                    return Err(conflict(
+                        "OVERRIDE_EXPIRED",
+                        "the proposed override has already expired; propose again",
+                    ));
+                }
+                Ok(())
+            };
+            check_in_time(at)?;
             if held.as_ref().map(|record| record.version) != proposal.base_version {
                 return Err(conflict(
                     "PROPOSAL_OUTDATED",
@@ -673,13 +684,10 @@ async fn decide<K: Into<MasterKey>>(
                 ));
             }
             if let MasterDefinition::MarketOverride(change) = proposal.change.as_ref() {
-                if change.effective.has_ended_by(at) {
-                    return Err(conflict(
-                        "OVERRIDE_EXPIRED",
-                        "the proposed override has already expired; propose again",
-                    ));
-                }
-                within_set_bound(repo, change, held.as_ref(), now).await?;
+                admit_override(state, ctx, change, held.as_ref(), now).await?;
+                // The trial took time: a commit is dated, and must be in time, when it is made.
+                at = commit_time(floor).map_err(reference_error)?;
+                check_in_time(at)?;
             }
             let version = Version::new(proposal.base_version.map_or(1, |v| v.get() + 1))
                 .map_err(|_| reference_error(ReferenceError::Unavailable))?;

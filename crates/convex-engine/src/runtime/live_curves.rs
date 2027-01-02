@@ -49,8 +49,7 @@ use tokio::sync::broadcast::Receiver;
 use tokio::sync::mpsc;
 
 use super::curve_builds::{
-    add_with_dependencies, BuildInputs, Built, CaptureOmission, CurveBuilds, CurveSource,
-    GroupState,
+    add_with_dependencies, Built, CaptureOmission, CurveBuilds, CurveSource, GroupState,
 };
 use super::{or_never, RuntimeError, IO_BUDGET};
 use crate::curve_instances::{
@@ -219,39 +218,20 @@ impl Group {
             pillars,
             outcome,
         } = build;
-        let (outcome, unheld, not_entitled) = match outcome {
-            Ok(build) => {
-                let instances = Arc::new(build.instances);
-                (Ok(instances), build.awaited_fixings, Vec::new())
-            }
-            Err(error) => {
-                tracing::warn!("Live curve group {group_id} was not built: {error}");
-                let reason = error.to_string();
-                let (unheld, not_entitled) = match error {
-                    SetCurvesError::Build(CurveInstanceError::MissingFixings {
-                        missing,
-                        also_late,
-                    }) => ([missing, also_late].concat(), Vec::new()),
-                    SetCurvesError::Build(CurveInstanceError::FixingsNotEntitled {
-                        not_entitled,
-                        also_late,
-                    }) => (also_late, not_entitled),
-                    _ => (Vec::new(), Vec::new()),
-                };
-                (Err(reason), unheld, not_entitled)
-            }
+        let not_entitled = match &outcome {
+            Err(SetCurvesError::Build(CurveInstanceError::FixingsNotEntitled {
+                not_entitled,
+                ..
+            })) => not_entitled.clone(),
+            _ => Vec::new(),
         };
-        let is_refused = outcome.is_err();
-        let awaited: Vec<_> = unheld.iter().cloned().chain(not_entitled).collect();
-        self.built = Some(Arc::new(Built {
-            at,
-            outcome,
-            unheld_fixings: unheld,
-            inputs: Some(BuildInputs {
-                set_curves: Arc::clone(curves),
-                pillars,
-            }),
-        }));
+        let built = Built::of(outcome, pillars, curves);
+        if let Err(reason) = &built.outcome {
+            tracing::warn!("Live curve group {group_id} was not built: {reason}");
+        }
+        let is_refused = built.outcome.is_err();
+        let awaited = [&built.unheld_fixings[..], &not_entitled].concat();
+        self.built = Some(Arc::new(built));
         let next_publication = awaited
             .iter()
             .map(|f| f.due_at)
@@ -1021,11 +1001,7 @@ impl LiveCurves {
                 _ if !is_required => (GroupState::NotRequired, CurveSource::NotRequired),
                 // Until its first build, a group's curves are read as stored.
                 None => (GroupState::AwaitingFirstBuild, CurveSource::Stored),
-                Some(built) => {
-                    let curves = built.curves().cloned();
-                    let source = curves.map_or(CurveSource::Missing, CurveSource::Built);
-                    (GroupState::Built(Arc::clone(built)), source)
-                }
+                Some(built) => (GroupState::Built(Arc::clone(built)), built.source()),
             };
             groups.insert(group_id.clone(), state);
             curve_sources.extend(group.curves.iter().map(|id| (id, source.clone())));
@@ -1190,10 +1166,10 @@ impl TickCurves {
             let omitted = &mut builds.omitted_captures;
             omitted.insert(last, CaptureOmission::PastBounds);
         }
-        let built = builds.groups.values().filter_map(|state| match state {
-            GroupState::Built(built) => built.curves(),
-            _ => None,
-        });
+        let built = builds
+            .groups
+            .values()
+            .filter_map(|state| state.built()?.curves());
         for capture in built.flat_map(|curves| &curves.calibrations) {
             let mut held = request.calibrations.iter();
             if !held.any(|held| held.graph_id == capture.graph_id) {
@@ -1369,12 +1345,16 @@ mod tests {
     use super::*;
     use crate::curve_instances::{CurveBuild, NodeOmission};
     use crate::curve_resolution::CurveResolutionError;
-    use crate::runtime::{CurveGroupStatus, LiveCurve, LiveCurveGroup, LiveCurveNode};
+    use crate::runtime::{
+        CurveGroupStatus, LiveCurve, LiveCurveGroup, LiveCurveNode, OverrideTrial,
+    };
     use convex_core::contracts::{
         BusinessDate, DataQuality, ExactDecimal, IndexId, ModelId, SourceId,
     };
     use convex_ports::curve_definition::{ClashDrop, ClashPolicy};
     use convex_ports::market_data_rules::RulesInForce;
+    use convex_ports::market_override::MarketOverride;
+    use convex_ports::quote_event::QuoteUnit;
     use convex_ports::reference_master::{MasterChange, RateIndexDefinition};
 
     fn time(text: &str) -> UtcTimestamp {
@@ -2933,13 +2913,17 @@ mod tests {
             value: &str,
             at: &str,
         ) -> Vec<String> {
-            let unit = convex_ports::quote_event::QuoteUnit::DecimalRate;
-            let (_, held) = override_in_force(target, value, unit);
-            let change = MasterChange {
-                expected_version: None,
-                definition: MasterDefinition::MarketOverride(Box::new(held.definition)),
-            };
+            let change = first_override(desk_override(target, value));
             self.build_on_commit("override", change, at).await
+        }
+
+        /// `change`, an override no one has set, tried at `at`.
+        async fn trial(&self, change: MarketOverride, at: &str) -> OverrideTrial {
+            let reference = self.live.reference.as_ref();
+            let fixings = Some(self.live.fixings.as_ref());
+            let builds = Arc::new(self.live.builds());
+            let trial = builds.trial(change, time(at), reference, fixings).await;
+            trial.unwrap()
         }
 
         /// Group `group_id` of the view at `known_at`.
@@ -3070,18 +3054,18 @@ mod tests {
     async fn a_group_an_override_breaks_still_lists_its_instruments() {
         let mut linked = QuotedLive::linked(Date::from_ymd(2026, 10, 7).unwrap()).await;
         linked.build(time("2026-10-07T10:00:00Z")).await;
-        let target = OverrideTarget::Observation {
-            market_data_key: MarketDataKey::new("ois:USD.SOFR:1Y").unwrap(),
-        };
         // An override changes the selection, so every group is built again.
         let read_at = "2026-10-07T10:00:05Z";
-        let built = linked.override_with(target, "5", read_at).await;
+        let built = linked.override_with(sofr("1Y"), "5", read_at).await;
         assert_eq!(built, ["EUR", "EURUSD", "USD"]);
 
         let group = linked.group(&usd(), read_at);
         let (state, reason) = status(&group);
         assert_eq!(state, "failed");
-        assert!(reason.contains("bracket"), "{reason}");
+        assert!(
+            reason.contains("curve D.OIS cannot be fitted to 1Y: no zero rate from"),
+            "{reason}"
+        );
         assert_eq!(group.values_read_at, Some(time(read_at)));
         let discount = curve(&group, "D.OIS");
         assert_eq!(discount.built, None);
@@ -3125,6 +3109,204 @@ mod tests {
         let discount = curve(&group, "D.OIS");
         assert!(discount.built.is_some());
         assert_eq!(node(discount, "1Y").input.override_in_force, None);
+    }
+
+    /// The desk's override of `target` as the decimal rate `value`.
+    fn desk_override(target: OverrideTarget, value: &str) -> MarketOverride {
+        let (_, held) = override_in_force(target, value, QuoteUnit::DecimalRate);
+        held.definition
+    }
+
+    /// `change`, the first override of its target.
+    fn first_override(change: MarketOverride) -> MasterChange {
+        MasterChange {
+            expected_version: None,
+            definition: MasterDefinition::MarketOverride(Box::new(change)),
+        }
+    }
+
+    /// The SOFR swap of `tenor`'s rate.
+    fn sofr(tenor: &str) -> OverrideTarget {
+        let key = format!("ois:USD.SOFR:{tenor}");
+        OverrideTarget::Observation {
+            market_data_key: MarketDataKey::new(key).unwrap(),
+        }
+    }
+
+    /// What each group of `trial` is without the override and with it, by ID.
+    fn tried(trial: &OverrideTrial) -> Vec<(String, String, String)> {
+        let groups = trial.groups();
+        let state = |group: &LiveCurveGroup| status(group).0;
+        let tried = groups.iter().map(|group| {
+            let group_id = group.before.curve_group_id.to_string();
+            (group_id, state(&group.before), state(&group.after))
+        });
+        tried.collect()
+    }
+
+    /// USD and EURUSD on it, each `before` without the override and `after` with it.
+    fn both(before: &str, after: &str) -> [(String, String, String); 2] {
+        ["USD", "EURUSD"].map(|id| (id.to_owned(), before.to_owned(), after.to_owned()))
+    }
+
+    /// Each curve's rates, by curve.
+    fn drawn(group: &LiveCurveGroup) -> Vec<(CurveId, Vec<crate::CurveRates>)> {
+        let curves = group.curves.iter();
+        curves
+            .map(|curve| (curve.curve_id.clone(), curve.built.clone().unwrap().rates))
+            .collect()
+    }
+
+    /// A trial builds the groups an override moves, a group after the one it depends on, as the
+    /// runtime builds them once it is set. Until then the runtime reads none of it.
+    #[tokio::test]
+    async fn a_trial_builds_what_the_override_would_and_the_runtime_reads_none_of_it() {
+        let mut linked = QuotedLive::linked(Date::from_ymd(2026, 10, 7).unwrap()).await;
+        let opened_at = "2026-10-07T10:00:00Z";
+        linked.build(time(opened_at)).await;
+        let open = [usd(), eurusd()].map(|group_id| linked.group(&group_id, opened_at));
+
+        let trial = linked
+            .trial(desk_override(sofr("1Y"), "0.05"), opened_at)
+            .await;
+        assert_eq!(trial.broken_group(), None);
+        assert_eq!(
+            tried(&trial),
+            both("built", "built"),
+            "EUR does not read it"
+        );
+        let groups = trial.groups();
+        for (group, open) in groups.iter().zip(&open) {
+            assert_eq!(group.before, *open);
+            assert_ne!(drawn(&group.after), drawn(open));
+        }
+        let moved = node(curve(&groups[0].after, "D.OIS"), "1Y");
+        let held = moved.input.override_in_force.as_ref().unwrap();
+        assert_eq!(held.version, Version::FIRST);
+        assert_eq!(value(moved.input.quote), 0.05);
+        assert!((moved.repriced_quote.unwrap() - 0.05).abs() < 1e-7);
+        for (group, open) in [usd(), eurusd()].iter().zip(&open) {
+            assert_eq!(linked.group(group, opened_at), *open);
+        }
+
+        let set_at = "2026-10-07T10:00:05Z";
+        linked.override_with(sofr("1Y"), "0.05", set_at).await;
+        for group in groups {
+            let set = linked.group(&group.after.curve_group_id, set_at);
+            assert_eq!(drawn(&set), drawn(&group.after));
+        }
+    }
+
+    /// Each group is tried on the values it read itself, where those linked were last built at
+    /// different reads: an override at the value already read moves no curve of either.
+    #[tokio::test]
+    async fn a_trial_reads_what_each_groups_last_build_read() {
+        let mut linked = QuotedLive::linked(Date::from_ymd(2026, 10, 7).unwrap()).await;
+        let opened_at = "2026-10-07T10:00:00Z";
+        linked.build(time(opened_at)).await;
+        let fx_at = "2026-10-07T10:05:00Z";
+        linked.quote("fx_spot:EURUSD", Some("1.11"), time(fx_at));
+        assert_eq!(linked.build(time(fx_at)).await, ["EURUSD"]);
+
+        let key = MarketDataKey::new("ois:USD.SOFR:1Y").unwrap();
+        let read = linked.rates.values[&key].mid.as_ref().unwrap();
+        let read = read.decimal().to_string();
+        let trial = linked.trial(desk_override(sofr("1Y"), &read), fx_at).await;
+        assert_eq!(tried(&trial), both("built", "built"));
+        let groups = trial.groups();
+        for (group, read_at) in groups.iter().zip([opened_at, fx_at]) {
+            assert_eq!(drawn(&group.before), drawn(&group.after));
+            assert_eq!(group.before.values_read_at, Some(time(read_at)));
+            assert_eq!(group.after.values_read_at, Some(time(read_at)));
+        }
+    }
+
+    /// An override that would take a group's curves away breaks it, and names the instrument
+    /// the fit stopped at. One of a group that has none already breaks nothing, so that a
+    /// broken curve can be repaired one value at a time.
+    #[tokio::test]
+    async fn an_override_breaks_only_a_group_that_is_built_without_it() {
+        let mut linked = QuotedLive::linked(Date::from_ymd(2026, 10, 7).unwrap()).await;
+        let opened_at = "2026-10-07T10:00:00Z";
+        linked.build(time(opened_at)).await;
+        let trial = linked
+            .trial(desk_override(sofr("1Y"), "5"), opened_at)
+            .await;
+        let broken = trial.broken_group().unwrap();
+        assert_eq!(broken.curve_group_id, usd());
+        let reason = broken.to_string();
+        assert!(
+            reason.contains("curve D.OIS cannot be fitted to 1Y: no zero rate from"),
+            "{reason}"
+        );
+        assert_eq!(tried(&trial), both("built", "failed"));
+        let after = &trial.groups()[0].after;
+        assert_eq!(curve(after, "D.OIS").nodes.len(), 3);
+
+        // Two quotes go wrong: the first put right leaves the curve broken, and is taken.
+        let broken_at = "2026-10-07T10:01:00Z";
+        for tenor in ["1Y", "2Y"] {
+            linked.quote(&format!("ois:USD.SOFR:{tenor}"), Some("5"), time(broken_at));
+        }
+        linked.build(time(broken_at)).await;
+        let trial = linked
+            .trial(desk_override(sofr("1Y"), "0.04"), broken_at)
+            .await;
+        assert_eq!(trial.broken_group(), None);
+        assert_eq!(tried(&trial), both("failed", "failed"));
+
+        // The second is tried with the first in force, though no build has read that one yet.
+        let first = first_override(desk_override(sofr("1Y"), "0.04"));
+        let reference = linked.live.reference.as_ref();
+        commit(reference, "first", vec![first], broken_at).await;
+        let trial = linked
+            .trial(desk_override(sofr("2Y"), "0.04"), broken_at)
+            .await;
+        assert_eq!(tried(&trial), both("failed", "built"));
+    }
+
+    /// An override no curve the runtime built takes moves no group: one in another set, in
+    /// another unit, of a node its curve does not have, of a curve that is not shifted, or of a
+    /// group not built yet.
+    #[tokio::test]
+    async fn an_override_no_built_curve_takes_moves_no_group() {
+        let mut linked = QuotedLive::linked(Date::from_ymd(2026, 10, 7).unwrap()).await;
+        let opened_at = "2026-10-07T10:00:00Z";
+        let node_of = |label: &str| OverrideTarget::CurveNode {
+            curve_id: CurveId::new("D.OIS").unwrap(),
+            label: ReferenceDataId::new(label).unwrap(),
+        };
+        let change = |target, unit| override_in_force(target, "0.04", unit).1.definition;
+        let taken = change(node_of("1Y"), QuoteUnit::DecimalRate);
+        let trial = linked.trial(taken.clone(), opened_at).await;
+        assert_eq!(tried(&trial), [], "no group is built yet");
+
+        linked.build(time(opened_at)).await;
+        let trial = linked.trial(taken.clone(), opened_at).await;
+        assert_eq!(tried(&trial).len(), 2);
+        let shift = OverrideTarget::CurveShift {
+            curve_id: CurveId::new("D.OIS").unwrap(),
+        };
+        let other_set = MarketOverride {
+            set_id: ReferenceDataId::new("CONTROL").unwrap(),
+            ..taken
+        };
+        for (untaken, why) in [
+            (other_set, "another set"),
+            (
+                change(node_of("1Y"), QuoteUnit::PercentRate),
+                "another unit",
+            ),
+            (
+                change(node_of("3Y"), QuoteUnit::DecimalRate),
+                "no such node",
+            ),
+            (change(shift, QuoteUnit::SpreadBasisPoints), "not shifted"),
+        ] {
+            let trial = linked.trial(untaken, opened_at).await;
+            assert_eq!(tried(&trial), [], "{why}");
+            assert_eq!(trial.broken_group(), None, "{why}");
+        }
     }
 
     /// A required node with no value fails its group before any node is placed. The group

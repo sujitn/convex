@@ -256,15 +256,23 @@ pub(super) fn fit(
                     },
                 );
                 let (_, error, residuals) = state.into_inner();
+                let not_fitted = |source| RateCalibrationError::Helper {
+                    curve_id: input.curve.key.id.clone(),
+                    helper_id: h.helper.id.clone(),
+                    source: Box::new(source),
+                };
                 if let Some(error) = error {
-                    return Err(error);
+                    return Err(not_fitted(error));
                 }
                 if residuals.len() >= 2
                     && (residuals[0] - residuals[1]).abs() <= 2.0 * h.helper.tolerance
                 {
-                    return Err(invalid("piecewise identification",format!("{} cannot distinguish the supplied parameter bracket at its native threshold",h.helper.id)));
+                    return Err(not_fitted(invalid(
+                        "piecewise identification",
+                        "its quote does not tell the ends of the bracket apart",
+                    )));
                 }
-                let root = result?;
+                let root = result.map_err(|error| not_fitted(error.into()))?;
                 zeros.push(root.root);
                 iterations += root.iterations as usize;
                 roots.push(root);
