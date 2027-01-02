@@ -161,9 +161,10 @@ seconds.
   limit, just before the approval and once priced on the new curve, usually about a second later.
   The feed moves values in between, and that is counted too; the trial's change is the override's
   alone. It names any bond that had failed and has not been calculated since, and any book not
-  evaluated since. A book whose limit set changed in between has no limit compared. Where no result
-  reaches the new curve within five seconds it compares nothing and says so. Only an approval made
-  on this page is compared.
+  evaluated since. A book whose limit set changed in between has no limit compared, and a bond with no
+  result yet when the override is approved, as just after the page opens, is left out. Where no
+  result at all had arrived by then, or none reaches the new curve within five seconds, it compares
+  nothing and says so. Only an approval made on this page is compared.
 
 ## The calculator
 

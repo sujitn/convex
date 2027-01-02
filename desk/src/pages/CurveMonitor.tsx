@@ -7,7 +7,7 @@ import { Refusal, rowButton } from '../components/form'
 import { RateCharts } from '../components/RateCharts'
 import { StreamBadge } from '../components/StreamBadge'
 import { MAX_SUMMARY_BOOKS } from '../lib/books'
-import { effectOnceLanded, type ApprovalEffect } from '../lib/curveMoves'
+import { effectOnceLanded, type ApprovalEffect, type NoEffect } from '../lib/curveMoves'
 import { findCurve, GROUP_STATUS, lateFixingText, nodeTenor, type LiveCurveGroup } from '../lib/curves'
 import { failureNotice } from '../lib/failure'
 import { useFollowedBooks } from '../lib/followedBooks'
@@ -49,13 +49,14 @@ const LANDING_POLL_MS = 50
 const LIVE_CURVES = ['live-curves']
 
 /** What an approval made here came to. */
-type ApprovalOutcome = { kind: 'compared'; effect: ApprovalEffect } | { kind: 'not_compared' | 'rebuilds_no_curve' | 'not_landed' }
+type ApprovalOutcome = { kind: 'compared'; effect: ApprovalEffect } | { kind: 'not_compared' | 'rebuilds_no_curve' | NoEffect }
 
 /** Why nothing is compared. */
 const UNCOMPARED_TEXT = {
   none: 'Approve an override here to compare bonds, books and limits before and after it.',
   not_compared: 'Approved. What it moved is not shown, since the curves could not be tried with it first.',
   rebuilds_no_curve: 'Approved. It gives no curve the runtime builds a new value.',
+  no_prior_result: 'Approved. What it moved is not shown, since no result had arrived before it.',
   not_landed: 'Approved. What it moved is not shown, since no result on the new curve arrived in time.',
 }
 
@@ -167,7 +168,7 @@ export function CurveMonitor() {
         },
         now: () => performance.now(),
       })
-      return effect === null ? { kind: 'not_landed' } : { kind: 'compared', effect }
+      return typeof effect === 'string' ? { kind: effect } : { kind: 'compared', effect }
     },
     onSettled: readAgain,
   })

@@ -86,6 +86,9 @@ export interface ApprovalEffect {
   limits: Moved<LimitMove>
 }
 
+/** Why there is no effect to show: no result was held before the approval, or none reached its curves in time. */
+export type NoEffect = 'no_prior_result' | 'not_landed'
+
 /** How a page reads what follows an approval. */
 export interface ApprovalReads {
   /** Read the curves, giving up after `withinMs`. */
@@ -111,16 +114,17 @@ function isBuiltOn(group: LiveCurveGroup, approved: OverrideRecord): boolean {
 
 /**
  * What an approval of `approved` moved, once the results on the curves of `rebuilt` are
- * priced with it; `before` was held just before the approval. None where no result has
- * reached those curves in time. The curves are read when a result names a new one, so their
- * build is looked for at the stream's pace, and a read that fails is made again.
+ * priced with it, or why that is not known; `before` was held just before the approval. The
+ * curves are read when a result names a new one, so their build is looked for at the
+ * stream's pace, and a read that fails is made again.
  */
 export async function effectOnceLanded(
   before: HeldResults,
   rebuilt: RebuiltGroups,
   approved: OverrideRecord,
   { groups, held, pause, now }: ApprovalReads,
-): Promise<ApprovalEffect | null> {
+): Promise<ApprovalEffect | NoEffect> {
+  if (before.valuations.size === 0) return 'no_prior_result'
   const landsBy = now() + LANDED_WITHIN_MS
   let curves: CurveVersions = new Map()
   let named = curvesRead(before.valuations.values())
@@ -140,7 +144,7 @@ export async function effectOnceLanded(
     hasLanded = curves.size > 0 && haveResultsLanded(before, held(), curves)
     if (!hasLanded) await pause()
   }
-  if (!hasLanded && lastCalculatedAt(held(), curves) === null) return null
+  if (!hasLanded && lastCalculatedAt(held(), curves) === null) return 'not_landed'
   const settlesBy = now() + SETTLED_WITHIN_MS
   while (failedNotCalculatedSince(before, held()).length > 0 && now() < settlesBy) await pause()
   // Taken once: the feed prices these bonds again meanwhile, and the books would never catch up.

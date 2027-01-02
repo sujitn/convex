@@ -303,7 +303,7 @@ async function follow(before: HeldResults, steps: HeldResults[], { groups = [[bu
 /** Follow an approval that results do reach. */
 async function followed(...given: Parameters<typeof follow>) {
   const { effect, ...rest } = await follow(...given)
-  if (effect === null) throw new Error('no result reached the new curve')
+  if (typeof effect === 'string') throw new Error(effect)
   return { ...effect, ...rest }
 }
 
@@ -391,8 +391,13 @@ describe('what follows an approval', () => {
 
   it('is nothing where no result moves to the new build, or its curves cannot be read', async () => {
     const before = held({ A: priced({ version: 1 }) }, { IG: book(0, '100') })
-    expect((await follow(before, [before])).effect).toBeNull()
-    expect((await follow(before, [before], { groups: [new Error('403')] })).effect).toBeNull()
+    expect((await follow(before, [before])).effect).toBe('not_landed')
+    expect((await follow(before, [before], { groups: [new Error('403')] })).effect).toBe('not_landed')
+  })
+
+  it('is nothing, at once, where no result was held before it', async () => {
+    const { effect, step } = await follow(held({}, { IG: book(0, '100') }), [held({ A: priced({ version: 2, seconds: 1 }) })])
+    expect([effect, step]).toEqual(['no_prior_result', 0])
   })
 
   it('is no bond, and waits for no book, where none is priced on the curve', async () => {
