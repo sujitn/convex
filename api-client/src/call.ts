@@ -22,6 +22,13 @@ export interface Reply<T> {
   headers: Headers
 }
 
+/** Headers for a write: always a key, and If-Match where the route names the version it replaces. */
+export function writeHeaders(key: string, expectedVersion?: number): Record<string, string> {
+  const headers: Record<string, string> = { 'Idempotency-Key': key }
+  if (expectedVersion !== undefined) headers['If-Match'] = String(expectedVersion)
+  return headers
+}
+
 export async function call<T>(token: string | null, path: string, options: CallOptions = {}): Promise<Reply<T>> {
   const headers: Record<string, string> = { Accept: 'application/json', ...options.headers }
   if (token) headers.Authorization = `Bearer ${token}`
@@ -51,7 +58,6 @@ export async function call<T>(token: string | null, path: string, options: CallO
   if (!response.ok) throw decodeFailure(response.status, parsed, text)
   return { data: parsed as T, status: response.status, text, headers: response.headers }
 }
-
 
 /**
  * Calls a session keeps in flight at once, half the server's default concurrent requests

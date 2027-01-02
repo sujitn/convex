@@ -1,17 +1,15 @@
 import { ApiFailure } from '@convex/api-client'
 import { describe, expect, it, vi } from 'vitest'
 import { roundToTick } from './decimal'
-import { formatQuoteValue } from './format'
+import { formatQuoteValue, secondsLeft } from './format'
 import {
   blotterOrder,
   checkSummary,
-  formatCountdown,
   formatFace,
   isAnswerable,
   MAX_FINAL_ROWS,
   nudgedPrice,
   rowFromRecords,
-  secondsLeft,
   sentPrice,
   tickedPrice,
   TREASURY_TICK,
@@ -193,7 +191,6 @@ describe('the blotter’s cells', () => {
     expect(secondsLeft('2026-11-24T12:00:30Z', NOW)).toBe(30)
     expect(secondsLeft('2026-11-24T12:00:30Z', NOW + 29_500)).toBe(0)
     expect(secondsLeft('2026-11-24T12:00:30Z', NOW + 60_000)).toBe(0)
-    expect([formatCountdown(42), formatCountdown(245)]).toEqual(['42s', '4:05'])
   })
   it('size a trade in thousands or millions', () => {
     expect(['100000', '750000', '1000000', '2500000', '25000000'].map(formatFace)).toEqual([

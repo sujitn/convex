@@ -1,9 +1,9 @@
 import { useQueries, useQuery } from '@tanstack/react-query'
-import { type MasterRecord, useSession } from '@convex/api-client'
+import { type MasterRecord, type OverrideList, useSession } from '@convex/api-client'
 import { CalendarProposals, ProposalTable } from '../components/Proposals'
 import { ErrorNotice, Panel, Table } from '../components/ui'
 import { scopeLabel } from '../lib/proposals'
-import { type OverrideList, overrideListQuery, SETS_PAGE, useMarketDataSets } from '../lib/queries'
+import { overrideListQuery, SETS_PAGE, useMarketDataSets } from '../lib/queries'
 import { setIdOf } from '../lib/sets'
 
 interface PolicyList {

@@ -1,6 +1,5 @@
 import type { QueryKey } from '@tanstack/react-query'
-import type { MasterRecord } from '@convex/api-client'
-import { writeHeaders } from './admin'
+import { type MasterRecord, writeHeaders } from '@convex/api-client'
 
 type Json = Record<string, unknown>
 

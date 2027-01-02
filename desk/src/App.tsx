@@ -3,6 +3,7 @@ import { useState } from 'react'
 import { NavLink, Navigate, Route, Routes } from 'react-router-dom'
 import { BookMonitor } from './pages/BookMonitor'
 import { Calculator } from './pages/Calculator'
+import { CurveMonitor } from './pages/CurveMonitor'
 import { PricingSheet } from './pages/PricingSheet'
 import { RfqBlotter } from './pages/RfqBlotter'
 
@@ -10,6 +11,7 @@ const SCREENS = [
   { path: 'sheet', label: 'Pricing sheet', element: <PricingSheet /> },
   { path: 'rfqs', label: 'RFQ blotter', element: <RfqBlotter /> },
   { path: 'books', label: 'Books', element: <BookMonitor /> },
+  { path: 'curves', label: 'Curves', element: <CurveMonitor /> },
   { path: 'calculator', label: 'Calculator', element: <Calculator /> },
 ]
 

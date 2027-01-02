@@ -1,6 +1,6 @@
 import { useQuery } from '@tanstack/react-query'
 import { useState } from 'react'
-import { type MasterRecord, type QuoteValue, useSession } from '@convex/api-client'
+import { type OverrideRecord, useSession } from '@convex/api-client'
 import { ProposalTable } from '../components/Proposals'
 import { SetPicker } from '../components/SetPicker'
 import { ErrorNotice, JsonBlock, Panel, Table } from '../components/ui'
@@ -10,7 +10,7 @@ import { overrideListQuery } from '../lib/queries'
 import { useSelectionBy } from '../lib/selection'
 
 /** An override's identity in its set: its target. */
-function overrideIdentity(record: MasterRecord): string {
+function overrideIdentity(record: OverrideRecord): string {
   return JSON.stringify(record.definition.definition.target)
 }
 
@@ -43,18 +43,12 @@ export function OverridesPage() {
               selected={selected}
               onSelect={select}
               rows={overrides.map((record) => {
-                const held = record.definition.definition as {
-                  target: Record<string, unknown>
-                  value: QuoteValue
-                  reason: string
-                  approved_by: string
-                  effective: { until: string | null }
-                }
+                const held = record.definition.definition
                 return [
                   overrideTarget(held.target),
                   formatMeasure(held.value),
                   held.reason,
-                  held.effective.until ?? 'open',
+                  held.effective.until,
                   held.approved_by,
                   record.version,
                 ]

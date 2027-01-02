@@ -1,6 +1,6 @@
 // Wire shapes both apps read: the Live runtime's published results, as
 // `GET /api/v1/runtime/results` pages them and the stream sends them, a page of stored
-// bonds, master resources and their versions, and a calendar's year. Only the fields the
+// bonds, master resources and their versions, a set's overrides, and a calendar's year. Only the fields the
 // screens read are named.
 
 export interface Measure {
@@ -38,7 +38,12 @@ export interface PublishedValuation {
     configuration_version: number
     results: Record<string, Measure>
     errors: unknown[]
-    provenance: { subject: { instrument_id?: string; version?: number } }
+    provenance: {
+      subject: { instrument_id?: string; version?: number }
+      calculated_at: string
+      /** Each record it was priced from, its curves among them; a failed result names none. */
+      input_versions: { kind: string; id: string; version: number }[]
+    }
   }
   quote_input?: QuoteInput
 }
@@ -81,6 +86,44 @@ export interface MasterRecord<Definition = Record<string, unknown>> {
   version: number
   recorded_at: string
   definition: { kind: string; definition: Definition }
+}
+
+/** What an override replaces. */
+export type OverrideTarget =
+  | { kind: 'observation'; market_data_key: string }
+  | { kind: 'curve_node'; curve_id: string; label: string }
+  | { kind: 'curve_shift'; curve_id: string }
+  | { kind: 'bond_level'; instrument_id: string }
+
+/** Why a value is overridden. A desk's mark of a bond's level is one too. */
+export type OverrideReason = 'desk_mark' | 'stale_source' | 'source_error' | 'unquoted' | 'price_verification'
+
+/** A value a person set in place of an observed one, as its record states it. */
+export type MarketOverride = {
+  set_id: string
+  target: OverrideTarget
+  value: QuoteValue
+  reason: OverrideReason
+  note?: string
+  proposed_by: string
+  approved_by: string
+  /** Every override expires. */
+  effective: { until: string }
+}
+
+/** An override's record: its version is what a change to it names. */
+export type OverrideRecord = MasterRecord<MarketOverride>
+
+/** A proposal to set an override. */
+export type OverrideProposal = MasterRecord<{
+  change: { kind: 'market_override'; definition: MarketOverride }
+  proposed_by: string
+}>
+
+/** A market data set's overrides in force and its open proposals, as `GET /api/v1/market/overrides` answers. */
+export interface OverrideList {
+  overrides: OverrideRecord[]
+  proposals: OverrideProposal[]
 }
 
 /** A master resource's key, as the server writes it: its kind and its identity in that kind. */

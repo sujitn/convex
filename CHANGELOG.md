@@ -103,6 +103,11 @@ the changes that matter when you upgrade.
 
 ### Web apps
 
+- **The Curves screen** (`/desk/curves`): the curves Live results are priced on, each
+  instrument with its source's value, any override, and the zero rate and three-month forward at
+  its pillar, beside charts of both and the discount factor. An override is tried on the curve,
+  proposed, approved and ended there, and the screen shows what the approval moved by bond, book
+  and limit. See `desk/README.md`.
 - **Convex Terminal's `US.SIFMA` calendar opens the Friday before a Saturday Veterans Day,** such
   as 10 November 2028, as the library's now does.
 - **The desk calculator and pricing sheet take the yield-yield asset swap method.** The

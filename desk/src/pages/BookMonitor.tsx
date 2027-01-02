@@ -1,9 +1,9 @@
-import { keepPreviousData, useMutation, useQuery, type UseQueryResult } from '@tanstack/react-query'
-import { useSession } from '@convex/api-client'
+import { keepPreviousData, useMutation, useQuery } from '@tanstack/react-query'
+import { useSession, writeHeaders } from '@convex/api-client'
 import { memo, useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent } from 'react'
 import { BookPicker } from '../components/BookPicker'
 import { StreamBadge } from '../components/StreamBadge'
-import { TableHead, type Column } from '../components/TableHead'
+import { NUMBER_CELL, TableHead, type Column } from '../components/TableHead'
 import {
   closeTaken,
   followBooks,
@@ -11,10 +11,10 @@ import {
   MAX_SUMMARY_BOOKS,
   bookPart,
   noBookPnlText,
+  onlyFollowed,
   PNL_PARTS,
   positionChangeCell,
   positionPart,
-  summariesOn,
   withSummaries,
   type BookClose,
   type BookPnlDetail,
@@ -39,7 +39,8 @@ import {
   worstCounted,
   type LimitStatus,
 } from '../lib/limits'
-import { readBookPnl, readLimitStatus } from '../lib/reads'
+import { useReadOnChange } from '../lib/readOnChange'
+import { readBookPnl, limitStatusQuery } from '../lib/reads'
 import type { StreamStatus } from '../lib/stream'
 
 // Each followed book's risk, P&L since its close and limits, from the `book` topic, and the
@@ -51,55 +52,6 @@ type Summaries = ReadonlyMap<string, BookSummary>
 
 /** How often the selected book's P&L by position is read again while its summaries arrive. */
 const PNL_READ_MS = 2000
-
-/** What the hook has read for before any read: nothing, so cached data a remount shows is read again. */
-const NOT_READ = Symbol('not read')
-
-/**
- * Read `query` again whenever `wanted` changes, once no read of it is in flight and at
- * least `minIntervalMs` after the last began: a change that arrives during a read is read
- * after it, the last of a burst included, and reads never overlap. A read the query begins
- * itself, on mount or for a new key, reads what is wanted then; one the hook begins reads
- * what it was begun for, even if a later change shows in the render it starts in. The query
- * passes its abort signal to the read, so a table mounted again never takes over one begun
- * for an earlier `wanted`.
- */
-function useReadOnChange(
-  query: Pick<UseQueryResult, 'refetch' | 'isFetching'>,
-  wanted: unknown,
-  isEnabled: boolean,
-  minIntervalMs = 0,
-): void {
-  const readFor = useRef<unknown>(NOT_READ)
-  const readAt = useRef(0)
-  const wasFetching = useRef(false)
-  const isOwnRead = useRef(false)
-  const { refetch, isFetching } = query
-  useEffect(() => {
-    if (isFetching && !wasFetching.current) {
-      if (!isOwnRead.current) {
-        readFor.current = wanted
-        readAt.current = Date.now()
-      }
-      isOwnRead.current = false
-    }
-    wasFetching.current = isFetching
-    if (!isEnabled || isFetching || Object.is(readFor.current, wanted)) return
-    const read = () => {
-      readFor.current = wanted
-      readAt.current = Date.now()
-      isOwnRead.current = true
-      void refetch()
-    }
-    const wait = readAt.current + minIntervalMs - Date.now()
-    if (wait <= 0) {
-      read()
-      return
-    }
-    const timer = setTimeout(read, wait)
-    return () => clearTimeout(timer)
-  }, [wanted, isEnabled, isFetching, refetch, minIntervalMs])
-}
 
 export function BookMonitor() {
   const { token } = useSession()
@@ -127,7 +79,7 @@ export function BookMonitor() {
 
   useEffect(() => {
     flush()
-    setSummaries((current) => summariesOn(current, bookIds))
+    setSummaries((current) => onlyFollowed(current, bookIds))
     return followBooks(token, bookIds, {
       onItem: (summary) => {
         holdLater(pending.current, summary)
@@ -195,8 +147,6 @@ const BOOK_COLUMNS: Column[] = [
   { heading: 'Limits' },
   { heading: 'Evaluated', isNumeric: true },
 ]
-
-const NUMBER_CELL = 'px-2 py-0.5 text-right font-mono tabular-nums'
 
 /** A risk measure in a cell: its value, or `unknown` with why on hover. */
 function MeasureCell({ measure, format }: { measure: RiskMeasure; format: (value: string) => string }) {
@@ -305,7 +255,7 @@ const BookDetail = memo(function BookDetail({ bookId, summary }: { bookId: strin
       (
         await call<BookClose>(`/api/v1/books/${encodeURIComponent(bookId)}/close`, {
           method: 'POST',
-          headers: { 'Idempotency-Key': crypto.randomUUID() },
+          headers: writeHeaders(crypto.randomUUID()),
         })
       ).data,
   })
@@ -375,10 +325,7 @@ function LimitTable({ bookId, summary }: { bookId: string; summary: BookSummary 
   const { call } = useSession()
   const setVersion = summary?.limit_set_version
   const evaluations = useQuery({
-    queryKey: ['limit-status', bookId, setVersion],
-    queryFn: ({ signal }) => readLimitStatus(call, bookId, signal),
-    enabled: setVersion !== undefined,
-    staleTime: Infinity,
+    ...limitStatusQuery(call, bookId, setVersion),
     placeholderData: keepPreviousData,
   })
   const statuses = summary?.limits.map((limit) => `${limit.limit_id}:${limit.status}`).join(',') ?? ''

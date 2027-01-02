@@ -269,7 +269,8 @@ def main() -> None:
                                     '--rate', str(options.rfq_rate)])
         processes.start('bms-sim', [str(bin_dir / 'convex-bms-sim'), '--server', server.base, '--books', books])
         print(f'\nThe desk demo is running: {server.base}/desk/\n'
-              f'  pricing sheet {server.base}/desk/sheet, RFQs {server.base}/desk/rfqs, books {server.base}/desk/books\n'
+              f'  pricing sheet {server.base}/desk/sheet, RFQs {server.base}/desk/rfqs, books {server.base}/desk/books,\n'
+              f'  curves and overrides {server.base}/desk/curves\n'
               f'  logs in {logs}; Ctrl-C stops it.\n', flush=True)
         stops_at = time.monotonic() + RUNS_FOR_S
         while not processes.stopped():

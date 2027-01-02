@@ -264,17 +264,6 @@ export function unanswerable(row: RfqRow | undefined): string {
   return 'the request is past its deadline'
 }
 
-/** Whole seconds to the deadline at `serverNow`; zero once it has passed. */
-export function secondsLeft(deadline: string, serverNow: number): number {
-  return Math.max(0, Math.floor((Date.parse(deadline) - serverNow) / 1000))
-}
-
-/** A countdown as `42s`, or `4:05` from a minute. */
-export function formatCountdown(seconds: number): string {
-  if (seconds < 60) return `${seconds}s`
-  return `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, '0')}`
-}
-
 /** A face amount as a desk sizes a trade: thousands below a million (`250K`), millions from one (`5MM`, `2.5MM`). */
 export function formatFace(face: string): string {
   const amount = Number(face)

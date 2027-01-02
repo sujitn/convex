@@ -67,6 +67,18 @@ export function formatSignedAmount(value: WireNumber): string {
   return SIGNED_WHOLE.format(numeric(value))
 }
 
+/** A change at `places` decimals, signed unless it rounds to zero (`+10.0`, `-0.3`, `0.0`). */
+export function formatSigned(change: number, places: number): string {
+  const text = change.toFixed(places)
+  if (Number(text) === 0) return text.replace('-', '')
+  return change > 0 ? `+${text}` : text
+}
+
+/** A change in a rate held as a decimal, in basis points (`+9.3`). */
+export function formatBasisPointChange(change: number): string {
+  return formatSigned(change * 10_000, 1)
+}
+
 /** Years, such as a modified duration, at two places. */
 export function formatYears(value: WireNumber): string {
   return TWO_PLACES.format(numeric(value))
@@ -133,6 +145,19 @@ export function formatAge(then: string, now: number): string {
   if (seconds < 60) return `${seconds}s`
   if (seconds < 3600) return `${Math.floor(seconds / 60)}m`
   return `${Math.floor(seconds / 3600)}h`
+}
+
+/** Whole seconds to `deadline` at `now`, in milliseconds; zero once it has passed. */
+export function secondsLeft(deadline: string, now: number): number {
+  return Math.max(0, Math.floor((Date.parse(deadline) - now) / 1000))
+}
+
+/** A countdown as `42s`, `4:05` from a minute and `3h 05m` from an hour. */
+export function formatCountdown(seconds: number): string {
+  if (seconds < 60) return `${seconds}s`
+  const minutes = Math.floor(seconds / 60)
+  const padded = (part: number) => String(part).padStart(2, '0')
+  return minutes < 60 ? `${minutes}:${padded(seconds % 60)}` : `${Math.floor(minutes / 60)}h ${padded(minutes % 60)}m`
 }
 
 /** The calendar date of `at` where the page runs, as `YYYY-MM-DD`. */

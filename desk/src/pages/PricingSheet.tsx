@@ -8,7 +8,7 @@ import { isDecimal } from '../lib/decimal'
 import { formatAge, formatCoupon, formatMeasure } from '../lib/format'
 import { failureNotice } from '../lib/failure'
 import { MarkWriter, type PostMark } from '../lib/marks'
-import { readBonds, readDeskLevels, readPricingRules } from '../lib/reads'
+import { pricedBondsQuery, readDeskLevels } from '../lib/reads'
 import {
   instrumentOf,
   isQuotedInThirtySeconds,
@@ -52,13 +52,7 @@ const SHEET_COLUMNS: Column[] = [
 
 export function PricingSheet() {
   const { call, token } = useSession()
-  const universe = useQuery({
-    queryKey: ['pricing-sheet'],
-    queryFn: async () => {
-      const [rules, bonds] = await Promise.all([readPricingRules(call), readBonds(call)])
-      return { rules, bonds }
-    },
-  })
+  const universe = useQuery(pricedBondsQuery(call))
   const [rows, setRows] = useState<SheetRow[]>([])
   const [status, setStatus] = useState<StreamStatus | 'idle'>('idle')
   const [notice, setNotice] = useState<string | null>(null)
