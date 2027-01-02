@@ -1,14 +1,15 @@
 # Convex desk
 
 The trader's screens for a running `convex-server`: the pricing sheet, the RFQ blotter, the
-books and the bond calculator. It is a separate build from the operator's `admin/` app, and only the
-server publishes it, from its `desk_ui_dir` setting, at `/desk`.
+books, the Live curves and the bond calculator. It is a separate build from the operator's
+`admin/` app, and only the server publishes it, from its `desk_ui_dir` setting, at `/desk`.
 
 | Screen | Reads | Writes |
 |---|---|---|
 | Pricing sheet | `/api/v1/reference/masters/pricing_rule`, `/api/v1/bonds`, `/api/v1/market/levels`, the `/api/v1/ws` stream | `POST /api/v1/market/levels` |
 | RFQ blotter | `/api/v1/books`, `/api/v1/bonds/:instrument_id`, `/api/v1/rfqs/:rfq_key`, the `/api/v1/ws` stream | `POST /api/v1/rfqs/:rfq_key/quote`, `/pass` |
 | Books | `/api/v1/books`, the `/api/v1/ws` stream, `/api/v1/books/:book_id/limits/status`, `.../pnl` | `POST /api/v1/books/:book_id/close` |
+| Curves | `/api/v1/runtime/curves`, `/api/v1/market/overrides`, `/api/v1/reference/masters/pricing_rule`, `/api/v1/bonds`, `/api/v1/books`, `/api/v1/books/:book_id/limits/status`, the `/api/v1/ws` stream | `POST /api/v1/market/overrides/trial` (read-only), `/propose`, `/approve`, `/withdraw`, `PUT /api/v1/market/overrides` |
 | Calculator | none | `POST /api/v1/bonds/:instrument_id/calculate` (read-only) |
 
 ## The pricing sheet
@@ -125,6 +126,42 @@ server publishes it, from its `desk_ui_dir` setting, at `/desk`.
   for P&L; it needs `trader` on the book and each instrument it holds. A book is closed
   at most once a UTC date, and the server's refusal is shown as given.
 
+## The curves
+
+The curves the Live results are priced on, as
+[`GET /api/v1/runtime/curves`](../docs/CURVE-DEFINITIONS.md#reading-the-curves) shows them. They
+are read again when a result names a new version of a curve, at most twice a second, and every 5
+seconds.
+
+- **Each group** says whether results are priced on it and, where it failed or was left out, why;
+  how long ago its values were read; each curve another group defines too, which no result
+  reads; and each fixing that is late, with what stands in for it.
+- **Instruments.** One row each: its source's value and age, any override, the value the curve is
+  built on, the quote the curve gives back, its pillar, and the zero rate and three-month forward
+  there. Rates are in percent and futures in price. One the curve leaves out says why.
+- **Charts.** The three-month forward, the zero rate and the discount factor by tenor. Point at
+  one, or focus it and use ← and →, to read all three. The forward shows a bad quote most, so it
+  is first.
+- **Overriding a value.** Select an instrument:
+  1. Type the value in its source's own unit (`0.0395` for 3.95%, or a future's price). It is
+     read back as the market quotes it, with the change from the source, and sent as typed.
+  2. **Try on the curve** draws the curve with the override over the curve without it, both built
+     on the same values, and adds what it moves at each pillar. A value that would leave a curve
+     unbuilt says which instrument the fit stopped at. Once Live has read later values it says so,
+     and **Try again** repeats the trial.
+  3. **Propose** sends the value last tried. It is never committed at once.
+- **Awaiting approval** lists the set's open proposals, less any bond's level. **Show** tries one
+  on the curves, **Approve** and **Withdraw** decide it. The server judges who may approve; where
+  nobody signs in, one person plays both parts, and the screen says so.
+- **Overrides in force** lists each with its time left. **End now** sets the same value to expire
+  two seconds later. It waits for an open proposal on the same target to be decided, since under
+  some policies it would replace it. Where a policy needs a second subject it cannot be approved
+  in time, so the page withdraws it and asks for a proposal with a short expiry instead.
+- **What the last approval moved** compares each bond on the curve, each followed book and each
+  limit, just before the approval and once priced on the new curve, usually about a second later.
+  The feed moves values in between, and that is counted too; the trial's change is the override's
+  alone. It names any book not evaluated since. Only an approval made on this page is compared.
+
 ## The calculator
 
 One level of a stored bond, by any method (price, yield, benchmark spread to a tenor,
@@ -142,7 +179,9 @@ identity needs `trader` (answering) and
 `reader` on the books, every instrument they hold or their limits name, and the bonds
 quoted. The books screen's identity needs `reader` on each book and every instrument it holds, its
 limits name or its close holds, and `trader` on them to take a close; a summary it may
-not read is refused in its place (`FORBIDDEN`). In required access mode, paste a bearer token into
+not read is refused in its place (`FORBIDDEN`). The curves screen's identity needs `reader` with
+market data and grants on every curve, observable and source, and `trader` to propose, approve,
+withdraw or end an override. In required access mode, paste a bearer token into
 the header bar; it stays in page memory, never in storage, the URL or a cookie. The
 stream receives it in the `convex.bearer.<base64url token>` subprotocol beside
 `convex.v1`, since a browser cannot send `Authorization` on a WebSocket.

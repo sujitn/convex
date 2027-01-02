@@ -6,6 +6,7 @@ import {
   codeWords,
   formatAge,
   formatAmount,
+  formatCountdown,
   formatCoupon,
   formatMeasure,
   formatPercent,
@@ -66,7 +67,7 @@ function valuation(
         ytm_mid: { value: { value: 0.0525, unit: 'decimal_rate' }, quality: 'Valid', method: 'm' },
       },
       errors: [],
-      provenance: { subject: { instrument_id: 'BOND-001', version: 1 } },
+      provenance: { subject: { instrument_id: 'BOND-001', version: 1 }, calculated_at: '2026-11-20T14:30:00Z', input_versions: [] },
     },
     quote_input: overrides.quoted && {
       field: overrides.quoted.field,
@@ -175,6 +176,7 @@ describe('formats', () => {
     expect(formatAge('2026-11-22T11:59:30Z', now)).toBe('30s')
     expect(formatAge('2026-11-22T11:45:00Z', now)).toBe('15m')
     expect(formatAge('2026-11-22T09:00:00Z', now)).toBe('3h')
+    expect([42, 245, 3900].map(formatCountdown)).toEqual(['42s', '4:05', '1h 05m'])
   })
   it('take the calendar date where the page runs, late and early in its day', () => {
     expect(localDate(new Date(2026, 0, 15, 23, 30))).toBe('2026-01-15')

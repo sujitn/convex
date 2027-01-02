@@ -70,9 +70,12 @@ refuses a port already in use. Each process logs to the work directory's `logs/`
 - **Pricing sheet** (`/desk/sheet`): bonds repricing as the feed moves. Nudge a
   bond's level with `+` and `−`; it stays there until you move it again. Each result names
   the version of each curve it read, a new one with each rates move.
-- **One bad quote.** Override a node of the discount curve, such as a mistyped March 2029
-  future, and the bonds on a Z-spread, the floaters, clients' prices and P&L move with the
-  curve:
+- **Curves** (`/desk/curves`): the discount curve's instruments, and its forwards, zero rates
+  and discount factors. **One bad quote:** select `SR3H9`, the March 2029 future, type `92.63`
+  for a mistyped price and try it. The forward jumps. Propose and approve it, and the bonds on a
+  Z-spread, the floaters, clients' prices and P&L move with the curve; the screen lists what
+  moved. **End now** puts the curve back. Nobody signs in to the demo, so you play both the
+  trader who proposes and the one who approves. The same override by HTTP, committed at once:
 
   ```sh
   curl -X PUT http://127.0.0.1:8080/api/v1/market/overrides \

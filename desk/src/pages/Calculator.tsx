@@ -1,9 +1,9 @@
 import { useMutation } from '@tanstack/react-query'
 import { useSession } from '@convex/api-client'
-import { useState, type ReactNode } from 'react'
+import { useState } from 'react'
+import { DecimalInput, Field, inputClass, primaryButton, Refusal } from '../components/form'
 import { isDecimal } from '../lib/decimal'
 import { calculatedMeasures } from '../lib/calculation'
-import { failureNotice } from '../lib/failure'
 import { formatMeasure, localDate, measureUnit } from '../lib/format'
 import type { MethodKind, PricingMethod } from '../lib/sheet'
 
@@ -45,9 +45,6 @@ interface CalculationReply {
   option_model?: Record<string, unknown>
 }
 
-const inputClass =
-  'rounded border border-slate-700 bg-slate-950 px-2 py-1 font-mono text-sm text-slate-100 focus:border-sky-600 focus:outline-none'
-
 export function Calculator() {
   const { call } = useSession()
   const [instrumentId, setInstrumentId] = useState('')
@@ -87,10 +84,9 @@ export function Calculator() {
           </Field>
         )}
         <Field label={`Level (${unit})`}>
-          <input
-            className={`${inputClass} ${level === '' || isDecimal(level) ? '' : 'border-red-700'}`}
+          <DecimalInput
             value={level}
-            onChange={(e) => setLevel(e.target.value.trim())}
+            onChange={setLevel}
             onKeyDown={(e) => {
               if (e.key === 'Enter' && ready) calculation.mutate()
             }}
@@ -103,7 +99,7 @@ export function Calculator() {
           type="button"
           disabled={!ready || calculation.isPending}
           onClick={() => calculation.mutate()}
-          className="rounded bg-sky-700 px-3 py-1.5 text-sm font-medium text-white hover:bg-sky-600 disabled:opacity-40"
+          className={primaryButton}
         >
           {calculation.isPending ? 'Calculating…' : 'Calculate'}
         </button>
@@ -114,19 +110,6 @@ export function Calculator() {
       </section>
     </div>
   )
-}
-
-function Field({ label, children }: { label: string; children: ReactNode }) {
-  return (
-    <label className="flex flex-col gap-1 text-xs text-slate-400">
-      {label}
-      {children}
-    </label>
-  )
-}
-
-function Refusal({ error }: { error: unknown }) {
-  return <p className="rounded border border-red-900 bg-red-950 px-3 py-2 text-sm text-red-300">{failureNotice(error)}</p>
 }
 
 function Reply({ reply }: { reply: CalculationReply }) {

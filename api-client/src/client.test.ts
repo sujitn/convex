@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { ApiFailure, call, callQueue, decodeFailure, rawObject, readAllPages } from './index'
+import { ApiFailure, call, callQueue, decodeFailure, rawObject, readAllPages, writeHeaders } from './index'
 
 describe('readAllPages', () => {
   const record = (id: string, revision: number) =>
@@ -60,6 +60,13 @@ describe('exact JSON', () => {
     expect(rawObject({ document, reason: JSON.stringify('a "quoted" reason') })).toBe(
       '{"document":{"value": 1.0},"reason":"a \\"quoted\\" reason"}',
     )
+  })
+})
+
+describe('writeHeaders', () => {
+  it('sends If-Match only when the write names an expected revision', () => {
+    expect(writeHeaders('k')).toEqual({ 'Idempotency-Key': 'k' })
+    expect(writeHeaders('k', 0)).toEqual({ 'Idempotency-Key': 'k', 'If-Match': '0' })
   })
 })
 

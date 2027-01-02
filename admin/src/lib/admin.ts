@@ -100,13 +100,6 @@ export function masterLabel(record: MasterRecord): string {
   return field ? String(definition[field]) : record.definition.kind
 }
 
-/** Headers for a write: always a key, and If-Match where the route names the version it replaces. */
-export function writeHeaders(key: string, expectedVersion?: number): Record<string, string> {
-  const headers: Record<string, string> = { 'Idempotency-Key': key }
-  if (expectedVersion !== undefined) headers['If-Match'] = String(expectedVersion)
-  return headers
-}
-
 /** The uploaded import is refused above this size, as the server does. */
 export const MAX_IMPORT_BYTES = 8 * 1024 * 1024
 

@@ -182,6 +182,11 @@ export function shownLevel(row: SheetRow): { value: string; unit: string } | nul
   return unit ? { value: quoted.observation.value.value, unit } : null
 }
 
+/** Whether the server could not price it: it then holds no measure of its own. */
+export function isFailed(valuation: PublishedValuation): boolean {
+  return valuation.result.status === 'Failed'
+}
+
 export type RowState = 'awaiting' | 'valid' | 'partial' | 'failed' | 'expired' | 'stale'
 
 /**
@@ -190,7 +195,7 @@ export type RowState = 'awaiting' | 'valid' | 'partial' | 'failed' | 'expired' |
  */
 export function rowState(valuation: PublishedValuation | null, now: number): RowState {
   if (valuation === null) return 'awaiting'
-  if (valuation.result.status === 'Failed') return 'failed'
+  if (isFailed(valuation)) return 'failed'
   if (valuation.live_valid_until && Date.parse(valuation.live_valid_until) < now) return 'expired'
   if (valuation.result.quality === 'Stale') return 'stale'
   return valuation.result.status === 'Partial' ? 'partial' : 'valid'

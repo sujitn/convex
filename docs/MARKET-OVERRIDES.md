@@ -166,7 +166,8 @@ no zero rate from -0.08 to 0.15 gives its quote
   not built.
 
 A value can fit and still be wrong: a 10-year rate of 9% does. The trial shows what it does to
-the curve.
+the curve. The [desk app's Curves screen](../desk/README.md#the-curves) draws it, and proposes
+only a value it has tried.
 
 ## Proposing without committing
 

@@ -2,7 +2,7 @@ import { queryOptions, useQuery } from '@tanstack/react-query'
 import { useState } from 'react'
 import {
   type MasterPage,
-  type MasterRecord,
+  type OverrideList,
   readAllPages,
   readExact,
   type RuntimeResultsPage,
@@ -101,12 +101,6 @@ export function useMasterPage(kind: string, limit: number) {
 /** Market data set definitions, a page at a time. */
 export function useMarketDataSets() {
   return useMasterPage('market_data_set', SETS_PAGE)
-}
-
-/** One set's overrides in force and its open proposals. */
-export interface OverrideList {
-  overrides: MasterRecord[]
-  proposals: MasterRecord[]
 }
 
 /** The read of one set's overrides and open proposals, one cache entry for every screen. */

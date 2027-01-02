@@ -5,6 +5,9 @@ export interface Column {
   title?: string
 }
 
+/** A cell of numbers: right-aligned, each digit one width. */
+export const NUMBER_CELL = 'px-2 py-0.5 text-right font-mono tabular-nums'
+
 /** A table's heading row. */
 export function TableHead({ columns }: { columns: readonly Column[] }) {
   return (

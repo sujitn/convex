@@ -1,4 +1,4 @@
-import { codeWords, formatAmount, formatPercent, formatYears } from './format'
+import { codeWords, formatAmount, formatPercent, formatSigned, formatSignedAmount, formatYears } from './format'
 
 // A book's limits as the status route, the pre-trade check and the `book` topic give them,
 // and how the desk words and colours them.
@@ -122,6 +122,14 @@ export function formatLimitValue(measure: LimitMeasure, value: string): string {
   if (measure.kind === 'group_share') return formatPercent(value)
   if (measure.kind === 'modified_duration') return formatYears(value)
   return formatAmount(value)
+}
+
+/** How far a limit's value moved, in the unit it is shown in: a share's in percentage points. */
+export function formatLimitChange(measure: LimitMeasure, before: string, after: string): string {
+  const change = Number(after) - Number(before)
+  if (measure.kind === 'group_share') return `${formatSigned(change * 100, 2)} pt`
+  if (measure.kind === 'modified_duration') return formatSigned(change, 2)
+  return formatSignedAmount(change)
 }
 
 /** A limit's bounds, as a cell reads them. */
